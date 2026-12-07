@@ -70,9 +70,13 @@ pub enum CapError {
 }
 
 impl CapError {
-    pub(crate) fn is_outage(&self) -> bool {
-        matches!(self, Self::Http(_) | Self::NotReady)
-            || matches!(self, Self::Rejected { status, .. } if status.is_server_error())
+    pub(crate) fn is_unreachable(&self) -> bool {
+        match self {
+            Self::NotReady => true,
+            // Reqwest can classify a connect timeout as both a connect error and a timeout.
+            Self::Http(error) => error.is_connect() && !error.is_timeout(),
+            _ => false,
+        }
     }
 }
 
@@ -435,4 +439,115 @@ async fn read_proxy(response: Response, default_type: &'static str) -> Result<Pr
         body,
         content_type,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use wiremock::matchers::path;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn only_not_ready_is_unreachable_among_cap_errors_without_a_transport_error() {
+        for (error, expected) in [
+            (CapError::InvalidBaseUrl, false),
+            (CapError::Unhealthy, false),
+            (
+                CapError::Rejected {
+                    operation: "siteverify",
+                    status: StatusCode::SERVICE_UNAVAILABLE,
+                },
+                false,
+            ),
+            (CapError::Malformed("siteverify"), false),
+            (CapError::NotReady, true),
+            (CapError::InvalidAction, false),
+            (CapError::InvalidClientIp, false),
+        ] {
+            assert_eq!(error.is_unreachable(), expected, "{error:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_connection_is_unreachable() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let client = Client::builder().no_proxy().build().unwrap();
+        let error = client
+            .get(format!("http://{address}"))
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(error.is_connect());
+        assert!(CapError::from(error).is_unreachable());
+    }
+
+    #[tokio::test]
+    async fn timeouts_status_errors_and_decode_errors_do_not_count_as_unreachable() {
+        let server = MockServer::start().await;
+        for (route, response) in [
+            ("/slow", ResponseTemplate::new(200).set_delay(Duration::from_secs(1))),
+            ("/status", ResponseTemplate::new(503)),
+            ("/decode", ResponseTemplate::new(200).set_body_string("invalid JSON")),
+        ] {
+            Mock::given(path(route)).respond_with(response).mount(&server).await;
+        }
+        let client = Client::builder().no_proxy().build().unwrap();
+
+        let timeout = client
+            .get(format!("{}/slow", server.uri()))
+            .timeout(Duration::from_millis(100))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(timeout.is_timeout());
+        assert!(!CapError::from(timeout).is_unreachable());
+
+        let status = client
+            .get(format!("{}/status", server.uri()))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap_err();
+        assert_eq!(status.status(), Some(StatusCode::SERVICE_UNAVAILABLE));
+        assert!(!CapError::from(status).is_unreachable());
+
+        let decode = client
+            .get(format!("{}/decode", server.uri()))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap_err();
+        assert!(decode.is_decode());
+        assert!(!CapError::from(decode).is_unreachable());
+    }
+
+    #[tokio::test]
+    async fn a_truncated_response_body_does_not_count_as_unreachable() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let client = Client::builder().no_proxy().build().unwrap();
+        let request = client.get(format!("http://{address}")).timeout(Duration::from_secs(5));
+        let (response, ()) = tokio::join!(request.send(), async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            assert!(stream.read(&mut request).await.unwrap() > 0);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nx")
+                .await
+                .unwrap();
+            stream.shutdown().await.unwrap();
+        });
+        let body_error = response.unwrap().bytes().await.unwrap_err();
+        assert!(body_error.is_body() || body_error.is_decode());
+        assert!(!CapError::from(body_error).is_unreachable());
+    }
 }

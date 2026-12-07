@@ -167,7 +167,8 @@ impl Flow {
         let temp = tempfile::tempdir().unwrap();
         let db_path = temp.path().join("gate.db");
         let db = Db::open(&db_path).await.unwrap();
-        let cap = MockServer::start().await;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let cap = MockServer::builder().listener(listener).start().await;
         mock_cap(&cap, verdict).await;
         let cap_client = Arc::new(
             CapClient::new(
@@ -556,11 +557,21 @@ async fn timeout_sweeper_kicks() {
 }
 
 #[tokio::test]
-async fn cap_proxy_outage_in_another_session_prevents_timeout_strike() {
+async fn cap_proxy_only_prevents_another_sessions_strike_when_capd_is_unreachable() {
     const OTHER_USER_ID: i64 = 1_000_001;
 
-    for proxy_status in [StatusCode::OK, StatusCode::SERVICE_UNAVAILABLE] {
-        let flow = Flow::normal().await;
+    for upstream_status in [Some(StatusCode::OK), Some(StatusCode::SERVICE_UNAVAILABLE), None] {
+        let mut flow = Flow::normal().await;
+        if upstream_status.is_none() {
+            // Close the probe's connection so the challenge must open a fresh one.
+            Mock::given(method("GET"))
+                .and(path("/health"))
+                .respond_with(ResponseTemplate::new(200).insert_header("Connection", "close"))
+                .with_priority(1)
+                .expect(1)
+                .mount(&flow.cap)
+                .await;
+        }
         flow.verifier.probe_cap_health().await;
         let sid = flow.start(USER_ID).await;
         let session = flow.db.get_session(&sid).await.unwrap().unwrap();
@@ -570,20 +581,45 @@ async fn cap_proxy_outage_in_another_session_prevents_timeout_strike() {
         flow.clock.advance(Duration::from_secs(5));
         let other_sid = flow.start(OTHER_USER_ID).await;
         let pt = flow.open(&other_sid, OTHER_USER_ID, None, CLIENT_IP).await;
-        if proxy_status.is_server_error() {
-            Mock::given(method("POST"))
-                .and(path("/test-site/challenge"))
-                .respond_with(ResponseTemplate::new(proxy_status.as_u16()).set_body_json(json!({})))
-                .with_priority(1)
-                .expect(1)
-                .mount(&flow.cap)
-                .await;
+        match upstream_status {
+            Some(StatusCode::SERVICE_UNAVAILABLE) => {
+                Mock::given(method("POST"))
+                    .and(path("/test-site/challenge"))
+                    .respond_with(ResponseTemplate::new(503).set_body_json(json!({})))
+                    .with_priority(1)
+                    .expect(1)
+                    .mount(&flow.cap)
+                    .await;
+            }
+            None => {
+                let address = *flow.cap.address();
+                drop(std::mem::replace(&mut flow.cap, MockServer::start().await));
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while tokio::net::TcpStream::connect(address).await.is_ok() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("the old capd listener should stop accepting connections");
+            }
+            _ => {}
         }
-        assert_eq!(flow.challenge(&pt, CLIENT_IP).await.0, proxy_status);
+        let response = flow
+            .request(
+                Method::POST,
+                &format!("/cap/{pt}/challenge"),
+                Body::from("{}"),
+                Some(CLIENT_IP),
+            )
+            .await;
+        assert_eq!(
+            response.status(),
+            upstream_status.unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+        );
 
         let swept_at = session.expires_at + 1;
         flow.clock.set(UNIX_EPOCH + Duration::from_secs(swept_at as u64));
-        flow.verifier.probe_cap_health().await;
+        // An additional probe could independently record the same outage.
         assert_eq!(flow.verifier.sweep_once().await.unwrap(), 1);
         assert_eq!(flow.db.get_session(&sid).await.unwrap().unwrap().status, "expired");
         assert_eq!(flow.sid(OTHER_USER_ID).await, other_sid);
@@ -601,12 +637,12 @@ async fn cap_proxy_outage_in_another_session_prevents_timeout_strike() {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
-        let expected = if proxy_status.is_success() {
+        let expected = if upstream_status.is_some() {
             (1, Some(swept_at))
         } else {
             (0, None)
         };
-        assert_eq!(evidence, expected, "Cap proxy returned {proxy_status}");
+        assert_eq!(evidence, expected, "Cap upstream response: {upstream_status:?}");
     }
 }
 

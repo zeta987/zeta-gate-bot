@@ -180,10 +180,7 @@ pub(super) async fn health(State(state): State<Arc<WebState>>, Extension(client)
 }
 
 fn record_proxy_health(state: &WebState, result: Result<ProxyResult, CapError>) -> Result<ProxyResult, Failure> {
-    if result
-        .as_ref()
-        .map_or_else(CapError::is_outage, |result| result.status.is_server_error())
-    {
+    if result.as_ref().is_err_and(CapError::is_unreachable) {
         state.verifier.record_cap_outage();
     }
     result.map_err(Failure::from)

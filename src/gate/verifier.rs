@@ -904,10 +904,7 @@ impl Verifier {
             return Err(web_error(StatusCode::FORBIDDEN, "unbound", texts::WEB_RESULT_UNBOUND));
         };
         let response = self.cap.siteverify_response(cap_token).await;
-        if response
-            .as_ref()
-            .map_or_else(CapError::is_outage, |(status, _)| status.is_server_error())
-        {
+        if response.as_ref().is_err_and(CapError::is_unreachable) {
             self.record_cap_outage();
         }
         let (cap_status, result) = response?;

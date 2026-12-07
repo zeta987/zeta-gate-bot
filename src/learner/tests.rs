@@ -322,8 +322,8 @@ async fn scheduled_digest_offers_verification_evidence_without_moderator_example
         let at = now + interval - (user % 2) * DAY - 2;
         sql.execute(
             "INSERT INTO learner_member_features(chat_id,user_id,episode,joined_at,first_post_at,
-                 is_premium,bio_flags,verified,expires_at,updated_at)
-             VALUES(?1,?2,1,?3,?4,1,?5,?6,?7,?8)",
+                 is_premium,bio_flags,verified,expires_at,updated_at,direct_gate_at,join_profile_fetched_at)
+             VALUES(?1,?2,1,?3,?4,1,?5,?6,?7,?8,?9,?10)",
             rusqlite::params![
                 chat,
                 user,
@@ -332,7 +332,9 @@ async fn scheduled_digest_offers_verification_evidence_without_moderator_example
                 if rejected { 3 } else { 1 },
                 !rejected,
                 now + 2 * DAY,
-                at
+                at,
+                rejected.then_some(at - 60),
+                (user == 1).then_some(at - 45)
             ],
         )
         .unwrap();
@@ -357,6 +359,19 @@ async fn scheduled_digest_offers_verification_evidence_without_moderator_example
             .unwrap();
         }
     }
+    let passed_at = now + interval - 2 * DAY;
+    sql.execute(
+        "INSERT INTO learner_member_features(chat_id,user_id,episode,joined_at,verified,expires_at,updated_at,direct_gate_at)
+         VALUES(-101,31,1,?1,1,?2,?3,?1)",
+        rusqlite::params![passed_at - 60, now + 2 * DAY, passed_at],
+    )
+    .unwrap();
+    sql.execute(
+        "INSERT INTO sessions(sid,kind,chat_id,user_id,status,created_at,expires_at,decided_at,reason)
+         VALUES('fixture-passer','direct',-101,31,'passed',?1,?2,?3,'cap_ok')",
+        rusqlite::params![passed_at - 60, passed_at + 30, passed_at],
+    )
+    .unwrap();
 
     clock.advance(Duration::from_secs(interval as u64));
     let mut diagnostics = Diagnostics::default();
@@ -367,8 +382,14 @@ async fn scheduled_digest_offers_verification_evidence_without_moderator_example
     let digest = calls[0].1["text"].as_str().unwrap();
     assert!(digest.contains("管理員處置命中 0 人｜一般 0/20｜可信任 0/5"));
     assert!(digest.contains("反覆驗證失敗帳號的特徵命中 5/5 人｜2 天｜相對一般組 38.50 倍"));
+    assert!(digest.contains(concat!(
+        "\n\n近 30 天證據群組：管理員移出 0 人、反覆驗證失敗 5 人、逾時未開始驗證 0 人、突襲加入 0 人。",
+        "\n對照組（近 30 天，依帳號去重）：通過驗證 1 人、可信任 5 人、一般 20 人",
+        "\n入群時已查到個人檔案特徵：1/6 人（近 30 天）",
+    )));
     assert!(digest.contains("-102　0／0／0／5"));
     assert!(!digest.contains("已確認"));
+    assert!(digest.encode_utf16().count() <= 4096);
     let watermark: i64 = sql
         .query_row("SELECT last_positive_id FROM learner_state WHERE id=1", [], |row| {
             row.get(0)
@@ -459,6 +480,8 @@ fn feature_digest_fits_with_five_phrase_and_three_feature_candidates() {
             shadow_rules: 10,
         },
         [1000, 600, 250, 0],
+        [50, 1000, 2000],
+        [100, 5000],
     );
     assert_eq!(
         text.matches("管理員處置命中 1000 人｜一般 0/1000｜可信任 0/1000")
@@ -467,6 +490,8 @@ fn feature_digest_fits_with_five_phrase_and_three_feature_candidates() {
     );
     assert_eq!(text.matches("反覆驗證失敗帳號的特徵命中 500/600 人").count(), 3);
     assert_eq!(text.matches("字詞").count(), 5);
+    assert!(text.contains("\n對照組（近 30 天，依帳號去重）：通過驗證 50 人、可信任 1000 人、一般 2000 人"));
+    assert!(text.contains("\n入群時已查到個人檔案特徵：100/5000 人（近 30 天）"));
     assert!(text.encode_utf16().count() <= 4096 - 192);
 }
 

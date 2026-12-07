@@ -145,13 +145,19 @@ impl Service {
         }
         let mut tick = tokio::time::interval(Duration::from_secs(60));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut reported_join_drops = 0;
         loop {
             tokio::select! {
                 _ = tick.tick() => {
-                    if let Some(queue) = &self.profile_queue
-                        && queue.sample(&self.db, self.settings.clone(), self.clock.unix_seconds()).await.is_err()
-                    {
-                        tracing::warn!(code = "db", "could not select trusted learner profile sample");
+                    if let Some(queue) = &self.profile_queue {
+                        let join_dropped = queue.join_dropped();
+                        if join_dropped != reported_join_drops {
+                            tracing::debug!(join_dropped, "learner join profile lookups dropped");
+                            reported_join_drops = join_dropped;
+                        }
+                        if queue.sample(&self.db, self.settings.clone(), self.clock.unix_seconds()).await.is_err() {
+                            tracing::warn!(code = "db", "could not select trusted learner profile sample");
+                        }
                     }
                     let _ = sender.try_send(Trigger::Scheduled);
                 }
@@ -166,6 +172,7 @@ impl Service {
                         tracing::warn!(%error,"learner run failed");
                     }
                     if let Some(reply) = reply {
+                        let now = self.clock.unix_seconds();
                         diagnostics.profile_queue_dropped = self.profile_queue.as_ref().map_or(0, |queue| queue.dropped());
                         let mut text = texts::learner_diagnostics(self.settings.learner_min_senders, &diagnostics);
                         insert_join_language_line(&mut text, self.join_language.snapshot());
@@ -173,9 +180,8 @@ impl Service {
                         if let Some(features) = &diagnostics.features {
                             features.append(&mut text);
                         }
-                        if diagnostics.offered == 0 {
-                            append_diagnostics_stats(&self.db, &self.settings, self.clock.unix_seconds(), &mut text).await;
-                        }
+                        append_diagnostics_stats(&self.db, &self.settings, now, &mut text, diagnostics.offered == 0)
+                            .await;
                         send_diagnostics(&self.bot, self.chat, reply, &text).await;
                     }
                 }
@@ -221,8 +227,16 @@ impl Service {
             String::new()
         } else {
             let metrics = self.db.learner_metrics(now).await?;
-            let accounts = evidence_accounts(&self.db, self.settings.clone(), now).await;
-            let mut text = texts::learner_digest(&summary, &proposals, &features, &metrics, accounts);
+            let accounts = digest_accounts(&self.db, &self.settings, now).await;
+            let mut text = texts::learner_digest(
+                &summary,
+                &proposals,
+                &features,
+                &metrics,
+                accounts.evidence,
+                accounts.controls,
+                accounts.join_profiles,
+            );
             insert_join_language_line(&mut text, self.join_language.snapshot());
             // An edited digest can append status for up to eight candidates.
             learner_features::append_stats(&self.db, &self.settings, now, &mut text, 4096 - 192).await;
@@ -330,17 +344,13 @@ impl Service {
         now: i64,
         diagnostics: &mut Diagnostics,
     ) -> Result<Vec<feature_rules::Proposal>, DbError> {
-        let episodes = self.db.feature_episodes(since(&self.settings, now), now).await?;
+        let episodes = self
+            .db
+            .feature_episodes_for_settings(self.settings.clone(), now)
+            .await?;
         let existing = self.db.existing_features().await?;
-        let settings = self.settings.clone();
-        let (candidates, mut info) = tokio::task::spawn_blocking(move || {
-            let episodes = episodes
-                .into_iter()
-                .filter(|row| learner_features::enabled(&settings, row.chat))
-                .collect();
-            feature_rules::mine(episodes, existing)
-        })
-        .await?;
+        let (candidates, mut info) =
+            tokio::task::spawn_blocking(move || feature_rules::mine(episodes, existing)).await?;
         let proposals = if candidates.is_empty() {
             Vec::new()
         } else {
@@ -523,26 +533,46 @@ pub(crate) async fn busy(
     let mut text = texts::learner_diagnostics(settings.learner_min_senders, &diagnostics);
     insert_join_language_line(&mut text, metrics.join_language);
     learner_features::append_lookup_counts(db, now, &mut text).await;
-    append_diagnostics_stats(db, settings, now, &mut text).await;
+    append_diagnostics_stats(db, settings, now, &mut text, true).await;
     send_diagnostics(bot, chat, reply, &text).await;
 }
 
-async fn evidence_accounts(db: &Db, settings: Arc<Settings>, now: i64) -> [usize; 4] {
-    match db.feature_evidence_accounts(settings, now).await {
-        Ok(accounts) => accounts,
-        Err(error) => {
+struct DigestAccounts {
+    evidence: [usize; 4],
+    controls: [usize; 3],
+    join_profiles: [usize; 2],
+}
+
+async fn digest_accounts(db: &Db, settings: &Arc<Settings>, now: i64) -> DigestAccounts {
+    let (evidence, controls, join_profiles) = tokio::join!(
+        db.feature_evidence_accounts(settings.clone(), now),
+        db.feature_control_accounts(settings.clone(), now),
+        db.learner_join_profile_accounts(settings.clone(), now),
+    );
+    DigestAccounts {
+        evidence: evidence.unwrap_or_else(|error| {
             tracing::warn!(%error, "could not count learner evidence accounts");
             [0; 4]
-        }
+        }),
+        controls: controls.unwrap_or_else(|error| {
+            tracing::warn!(%error, "could not count learner control accounts");
+            [0; 3]
+        }),
+        join_profiles: join_profiles.unwrap_or_else(|error| {
+            tracing::warn!(%error, "could not count learner join profile lookups");
+            [0; 2]
+        }),
     }
 }
 
-async fn append_diagnostics_stats(db: &Db, settings: &Arc<Settings>, now: i64, text: &mut String) {
-    let accounts = evidence_accounts(db, settings.clone(), now).await;
-    if accounts[3] != 0 {
-        texts::append_learner_evidence(text, accounts);
+async fn append_diagnostics_stats(db: &Db, settings: &Arc<Settings>, now: i64, text: &mut String, include_chats: bool) {
+    let accounts = digest_accounts(db, settings, now).await;
+    texts::append_learner_evidence(text, accounts.evidence);
+    texts::append_learner_control_accounts(text, accounts.controls);
+    texts::append_learner_join_profiles(text, accounts.join_profiles);
+    if include_chats {
+        learner_features::append_stats(db, settings, now, text, 4096).await;
     }
-    learner_features::append_stats(db, settings, now, text, 4096).await;
 }
 
 async fn send_diagnostics(bot: &Bot, chat: i64, reply: Reply, text: &str) {

@@ -141,7 +141,7 @@ async fn v5_learner_backfill_adopts_live_and_archived_flagged_outcomes_once() {
         assert_eq!(
             conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                 .unwrap(),
-            9
+            10
         );
         let mut query = conn
             .prepare("SELECT case_id,label,text FROM learner_examples ORDER BY case_id")
@@ -420,7 +420,7 @@ async fn migration_preserves_higher_versions_and_prunes_revisions_without_removi
     assert_eq!(
         conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
             .unwrap(),
-        9
+        10
     );
     conn.pragma_update(None, "user_version", 17).unwrap();
     drop(conn);
@@ -518,7 +518,7 @@ async fn early_v3_adoption_preserves_attributable_admin_labels_only() {
         assert_eq!(
             conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                 .unwrap(),
-            9
+            10
         );
         for table in ["destinations", "fingerprints"] {
             let mut statement = conn.prepare(&format!("SELECT state FROM {table} ORDER BY id")).unwrap();

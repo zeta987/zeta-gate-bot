@@ -18,6 +18,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::clock::Clock;
 use crate::config::{ModerationMode, Settings};
 use crate::db::Db;
+use crate::db::learner_features::ProfileClaim;
 use crate::gate::verifier::Verifier;
 use crate::model::Authored;
 use crate::spam::{self, learned::canonical};
@@ -145,6 +146,7 @@ pub(crate) struct Bio {
 
 #[derive(Default)]
 pub(crate) struct Profile {
+    pub identity: Option<Identity>,
     pub bio: Option<Bio>,
     pub channel_flags: Option<u8>,
     pub confirmed: Option<bool>,
@@ -152,6 +154,7 @@ pub(crate) struct Profile {
     pub photo_bucket: Option<&'static str>,
     pub avatar: Option<String>,
     pub destinations: Option<String>,
+    pub complete: bool,
 }
 
 pub(crate) enum Event {
@@ -192,6 +195,7 @@ pub(crate) enum Event {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LookupKind {
+    Join,
     FirstPost,
     Pointer,
     Outcome,
@@ -201,6 +205,7 @@ pub(crate) enum LookupKind {
 impl LookupKind {
     pub(crate) fn name(self) -> &'static str {
         match self {
+            Self::Join => "join",
             Self::FirstPost => "first_post",
             Self::Pointer => "pointer",
             Self::Outcome => "outcome",
@@ -210,6 +215,14 @@ impl LookupKind {
 
     fn is_sample(self) -> bool {
         matches!(self, Self::Sample(_))
+    }
+
+    fn priority(self) -> u8 {
+        match self {
+            Self::Join => 0,
+            Self::FirstPost | Self::Pointer | Self::Outcome => 1,
+            Self::Sample(_) => 2,
+        }
     }
 }
 
@@ -244,7 +257,14 @@ pub(crate) async fn capture(
         return;
     }
     match db
-        .feature_event(chat, user, at, event, settings.learner_profile_signals)
+        .feature_event(
+            chat,
+            user,
+            at,
+            event,
+            settings.learner_profile_signals,
+            settings.learner_new_account_id_cutoff,
+        )
         .await
     {
         Ok(request) => {
@@ -553,6 +573,28 @@ pub(crate) async fn sweep_profile(
 struct Pending {
     requests: VecDeque<Request>,
     dropped: u64,
+    join_dropped: u64,
+}
+
+impl Pending {
+    fn drop_front_join(&mut self) -> bool {
+        if self
+            .requests
+            .front()
+            .is_some_and(|request| request.kind == LookupKind::Join)
+        {
+            self.requests.pop_front();
+            self.join_dropped = self.join_dropped.saturating_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expire_samples(&mut self, day: i64) {
+        self.requests
+            .retain(|request| !matches!(request.kind, LookupKind::Sample(queued) if queued != day));
+    }
 }
 
 #[derive(Default)]
@@ -562,42 +604,40 @@ pub(crate) struct ProfileQueue {
 }
 
 impl ProfileQueue {
-    fn push(&self, request: Request) {
+    pub(crate) fn push(&self, request: Request) {
         let mut pending = self.pending.lock().expect("profile queue poisoned");
         if !pending.requests.contains(&request) {
+            let priority = request.kind.priority();
             if pending.requests.len() == QUEUE_CAPACITY {
                 pending.dropped = pending.dropped.saturating_add(1);
-                if request.kind.is_sample() {
-                    return;
-                }
-                if pending.requests.back().is_some_and(|r| r.kind.is_sample()) {
-                    pending.requests.pop_back();
-                } else {
-                    pending.requests.pop_front();
+                // Join priority applies to service order. A full queue must still admit
+                // learning work and samples, and a new join must not displace them.
+                if !pending.drop_front_join() {
+                    if request.kind == LookupKind::Join {
+                        pending.join_dropped = pending.join_dropped.saturating_add(1);
+                        return;
+                    }
+                    if request.kind.is_sample() {
+                        return;
+                    }
+                    if pending.requests.back().is_some_and(|r| r.kind.is_sample()) {
+                        pending.requests.pop_back();
+                    } else {
+                        pending.requests.pop_front();
+                    }
                 }
             }
-            if request.kind.is_sample() {
-                pending.requests.push_back(request);
-            } else {
-                let index = pending
-                    .requests
-                    .iter()
-                    .position(|r| r.kind.is_sample())
-                    .unwrap_or(pending.requests.len());
-                pending.requests.insert(index, request);
-            }
+            let index = pending
+                .requests
+                .iter()
+                .position(|r| r.kind.priority() > priority)
+                .unwrap_or(pending.requests.len());
+            pending.requests.insert(index, request);
             self.ready.notify_one();
         }
     }
 
-    fn next(&self, day: i64) -> Option<LookupKind> {
-        let mut pending = self.pending.lock().expect("profile queue poisoned");
-        pending
-            .requests
-            .retain(|r| !matches!(r.kind, LookupKind::Sample(queued) if queued != day));
-        pending.requests.front().map(|r| r.kind)
-    }
-
+    #[cfg(test)]
     fn pop(&self) -> Option<Request> {
         self.pending
             .lock()
@@ -610,12 +650,19 @@ impl ProfileQueue {
         self.pending.lock().expect("profile queue poisoned").dropped
     }
 
+    pub(crate) fn join_dropped(&self) -> u64 {
+        self.pending.lock().expect("profile queue poisoned").join_dropped
+    }
+
     pub(crate) async fn sample(&self, db: &Db, settings: Arc<Settings>, now: i64) -> Result<(), crate::db::DbError> {
         let limit = settings.learner_trusted_sample_per_day.min(QUEUE_CAPACITY);
-        if limit == 0 {
+        if trusted_reserve(settings.learner_profile_lookups_per_hour, limit) == 0 {
             return Ok(());
         }
-        self.next(now.div_euclid(DAY));
+        self.pending
+            .lock()
+            .expect("profile queue poisoned")
+            .expire_samples(now.div_euclid(DAY));
         for request in db.trusted_profile_sample(settings, now, limit).await? {
             self.push(request);
         }
@@ -623,54 +670,92 @@ impl ProfileQueue {
     }
 }
 
+fn trusted_reserve(rate: u64, daily_sample: usize) -> u64 {
+    if rate < 2 || daily_sample == 0 {
+        return 0;
+    }
+    (rate / 6).max(1).min(u64::try_from(daily_sample).unwrap_or(u64::MAX))
+}
+
 struct Limit {
     rate: u64,
+    reserve: u64,
+    join_capacity: u64,
     tokens: f64,
     last: Instant,
     pause: Instant,
-    used: VecDeque<Instant>,
+    ordinary: VecDeque<Instant>,
+    joins: VecDeque<Instant>,
+    trusted: VecDeque<Instant>,
 }
 
 impl Limit {
-    fn new(per_hour: u64) -> Self {
+    fn new(per_hour: u64, daily_sample: usize) -> Self {
         let now = Instant::now();
+        let reserve = trusted_reserve(per_hour, daily_sample);
+        let learning_floor = if per_hour >= 3 { (per_hour / 6).max(1) } else { 0 };
         Self {
             rate: per_hour,
+            reserve,
+            join_capacity: per_hour - reserve - learning_floor,
             tokens: 1.0,
             last: now,
             pause: now,
-            used: VecDeque::new(),
+            ordinary: VecDeque::new(),
+            joins: VecDeque::new(),
+            trusted: VecDeque::new(),
         }
     }
 
-    fn ready(&mut self, now: Instant, sample: bool) -> Option<Instant> {
+    fn capacity_at(&mut self, now: Instant, kind: LookupKind) -> Option<Instant> {
+        if kind.is_sample() {
+            return Self::next_slot(now, &mut self.trusted, self.reserve);
+        }
+        let ordinary = Self::next_slot(now, &mut self.ordinary, self.rate - self.reserve)?;
+        if kind == LookupKind::Join {
+            let join = Self::next_slot(now, &mut self.joins, self.join_capacity)?;
+            return Some(ordinary.max(join));
+        }
+        Some(ordinary)
+    }
+
+    fn next_slot(now: Instant, used: &mut VecDeque<Instant>, capacity: u64) -> Option<Instant> {
         const HOUR: Duration = Duration::from_secs(3600);
+        if capacity == 0 {
+            return None;
+        }
+        while used.front().is_some_and(|&at| now.duration_since(at) >= HOUR) {
+            used.pop_front();
+        }
+        if used.len() as u64 >= capacity {
+            return used.front().map(|&at| at + HOUR);
+        }
+        Some(now)
+    }
+
+    fn ready(&mut self, now: Instant, kind: LookupKind) -> Option<Instant> {
+        let capacity = self.capacity_at(now, kind)?;
         let rate = self.rate as f64;
         self.tokens = (self.tokens + (now - self.last).as_secs_f64() * rate / 3600.0).min(1.0);
         self.last = now;
-        while self.used.front().is_some_and(|&at| now.duration_since(at) >= HOUR) {
-            self.used.pop_front();
-        }
-        let mut ready = self
-            .pause
-            .max(now + Duration::from_secs_f64((1.0 - self.tokens) * 3600.0 / rate));
-        if sample {
-            // Leave at least half the hourly capacity available after serving a sample.
-            let half = usize::try_from(self.rate / 2).unwrap_or(usize::MAX);
-            if half == 0 {
-                return None;
-            }
-            if self.used.len() >= half {
-                ready = ready.max(self.used[self.used.len() - half] + HOUR);
-            }
-        }
-        Some(ready)
+        Some(
+            capacity
+                .max(self.pause)
+                .max(now + Duration::from_secs_f64((1.0 - self.tokens) * 3600.0 / rate)),
+        )
     }
 
-    fn consume(&mut self, now: Instant) {
+    fn consume(&mut self, now: Instant, kind: LookupKind) {
         self.tokens = 0.0;
         self.last = now;
-        self.used.push_back(now);
+        if kind.is_sample() {
+            self.trusted.push_back(now);
+        } else {
+            self.ordinary.push_back(now);
+            if kind == LookupKind::Join {
+                self.joins.push_back(now);
+            }
+        }
     }
 
     fn pause(&mut self, secs: u64) {
@@ -698,7 +783,10 @@ pub(crate) fn launch(
         bot,
         verifier,
         clock,
-        limit: Limit::new(settings.learner_profile_lookups_per_hour),
+        limit: Limit::new(
+            settings.learner_profile_lookups_per_hour,
+            settings.learner_trusted_sample_per_day,
+        ),
         settings,
     };
     Some((queue, tokio::spawn(worker.run())))
@@ -714,38 +802,61 @@ struct Worker {
     settings: Arc<Settings>,
 }
 
+enum QueueStep {
+    Fetch(Request),
+    WaitUntil(Instant),
+    WaitForRequest,
+}
+
 impl Worker {
     async fn run(mut self) {
         loop {
-            let wall = self.clock.unix_seconds();
-            let Some(kind) = self.queue.next(wall.div_euclid(DAY)) else {
-                self.queue.ready.notified().await;
-                continue;
-            };
-            let now = Instant::now();
-            let ready = self.limit.ready(now, kind.is_sample());
-            if ready != Some(now) {
-                let midnight = now + Duration::from_secs((DAY - wall.rem_euclid(DAY)) as u64);
-                let wake = if kind.is_sample() {
-                    ready.map_or(midnight, |at| at.min(midnight))
-                } else {
-                    ready.expect("ordinary requests use the hourly bucket")
-                };
-                tokio::select! {
+            match self.next_request() {
+                QueueStep::Fetch(request) => {
+                    if enabled(&self.settings, request.chat) {
+                        self.fetch(request).await;
+                    }
+                }
+                QueueStep::WaitUntil(wake) => tokio::select! {
                     _ = sleep_until(wake) => {},
                     _ = self.queue.ready.notified() => {},
-                }
-                continue;
-            }
-            if let Some(request) = self.queue.pop()
-                && enabled(&self.settings, request.chat)
-            {
-                self.fetch(request).await;
+                },
+                QueueStep::WaitForRequest => self.queue.ready.notified().await,
             }
         }
     }
 
-    async fn claim(&self, request: Request, at: i64, record: bool) -> bool {
+    fn next_request(&mut self) -> QueueStep {
+        let wall = self.clock.unix_seconds();
+        let now = Instant::now();
+        let mut pending = self.queue.pending.lock().expect("profile queue poisoned");
+        pending.expire_samples(wall.div_euclid(DAY));
+        if self.limit.capacity_at(now, LookupKind::Join) != Some(now) {
+            while pending.drop_front_join() {}
+        }
+        let Some(first) = pending.requests.front() else {
+            return QueueStep::WaitForRequest;
+        };
+        let ordinary = if first.kind.is_sample() {
+            None
+        } else {
+            self.limit.ready(now, first.kind)
+        };
+        if ordinary == Some(now) {
+            return QueueStep::Fetch(pending.requests.pop_front().expect("ordinary request"));
+        }
+        if let Some(sample_index) = pending.requests.iter().position(|request| request.kind.is_sample()) {
+            let sample = self.limit.ready(now, pending.requests[sample_index].kind);
+            if sample == Some(now) {
+                return QueueStep::Fetch(pending.requests.remove(sample_index).expect("sample request"));
+            }
+            let midnight = now + Duration::from_secs((DAY - wall.rem_euclid(DAY)) as u64);
+            return QueueStep::WaitUntil(ordinary.into_iter().chain(sample).fold(midnight, Instant::min));
+        }
+        QueueStep::WaitUntil(ordinary.expect("ordinary requests use the hourly bucket"))
+    }
+
+    async fn claim(&self, request: Request, at: i64, record: bool) -> Option<ProfileClaim> {
         match self.db.claim_profile(request, at, record).await {
             Ok(eligible) => eligible,
             Err(_) => {
@@ -755,7 +866,7 @@ impl Worker {
                     code = "claim",
                     "could not claim learner profile lookup"
                 );
-                false
+                None
             }
         }
     }
@@ -770,48 +881,70 @@ impl Worker {
         };
         drop(guard);
         let bot = self.bot.clone();
-        let check_role = matches!(request.kind, LookupKind::FirstPost | LookupKind::Sample(_));
+        let sample = request.kind.is_sample();
+        let check_role = request.kind == LookupKind::FirstPost || sample;
+        let mut identity = None;
         if check_role {
-            if !self.claim(request, self.clock.unix_seconds(), false).await {
+            if self.claim(request, self.clock.unix_seconds(), false).await.is_none() {
                 return;
             }
-            self.limit.consume(Instant::now());
+            self.limit.consume(Instant::now(), request.kind);
             let member = self.call(request, bot.get_chat_member(chat, user)).await;
-            if !member.is_some_and(|member| {
+            let Some(member) = member.filter(|member| {
                 member.user.id == user
                     && !member.user.is_bot
                     && match member.status.as_str() {
                         "member" => true,
-                        "restricted" => member.is_member || !request.kind.is_sample(),
-                        "left" | "kicked" => !request.kind.is_sample(),
+                        "restricted" => member.is_member || !sample,
+                        "left" | "kicked" => !sample,
                         _ => false,
                     }
-            }) || self.limit.pause > Instant::now()
-            {
+            }) else {
                 return;
+            };
+            if self.limit.pause > Instant::now() {
+                return;
+            }
+            if sample {
+                identity = Some(Identity::from(&member.user));
             }
         }
         let claimed_at = self.clock.unix_seconds();
-        if !self.claim(request, claimed_at, true).await {
+        let Some(claim) = self.claim(request, claimed_at, true).await else {
             return;
-        }
+        };
         if !check_role {
-            self.limit.consume(Instant::now());
+            self.limit.consume(Instant::now(), request.kind);
         }
-        let profile = self
-            .call(request, bot.profile_chat(user))
-            .await
-            .filter(|profile| profile.id == user);
+        let pause_before_reads = self.limit.pause;
+        let profile = if self.limit.pause > Instant::now() {
+            None
+        } else {
+            self.call(request, bot.profile_chat(user))
+                .await
+                .filter(|profile| profile.id == user)
+        };
         let photos = if self.limit.pause > Instant::now() {
             None
         } else {
             self.call(request, bot.profile_photos(user)).await
         };
-        if profile.is_none() && photos.is_none() {
+        if sample && self.limit.pause > pause_before_reads {
+            if self.db.rollback_sample_claim(request, claimed_at, claim).await.is_err() {
+                tracing::warn!(
+                    chat_id = chat,
+                    user_id = user,
+                    code = "rollback",
+                    "could not release paused learner profile sample"
+                );
+            }
+            return;
+        }
+        if profile.is_none() && photos.is_none() && identity.is_none() {
             return;
         }
         let at = self.clock.unix_seconds();
-        let values = ProfileSource {
+        let mut values = ProfileSource {
             db: &self.db,
             chat,
             user,
@@ -819,9 +952,18 @@ impl Worker {
         }
         .profile(profile.as_ref(), photos.as_ref(), None)
         .await;
+        values.identity = identity;
+        values.complete = profile.is_some() && photos.is_some();
         if self
             .db
-            .store_profile(request, claimed_at, at, values, self.settings.learner_profile_signals)
+            .store_profile(
+                request,
+                claimed_at,
+                at,
+                values,
+                self.settings.learner_profile_signals,
+                self.settings.learner_new_account_id_cutoff,
+            )
             .await
             .is_err()
         {

@@ -113,6 +113,29 @@ pub(super) async fn start(
 }
 
 #[tokio::test]
+async fn manual_digest_reports_empty_controls_and_join_profile_coverage() {
+    let mut fixture = Fixture::open_with("shadow", true, &ENABLED).await;
+    let (dispatcher, task) = fixture.bot.clone().launch_learner_for_lab("http://127.0.0.1:1");
+    fixture.bot = dispatcher;
+    run_manual(&fixture, 301).await;
+
+    let calls = fixture.calls("sendMessage");
+    let diagnostics = calls
+        .iter()
+        .find(|body| body["reply_parameters"]["message_id"] == 301)
+        .unwrap()["text"]
+        .as_str()
+        .unwrap();
+    assert!(diagnostics.contains(concat!(
+        "\n對照組（近 30 天，依帳號去重）：通過驗證 0 人、可信任 0 人、一般 0 人",
+        "\n入群時已查到個人檔案特徵：0/0 人（近 30 天）",
+    )));
+    assert!(!diagnostics.contains("近 30 天證據群組"));
+    assert!(diagnostics.encode_utf16().count() <= 4096);
+    task.unwrap().abort();
+}
+
+#[tokio::test]
 async fn learner_commands_preserve_admin_chat_moderation_with_learner_off_and_on() {
     #[derive(Default)]
     struct RecordingJudge(Mutex<Vec<String>>);

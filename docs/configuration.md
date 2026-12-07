@@ -134,6 +134,17 @@ The verification Mini App chooses its initial language from the signed `initData
 
 If `LLM_MODE` is not `off` but the primary key is missing, the AI stays off and a warning is logged. A fallback without a usable key is dropped with a warning.
 
+## Pattern learner
+
+| Name | Default | Meaning |
+|---|---|---|
+| `LEARNER_PROFILE_LOOKUPS_PER_HOUR` | `180` | Shared hourly budget for join-time, ordinary and trusted sample profile lookups. `0` disables lookups. |
+| `LEARNER_TRUSTED_SAMPLE_PER_DAY` | `30` | Maximum number of trusted profiles sampled per UTC day across moderated chats. `0` disables sampling. |
+| `LEARNER_NEW_ACCOUNT_ID_CUTOFF` | `8000000000` | Positive integer. The learner derives the new-account feature at mining time for Telegram user IDs at or above the cutoff. |
+
+At an hourly rate of two or more, enabled trusted sampling reserves at least one slot. See the
+[pattern learner settings](pattern-learner.md) for the reserve formula and profile lookup priorities.
+
 ## Storage and logging
 
 | Name | Default | Meaning |

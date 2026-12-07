@@ -88,6 +88,11 @@ pub enum VerifierError {
     Random,
 }
 
+pub(crate) enum DirectJoin {
+    Gate,
+    Raid,
+}
+
 fn web_error(status: StatusCode, code: &'static str, message: impl Into<String>) -> VerifierError {
     WebError {
         status,
@@ -450,6 +455,18 @@ impl Verifier {
         member: Option<&ChatMember>,
         member_language: Option<&str>,
     ) -> Result<(), VerifierError> {
+        self.start_direct_with_outcome(chat, user, member, member_language)
+            .await
+            .map(|_| ())
+    }
+
+    pub(crate) async fn start_direct_with_outcome(
+        &self,
+        chat: &Chat,
+        user: &User,
+        member: Option<&ChatMember>,
+        member_language: Option<&str>,
+    ) -> Result<DirectJoin, VerifierError> {
         let member_language = normalize_language_code(member_language);
         let key = (chat.id, user.id);
         self.joining.lock().expect("joining members lock poisoned").insert(key);
@@ -557,11 +574,11 @@ impl Verifier {
             } else {
                 remove_or_mute.await?;
             }
-            return Ok(());
+            return Ok(DirectJoin::Raid);
         }
         if let Err(error) = restricted.expect("a join outside a raid attempts a verification mute") {
             tracing::error!(chat_id = chat.id, user_id = user.id, %error, "cannot restrict new member");
-            return Ok(());
+            return Ok(DirectJoin::Gate);
         }
         self.db.create_session(new_session).await?;
         drop(joins);
@@ -600,7 +617,7 @@ impl Verifier {
             Err(error) if error.code == 429 => self.start_rate_limited_raid(chat.id, user.id).await?,
             Err(error) => tracing::warn!(chat_id = chat.id, user_id = user.id, %error, "verification prompt failed"),
         }
-        Ok(())
+        Ok(DirectJoin::Gate)
     }
 
     pub async fn start_join_request(&self, req: &ChatJoinRequest) -> Result<(), VerifierError> {

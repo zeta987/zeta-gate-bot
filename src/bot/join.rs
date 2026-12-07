@@ -1,6 +1,6 @@
 use crate::config::ModerationMode;
 use crate::db::registry::RegistrySignal;
-use crate::gate::verifier::normalize_language_code;
+use crate::gate::verifier::{DirectJoin, normalize_language_code};
 use crate::learner_features::{self, Event};
 use crate::tg::types::{CallbackQuery, ChatJoinRequest, ChatMember, ChatMemberUpdated, Message, SendMessageOptions};
 
@@ -179,7 +179,8 @@ impl Dispatcher {
             .await?;
         self.record_first_seen(chat, user.id, self.clock.unix_seconds()).await;
         self.verifier.close_request_sessions(chat.id, user.id).await?;
-        if !user.is_bot && user.raw.is_object() && learner_features::enabled(&self.settings, chat.id) {
+        let capture_join = !user.is_bot && user.raw.is_object() && learner_features::enabled(&self.settings, chat.id);
+        if capture_join {
             self.capture_feature(
                 chat.id,
                 user.id,
@@ -233,9 +234,32 @@ impl Dispatcher {
                 .then(|| normalize_language_code(event.from.language_code.as_deref()))
                 .flatten()
         });
-        self.verifier
-            .start_direct_with_language(chat, user, Some(new), member_language)
+        let outcome = self
+            .verifier
+            .start_direct_with_outcome(chat, user, Some(new), member_language)
             .await?;
+        if capture_join && event.date > 0 {
+            let raid = matches!(outcome, DirectJoin::Raid);
+            let queue = self.moderation.profile_queue.as_deref();
+            let queue_at = queue.map(|_| self.clock.unix_seconds());
+            match self
+                .db
+                .record_direct_gate(chat.id, user.id, event.date, raid, queue_at)
+                .await
+            {
+                Ok(request) => {
+                    if let (Some(queue), Some(request)) = (queue, request) {
+                        queue.push(request);
+                    }
+                }
+                Err(_) => tracing::warn!(
+                    chat_id = chat.id,
+                    user_id = user.id,
+                    code = "db",
+                    "could not record direct gate for learner profile lookup"
+                ),
+            }
+        }
         Ok(())
     }
 

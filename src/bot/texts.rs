@@ -703,6 +703,8 @@ pub(crate) fn learner_digest(
     features: &[crate::feature_rules::Proposal],
     metrics: &crate::db::learner::Metrics,
     evidence_accounts: [usize; 4],
+    control_accounts: [usize; 3],
+    join_profiles: [usize; 2],
 ) -> String {
     use crate::spam::learned::Pattern;
     let mixed = !features.is_empty();
@@ -789,13 +791,20 @@ pub(crate) fn learner_digest(
             let _ = write!(text, "\n{}", utf16_prefix(&rationale, 120));
         }
     }
-    append_learner_evidence(&mut text, evidence_accounts);
+    // Leave room for the evidence, diagnostics, and later candidate status updates.
+    const CHAT_BREAKDOWN_LIMIT: usize = 4096 - 192;
+    let mut footer = String::new();
+    append_learner_evidence(&mut footer, evidence_accounts);
+    append_learner_control_accounts(&mut footer, control_accounts);
+    append_learner_join_profiles(&mut footer, join_profiles);
     let _ = write!(
-        text,
+        footer,
         "\n\n近 7 天：正樣本 {} 則、負樣本 {} 則、影子命中 {} 則、新增且仍在影子模式的規則 {} 條。",
         metrics.positives, metrics.negatives, metrics.hits, metrics.shadow_rules
     );
-    const CHAT_BREAKDOWN_LIMIT: usize = 4096 - 192;
+    let body_limit = CHAT_BREAKDOWN_LIMIT - footer.encode_utf16().count();
+    text.truncate(utf16_prefix(&text, body_limit).len());
+    text.push_str(&footer);
     let mut remaining = CHAT_BREAKDOWN_LIMIT.saturating_sub(text.encode_utf16().count());
     for (index, proposal) in features.iter().enumerate() {
         let counts = &proposal.candidate.counts;
@@ -880,13 +889,30 @@ pub(crate) fn append_learner_evidence(
         raid_accounts,
     ]: [usize; 4],
 ) {
-    if moderator_accounts != 0 || verification_accounts != 0 || unstarted_accounts != 0 || raid_accounts != 0 {
-        let _ = write!(
-            text,
-            "\n\n近 30 天證據群組：管理員移出 {} 人、反覆驗證失敗 {} 人、逾時未開始驗證 {} 人、突襲加入 {} 人。",
-            moderator_accounts, verification_accounts, unstarted_accounts, raid_accounts
-        );
+    if moderator_accounts == 0 && verification_accounts == 0 && unstarted_accounts == 0 && raid_accounts == 0 {
+        return;
     }
+    let _ = write!(
+        text,
+        "\n\n近 30 天證據群組：管理員移出 {} 人、反覆驗證失敗 {} 人、逾時未開始驗證 {} 人、突襲加入 {} 人。",
+        moderator_accounts, verification_accounts, unstarted_accounts, raid_accounts
+    );
+}
+
+pub(crate) fn append_learner_control_accounts(text: &mut String, [passers, trusted, baseline]: [usize; 3]) {
+    let _ = write!(
+        text,
+        "\n對照組（近 30 天，依帳號去重）：通過驗證 {} 人、可信任 {} 人、一般 {} 人",
+        passers, trusted, baseline
+    );
+}
+
+pub(crate) fn append_learner_join_profiles(text: &mut String, [completed, direct_gated]: [usize; 2]) {
+    let _ = write!(
+        text,
+        "\n入群時已查到個人檔案特徵：{}/{} 人（近 30 天）",
+        completed, direct_gated
+    );
 }
 
 pub(crate) fn learner_diagnostics(minimum: usize, info: &crate::learner::Diagnostics) -> String {
@@ -1753,16 +1779,27 @@ mod tests {
             5, 6, 2, 8.25
         );
 
-        let text = learner_digest("", &[], std::slice::from_ref(&proposal), &metrics, [1, 4, 6, 0]);
+        let text = learner_digest(
+            "",
+            &[],
+            std::slice::from_ref(&proposal),
+            &metrics,
+            [1, 4, 6, 0],
+            [1, 2, 3],
+            [4, 5],
+        );
         let (body, footer) = text.split_once(&summary).unwrap();
         assert!(body.contains(&unstarted));
-        assert!(footer.starts_with("\n\n"));
+        assert!(footer.starts_with(concat!(
+            "\n對照組（近 30 天，依帳號去重）：通過驗證 1 人、可信任 2 人、一般 3 人",
+            "\n入群時已查到個人檔案特徵：4/5 人（近 30 天）\n\n",
+        )));
         assert!(footer.contains("／逾時未驗證"));
         assert!(footer.contains(&format!("\n{chat}\u{3000}1\u{ff0f}2\u{ff0f}0\u{ff0f}3\u{ff0f}5")));
         assert!(text.encode_utf16().count() <= 4096);
 
         proposal.candidate.counts.unstarted_timeout = Default::default();
-        let text = learner_digest("", &[], &[proposal], &metrics, [0, 0, 0, 0]);
+        let text = learner_digest("", &[], &[proposal], &metrics, [0; 4], [0; 3], [0; 2]);
         assert!(!text.contains(&unstarted));
         assert!(!text.contains("／逾時未驗證"));
     }

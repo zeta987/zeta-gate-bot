@@ -180,6 +180,7 @@ pub struct Settings {
     pub learner_cards_per_hour: i64,
     pub learner_profile_lookups_per_hour: u64,
     pub learner_trusted_sample_per_day: usize,
+    pub learner_new_account_id_cutoff: i64,
     pub learner_profile_signals: bool,
     #[cfg(test)]
     pub(crate) test_disable_feature_capture: bool,
@@ -338,6 +339,16 @@ impl Settings {
         };
         let raid_positive = |name, default| {
             let value = number(name, default)?;
+            (value > 0).then_some(value).ok_or(SettingsError::Invalid {
+                name,
+                expected: "a positive integer",
+            })
+        };
+        let strict_positive = |name, default| {
+            let value = match lookup(name)? {
+                Some(value) => integer(name, &value)?,
+                None => default,
+            };
             (value > 0).then_some(value).ok_or(SettingsError::Invalid {
                 name,
                 expected: "a positive integer",
@@ -588,8 +599,12 @@ impl Settings {
             learner_lookback_days: positive("LEARNER_LOOKBACK_DAYS", 14, 30)?,
             learner_daily_calls: number("LEARNER_DAILY_CALLS", 8)?,
             learner_cards_per_hour: number("LEARNER_CARDS_PER_HOUR", 10)?,
-            learner_profile_lookups_per_hour: number("LEARNER_PROFILE_LOOKUPS_PER_HOUR", 60)?.max(0) as u64,
-            learner_trusted_sample_per_day: number("LEARNER_TRUSTED_SAMPLE_PER_DAY", 20)?.max(0) as usize,
+            learner_profile_lookups_per_hour: number("LEARNER_PROFILE_LOOKUPS_PER_HOUR", 180)?.max(0) as u64,
+            learner_trusted_sample_per_day: number("LEARNER_TRUSTED_SAMPLE_PER_DAY", 30)?.max(0) as usize,
+            learner_new_account_id_cutoff: strict_positive(
+                "LEARNER_NEW_ACCOUNT_ID_CUTOFF",
+                crate::feature_rules::DEFAULT_NEW_ACCOUNT_ID_CUTOFF,
+            )?,
             learner_profile_signals: mode(
                 "LEARNER_PROFILE_SIGNALS",
                 optional("LEARNER_PROFILE_SIGNALS")?,
@@ -1521,8 +1536,9 @@ mod tests {
                 defaults.learner_trusted_sample_per_day,
                 defaults.learner_timeout_ms
             ),
-            (6, 72, 3, 14, 8, 10, 60, 20, 120_000)
+            (6, 72, 3, 14, 8, 10, 180, 30, 120_000)
         );
+        assert_eq!(defaults.learner_new_account_id_cutoff, 8_000_000_000);
         let configured = load(&[
             ("LEARNER_MODE", "on"),
             ("OPENAI_API_KEY", "fake"),
@@ -1531,6 +1547,7 @@ mod tests {
             ("LEARNER_CARDS_PER_HOUR", "0"),
             ("LEARNER_PROFILE_LOOKUPS_PER_HOUR", "0"),
             ("LEARNER_TRUSTED_SAMPLE_PER_DAY", "0"),
+            ("LEARNER_NEW_ACCOUNT_ID_CUTOFF", "9000000000"),
             ("LEARNER_PROFILE_SIGNALS", "off"),
             ("LEARNER_TIMEOUT_MS", "999999"),
         ])
@@ -1541,6 +1558,7 @@ mod tests {
         assert_eq!(configured.learner_cards_per_hour, 0);
         assert_eq!(configured.learner_profile_lookups_per_hour, 0);
         assert_eq!(configured.learner_trusted_sample_per_day, 0);
+        assert_eq!(configured.learner_new_account_id_cutoff, 9_000_000_000);
         assert!(!configured.learner_profile_signals);
         assert_eq!(configured.learner_timeout_ms, 300_000);
         assert!(
@@ -1556,6 +1574,10 @@ mod tests {
             ("LEARNER_LOOKBACK_DAYS", "0"),
             ("LEARNER_INTERVAL_HOURS", "0"),
             ("LEARNER_MIN_SENDERS", "-3"),
+            ("LEARNER_NEW_ACCOUNT_ID_CUTOFF", "0"),
+            ("LEARNER_NEW_ACCOUNT_ID_CUTOFF", "-1"),
+            ("LEARNER_NEW_ACCOUNT_ID_CUTOFF", "invalid"),
+            ("LEARNER_NEW_ACCOUNT_ID_CUTOFF", ""),
         ] {
             assert!(matches!(load(&[(name,value)]),Err(SettingsError::Invalid { name:invalid,.. }) if invalid==name));
         }

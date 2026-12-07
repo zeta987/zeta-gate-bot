@@ -170,7 +170,7 @@ async fn adopts_python_fixture_in_place_without_changing_legacy_schema_or_rows()
 
         let after = Connection::open(&path).unwrap();
         assert_eq!(legacy_snapshot(&after, &legacy_tables), expected);
-        assert_eq!(rows(&after, "PRAGMA user_version"), [[Value::Integer(9)]]);
+        assert_eq!(rows(&after, "PRAGMA user_version"), [[Value::Integer(10)]]);
         assert_eq!(rows(&after, "PRAGMA journal_mode"), [[Value::Text("wal".into())]]);
 
         for (table, expected_columns) in [
@@ -616,7 +616,7 @@ async fn upgrades_pre_strike_rust_schema_and_reopening_preserves_data() {
              ALTER TABLE sessions DROP COLUMN prompt_at;",
         )
         .unwrap();
-    assert_eq!(rows(&legacy, "PRAGMA user_version"), [[Value::Integer(9)]]);
+    assert_eq!(rows(&legacy, "PRAGMA user_version"), [[Value::Integer(10)]]);
     legacy.execute(
         "INSERT INTO sessions (sid,kind,chat_id,user_id,status,created_at,expires_at,prompt_message_id,restore_perms)
          VALUES ('pre-strike','direct',?1,42,'pending',?2,?3,77,'{}')",
@@ -688,4 +688,110 @@ async fn pruning_at_seven_days_keeps_strike_and_longer_learner_evidence() {
     );
     db.prune(strike_at + 30 * DAY + 1).await.unwrap();
     assert!(db.get_session("test-timeout").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn pruning_keeps_only_pass_evidence_until_thirty_days_after_the_decision() {
+    let dir = tempfile::tempdir_in("target").unwrap();
+    let path = dir.path().join("gate.db");
+    let db = Db::open(&path).await.unwrap();
+    let sid = "test-direct-pass";
+    let pass_at = NOW + 60;
+    db.create_session(NewSession {
+        kind: "direct",
+        query_id: None,
+        user_name: "alice",
+        ..new_session(sid)
+    })
+    .await
+    .unwrap();
+    assert!(
+        db.transition(
+            sid,
+            Transition {
+                now: Some(pass_at),
+                flags: Some(&[]),
+                ..Transition::to("passed")
+            },
+        )
+        .await
+        .unwrap()
+    );
+
+    let conn = Connection::open(path).unwrap();
+    let evidence = "SELECT chat_id,user_id,created_at,decided_at,has_session_risk FROM learner_passer_sessions";
+    let expected = [[
+        Value::Integer(CHAT),
+        Value::Integer(1_000_002),
+        Value::Integer(NOW),
+        Value::Integer(pass_at),
+        Value::Integer(0),
+    ]];
+    assert_eq!(rows(&conn, evidence), expected);
+    db.prune(pass_at + 30 * DAY).await.unwrap();
+    assert!(db.get_session(sid).await.unwrap().is_none());
+    assert_eq!(rows(&conn, evidence), expected);
+    db.prune(pass_at + 30 * DAY + 1).await.unwrap();
+    assert!(rows(&conn, evidence).is_empty());
+}
+
+#[tokio::test]
+async fn pruning_retries_passer_history_before_removing_a_needed_session() {
+    let dir = tempfile::tempdir_in("target").unwrap();
+    let path = dir.path().join("gate.db");
+    let db = Db::open(&path).await.unwrap();
+    let sid = "test-retained-pass";
+    let pass_at = NOW + 60;
+    db.create_session(NewSession {
+        kind: "direct",
+        query_id: None,
+        user_name: "alice",
+        ..new_session(sid)
+    })
+    .await
+    .unwrap();
+    db.transition(
+        sid,
+        Transition {
+            now: Some(pass_at),
+            ..Transition::to("passed")
+        },
+    )
+    .await
+    .unwrap();
+    let expired = "test-expired-request";
+    db.create_session(new_session(expired)).await.unwrap();
+    db.transition(expired, Transition::to("expired")).await.unwrap();
+
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER fail_passer_archive BEFORE INSERT ON learner_passer_history
+         BEGIN SELECT RAISE(ABORT, 'injected history write failure'); END;",
+    )
+    .unwrap();
+    let prune_at = NOW + 30 * DAY + 1;
+    db.prune(prune_at).await.unwrap();
+    assert!(db.get_session(sid).await.unwrap().is_some());
+    assert!(db.get_session(expired).await.unwrap().is_none());
+    conn.execute_batch(
+        "DROP TRIGGER fail_passer_archive;
+         INSERT INTO learner_passer_history VALUES(-1001234567890,42,1,2,0);
+         CREATE TRIGGER fail_passer_prune BEFORE DELETE ON learner_passer_history
+         BEGIN SELECT RAISE(ABORT, 'injected history prune failure'); END;",
+    )
+    .unwrap();
+    db.prune(prune_at).await.unwrap();
+    assert!(db.get_session(sid).await.unwrap().is_some());
+    assert_eq!(
+        rows(&conn, "SELECT decided_at FROM learner_passer_history"),
+        [[Value::Integer(2)]]
+    );
+
+    conn.execute_batch("DROP TRIGGER fail_passer_prune;").unwrap();
+    db.prune(prune_at).await.unwrap();
+    assert!(db.get_session(sid).await.unwrap().is_none());
+    assert_eq!(
+        rows(&conn, "SELECT decided_at FROM learner_passer_history"),
+        [[Value::Integer(pass_at)]]
+    );
 }

@@ -7,6 +7,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use super::feature_rules::{Change, Outcome, Work, snapshot};
 use super::{Db, DbError};
 use crate::config::Settings;
+use crate::feature_rules::new_account;
 use crate::learner_features::{
     Behaviour, DAY, Event, Identity, LookupKind, Profile, Request, Stats, Window, enabled, hashed,
 };
@@ -14,6 +15,10 @@ use crate::learner_features::{
 const RETENTION: i64 = 30 * DAY;
 const CLAIM_COOLDOWN: i64 = 600;
 const SAMPLE_ACTIVITY: i64 = 14 * DAY;
+
+pub(crate) struct ProfileClaim {
+    previous_sample_claim_at: Option<i64>,
+}
 
 pub(super) const V7: &str = "
 CREATE TABLE IF NOT EXISTS learner_feature_chat_keys (
@@ -101,6 +106,33 @@ pub(super) fn migrate_v9(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+pub(super) fn migrate_v10(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "ALTER TABLE learner_member_features ADD COLUMN direct_gate_at INTEGER;
+        ALTER TABLE learner_member_features ADD COLUMN direct_gate_raid INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE learner_member_features ADD COLUMN raid_profile_queued_at INTEGER;
+        ALTER TABLE learner_member_features ADD COLUMN join_profile_fetched_at INTEGER;
+        ALTER TABLE learner_member_features ADD COLUMN join_avatar_hmac TEXT;
+        ALTER TABLE learner_member_features ADD COLUMN join_photo_bucket TEXT;
+        ALTER TABLE learner_member_features ADD COLUMN join_bio_flags INTEGER;
+        ALTER TABLE learner_member_features ADD COLUMN join_bio_has_confirmed_destination INTEGER;
+        ALTER TABLE learner_member_features ADD COLUMN join_pchat_flags INTEGER;
+        ALTER TABLE learner_member_features ADD COLUMN join_is_premium INTEGER;
+        ALTER TABLE learner_member_features ADD COLUMN join_name_script TEXT;
+        ALTER TABLE learner_member_features ADD COLUMN join_name_styled INTEGER;
+        ALTER TABLE learner_member_features ADD COLUMN join_has_username INTEGER;
+        ALTER TABLE learner_member_features ADD COLUMN is_new_account INTEGER;
+        CREATE INDEX IF NOT EXISTS learner_features_direct_gate ON learner_member_features(direct_gate_at)
+            WHERE direct_gate_at IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS learner_features_raid_profile_queue
+            ON learner_member_features(chat_id,raid_profile_queued_at) WHERE raid_profile_queued_at IS NOT NULL;",
+    )
+}
+
+pub(super) fn migrate_join_profile_claim(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch("ALTER TABLE learner_member_features ADD COLUMN join_profile_claimed_at INTEGER;")
+}
+
 fn chat_key(conn: &Connection, chat: i64) -> rusqlite::Result<Option<Vec<u8>>> {
     conn.query_row(
         "SELECT secret FROM learner_feature_chat_keys WHERE chat_id=?1",
@@ -126,7 +158,7 @@ fn ensure_chat_key(conn: &Connection, chat: i64, now: i64) -> rusqlite::Result<V
 
 fn recently_looked_up(conn: &Connection, key: &[u8], user: i64, now: i64) -> rusqlite::Result<bool> {
     conn.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM learner_profile_lookups WHERE member_hmac=?1 AND attempted_at>?2)",
+        "SELECT EXISTS(SELECT 1 FROM learner_profile_lookups WHERE member_hmac=?1 AND attempted_at>?2 AND kind<>'join')",
     )?
     .query_row(
         params![hashed(key, b"profile-member", &user.to_string()), now - RETENTION],
@@ -168,14 +200,32 @@ fn recalculate_buckets(conn: &Connection, chat: i64, user: i64, episode: i64) ->
     Ok(())
 }
 
-fn set_identity(conn: &Connection, chat: i64, user: i64, episode: i64, at: i64, i: Identity) -> rusqlite::Result<()> {
+fn set_identity(
+    conn: &Connection,
+    (chat, user, episode): (i64, i64, i64),
+    at: i64,
+    identity: &Identity,
+    cutoff: i64,
+    refresh_after: i64,
+) -> rusqlite::Result<()> {
     conn.execute(
         &format!(
             "UPDATE learner_member_features SET
-            name_script=?5,name_styled=?6,has_username=?7,is_premium=?8,identity_at=?4
-            WHERE {ROW} AND frozen_at IS NULL AND (identity_at IS NULL OR identity_at<=?4-600)"
+            name_script=?5,name_styled=?6,has_username=?7,is_premium=?8,identity_at=?4,is_new_account=?9
+            WHERE {ROW} AND frozen_at IS NULL AND (identity_at IS NULL OR identity_at<=?10)"
         ),
-        params![chat, user, episode, at, i.script, i.styled, i.username, i.premium],
+        params![
+            chat,
+            user,
+            episode,
+            at,
+            identity.script,
+            identity.styled,
+            identity.username,
+            identity.premium,
+            new_account(user, cutoff),
+            refresh_after
+        ],
     )?;
     Ok(())
 }
@@ -337,6 +387,7 @@ impl Db {
         at: i64,
         event: Event,
         signals: bool,
+        new_account_cutoff: i64,
     ) -> Result<Option<Request>, DbError> {
         let work = self.feature_work.clone();
         self.call(move |conn| {
@@ -346,7 +397,7 @@ impl Db {
                 _ => at,
             };
             let mut change = Change {
-                chat, user, snapshot: None, at, signals, confirmed: false, compare_avatar_peers: false,
+                chat, user, snapshot: None, at, signals, new_account_cutoff, confirmed: false, compare_avatar_peers: false,
                 outcome: matches!(event, Event::Legit | Event::NotAd).then_some(Outcome::Cleared),
             };
             if let Event::Reverse { min_age } = &event {
@@ -378,9 +429,11 @@ impl Db {
                         first_post_at IS NOT NULL AND frozen_at IS NULL
                         FROM learner_member_features WHERE {ROW}"), params![chat,user,episode], |r| r.get(0))?;
                     kind = trigger.then_some(LookupKind::Pointer);
-                    update("joined_at=min(coalesce(joined_at,?4),?4), is_admin=?5",
-                        &[&chat,&user,&episode,&at,&admin])?;
-                    set_identity(&tx, chat, user, episode, at, identity)?;
+                    update("joined_at=min(coalesce(joined_at,?4),?4), is_admin=?5,
+                        join_is_premium=coalesce(join_is_premium,?6), join_name_script=coalesce(join_name_script,?7),
+                        join_name_styled=coalesce(join_name_styled,?8), join_has_username=coalesce(join_has_username,?9)",
+                        &[&chat,&user,&episode,&at,&admin,&identity.premium,&identity.script,&identity.styled,&identity.username])?;
+                    set_identity(&tx, (chat,user,episode), at, &identity, new_account_cutoff, at-600)?;
                     recalculate_buckets(&tx, chat, user, episode)?;
                 }
                 Event::Request { identity, bio } => {
@@ -393,13 +446,13 @@ impl Db {
                           WHERE {ROW} AND frozen_at IS NULL"),
                         params![chat,user,episode,at,bio.is_some(),bio.as_ref().and_then(|b| b.hmac.as_deref()),
                             bio.as_ref().map(|b| b.flags)])?;
-                    set_identity(&tx, chat, user, episode, at, identity)?;
+                    set_identity(&tx, (chat,user,episode), at, &identity, new_account_cutoff, at-600)?;
                 }
                 Event::Role(admin) => {
                     update("is_admin=?4", &[&chat,&user,&episode,&admin])?;
                 }
                 Event::Refresh { identity, profile } => {
-                    set_identity(&tx, chat, user, episode, at, identity)?;
+                    set_identity(&tx, (chat,user,episode), at, &identity, new_account_cutoff, at-600)?;
                     if let Some(profile) = profile {
                         let updated = tx.execute(&format!("UPDATE learner_member_features SET
                             join_bio_hmac=CASE WHEN join_bio_known=0 AND (?5 IS NOT NULL OR (?4&1)=0)
@@ -434,7 +487,7 @@ impl Db {
                              msg_flags=msg_flags|?6, flagged_at=CASE WHEN ?7 THEN coalesce(flagged_at,?8) ELSE flagged_at END
                              WHERE {ROW}"),
                             params![chat,user,episode,post_at,edit_bucket,flags,flagged,at])?;
-                        set_identity(&tx, chat, user, episode, at, identity)?;
+                        set_identity(&tx, (chat,user,episode), at, &identity, new_account_cutoff, at-600)?;
                         recalculate_buckets(&tx, chat, user, episode)?;
                         kind = if first && silent {
                             Some(LookupKind::FirstPost)
@@ -504,9 +557,49 @@ impl Db {
         }).await
     }
 
+    pub(crate) async fn record_direct_gate(
+        &self,
+        chat: i64,
+        user: i64,
+        at: i64,
+        raid: bool,
+        queue_at: Option<i64>,
+    ) -> Result<Option<Request>, DbError> {
+        self.call(move |conn| {
+            // Reserve the sample with the join record so a restart cannot reset the per-chat cap.
+            let join = conn
+                .query_row(
+                    "UPDATE learner_member_features SET direct_gate_at=?3,direct_gate_raid=?4,
+                        raid_profile_queued_at=CASE WHEN ?4 AND ?5 IS NOT NULL AND user_id%5=0 AND (
+                            SELECT count(*) FROM learner_member_features
+                            WHERE chat_id=?1 AND raid_profile_queued_at>?5-60 AND raid_profile_queued_at<=?5
+                        )<12 THEN ?5 END
+                    WHERE chat_id=?1 AND user_id=?2 AND joined_at=?3 AND direct_gate_at IS NULL
+                    RETURNING episode, ?5 IS NOT NULL AND (NOT ?4 OR raid_profile_queued_at IS NOT NULL)",
+                    params![chat, user, at, raid, queue_at],
+                    |row| Ok((row.get(0)?, row.get::<_, bool>(1)?)),
+                )
+                .optional()?;
+            Ok(join.and_then(|(episode, enqueue)| {
+                enqueue.then_some(Request {
+                    chat,
+                    user,
+                    episode,
+                    kind: LookupKind::Join,
+                })
+            }))
+        })
+        .await
+    }
+
     // Check wide requests before the live membership check, then recheck and
     // record an attempt together only when the worker is ready to fetch.
-    pub(crate) async fn claim_profile(&self, request: Request, now: i64, record: bool) -> Result<bool, DbError> {
+    pub(crate) async fn claim_profile(
+        &self,
+        request: Request,
+        now: i64,
+        record: bool,
+    ) -> Result<Option<ProfileClaim>, DbError> {
         let Request {
             chat,
             user,
@@ -514,7 +607,7 @@ impl Db {
             kind,
         } = request;
         if matches!(kind, LookupKind::Sample(day) if day != now.div_euclid(DAY)) {
-            return Ok(false);
+            return Ok(None);
         }
         let history = match kind {
             LookupKind::FirstPost | LookupKind::Sample(_) => RETENTION,
@@ -542,9 +635,11 @@ impl Db {
                     WHERE f.chat_id=:chat AND f.user_id=:user AND f.episode=:episode AND f.expires_at>:now
                       AND coalesce(f.is_admin,0)=0 AND coalesce(latest.is_admin,0)=0
                       AND CASE WHEN :kind='outcome' THEN
-                          f.reversed_at IS NULL AND f.profile_claimed_at IS NULL
+                          f.reversed_at IS NULL AND (f.profile_claimed_at IS NULL OR f.profile_fetch_kind='join')
                           AND EXISTS (SELECT 1 FROM learner_feature_positive_evidence e
                                       WHERE (e.chat_id,e.user_id,e.episode)=(f.chat_id,f.user_id,f.episode))
+                      WHEN :kind='join' THEN f.episode=latest.episode AND f.direct_gate_at<=:now
+                          AND f.join_profile_claimed_at IS NULL AND f.join_profile_fetched_at IS NULL
                       ELSE
                           f.episode=latest.episode AND f.frozen_at IS NULL AND CASE :kind
                               WHEN 'pointer' THEN f.is_admin=0 AND f.joined_at BETWEEN :week_ago AND :now
@@ -557,9 +652,10 @@ impl Db {
                                   AND (m.approved OR m.clean_msgs>=3 OR coalesce(f.joined_at,member.joined_at)<=:fetched_since)
                           END
                       END
-                      AND NOT EXISTS (SELECT 1 FROM learner_member_features p
+                      AND (:kind='join' OR NOT EXISTS (SELECT 1 FROM learner_member_features p
                           WHERE p.chat_id=:chat AND p.user_id=:user
-                            AND (p.profile_fetched_at>:fetched_since OR p.profile_claimed_at>:claimed_since))
+                            AND p.profile_fetch_kind IS NOT 'join'
+                            AND (p.profile_fetched_at>:fetched_since OR p.profile_claimed_at>:claimed_since)))
                 )"
             ), rusqlite::named_params! {
                 ":chat": chat, ":user": user, ":episode": episode, ":now": now,
@@ -567,26 +663,72 @@ impl Db {
                 ":fetched_since": now-history, ":claimed_since": now-claim_history,
             }, |r| r.get::<_, bool>(0))?;
             if !eligible {
-                return Ok(false);
+                return Ok(None);
             }
             if history == RETENTION
                 && let Some(key) = chat_key(&tx, chat)?
                 && recently_looked_up(&tx, &key, user, now)?
             {
-                return Ok(false);
+                return Ok(None);
             }
+            let mut previous_sample_claim_at = None;
             if record {
                 let key = ensure_chat_key(&tx, chat, now)?;
+                // The history key admits one attempt per second for each lookup family.
+                let (domain, column) = if kind == LookupKind::Join {
+                    (b"join-profile-member".as_slice(), "join_profile_claimed_at")
+                } else {
+                    (b"profile-member".as_slice(), "profile_claimed_at")
+                };
                 tx.execute(
                     "INSERT INTO learner_profile_lookups VALUES(?1,?2,?3)",
-                    params![hashed(&key, b"profile-member", &user.to_string()), now, kind.name()],
+                    params![hashed(&key, domain, &user.to_string()), now, kind.name()],
                 )?;
-                tx.execute(&format!("UPDATE learner_member_features SET profile_claimed_at=?4 WHERE {ROW}"),
+                if matches!(kind, LookupKind::Sample(_)) {
+                    previous_sample_claim_at = tx.query_row(
+                        &format!("SELECT profile_claimed_at FROM learner_member_features WHERE {ROW}"),
+                        params![chat, user, episode],
+                        |row| row.get(0),
+                    )?;
+                }
+                tx.execute(&format!("UPDATE learner_member_features SET {column}=?4 WHERE {ROW}"),
                     params![chat,user,episode,now])?;
                 tx.commit()?;
             }
-            Ok(true)
+            Ok(Some(ProfileClaim { previous_sample_claim_at }))
         }).await
+    }
+
+    pub(crate) async fn rollback_sample_claim(
+        &self,
+        request: Request,
+        claimed_at: i64,
+        claim: ProfileClaim,
+    ) -> Result<(), DbError> {
+        let Request {
+            chat, user, episode, ..
+        } = request;
+        self.call(move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let Some(key) = chat_key(&tx, chat)? else {
+                return Ok(());
+            };
+            let removed = tx.execute(
+                "DELETE FROM learner_profile_lookups WHERE member_hmac=?1 AND attempted_at=?2 AND kind='sample'",
+                params![hashed(&key, b"profile-member", &user.to_string()), claimed_at],
+            )?;
+            if removed != 0 {
+                tx.execute(
+                    &format!(
+                        "UPDATE learner_member_features SET profile_claimed_at=?5
+                        WHERE {ROW} AND profile_claimed_at=?4"
+                    ),
+                    params![chat, user, episode, claimed_at, claim.previous_sample_claim_at],
+                )?;
+            }
+            tx.commit()
+        })
+        .await
     }
 
     pub(crate) async fn trusted_profile_sample(
@@ -618,6 +760,7 @@ impl Db {
                     AND max(coalesce(f.last_post_at,f.first_post_at,0),coalesce(m.last_clean_at,0)) BETWEEN ?2 AND ?1
                     AND (m.approved OR m.clean_msgs>=3 OR coalesce(f.joined_at,member.joined_at)<=?3)
                     AND NOT EXISTS (SELECT 1 FROM learner_member_features p WHERE (p.chat_id,p.user_id)=(a.chat_id,a.user_id)
+                        AND p.profile_fetch_kind IS NOT 'join'
                         AND (p.profile_fetched_at>?3 OR p.profile_claimed_at>?3))"))?;
                 let mut rows = stmt.query(params![now,now-SAMPLE_ACTIVITY,now-RETENTION])?;
                 while let Some(row) = rows.next()? {
@@ -656,10 +799,37 @@ impl Db {
                 "SELECT count(CASE WHEN kind='first_post' THEN 1 END), count(CASE WHEN kind='pointer' THEN 1 END),
                 count(CASE WHEN kind='outcome' THEN 1 END), count(CASE WHEN kind='sample' THEN 1 END),
                 count(CASE WHEN kind='sample' AND attempted_at>=?3 THEN 1 END)
-            FROM learner_profile_lookups WHERE attempted_at>?1 AND attempted_at<=?2",
+            FROM learner_profile_lookups WHERE attempted_at>?1 AND attempted_at<=?2 AND kind<>'join'",
                 params![now - DAY, now, now.div_euclid(DAY) * DAY],
                 |r| Ok(([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?], r.get(4)?)),
             )
+        })
+        .await
+    }
+
+    pub(crate) async fn learner_join_profile_accounts(
+        &self,
+        settings: std::sync::Arc<Settings>,
+        now: i64,
+    ) -> Result<[usize; 2], DbError> {
+        self.call(move |conn| {
+            let mut statement = conn.prepare(
+                "WITH joins AS (
+                    SELECT chat_id,user_id,join_profile_fetched_at BETWEEN ?1 AND ?2 AS fetched
+                    FROM learner_member_features WHERE direct_gate_at BETWEEN ?1 AND ?2 AND direct_gate_raid=0
+                    UNION ALL
+                    SELECT chat_id,user_id,0 FROM sessions WHERE kind='direct' AND created_at BETWEEN ?1 AND ?2
+                ) SELECT chat_id,user_id,coalesce(max(fetched),0) FROM joins GROUP BY chat_id,user_id",
+            )?;
+            let mut rows = statement.query(params![now - RETENTION, now])?;
+            let mut accounts = HashMap::new();
+            while let Some(row) = rows.next()? {
+                if enabled(&settings, row.get(0)?) {
+                    let user = row.get::<_, i64>(1)?;
+                    *accounts.entry(user).or_insert(false) |= row.get::<_, bool>(2)?;
+                }
+            }
+            Ok([accounts.values().filter(|&&fetched| fetched).count(), accounts.len()])
         })
         .await
     }
@@ -671,13 +841,28 @@ impl Db {
         at: i64,
         profile: Profile,
         signals: bool,
+        new_account_cutoff: i64,
     ) -> Result<(), DbError> {
         let Request {
             chat, user, episode, ..
         } = request;
         let work = self.feature_work.clone();
         self.call(move |conn| {
-            let changed = conn.execute(&format!("UPDATE learner_member_features SET
+            if request.kind == LookupKind::Join {
+                conn.execute(&format!("UPDATE learner_member_features SET
+                    join_profile_fetched_at=CASE WHEN ?6 THEN coalesce(join_profile_fetched_at,?5) ELSE join_profile_fetched_at END,
+                    join_avatar_hmac=CASE WHEN join_photo_bucket IS NULL THEN ?7 ELSE join_avatar_hmac END,
+                    join_photo_bucket=coalesce(join_photo_bucket,?8),
+                    join_bio_has_confirmed_destination=CASE WHEN join_bio_flags IS NULL THEN ?9 ELSE join_bio_has_confirmed_destination END,
+                    join_bio_flags=coalesce(join_bio_flags,?10), join_pchat_flags=coalesce(join_pchat_flags,?11)
+                    WHERE {ROW} AND join_profile_claimed_at=?4 AND expires_at>?5
+                      AND episode=(SELECT episode FROM learner_member_features WHERE chat_id=?1 AND user_id=?2 {LATEST})"),
+                    params![chat,user,episode,claimed,at,profile.complete,profile.avatar,profile.photo_bucket,
+                        profile.confirmed,profile.bio.map(|bio| bio.flags),profile.channel_flags])?;
+                return Ok(());
+            }
+            let tx = conn.transaction()?;
+            let changed = tx.execute(&format!("UPDATE learner_member_features SET
                 bio_flags=coalesce(?6,bio_flags),
                 bio_hmac=CASE WHEN ?6 IS NOT NULL THEN ?7 ELSE bio_hmac END,
                 bio_has_confirmed_destination=CASE WHEN frozen_at IS NULL THEN coalesce(?8,bio_has_confirmed_destination)
@@ -692,11 +877,20 @@ impl Db {
                 params![chat,user,episode,claimed,at,profile.bio.as_ref().map(|bio| bio.flags),
                     profile.bio.and_then(|bio| bio.hmac),profile.confirmed,profile.channel_flags,
                     profile.photo_bucket,profile.avatar,profile.destinations,request.kind.name()])?;
-            if changed > 0 {
-                let _ = work.send(Work::Changed(Change {
-                    chat, user, snapshot: snapshot(conn, chat, user, episode, at), at, outcome: None, signals,
+            let change = if changed > 0 {
+                if let Some(identity) = profile.identity {
+                    set_identity(&tx, (chat,user,episode), at, &identity, new_account_cutoff, claimed)?;
+                }
+                Some(Change {
+                    chat, user, snapshot: snapshot(&tx, chat, user, episode, at), at, outcome: None, signals, new_account_cutoff,
                     compare_avatar_peers: profile.avatar.is_some(), confirmed: profile.confirmed_signal,
-                }));
+                })
+            } else {
+                None
+            };
+            tx.commit()?;
+            if let Some(change) = change {
+                let _ = work.send(Work::Changed(change));
             }
             Ok(())
         }).await

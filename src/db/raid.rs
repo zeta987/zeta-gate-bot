@@ -82,7 +82,6 @@ fn record_joiner(
     now: i64,
     in_flight: bool,
 ) -> rusqlite::Result<()> {
-    // ticket #8: sample raid joiners, no new profile request.
     let new = conn.execute(
         "INSERT OR IGNORE INTO gate_raid_joiners(raid_id,chat_id,user_id,at) VALUES (?1,?2,?3,?4)",
         params![raid, chat, user, now],

@@ -125,7 +125,7 @@ impl Fixture {
             bot: self.bot.clone(),
             verifier: self.verifier.clone(),
             clock: self.clock.clone(),
-            limit: Limit::new(rate),
+            limit: Limit::new(rate, self.settings.learner_trusted_sample_per_day),
             settings: self.settings.clone(),
         }
     }
@@ -170,6 +170,12 @@ fn membership(chat: i64, user: i64, actor: i64, at: i64, old: &str, new: &str) -
         "chat":{"id":chat,"type":"supergroup"},"from":person(actor),"date":at,"via_join_request":true,
         "old_chat_member":{"status":old,"user":person(user)}, "new_chat_member":{"status":new,"user":person(user)}
     }}))
+}
+
+fn direct_join(chat: i64, user: i64, at: i64) -> Update {
+    let mut raw = membership(chat, user, user, at, "left", "member").raw;
+    raw["chat_member"]["via_join_request"] = json!(false);
+    Update::from_raw(raw)
 }
 
 fn profile_results(api: &FakeTelegram) {
@@ -495,7 +501,7 @@ fn identity() -> Identity {
 async fn c1_gate_prompt_admin_kick_fetches_profile() {
     let temp = tempfile::tempdir_in("target").unwrap();
     let path = temp.path().join("gate-prompt-profile.sqlite");
-    let mut f = Fixture::open(&path, true, "60").await;
+    let mut f = Fixture::open(&path, true, "3600").await;
     let (queue, worker) = launch(
         f.settings.clone(),
         f.db.clone(),
@@ -521,6 +527,7 @@ async fn c1_gate_prompt_admin_kick_fetches_profile() {
     );
     f.api
         .push_result("getChatMember", Ok(json!({"status":"member","user":person(USER)})));
+    profile_results(&f.api);
     profile_results(&f.api);
     f.dispatch
         .dispatch(Update::from_raw(json!({"callback_query":{
@@ -565,6 +572,583 @@ async fn c1_gate_prompt_admin_kick_fetches_profile() {
     assert!(bio.is_some_and(|hash| !hash.is_empty()));
     assert!(avatar.is_some_and(|hash| !hash.is_empty()));
     assert_eq!(f.db.profile_lookup_counts(NOW).await.unwrap().0, [0, 0, 1, 0]);
+}
+
+#[tokio::test]
+async fn join_burst_leaves_same_hour_capacity_for_gate_removal_lookup() {
+    let temp = tempfile::tempdir_in("target").unwrap();
+    let path = temp.path().join("gate-removal-reserve.sqlite");
+    let mut f = Fixture::open(&path, true, "6").await;
+    let mut worker = f.worker(6);
+    worker.queue = f.verifier.profile_lookup_queue();
+    f.dispatch = f.dispatch.with_profile_queue(worker.queue.clone());
+    tokio::time::pause();
+    let start = Instant::now();
+    for user in USER..USER + 5 {
+        f.dispatch.dispatch(direct_join(CHAT, user, NOW - 10)).await;
+    }
+    let session = f.db.active_session(CHAT, USER).await.unwrap().unwrap();
+    assert!(session.prompt_message_id.is_some());
+    f.api.push_result(
+        "getChatMember",
+        Ok(json!({"status":"administrator","can_restrict_members":true,"user":person(ADMIN)})),
+    );
+    f.api
+        .push_result("getChatMember", Ok(json!({"status":"member","user":person(USER)})));
+    f.dispatch
+        .dispatch(Update::from_raw(json!({"callback_query":{
+            "id":"gate-button","from":person(ADMIN),"data":format!("g:k:{}", session.sid)
+        }})))
+        .await;
+
+    for user in USER..USER + 4 {
+        let QueueStep::Fetch(request) = worker.next_request() else {
+            panic!("join lookup should have capacity");
+        };
+        assert_eq!((request.kind, request.user), (LookupKind::Join, user));
+        profile_results(&f.api);
+        worker.fetch(request).await;
+        tokio::time::advance(Duration::from_secs(600)).await;
+        f.clock.advance(Duration::from_secs(600));
+    }
+
+    let QueueStep::Fetch(request) = worker.next_request() else {
+        panic!("outcome lookup should have reserved capacity");
+    };
+    assert_eq!((request.kind, request.user), (LookupKind::Outcome, USER));
+    assert_eq!(worker.queue.join_dropped(), 1);
+    profile_results(&f.api);
+    worker.fetch(request).await;
+    assert!(Instant::now() - start < Duration::from_secs(3600));
+    let sql = Connection::open(path).unwrap();
+    assert!(
+        sql.query_row(
+            "SELECT profile_fetch_kind IS 'outcome' AND bio_flags IS NOT NULL AND avatar_hmac IS NOT NULL
+            FROM learner_member_features WHERE chat_id=?1 AND user_id=?2",
+            params![CHAT, USER],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap()
+    );
+    assert!(
+        sql.query_row(
+            "SELECT join_profile_claimed_at IS NULL AND join_profile_fetched_at IS NULL
+            FROM learner_member_features WHERE chat_id=?1 AND user_id=?2",
+            params![CHAT, USER + 4],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn direct_join_profile_fetch_precedes_ordinary_lookup_and_exhaustion_preserves_gate() {
+    let temp = tempfile::tempdir_in("target").unwrap();
+    let path = temp.path().join("direct-lookup.sqlite");
+    let mut f = Fixture::open(&path, true, "1").await;
+    let mut worker = f.worker(1);
+    f.dispatch = f.dispatch.with_profile_queue(worker.queue.clone());
+    worker.queue.push(Request {
+        chat: CHAT,
+        user: 50,
+        episode: 1,
+        kind: LookupKind::FirstPost,
+    });
+    f.dispatch.dispatch(direct_join(CHAT, USER, NOW - 10)).await;
+    let session = f.db.active_session(CHAT, USER).await.unwrap().unwrap();
+    assert!(session.prompt_message_id.is_some());
+    assert_eq!(
+        f.api.calls().iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(),
+        ["restrictChatMember", "sendMessage"]
+    );
+
+    let QueueStep::Fetch(join) = worker.next_request() else {
+        panic!("join lookup is ready")
+    };
+    assert_eq!(
+        (join.user, join.kind, join.kind.name()),
+        (USER, LookupKind::Join, "join")
+    );
+    profile_results(&f.api);
+    worker.fetch(join).await;
+    let key = f.db.feature_key(CHAT, NOW, [0; 32]).await.unwrap();
+    let sql = Connection::open(path).unwrap();
+    let facts = sql
+        .query_row(
+            "SELECT direct_gate_at,join_profile_claimed_at,join_profile_fetched_at,join_avatar_hmac,join_bio_flags,
+                join_pchat_flags,profile_fetch_kind IS NULL AND avatar_hmac IS NULL
+                    AND profile_claimed_at IS NULL AND profile_fetched_at IS NULL
+                FROM learner_member_features WHERE chat_id=?1 AND user_id=?2",
+            params![CHAT, USER],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
+        )
+        .unwrap();
+    let avatar = hashed(&key, b"avatar", AVATAR);
+    assert_eq!(
+        facts,
+        (
+            NOW - 10,
+            NOW,
+            NOW,
+            avatar,
+            HAS_BIO | BIO_DEST | BIO_AD,
+            HAS_CHANNEL,
+            true
+        )
+    );
+
+    let dropped_user = USER + 1;
+    f.dispatch.dispatch(direct_join(CHAT, dropped_user, NOW)).await;
+    assert!(matches!(worker.next_request(), QueueStep::WaitUntil(_)));
+    assert_eq!(worker.queue.dropped(), 0);
+    assert_eq!(worker.queue.join_dropped(), 1);
+    let second = f.db.active_session(CHAT, dropped_user).await.unwrap().unwrap();
+    assert!(second.prompt_message_id.is_some());
+    let unknown: bool = sql
+        .query_row(
+            "SELECT join_profile_fetched_at IS NULL AND join_avatar_hmac IS NULL AND join_bio_flags IS NULL
+            AND join_pchat_flags IS NULL AND join_profile_claimed_at IS NULL
+        FROM learner_member_features WHERE chat_id=?1 AND user_id=?2",
+            params![CHAT, dropped_user],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(unknown);
+    assert_eq!(
+        f.api.calls().iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(),
+        [
+            "restrictChatMember",
+            "sendMessage",
+            "getChat",
+            "getUserProfilePhotos",
+            "restrictChatMember",
+            "sendMessage"
+        ]
+    );
+
+    sql.execute(
+        "INSERT INTO sessions(sid,kind,chat_id,user_id,status,created_at,expires_at)
+        VALUES('legacy','direct',?1,44,'passed',?4,?4),
+              ('duplicate','direct',?2,42,'passed',?4,?4),
+              ('disabled','direct',?3,45,'passed',?4,?4),
+              ('request','classic',?1,46,'passed',?4,?4),
+              ('older','direct',?1,47,'passed',?5,?5)",
+        params![CHAT, CHAT - 7, OFF, NOW - 60, NOW - 30 * DAY - 1],
+    )
+    .unwrap();
+    assert_eq!(
+        f.db.learner_join_profile_accounts(f.settings.clone(), NOW)
+            .await
+            .unwrap(),
+        [1, 3]
+    );
+}
+
+#[tokio::test]
+async fn join_profile_and_ordinary_profile_lookups_store_independent_facts() {
+    let temp = tempfile::tempdir_in("target").unwrap();
+    let path = temp.path().join("independent-join-lookup.sqlite");
+    let f = Fixture::open(&path, true, "180").await;
+    let sql = Connection::open(path).unwrap();
+    let mut worker = f.worker(180);
+    let key = f.db.feature_key(CHAT, NOW, [71; 32]).await.unwrap();
+    const JOIN_BIO: &str = "Contact @destination_abc";
+    const NEW_BIO: &str = "Updated ordinary profile";
+
+    for (user, join_first, kind) in [
+        (USER, true, LookupKind::Pointer),
+        (USER + 1, true, LookupKind::Outcome),
+        (USER + 2, false, LookupKind::Pointer),
+    ] {
+        join(&f.db, user, NOW - 30, false).await;
+        let join =
+            f.db.record_direct_gate(CHAT, user, NOW - 30, false, Some(NOW))
+                .await
+                .unwrap()
+                .unwrap();
+        if join_first {
+            f.api.push_result("getChat", Ok(json!({"id":user,"bio":JOIN_BIO})));
+            worker.fetch(join).await;
+        }
+        let ordinary = if kind == LookupKind::Outcome {
+            event(&f.db, user, NOW - 5, Event::Outcome("admin_kick")).await.unwrap()
+        } else {
+            post(&f.db, user, NOW - 15, 0, None).await.unwrap();
+            post(&f.db, user, NOW - 10, POINTER, None).await.unwrap()
+        };
+        assert_eq!(ordinary.kind, kind);
+        f.api.push_result("getChat", Ok(json!({"id":user,"bio":NEW_BIO})));
+        worker.fetch(ordinary).await;
+        if !join_first {
+            f.api.push_result("getChat", Ok(json!({"id":user,"bio":JOIN_BIO})));
+            worker.fetch(join).await;
+        }
+
+        let facts = sql
+            .query_row(
+                "SELECT join_bio_flags,bio_flags,bio_hmac,profile_fetch_kind,
+                join_profile_claimed_at=profile_claimed_at AND join_profile_fetched_at=profile_fetched_at
+            FROM learner_member_features WHERE chat_id=?1 AND user_id=?2",
+                params![CHAT, user],
+                |r| {
+                    Ok((
+                        r.get::<_, u8>(0)?,
+                        r.get::<_, u8>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, bool>(4)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            facts,
+            (
+                HAS_BIO | BIO_DEST,
+                HAS_BIO,
+                hashed(&key, b"bio", NEW_BIO),
+                kind.name().into(),
+                true
+            )
+        );
+    }
+    let join_attempts = sql
+        .query_row(
+            "SELECT count(*) FROM learner_profile_lookups WHERE kind='join' AND attempted_at=?1",
+            [NOW],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap();
+    assert_eq!(join_attempts, 3);
+    assert_eq!(f.db.profile_lookup_counts(NOW).await.unwrap(), ([0, 2, 1, 0], 0));
+}
+
+#[tokio::test]
+async fn partial_join_profile_keeps_known_bio_without_marking_lookup_complete() {
+    let temp = tempfile::tempdir_in("target").unwrap();
+    let path = temp.path().join("partial-join-lookup.sqlite");
+    let mut f = Fixture::open(&path, true, "60").await;
+    let mut worker = f.worker(60);
+    f.dispatch = f.dispatch.with_profile_queue(worker.queue.clone());
+    f.dispatch.dispatch(direct_join(CHAT, USER, NOW)).await;
+    f.api
+        .push_result("getUserProfilePhotos", Err(TgError::new(500, "test error")));
+    profile_results(&f.api);
+    let request = worker.queue.pop().unwrap();
+    worker.fetch(request).await;
+
+    let sql = Connection::open(path).unwrap();
+    let facts = sql
+        .query_row(
+            "SELECT join_profile_fetched_at,join_photo_bucket,join_bio_flags,join_pchat_flags
+                FROM learner_member_features WHERE chat_id=?1 AND user_id=?2",
+            params![CHAT, USER],
+            |r| {
+                Ok((
+                    r.get::<_, Option<i64>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, u8>(2)?,
+                    r.get::<_, u8>(3)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(facts, (None, None, HAS_BIO | BIO_DEST | BIO_AD, HAS_CHANNEL));
+    assert_eq!(
+        f.db.learner_join_profile_accounts(f.settings.clone(), NOW)
+            .await
+            .unwrap(),
+        [0, 1]
+    );
+}
+
+#[tokio::test]
+async fn raid_profile_queue_samples_only_modulo_five_and_caps_each_chat_minute() {
+    let f = Fixture::open(Path::new(":memory:"), true, "60").await;
+    let worker = f.worker(60);
+    let dispatch = f.dispatch.with_profile_queue(worker.queue.clone());
+    let other = CHAT - 7;
+    f.verifier.raid_on(CHAT).await.unwrap();
+    f.verifier.raid_on(other).await.unwrap();
+    for id in (1000..=1060).step_by(5).chain([1001]) {
+        dispatch.dispatch(direct_join(CHAT, id, NOW)).await;
+    }
+    dispatch.dispatch(direct_join(other, 1060, NOW)).await;
+    f.clock.advance(Duration::from_secs(60));
+    dispatch.dispatch(direct_join(CHAT, 1065, NOW + 60)).await;
+
+    let mut expected = (1000..1060).step_by(5).map(|user| (CHAT, user)).collect::<Vec<_>>();
+    expected.extend([(other, 1060), (CHAT, 1065)]);
+    let mut requests = Vec::new();
+    while let Some(request) = worker.queue.pop() {
+        assert_eq!(request.kind, LookupKind::Join);
+        requests.push((request.chat, request.user));
+        assert!(f.db.claim_profile(request, NOW + 60, false).await.unwrap().is_some());
+    }
+    assert_eq!(requests, expected);
+    assert_eq!(
+        f.api
+            .calls()
+            .iter()
+            .filter(|(method, _)| method == "banChatMember")
+            .count(),
+        16
+    );
+    assert!(
+        f.api
+            .calls()
+            .iter()
+            .all(|(name, _)| name != "restrictChatMember" && name != "getChat")
+    );
+    assert_eq!(
+        f.db.learner_join_profile_accounts(f.settings.clone(), NOW + 60)
+            .await
+            .unwrap(),
+        [0, 0]
+    );
+}
+
+#[tokio::test]
+async fn raid_profile_queue_respects_the_minute_cap_after_reopening() {
+    let temp = tempfile::tempdir_in("target").unwrap();
+    let path = temp.path().join("raid-lookup.sqlite");
+    {
+        let fixture = Fixture::open(&path, true, "60").await;
+        let queue = Arc::new(ProfileQueue::default());
+        let dispatch = fixture.dispatch.with_profile_queue(queue.clone());
+        fixture.verifier.raid_on(CHAT).await.unwrap();
+        for user in (1000..1060).step_by(5) {
+            dispatch.dispatch(direct_join(CHAT, user, NOW)).await;
+        }
+        assert_eq!(std::iter::from_fn(|| queue.pop()).count(), 12);
+        fixture.db.close().await.unwrap();
+    }
+    let fixture = Fixture::open(&path, true, "60").await;
+    let queue = Arc::new(ProfileQueue::default());
+    let dispatch = fixture.dispatch.with_profile_queue(queue.clone());
+    fixture.clock.advance(Duration::from_secs(59));
+    dispatch.dispatch(direct_join(CHAT, 1060, NOW + 59)).await;
+    assert!(queue.pop().is_none());
+    fixture.clock.advance(Duration::from_secs(1));
+    dispatch.dispatch(direct_join(CHAT, 1065, NOW + 60)).await;
+    assert_eq!(queue.pop().unwrap().user, 1065);
+}
+
+#[tokio::test]
+async fn trusted_sample_persists_member_identity_when_profile_calls_fail() {
+    let temp = tempfile::tempdir_in("target").unwrap();
+    let path = temp.path().join("trusted-identity.sqlite");
+    let f = Fixture::open(&path, true, "180").await;
+    let user = f.settings.learner_new_account_id_cutoff + 1;
+    join(&f.db, user, NOW - 10, false).await;
+    let prior_join =
+        f.db.record_direct_gate(CHAT, user, NOW - 10, false, Some(NOW))
+            .await
+            .unwrap()
+            .unwrap();
+    f.worker(180).fetch(prior_join).await;
+    let sql = Connection::open(path).unwrap();
+    sql.execute(
+        "INSERT INTO member_meta(chat_id,user_id,approved,last_clean_at) VALUES(?1,?2,1,?3)",
+        params![CHAT, user, NOW - 1],
+    )
+    .unwrap();
+    let mut worker = f.worker(180);
+    worker.queue.sample(&f.db, f.settings.clone(), NOW).await.unwrap();
+    f.api.push_result(
+        "getChatMember",
+        Ok(json!({"status":"member","user":{"id":user,"first_name":"𝒜lice","is_premium":true}})),
+    );
+    f.api
+        .push_result("getChat", Err(TgError::new(500, "test profile error")));
+    f.api
+        .push_result("getUserProfilePhotos", Err(TgError::new(500, "test photos error")));
+    let QueueStep::Fetch(sample) = worker.next_request() else {
+        panic!("trusted sample is ready")
+    };
+    worker.fetch(sample).await;
+    let identity = sql
+        .query_row(
+            "SELECT name_script,is_premium,name_styled,has_username,is_new_account,profile_sampled_at,
+                avatar_hmac IS NULL AND bio_flags IS NULL AND pchat_flags IS NULL
+         FROM learner_member_features WHERE chat_id=?1 AND user_id=?2",
+            params![CHAT, user],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        identity,
+        (String::from("styled_latin"), true, true, false, true, NOW, true)
+    );
+    assert_eq!(
+        f.api.calls().iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(),
+        [
+            "getChat",
+            "getUserProfilePhotos",
+            "getChatMember",
+            "getChat",
+            "getUserProfilePhotos"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn trusted_sample_releases_its_claim_when_either_profile_read_starts_backoff() {
+    for method in ["getChat", "getUserProfilePhotos"] {
+        let temp = tempfile::tempdir_in("target").unwrap();
+        let path = temp.path().join("claimed-sample-backoff.sqlite");
+        let mut f = Fixture::open(&path, true, "2").await;
+        let mut join_worker = f.worker(2);
+        f.dispatch = f.dispatch.with_profile_queue(join_worker.queue.clone());
+        f.dispatch.dispatch(direct_join(CHAT, USER, NOW - 60)).await;
+        let join = join_worker.queue.pop().unwrap();
+        join_worker.fetch(join).await;
+
+        let old = NOW - 31 * DAY;
+        let key = f.db.feature_key(CHAT, NOW, [0; 32]).await.unwrap();
+        let sql = Connection::open(path).unwrap();
+        sql.execute(
+            "UPDATE learner_member_features SET profile_claimed_at=?3,profile_sampled_at=?3,
+                profile_fetched_at=?3,profile_fetch_kind='sample' WHERE chat_id=?1 AND user_id=?2",
+            params![CHAT, USER, old],
+        )
+        .unwrap();
+        sql.execute(
+            "INSERT INTO learner_profile_lookups VALUES(?1,?2,'sample')",
+            params![hashed(&key, b"profile-member", &USER.to_string()), old],
+        )
+        .unwrap();
+        sql.execute(
+            "UPDATE member_meta SET approved=1,last_clean_at=?3 WHERE chat_id=?1 AND user_id=?2",
+            params![CHAT, USER, NOW - 1],
+        )
+        .unwrap();
+
+        let mut worker = f.worker(2);
+        worker.queue.sample(&f.db, f.settings.clone(), NOW).await.unwrap();
+        let QueueStep::Fetch(sample) = worker.next_request() else {
+            panic!("sample should be ready for {method}");
+        };
+        f.api.push_result(
+            "getChatMember",
+            Ok(json!({"status":"member","user":{"id":USER,"first_name":"Other"}})),
+        );
+        if method == "getUserProfilePhotos" {
+            f.api
+                .push_result("getChat", Ok(json!({"id":USER,"bio":"New but incomplete sample"})));
+        }
+        f.api
+            .push_result(method, Err(TgError::new(429, "test backoff after claim")));
+        worker.fetch(sample).await;
+
+        let facts = sql
+            .query_row(
+                "SELECT profile_claimed_at,profile_sampled_at,profile_fetched_at,identity_at,bio_flags IS NULL
+             FROM learner_member_features WHERE chat_id=?1 AND user_id=?2",
+                params![CHAT, USER],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, bool>(4)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(facts, (old, old, old, NOW - 60, true), "{method}");
+        let attempts = sql
+            .prepare("SELECT kind,attempted_at FROM learner_profile_lookups ORDER BY attempted_at")
+            .unwrap()
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(attempts, [("sample".into(), old), ("join".into(), NOW)], "{method}");
+        let now = Instant::now();
+        assert!(worker.limit.pause > now, "{method}");
+        assert!(
+            worker.limit.capacity_at(now, sample.kind).is_some_and(|at| at > now),
+            "{method}"
+        );
+        assert!(
+            f.db.claim_profile(sample, NOW, true).await.unwrap().is_some(),
+            "{method}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn slow_successful_trusted_membership_check_does_not_claim_profile_during_backoff() {
+    struct SlowMembership(Arc<FakeTelegram>);
+    impl TelegramApi for SlowMembership {
+        fn call_raw<'a>(
+            &'a self,
+            method: &'a str,
+            body: Value,
+        ) -> Pin<Box<dyn Future<Output = Result<Value, TgError>> + Send + 'a>> {
+            Box::pin(async move {
+                if method == "getChatMember" {
+                    sleep(Duration::from_secs(6)).await;
+                }
+                self.0.call_raw(method, body).await
+            })
+        }
+    }
+
+    let temp = tempfile::tempdir_in("target").unwrap();
+    let path = temp.path().join("trusted-backoff.sqlite");
+    let f = Fixture::open(&path, true, "180").await;
+    let sql = Connection::open(path).unwrap();
+    sql.execute(
+        "INSERT INTO member_meta(chat_id,user_id,approved,last_clean_at) VALUES(?1,?2,1,?3)",
+        params![CHAT, USER, NOW - 1],
+    )
+    .unwrap();
+    let mut worker = f.worker(180);
+    worker.bot = Bot::new(Arc::new(SlowMembership(f.api.clone())), 1, "fixture_gate_bot");
+    worker.queue.sample(&f.db, f.settings.clone(), NOW).await.unwrap();
+    let request = worker.queue.pop().unwrap();
+    tokio::time::pause();
+    worker.fetch(request).await;
+
+    let untouched = sql
+        .query_row(
+            "SELECT profile_claimed_at IS NULL AND profile_sampled_at IS NULL AND identity_at IS NULL
+         FROM learner_member_features WHERE chat_id=?1 AND user_id=?2",
+            params![CHAT, USER],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap();
+    assert!(untouched);
+    assert!(worker.limit.pause > Instant::now());
+    assert!(f.db.claim_profile(request, NOW, false).await.unwrap().is_some());
+    assert_eq!(f.db.profile_lookup_counts(NOW).await.unwrap(), ([0; 4], 0));
+    assert_eq!(
+        f.api.calls().iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(),
+        ["getChatMember"]
+    );
 }
 
 #[tokio::test]
@@ -628,7 +1212,16 @@ async fn c1_join_request_private_start_and_pass_share_one_episode() {
 }
 
 async fn event(db: &Db, user: i64, at: i64, event: Event) -> Option<Request> {
-    db.feature_event(CHAT, user, at, event, true).await.unwrap()
+    db.feature_event(
+        CHAT,
+        user,
+        at,
+        event,
+        true,
+        crate::feature_rules::DEFAULT_NEW_ACCOUNT_ID_CUTOFF,
+    )
+    .await
+    .unwrap()
 }
 
 async fn join(db: &Db, user: i64, at: i64, admin: bool) {
@@ -673,7 +1266,7 @@ async fn c1_episodes_first_outcome_freeze_reversal_and_retention() {
     join(&db, USER, NOW - 60, false).await; // the first message reached SQLite before its join
     event(&db, USER, NOW - 48, Event::Verified).await;
     assert_eq!(req.kind, LookupKind::FirstPost);
-    assert!(db.claim_profile(req, NOW - 40, true).await.unwrap());
+    assert!(db.claim_profile(req, NOW - 40, true).await.unwrap().is_some());
     event(
         &db,
         USER,
@@ -699,6 +1292,7 @@ async fn c1_episodes_first_outcome_freeze_reversal_and_retention() {
             ..Default::default()
         },
         true,
+        crate::feature_rules::DEFAULT_NEW_ACCOUNT_ID_CUTOFF,
     )
     .await
     .unwrap();
@@ -723,7 +1317,7 @@ async fn c1_episodes_first_outcome_freeze_reversal_and_retention() {
     )
     .await;
     assert_ne!(old_episode, rejoined.episode);
-    assert!(db.claim_profile(rejoined, NOW, true).await.unwrap());
+    assert!(db.claim_profile(rejoined, NOW, true).await.unwrap().is_some());
     let conn = Connection::open(&path).unwrap();
     for (episode, left) in [(old_episode, Some(NOW - 30)), (rejoined.episode, None)] {
         assert_eq!(
@@ -1006,22 +1600,22 @@ async fn c1_outcome_profile_lookup_needs_no_observed_join() {
         let post = post(&f.db, user, NOW - 10, POINTER, None).await.unwrap();
         let outcome = event(&f.db, user, NOW - 1, Event::Outcome("admin_kick")).await.unwrap();
         assert_eq!(outcome.kind, LookupKind::Outcome);
-        assert!(!f.db.claim_profile(post, NOW, true).await.unwrap());
+        assert!(f.db.claim_profile(post, NOW, true).await.unwrap().is_none());
         worker.fetch(outcome).await;
-        assert!(!f.db.claim_profile(outcome, NOW + DAY, true).await.unwrap());
+        assert!(f.db.claim_profile(outcome, NOW + DAY, true).await.unwrap().is_none());
     }
     join(&f.db, 12, NOW - 30, true).await;
     let admin = event(&f.db, 12, NOW - 11, Event::Outcome("admin_kick")).await.unwrap();
-    assert!(!f.db.claim_profile(admin, NOW, true).await.unwrap());
+    assert!(f.db.claim_profile(admin, NOW, true).await.unwrap().is_none());
     let reversed = event(&f.db, 13, NOW - 11, Event::Outcome("admin_kick")).await.unwrap();
     event(&f.db, 13, NOW - 10, Event::Reverse { min_age: 0 }).await;
-    assert!(!f.db.claim_profile(reversed, NOW, true).await.unwrap());
+    assert!(f.db.claim_profile(reversed, NOW, true).await.unwrap().is_none());
     let recent = event(&f.db, 14, NOW - 11, Event::Outcome("admin_kick")).await.unwrap();
-    assert!(f.db.claim_profile(recent, NOW - 10, true).await.unwrap());
+    assert!(f.db.claim_profile(recent, NOW - 10, true).await.unwrap().is_some());
     join(&f.db, 14, NOW - 9, false).await;
     let next = event(&f.db, 14, NOW - 1, Event::Outcome("admin_kick")).await.unwrap();
     assert_ne!(recent.episode, next.episode);
-    assert!(!f.db.claim_profile(next, NOW, true).await.unwrap());
+    assert!(f.db.claim_profile(next, NOW, true).await.unwrap().is_none());
     assert_eq!(
         f.api
             .calls()
@@ -1302,11 +1896,12 @@ async fn legacy_moderator_outcomes_need_independent_removal_provenance() {
     )
     .unwrap();
     let fresh = event(&db, 77, at, Event::Outcome("admin_kick")).await.unwrap();
-    assert!(db.claim_profile(fresh, NOW, false).await.unwrap());
+    assert!(db.claim_profile(fresh, NOW, false).await.unwrap().is_some());
     assert!(
-        !db.claim_profile(Request { user: 73, ..fresh }, NOW, false)
+        db.claim_profile(Request { user: 73, ..fresh }, NOW, false)
             .await
             .unwrap()
+            .is_none()
     );
 
     let episodes = db.feature_episodes(NOW - DAY, NOW).await.unwrap();
@@ -1446,7 +2041,7 @@ async fn privileged_removals_do_not_train_or_supply_shared_avatar_evidence() {
 }
 
 #[test]
-fn trusted_samples_yield_queue_and_half_hourly_capacity_to_ordinary_lookups() {
+fn trusted_samples_yield_queue_and_use_only_their_hourly_reserve() {
     let queue = ProfileQueue::default();
     let sample = Request {
         chat: CHAT,
@@ -1470,7 +2065,8 @@ fn trusted_samples_yield_queue_and_half_hourly_capacity_to_ordinary_lookups() {
     assert_eq!(queue.pop(), Some(outcome));
     assert_eq!(queue.pop(), Some(first));
     assert_eq!(queue.dropped(), 2);
-    assert!(queue.next(2).is_none());
+    queue.pending.lock().unwrap().expire_samples(2);
+    assert!(queue.pop().is_none());
     for user in 1..=QUEUE_CAPACITY as i64 {
         queue.push(Request { user, ..outcome });
     }
@@ -1478,18 +2074,146 @@ fn trusted_samples_yield_queue_and_half_hourly_capacity_to_ordinary_lookups() {
     assert_eq!(queue.pop().unwrap().user, 1);
     assert_eq!(queue.dropped(), 3);
 
-    let mut limit = Limit::new(4);
+    let mut limit = Limit::new(6, 20);
     let start = Instant::now();
-    let step = Duration::from_secs(900);
-    assert_eq!(limit.ready(start, false), Some(start));
-    limit.consume(start);
-    assert_eq!(limit.ready(start + step, true), Some(start + step));
-    limit.consume(start + step);
-    assert_eq!(limit.ready(start + 2 * step, true), Some(start + 4 * step));
-    assert_eq!(limit.ready(start + 2 * step, false), Some(start + 2 * step));
-    limit.consume(start + 2 * step);
-    assert_eq!(limit.ready(start + 3 * step, true), Some(start + 5 * step));
-    assert_eq!(limit.ready(start + 3 * step, false), Some(start + 3 * step));
+    let step = Duration::from_secs(600);
+    assert_eq!(limit.ready(start, outcome.kind), Some(start));
+    limit.consume(start, outcome.kind);
+    assert_eq!(limit.ready(start + step, sample.kind), Some(start + step));
+    limit.consume(start + step, sample.kind);
+    for elapsed in 2..=5 {
+        let now = start + elapsed * step;
+        assert_eq!(limit.ready(now, sample.kind), Some(start + 7 * step));
+        assert_eq!(limit.ready(now, first.kind), Some(now));
+        limit.consume(now, first.kind);
+    }
+    assert_eq!(
+        limit.capacity_at(start + 5 * step, outcome.kind),
+        Some(start + 6 * step)
+    );
+    assert_eq!(limit.ready(start + 6 * step, outcome.kind), Some(start + 6 * step));
+    assert_eq!(Limit::new(1, 20).ready(Instant::now(), LookupKind::Sample(1)), None);
+    assert_eq!(
+        [0, 1, 2, 5, 6, 11, 12].map(|rate| trusted_reserve(rate, 20)),
+        [0, 0, 1, 1, 1, 1, 2]
+    );
+    assert_eq!(trusted_reserve(180, 0), 0);
+    assert_eq!(trusted_reserve(180, 1), 1);
+    assert_eq!(trusted_reserve(180, 20), 20);
+}
+
+#[test]
+fn rolling_join_share_leaves_learning_and_sample_capacity_at_small_rates() {
+    for (rate, daily_samples, join_share, has_learning, has_sample) in [
+        (1, 20, 1, false, false),
+        (2, 20, 1, false, true),
+        (3, 20, 1, true, true),
+        (6, 20, 4, true, true),
+        (6, 0, 5, true, false),
+    ] {
+        let mut limit = Limit::new(rate, daily_samples);
+        let start = Instant::now();
+        let hour = Duration::from_secs(3600);
+        let step = hour / rate as u32;
+        for used in 0..join_share {
+            let now = start + step * used;
+            assert_eq!(limit.ready(now, LookupKind::Join), Some(now));
+            limit.consume(now, LookupKind::Join);
+        }
+        let before_boundary = start + hour - Duration::from_secs(1);
+        assert_eq!(limit.capacity_at(before_boundary, LookupKind::Join), Some(start + hour));
+        assert_eq!(
+            limit.capacity_at(before_boundary, LookupKind::Outcome) == Some(before_boundary),
+            has_learning
+        );
+        assert_eq!(
+            limit.capacity_at(before_boundary, LookupKind::Sample(1)) == Some(before_boundary),
+            has_sample
+        );
+        assert_eq!(limit.capacity_at(start + hour, LookupKind::Join), Some(start + hour));
+    }
+}
+
+#[tokio::test]
+async fn continuous_join_backlog_still_schedules_an_outcome_and_a_sample() {
+    let fixture = Fixture::open(Path::new(":memory:"), true, "6").await;
+    let mut worker = fixture.worker(6);
+    tokio::time::pause();
+    let sample = LookupKind::Sample(NOW.div_euclid(DAY));
+    worker.queue.push(Request {
+        chat: CHAT,
+        user: USER,
+        episode: 1,
+        kind: LookupKind::Outcome,
+    });
+    worker.queue.push(Request {
+        chat: CHAT,
+        user: USER + 1,
+        episode: 1,
+        kind: sample,
+    });
+    for (offset, kind) in [
+        LookupKind::Join,
+        LookupKind::Join,
+        LookupKind::Join,
+        LookupKind::Join,
+        LookupKind::Outcome,
+        sample,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // Keep a Join ahead of the waiting work on every scheduling step.
+        worker.queue.push(Request {
+            chat: CHAT,
+            user: 1_000_001 + offset as i64,
+            episode: 1,
+            kind: LookupKind::Join,
+        });
+        let QueueStep::Fetch(request) = worker.next_request() else {
+            panic!("expected {kind:?}");
+        };
+        assert_eq!(request.kind, kind);
+        worker.limit.consume(Instant::now(), request.kind);
+        tokio::time::advance(Duration::from_secs(600)).await;
+        fixture.clock.advance(Duration::from_secs(600));
+    }
+    assert_eq!(worker.queue.join_dropped(), 2);
+    assert_eq!(worker.queue.dropped(), 0);
+}
+
+#[test]
+fn a_full_join_queue_admits_learning_and_sample_work() {
+    let queue = ProfileQueue::default();
+    let join = Request {
+        chat: CHAT,
+        user: 1_000_001,
+        episode: 1,
+        kind: LookupKind::Join,
+    };
+    for offset in 0..QUEUE_CAPACITY as i64 {
+        queue.push(Request {
+            user: join.user + offset,
+            ..join
+        });
+    }
+    let outcome = Request {
+        kind: LookupKind::Outcome,
+        ..join
+    };
+    let sample = Request {
+        kind: LookupKind::Sample(1),
+        ..join
+    };
+    queue.push(outcome);
+    queue.push(sample);
+    queue.push(Request {
+        user: join.user + QUEUE_CAPACITY as i64,
+        ..join
+    });
+    let requests = std::iter::from_fn(|| queue.pop()).collect::<Vec<_>>();
+    assert_eq!(&requests[QUEUE_CAPACITY - 2..], &[outcome, sample]);
+    assert_eq!(queue.join_dropped(), 3);
 }
 
 const LAB_ADMIN_CHAT: i64 = -100999;
@@ -1561,7 +2285,7 @@ async fn feature_digest_apply_shadow_trusted_later_outcomes_and_disable() {
     };
     let proposals = vec![candidate("premium+profile_pointer"), candidate("premium+quick_leave")];
     let metrics = f.db.learner_metrics(NOW).await.unwrap();
-    let rendered = crate::bot::texts::learner_digest("", &[], &proposals, &metrics, [0, 0, 0, 0]);
+    let rendered = crate::bot::texts::learner_digest("", &[], &proposals, &metrics, [0; 4], [0; 3], [0; 2]);
     assert!(rendered.contains("特徵規則提案"));
     assert!(rendered.contains("Premium ＋ 引導查看個人檔案"));
     assert!(!rendered.contains("@example.test"));
@@ -1965,9 +2689,16 @@ async fn feature_shadow_observes_first_post_edit_and_leave_and_clears_by_member(
     .await;
     db.flush_features().await;
     assert_eq!(counts(), [1, 1, 1]);
-    db.feature_event(CHAT - 100, USER, NOW - 3, Event::Legit, true)
-        .await
-        .unwrap();
+    db.feature_event(
+        CHAT - 100,
+        USER,
+        NOW - 3,
+        Event::Legit,
+        true,
+        crate::feature_rules::DEFAULT_NEW_ACCOUNT_ID_CUTOFF,
+    )
+    .await
+    .unwrap();
     db.flush_features().await;
     assert!(
         db.feature_rule_page(0, 5)
@@ -2064,14 +2795,14 @@ async fn c1_rate_limit_429_slow_call_and_drop_oldest() {
         kind: LookupKind::Pointer,
     };
     let now = Instant::now();
-    assert_eq!(worker.limit.ready(now, false), Some(now));
+    assert_eq!(worker.limit.ready(now, request.kind), Some(now));
     worker.limit.tokens = 0.0;
     assert_eq!(
-        worker.limit.ready(now + Duration::from_secs(20), false),
+        worker.limit.ready(now + Duration::from_secs(20), request.kind),
         Some(now + Duration::from_secs(60))
     );
     assert_eq!(
-        worker.limit.ready(now + Duration::from_secs(60), false),
+        worker.limit.ready(now + Duration::from_secs(60), request.kind),
         Some(now + Duration::from_secs(60))
     );
     tokio::time::pause();

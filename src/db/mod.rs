@@ -9,6 +9,7 @@ pub(crate) mod learner_features;
 mod members;
 mod migrate;
 pub mod moderation;
+mod passer_history;
 mod permissions;
 pub(crate) mod probe;
 mod raid;
@@ -93,7 +94,7 @@ impl Db {
 
     pub async fn prune(&self, now: i64) -> Result<(), DbError> {
         self.call(move |conn| {
-            let tx = conn.transaction()?;
+            let mut tx = conn.transaction()?;
             let message_cutoff = now.saturating_sub(moderation::REVISION_RETENTION);
             tx.execute("DELETE FROM messages WHERE date<?", [message_cutoff])?;
             tx.execute("DELETE FROM service_messages WHERE date<?", [message_cutoff])?;
@@ -120,10 +121,16 @@ impl Db {
                 [now.saturating_sub(30 * 86400)],
             )?;
             tx.execute("DELETE FROM moderation_mutes WHERE until_date<=?", [now])?;
+            let session_cutoff = now.saturating_sub(30 * 86400);
+            let history_ready = passer_history::prune(&mut tx, session_cutoff).unwrap_or_else(|error| {
+                tracing::warn!(%error, "could not retain learner passer controls");
+                false
+            });
             tx.execute(
                 "DELETE FROM sessions WHERE status NOT IN ('pending','review') AND created_at<?1
-                 AND (unstarted_timeout_at IS NULL OR unstarted_timeout_at<?1)",
-                [now.saturating_sub(30 * 86400)],
+                 AND (unstarted_timeout_at IS NULL OR unstarted_timeout_at<?1)
+                 AND (?2 OR NOT (kind='direct' AND status='passed' AND decided_at IS NOT NULL AND decided_at>=?1))",
+                rusqlite::params![session_cutoff, history_ready],
             )?;
             registry::prune(&tx, now)?;
             tx.execute(

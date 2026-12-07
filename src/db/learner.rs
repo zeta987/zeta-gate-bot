@@ -146,8 +146,16 @@ pub(super) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
     if !super::migrate::has_column(&tx, "learner_member_features", "profile_fetch_kind")? {
         super::learner_features::migrate_v9(&tx)?;
     }
-    if version < 9 {
-        tx.pragma_update(None, "user_version", 9)?;
+    if !super::migrate::has_column(&tx, "learner_member_features", "direct_gate_at")? {
+        super::learner_features::migrate_v10(&tx)?;
+    }
+    if !super::migrate::has_column(&tx, "learner_member_features", "join_profile_claimed_at")? {
+        super::learner_features::migrate_join_profile_claim(&tx)?;
+    }
+    super::passer_history::migrate(&tx)?;
+    tx.execute_batch(super::feature_rules::PASSER_INDEXES)?;
+    if version < 10 {
+        tx.pragma_update(None, "user_version", 10)?;
     }
     tx.commit()
 }
@@ -1637,8 +1645,71 @@ fn advance_watermark(conn: &Connection, watermark: i64) -> rusqlite::Result<()> 
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn learner_upgrades_v9_and_earlier_v10_schemas_idempotently() {
+        let directory = tempfile::tempdir_in("target").unwrap();
+        for starting_version in [9, 10] {
+            let path = directory.path().join(format!("learner-v{starting_version}.db"));
+            let mut conn = Connection::open(&path).unwrap();
+            super::super::migrate::apply(&mut conn).unwrap();
+            for ddl in [
+                V5,
+                reviews::V6,
+                reviews::CONFIRM_CLAIMS,
+                super::super::learner_features::V7,
+                super::super::feature_rules::V8,
+            ] {
+                conn.execute_batch(ddl).unwrap();
+            }
+            super::super::learner_features::migrate_v9(&conn).unwrap();
+            if starting_version == 10 {
+                super::super::learner_features::migrate_v10(&conn).unwrap();
+            }
+            conn.pragma_update(None, "user_version", starting_version).unwrap();
+            conn.execute(
+                "INSERT INTO learner_member_features(chat_id,user_id,episode,is_premium,profile_fetched_at,
+                profile_fetch_kind,updated_at,expires_at) VALUES(-1001234567890,42,1,1,100,'first_post',100,200)",
+                [],
+            )
+            .unwrap();
+            drop(conn);
+
+            for _ in 0..3 {
+                let db = Db::open(&path).await.unwrap();
+                db.call(|conn| {
+                    assert_eq!(
+                        conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
+                        10
+                    );
+                    assert_eq!(
+                        conn.query_row(
+                            "SELECT is_premium,profile_fetch_kind,join_profile_fetched_at,raid_profile_queued_at,
+                            join_profile_claimed_at
+                        FROM learner_member_features WHERE chat_id=-1001234567890 AND user_id=42",
+                            [],
+                            |row| {
+                                Ok((
+                                    row.get::<_, bool>(0)?,
+                                    row.get::<_, String>(1)?,
+                                    row.get(2)?,
+                                    row.get(3)?,
+                                    row.get(4)?,
+                                ))
+                            },
+                        )?,
+                        (true, "first_post".to_owned(), None::<i64>, None::<i64>, None::<i64>)
+                    );
+                    Ok(())
+                })
+                .await
+                .unwrap();
+                db.close().await.unwrap();
+            }
+        }
+    }
+
     #[test]
-    fn learner_v9_keeps_v8_rows_and_preserves_legacy_profile_cooldown() {
+    fn learner_v10_keeps_v8_rows_and_preserves_legacy_profile_cooldown() {
         let mut conn = Connection::open_in_memory().unwrap();
         super::super::migrate::apply(&mut conn).unwrap();
         conn.execute_batch(V5).unwrap();
@@ -1655,7 +1726,7 @@ mod tests {
         assert_eq!(
             conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
                 .unwrap(),
-            9
+            10
         );
         assert_eq!(
             conn.query_row(
@@ -1671,6 +1742,16 @@ mod tests {
                 String::from("pending"),
                 true
             )
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT direct_gate_at,join_profile_fetched_at,join_bio_flags,is_new_account
+                 FROM learner_member_features WHERE chat_id=-41",
+                [],
+                |r| Ok((r.get::<_, Option<i64>>(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap(),
+            (None, None::<i64>, None::<i64>, None::<bool>)
         );
         assert_eq!(
             conn.query_row(
@@ -1728,7 +1809,7 @@ mod tests {
         assert_eq!(
             conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                 .unwrap(),
-            9
+            10
         );
         assert_eq!(
             conn.query_row("SELECT generation FROM learner_state", [], |row| row.get::<_, i64>(0))

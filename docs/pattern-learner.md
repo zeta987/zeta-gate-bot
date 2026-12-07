@@ -30,8 +30,9 @@ Only the creator, or an administrator with ban permission, in the **source group
 | `LEARNER_LOOKBACK_DAYS` | `14` | Example lookback window for proposals, from 1 to 30 days. |
 | `LEARNER_DAILY_CALLS` | `8` | Learner calls per UTC day, including retries. `0` or less disables calls. |
 | `LEARNER_CARDS_PER_HOUR` | `10` | Hourly review card limit per source chat. Counts survive restarts. `0` or less stops new cards. |
-| `LEARNER_PROFILE_LOOKUPS_PER_HOUR` | `60` | Global hourly limit for background member profile lookups. `0` disables lookups. |
-| `LEARNER_TRUSTED_SAMPLE_PER_DAY` | `20` | Trusted member profiles sampled across moderated chats per UTC day. `0` disables sampling. |
+| `LEARNER_PROFILE_LOOKUPS_PER_HOUR` | `180` | Shared hourly limit for join-time and other background member profile lookups. `0` disables lookups. |
+| `LEARNER_TRUSTED_SAMPLE_PER_DAY` | `30` | Trusted member profiles sampled across moderated chats per UTC day. `0` disables sampling. |
+| `LEARNER_NEW_ACCOUNT_ID_CUTOFF` | `8000000000` | Positive integer cutoff used to derive the new-account feature at mining time. Telegram user IDs at or above the cutoff match. |
 | `LEARNER_PROFILE_SIGNALS` | `on` | `on` records strong profile signals for the `/learned` counters. `off` stops recording new signals. |
 | `LEARNER_TIMEOUT_MS` | `120000` | Deadline per learner call in milliseconds, clamped to 1–300000. |
 
@@ -46,30 +47,65 @@ The kicked-account section in the learner digest uses episode timestamps and out
 coarse buckets and chat-keyed HMACs for profile and message features. Episode data expires after 30 days,
 measured from the latest leave, outcome or reversal, or from the last activity for active episodes.
 Background `getChat` and `getUserProfilePhotos` (limit 1) lookups run only in chats with moderation and the
-learner enabled. Admins and channel senders are excluded. Four events can trigger a lookup.
+learner enabled. Admins and channel senders are excluded. Five events can trigger a lookup.
 
+- **Direct gated join.** The learner queues an asynchronous lookup for the joiner's avatar, bio and personal channel. In raid mode it samples joiners whose Telegram user ID is divisible by five, up to 12 per chat in any 60-second period, including across restarts. The gate proceeds independently of the lookup.
 - **Recent observed join.** A first post or a profile pointer within seven days of an observed join can trigger a lookup for an unapproved member with fewer than three clean messages.
 - **Silent member's first post.** The first observed post in an episode can trigger a lookup for an unapproved member with zero clean messages, regardless of join time. The member must have had no profile lookup in that chat in the previous 30 days.
 - **Outcome.** An unreversed positive outcome can trigger a one-time lookup for its episode, including episodes without an observed join. It uses the existing 24-hour member cooldown.
-- **Trusted daily sample.** Once per UTC day the learner samples approved members, Veterans, or members with at least three clean messages. They must have posted in the last 14 days and had no profile lookup in the last 30 days. The sample counts only in the trusted cohort.
+- **Trusted daily sample.** Once per UTC day the learner samples approved members, Veterans, or members with at least three clean messages. They must have posted in the last 14 days and had no profile lookup in the last 30 days. The lookup records the same identity flags used for other members. The sample counts only in the trusted group.
 
-All four share the hourly limit, per-call timeout, 429 pause, and bounded queue. The sample has the lowest
-priority, leaves at least half of the hourly allowance available, and expires at UTC midnight. `/digest`
-reports attempts by trigger over the last 24 hours and today's trusted sample attempts.
+All five share the hourly limit, per-call timeout, 429 pause, and bounded queue. Join-time lookups have the highest
+priority, followed by ordinary jobs and then the trusted sample. When sampling is enabled at an hourly rate of two
+or more, its reserve is one sixth of the hourly allowance rounded down and capped by the daily sample limit, with
+a minimum of one slot. Sample requests expire at UTC midnight. If a Telegram pause begins during the membership
+check or the profile requests, the member remains eligible for a later sample. The learner releases any claim
+already recorded for that interrupted sample.
+
+At rates of three or more, first-post, profile-pointer, and outcome lookups have an exclusive floor of one sixth of
+the hourly rate, rounded down to a minimum of one slot. Join-time lookups can use only the remainder after this
+floor and the trusted reserve in each rolling hour. Ordinary lookups can also use any unused join capacity.
+With sampling enabled, rates of 1, 2, 3, and 6 give join lookups 1, 1, 1, and 4 slots respectively. Rates below
+three have no exclusive learning floor. When the join share or the shared non-sample allowance is exhausted, the
+worker drops waiting join lookups and their profile traits remain unknown. If the queue fills with joins, new
+ordinary jobs and samples can replace them. The learner reports a separate cumulative join-drop count in debug logs.
+
+Join-time snapshots and attempts are stored separately from ordinary profile results and cooldowns. An outcome,
+first post, profile pointer, trusted sample, or verification-page refresh can still collect updated profile traits.
+`/digest` reports ordinary and sample attempts by trigger over the last 24 hours, today's trusted sample attempts,
+and 30-day join-time profile coverage. Only a full join-time lookup contributes to the coverage numerator, and
+historical direct gates contribute to its denominator. Budget drops affect coverage and leave the queue-full count
+for actual queue overflows.
 The lookup keeps only flags, buckets, and chat-keyed HMACs for the profile data, with 30-day retention.
 Raw profile text and identifiers are discarded, and individual lookup results are never sent to OpenAI.
 
-Feature rules combine two or three episode predicates. Every rule requires at least one anchor, such as a
+Feature rules combine two or three of 20 episode predicates. Every rule requires at least one anchor, such as a
 profile destination, a shared avatar, or a profile pointer. Premium, name style or script, and other profile
-modifiers always require an anchor. An edit within 60 seconds, a first post within 10 minutes, and an emoji-tail
-probe count only for members who are neither Veterans nor approved and have zero clean messages.
+modifiers always require an anchor. The new-account modifier uses the configured Telegram user ID cutoff at mining
+time as a proxy for account age. An edit within 60 seconds, a first post within 10 minutes, and an emoji-tail probe
+count only for members who are neither Veterans nor approved and have zero clean messages.
 
-The learner pools moderated chats and uses only episodes with known values for every predicate in the
-combination. A proposal needs at least five positive accounts over two or more days, 20 known baseline
-episodes, five known trusted episodes, zero trusted hits, a baseline hit rate below 2%, and
-Laplace-smoothed lift of at least 3. The digest shows the control denominators and `/digest` reports how
-many combinations passed each gate. OpenAI receives only predicate definitions and aggregate counts for
-feature proposals. Names, user IDs, message text, bios and HMACs stay out of that request.
+The learner pools moderated chats. An account that passes verification or is released by an admin can supply a
+passer control after 24 hours if it has no observed posts in that membership episode. The account must stay free
+of adverse flags and moderation activity in that group from the pass through the time the control is used. A flag
+cleared as legitimate is allowed on its own. Positive evidence from that account in any served group in the last
+30 days excludes it from the passer group. Existing baseline and trusted controls take precedence and keep their
+ordinary profile traits.
+
+The learner uses a 30-day window for passer and trusted controls. For each conjunction, an account contributes
+once through its latest episode in those controls with known values for every predicate in the conjunction.
+
+The learner preserves the existing chat and account keys, timestamps, and a risk flag as pass evidence for 30 days
+after a pass. If it cannot update that history during pruning, it keeps the sessions still needed for controls
+and retries on a later pruning pass.
+
+A proposal needs at least five positive accounts over two or more days, 20 known baseline episodes, five known
+accounts across the trusted and passer controls, zero hits in either control, a baseline hit rate below 2%, and
+Laplace-smoothed lift of at least 3. Passers contribute only to the trusted-style minimum and veto. The baseline and
+lift calculations are unchanged. The digest always shows control totals and join-time profile coverage. It shows the
+separate evidence summary when at least one evidence count is nonzero. `/digest` also reports how many combinations
+passed each gate. OpenAI receives only predicate definitions
+and aggregate counts for feature proposals. Names, user IDs, message text, bios and HMACs stay out of that request.
 
 Approved feature rules stay in shadow after the shadow observation period. They record episode hits,
 including trusted hits, and never open review cards. A later legit, undo, unban or not-an-ad outcome for a
@@ -80,7 +116,7 @@ The feature digest reports four evidence groups separately. A moderator removal 
 
 A qualifying unstarted timeout counts in its own group from the first strike. The direct-join prompt must arrive within five seconds, verification must stay healthy throughout the window, and the chat must stay out of raid mode. The member must reach the deadline without opening the bot conversation or the verification page. The digest can use that evidence for up to 30 days even after the strike is too old to count toward a ban. A later admission or legitimate reversal excludes the earlier verification evidence for that member in the group. Each evidence group independently meets its account, day, lift and control thresholds before it supports a shadow feature proposal.
 
-Raid joiners are a separate evidence group in `/digest`. The group includes gated joiners enrolled during raid mode and in-flight direct joiners removed before they started verification. The same exclusions and independent support thresholds as for unstarted timeouts apply. The learner classifies these as raid evidence. The removals leave the existing shared hourly profile-lookup budget in place and start no join-time profile lookup.
+Raid joiners are a separate evidence group in `/digest`. The group includes gated joiners enrolled during raid mode and in-flight direct joiners removed before they started verification. The same exclusions and independent support thresholds as for unstarted timeouts apply. The learner classifies these as raid evidence. The sampled join-time lookups share the hourly profile budget and do not change raid removals or other enforcement.
 
 The evidence table distinguishes a provider's explicit invalid-solution response (`provider_solution`) from a terminal rejection by the configured gate policy after successful proof validation (`gate_policy`). Applying a newly generated proposal rechecks current support and controls before creating the shadow rule.
 

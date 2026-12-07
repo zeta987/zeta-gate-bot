@@ -1,6 +1,6 @@
 //! Learned episode predicates. This module has no message, moderation or Telegram dependencies.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
 
 use serde::Serialize;
@@ -11,6 +11,11 @@ pub(crate) const MIN_TRUSTED: usize = 5;
 const MIN_LIFT: f64 = 3.0;
 const MAX_BASELINE_RATE: f64 = 0.02;
 pub(crate) const PROPOSALS: usize = 3;
+pub(crate) const DEFAULT_NEW_ACCOUNT_ID_CUTOFF: i64 = 8_000_000_000;
+
+pub(crate) fn new_account(user_id: i64, cutoff: i64) -> bool {
+    user_id >= cutoff
+}
 
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -49,7 +54,7 @@ impl Predicate {
 }
 
 // The order is useful only for in-memory masks. Persistence uses the stable string IDs.
-pub(crate) const PREDICATES: [Predicate; 19] = [
+pub(crate) const PREDICATES: [Predicate; 20] = [
     Predicate::modifier("premium", "Premium"),
     Predicate::modifier("latin_name", "純拉丁字母姓名"),
     Predicate::modifier("styled_name", "特殊字體姓名"),
@@ -69,6 +74,7 @@ pub(crate) const PREDICATES: [Predicate; 19] = [
     Predicate::anchor("profile_pointer", "引導查看個人檔案", false),
     Predicate::anchor("emoji_tail", "短訊息以連續表情符號結尾", true),
     Predicate::anchor("carrier", "名片、投票或地點訊息", false),
+    Predicate::modifier("new_account", "新帳號"),
 ];
 
 pub(crate) struct Facts {
@@ -100,7 +106,7 @@ impl Facts {
         self.approved || self.veteran(now) || self.clean >= 3
     }
 
-    pub(crate) fn cells(&self, now: i64, shared_avatar: Option<bool>) -> Cells {
+    pub(crate) fn cells(&self, now: i64, shared_avatar: Option<bool>, new_account: bool) -> Cells {
         use crate::learner_features::{
             BIO_AD, BIO_DEST, CARRIER, CHANNEL_DEST, EMOJI_TAIL, HAS_BIO, HAS_CHANNEL, POINTER,
         };
@@ -128,6 +134,7 @@ impl Facts {
             self.posted.then_some(self.flags & POINTER != 0),
             self.posted.then_some(self.flags & EMOJI_TAIL != 0),
             self.posted.then_some(self.flags & CARRIER != 0),
+            Some(new_account),
         ];
         for (i, value) in values.into_iter().enumerate() {
             cells.set(i, value);
@@ -185,7 +192,7 @@ impl Conjunction {
         self.mask & other.mask == self.mask
     }
 
-    fn known(self, row: &Cells) -> bool {
+    pub(crate) fn known(self, row: &Cells) -> bool {
         row.known & self.mask == self.mask
     }
 
@@ -227,15 +234,16 @@ pub(crate) enum Cohort {
     RaidJoin { at: i64 },
     Baseline,
     Trusted,
+    Passer,
 }
 
 impl Cohort {
-    fn gate_evidence(&self) -> Option<(u8, i64)> {
+    fn gate_dedup_group(&self) -> Option<(u8, i64)> {
         match *self {
             Self::VerificationRejected { at } => Some((0, at)),
             Self::UnstartedTimeout { at } => Some((1, at)),
             Self::RaidJoin { at } => Some((2, at)),
-            _ => None,
+            Self::Positive | Self::Baseline | Self::Trusted | Self::Passer => None,
         }
     }
 }
@@ -243,7 +251,7 @@ impl Cohort {
 pub(crate) struct Episode {
     pub chat: i64,
     pub user: i64,
-    pub day: i64,
+    pub at: i64,
     pub cohort: Cohort,
     pub cells: Cells,
 }
@@ -267,7 +275,7 @@ impl EvidenceCounts {
         self.known += 1;
         if hit {
             self.hits += 1;
-            days.insert(row.day);
+            days.insert(row.at.div_euclid(crate::learner_features::DAY));
             *self.chats.entry(row.chat).or_default() += 1;
         }
     }
@@ -374,17 +382,18 @@ fn measure(rule: Conjunction, episodes: &[Episode]) -> Counts {
     let mut verification_days = HashSet::new();
     let mut unstarted_days = HashSet::new();
     let mut raid_days = HashSet::new();
+    let mut known_controls = HashMap::<i64, &Episode>::new();
+    let control_order = |row: &Episode| (row.at, row.cohort == Cohort::Passer, row.chat);
     for row in episodes.iter().filter(|row| rule.known(&row.cells)) {
         let hit = rule.hits(&row.cells);
-        let chat = counts.chats.entry(row.chat).or_default();
         match row.cohort {
             Cohort::Positive => {
                 counts.positive_known += 1;
                 if hit {
                     counts.positive_hits += 1;
                     accounts.insert(row.user);
-                    days.insert(row.day);
-                    chat.0 += 1;
+                    days.insert(row.at.div_euclid(crate::learner_features::DAY));
+                    counts.chats.entry(row.chat).or_default().0 += 1;
                 }
             }
             Cohort::VerificationRejected { .. } => {
@@ -399,14 +408,24 @@ fn measure(rule: Conjunction, episodes: &[Episode]) -> Counts {
             Cohort::Baseline => {
                 counts.baseline_known += 1;
                 counts.baseline_hits += usize::from(hit);
-                chat.1 += usize::from(hit);
+                counts.chats.entry(row.chat).or_default().1 += usize::from(hit);
             }
-            Cohort::Trusted => {
-                counts.trusted_known += 1;
-                counts.trusted_hits += usize::from(hit);
-                chat.2 += usize::from(hit);
+            Cohort::Trusted | Cohort::Passer => {
+                known_controls
+                    .entry(row.user)
+                    .and_modify(|previous| {
+                        if control_order(row) >= control_order(previous) {
+                            *previous = row;
+                        }
+                    })
+                    .or_insert(row);
             }
         }
+    }
+    counts.trusted_known = known_controls.len();
+    for row in known_controls.into_values().filter(|row| rule.hits(&row.cells)) {
+        counts.trusted_hits += 1;
+        counts.chats.entry(row.chat).or_default().2 += 1;
     }
     counts.accounts = accounts.len();
     counts.positive_days = days.len();
@@ -431,10 +450,10 @@ fn measure(rule: Conjunction, episodes: &[Episode]) -> Counts {
 }
 
 pub(crate) fn dedup_gate_evidence(episodes: Vec<Episode>) -> Vec<Episode> {
-    // Choose one eligible episode per account in each group before measuring any predicate.
+    // Gate evidence uses one latest episode per account and group. Controls are selected per conjunction.
     let mut latest = BTreeMap::new();
     for (index, row) in episodes.iter().enumerate() {
-        if let Some((group, at)) = row.cohort.gate_evidence() {
+        if let Some((group, at)) = row.cohort.gate_dedup_group() {
             let current = (at, row.chat, index);
             latest
                 .entry((row.user, group))
@@ -447,7 +466,7 @@ pub(crate) fn dedup_gate_evidence(episodes: Vec<Episode>) -> Vec<Episode> {
         .enumerate()
         .filter(|(index, row)| {
             row.cohort
-                .gate_evidence()
+                .gate_dedup_group()
                 .is_none_or(|(group, _)| latest[&(row.user, group)].2 == *index)
         })
         .map(|(_, row)| row)
@@ -559,6 +578,7 @@ pub(crate) fn select(candidates: Vec<Candidate>, choices: Vec<(String, String)>)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::learner_features::DAY;
 
     fn row(cohort: Cohort, user: i64, day: i64, values: &[(&str, bool)], eligible: bool) -> Episode {
         let mut cells = Cells::new(eligible);
@@ -568,7 +588,7 @@ mod tests {
         Episode {
             chat: -1 - (user % 2),
             user,
-            day,
+            at: day * DAY,
             cohort,
             cells,
         }
@@ -707,19 +727,105 @@ mod tests {
     }
 
     #[test]
+    fn passers_share_the_trusted_floor_and_veto_without_changing_baseline_lift() {
+        let rule = Conjunction::parse("premium+bio_destination").unwrap();
+        let clean = [("premium", true), ("bio_destination", false)];
+        let hit = [("premium", true), ("bio_destination", true)];
+        let mut episodes = fixture(20, 4, false, false);
+        let mut passer = row(Cohort::Passer, 200, 2, &clean, false);
+        passer.chat = -3;
+        episodes.push(passer);
+        episodes.push(row(Cohort::Passer, 204, 2, &[("premium", true)], false));
+        let counts = measure(rule, &episodes);
+        assert_eq!(
+            (counts.baseline_hits, counts.baseline_known, counts.trusted_known),
+            (0, 20, 4)
+        );
+        assert!(!still_supported(rule, &episodes));
+
+        episodes.push(row(Cohort::Passer, 204, 3, &clean, false));
+        assert!(still_supported(rule, &episodes));
+        assert_eq!(measure(rule, &episodes).lift, counts.lift);
+
+        episodes.push(row(Cohort::Passer, 204, 4, &hit, false));
+        let counts = measure(rule, &episodes);
+        assert_eq!((counts.trusted_hits, counts.trusted_known), (1, 5));
+        assert!(!still_supported(rule, &episodes));
+
+        episodes.push(row(Cohort::Trusted, 204, 5, &clean, false));
+        assert!(still_supported(rule, &episodes));
+
+        episodes.push(row(Cohort::Trusted, 200, 6, &hit, false));
+        let counts = measure(rule, &episodes);
+        assert_eq!((counts.trusted_hits, counts.trusted_known), (1, 5));
+        assert!(!still_supported(rule, &episodes));
+    }
+
+    #[test]
+    fn an_older_known_control_keeps_its_veto_when_the_latest_episode_is_unknown() {
+        let rule = Conjunction::parse("premium+bio_destination").unwrap();
+        let other_rule = Conjunction::parse("premium+profile_pointer").unwrap();
+        for passed in [false, true] {
+            let cohort = || if passed { Cohort::Passer } else { Cohort::Trusted };
+            let mut known = row(
+                cohort(),
+                1_000_001,
+                1,
+                &[("premium", true), ("bio_destination", true)],
+                false,
+            );
+            known.chat = -1001234567890;
+            let mut unknown = row(
+                cohort(),
+                known.user,
+                2,
+                &[("premium", true), ("styled_name", true), ("profile_pointer", true)],
+                false,
+            );
+            unknown.chat = -1001234567891;
+            let controls = [unknown, known];
+            let counts = measure(rule, &controls);
+            assert_eq!((counts.trusted_hits, counts.trusted_known), (1, 1));
+            assert_eq!(counts.chats[&-1001234567890].2, 1);
+            let counts = measure(other_rule, &controls);
+            assert_eq!((counts.trusted_hits, counts.trusted_known), (1, 1));
+            assert_eq!(counts.chats[&-1001234567891].2, 1);
+
+            let mut episodes = fixture(20, 5, false, false);
+            episodes.extend(controls);
+            assert!(
+                !mine(episodes, HashSet::new())
+                    .0
+                    .iter()
+                    .any(|candidate| candidate.rule == rule)
+            );
+        }
+    }
+
+    #[test]
+    fn new_account_modifier_accepts_the_cutoff_and_still_requires_an_anchor() {
+        let cutoff = DEFAULT_NEW_ACCOUNT_ID_CUTOFF;
+        assert!(!new_account(cutoff - 1, cutoff));
+        assert!(new_account(cutoff, cutoff));
+        assert!(new_account(cutoff + 1, cutoff));
+        assert!(Conjunction::parse("premium+new_account").is_none());
+        assert!(Conjunction::parse("new_account+bio_destination").is_some());
+    }
+
+    #[test]
     fn feature_mining_preserves_qualified_triple_when_trusted_hits_veto_its_subsets() {
         let triple = "premium+styled_name+bio_destination";
         for verification in [false, true] {
             let mut episodes = fixture(20, 5, false, false);
             for episode in &mut episodes {
                 if verification && episode.cohort == Cohort::Positive {
-                    episode.cohort = Cohort::VerificationRejected { at: episode.day };
+                    episode.cohort = Cohort::VerificationRejected { at: episode.at };
                 }
                 if matches!(episode.user, 200 | 201) {
                     *episode = row(
                         Cohort::Trusted,
                         episode.user,
-                        episode.day,
+                        episode.at.div_euclid(DAY),
                         &[
                             ("premium", episode.user == 200),
                             ("styled_name", episode.user == 201),
@@ -737,12 +843,10 @@ mod tests {
 
     #[test]
     fn verification_support_has_independent_gates_and_one_episode_per_account() {
-        use crate::learner_features::DAY;
-
         let data = |trusted_hit| {
             let mut data = fixture(20, 5, trusted_hit, false);
             for row in data.iter_mut().filter(|r| r.cohort == Cohort::Positive) {
-                row.cohort = Cohort::VerificationRejected { at: DAY * row.day + 1 };
+                row.cohort = Cohort::VerificationRejected { at: row.at + 1 };
             }
             let mut duplicate = row(
                 Cohort::VerificationRejected { at: -DAY },

@@ -35,7 +35,7 @@ Settings are environment variables. Parsing rules:
 
 ## Raid mode
 
-All four settings must be positive integers. The windows count direct joins subject to the gate in each group independently. A Telegram verification-prompt response with `retry_after` also activates raid mode in that group.
+All four settings must be positive integers. The windows count the different accounts that made direct joins subject to the gate, in each group independently; an account that rejoins counts once. A Telegram verification-prompt response with `retry_after` also activates raid mode in that group.
 
 | Name | Default | Meaning |
 |---|---|---|

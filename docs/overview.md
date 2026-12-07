@@ -38,7 +38,7 @@ English · [正體中文](zh-TW/overview.md) · [README](../README.md)
 
 ## Raid mode
 
-Raid mode starts independently in each group at 10 direct joins subject to the gate in a rolling minute, 15 in five minutes, or when Telegram returns `retry_after` for a verification prompt. The gate stops retrying rate-limited prompts. Join requests and joins exempt from direct verification are outside these windows.
+Raid mode starts independently in each group when 10 different accounts make gated direct joins in a rolling minute, or 15 in five minutes, or when Telegram returns `retry_after` for a verification prompt. The gate stops retrying rate-limited prompts. Join requests and joins exempt from direct verification are outside these windows.
 
 The gate removes the joiner who crossed the threshold and later gated joiners with a 60-second Telegram ban and no individual prompt. It also removes any in-flight direct joiners who have yet to start verification and deletes their prompts. Members who opened the bot conversation or verification page can still finish. Raid removals add neither a failure nor a strike. While the raid is active, the group receives no individual verification-timeout notices. Any overlap with a raid disqualifies a timeout from counting as a strike, even after the raid ends.
 
@@ -46,7 +46,7 @@ A single bilingual notice stays in the group for the raid. If sending it fails, 
 
 Admins with the right to ban members can run `/raid status`, `/raid on` or `/raid off` in the group. In the configured admin chat, its admins can list all active raids with `/raid status` or target a group with `/raid on <group-id>` and `/raid off <group-id>`.
 
-The default automatic raid ends after at least 10 minutes once the group has fewer than five gated joins in the last five minutes. `/raid on` starts a manual raid or converts an active automatic raid to manual mode. A manual raid stays active until an admin runs `/raid off`. The [thresholds and minimum duration](configuration.md#raid-mode) are configurable. Active raids survive a restart and their rolling join windows begin accumulating again. The admin chat receives a start card with the trigger and an end card with the duration and counts of joins, silent removals and learned-rule bans.
+The default automatic raid ends after at least 10 minutes once fewer than five different accounts made gated joins in the group in the last five minutes. An account that leaves and rejoins counts once. `/raid on` starts a manual raid or converts an active automatic raid to manual mode. A manual raid stays active until an admin runs `/raid off`. The [thresholds and minimum duration](configuration.md#raid-mode) are configurable. Active raids survive a restart and their rolling join windows begin accumulating again. The admin chat receives a start card with the trigger and an end card with the duration and counts of joins, silent removals and learned-rule bans.
 
 ## How it works
 

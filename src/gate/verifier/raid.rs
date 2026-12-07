@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 
 use tokio::sync::RwLock;
@@ -13,11 +13,22 @@ const RAID_REMOVAL_SECONDS: i64 = 60;
 pub(super) struct RaidChat {
     // A member lock, when needed, precedes these locks. Only settlement spans Telegram calls.
     pub(super) settlement: RwLock<()>,
-    pub(super) joins: AsyncMutex<VecDeque<(i64, usize)>>,
+    /// Gated joins as `(at, user_id)`, newest last, kept for the last five minutes.
+    pub(super) joins: AsyncMutex<VecDeque<(i64, i64)>>,
 }
 
-fn prune_joins(joins: &mut VecDeque<(i64, usize)>, now: i64) {
+fn prune_joins(joins: &mut VecDeque<(i64, i64)>, now: i64) {
     joins.retain(|&(at, _)| at > now.saturating_sub(FIVE_MINUTES) && at <= now);
+}
+
+/// Distinct accounts that joined after `since`. One account leaving and rejoining cannot fill a window by itself.
+fn distinct_joiners(joins: &VecDeque<(i64, i64)>, since: i64) -> usize {
+    joins
+        .iter()
+        .filter(|&&(at, _)| at > since)
+        .map(|&(_, user)| user)
+        .collect::<HashSet<_>>()
+        .len()
 }
 
 pub(super) fn raid_can_remove(session: &Session, raid: &Raid) -> bool {
@@ -91,23 +102,13 @@ impl Verifier {
         let mut joins = state.joins.lock().await;
         let now = self.clock.unix_seconds();
         prune_joins(&mut joins, now);
-        // Keep the exact count with one entry per clock second.
-        if let Some((_, count)) = joins.back_mut().filter(|(at, _)| *at == now) {
-            *count += 1;
-        } else {
-            joins.push_back((now, 1));
-        }
+        joins.push_back((now, user));
         let (raid, threshold) = if let Some(raid) = self.db.active_raid(chat).await? {
             self.db.record_raid_join(raid.id, chat, user, now).await?;
             (raid, None)
         } else {
-            let minute = joins
-                .iter()
-                .rev()
-                .take_while(|&&(at, _)| at > now.saturating_sub(60))
-                .map(|&(_, count)| count)
-                .sum::<usize>();
-            let five_minutes = joins.iter().map(|&(_, count)| count).sum::<usize>();
+            let minute = distinct_joiners(&joins, now.saturating_sub(60));
+            let five_minutes = distinct_joiners(&joins, now.saturating_sub(FIVE_MINUTES));
             let (trigger, count) = if minute >= self.settings.raid_joins_per_minute {
                 ("minute", minute)
             } else if five_minutes >= self.settings.raid_joins_per_5_minutes {
@@ -271,7 +272,7 @@ impl Verifier {
                 let mut joins = state.joins.lock().await;
                 let now = self.clock.unix_seconds();
                 prune_joins(&mut joins, now);
-                let five_minutes = joins.iter().map(|&(_, count)| count).sum::<usize>();
+                let five_minutes = distinct_joiners(&joins, now.saturating_sub(FIVE_MINUTES));
                 if five_minutes < self.settings.raid_end_below_joins_per_5_minutes
                     && let Some(ended) = self.db.close_raid(&raid, now, true).await?
                 {
@@ -285,5 +286,25 @@ impl Verifier {
             self.send_raid_notice(&raid).await?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{VecDeque, distinct_joiners, prune_joins};
+
+    #[test]
+    fn one_account_rejoining_counts_once_per_window() {
+        let mut joins = VecDeque::new();
+        for at in 1_000..1_010 {
+            joins.push_back((at, 1_000_001));
+        }
+        joins.push_back((1_009, 1_000_002));
+        prune_joins(&mut joins, 1_010);
+        assert_eq!(distinct_joiners(&joins, 1_010 - 60), 2);
+        assert_eq!(distinct_joiners(&joins, 1_005), 2);
+        assert_eq!(distinct_joiners(&joins, 1_009), 0);
+        prune_joins(&mut joins, 1_400);
+        assert!(joins.is_empty());
     }
 }

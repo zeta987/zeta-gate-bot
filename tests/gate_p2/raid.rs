@@ -136,6 +136,32 @@ async fn default_rolling_join_thresholds_activate_only_the_affected_group() {
 }
 
 #[tokio::test]
+async fn one_account_rejoining_repeatedly_does_not_activate_raid_mode() {
+    let fx = Fixture::new().await;
+    let raw = user(1_000_001).raw;
+    for update in 0..20 {
+        fx.dispatcher()
+            .dispatch(Update::from_raw(json!({"update_id":9_000 + update,"chat_member":{
+                "chat":group(CHAT_ID).raw, "from":raw, "date":fx.clock.unix_seconds(),
+                "old_chat_member":{"status":"left","user":raw},
+                "new_chat_member":{"status":"member","user":raw}
+            }})))
+            .await;
+        fx.clock.advance(Duration::from_secs(2));
+    }
+    assert!(fx.verifier.active_raids().await.unwrap().is_empty());
+    assert!(notices(&fx).is_empty());
+    for id in 1_000_002..1_000_010 {
+        join(&fx, CHAT_ID, id).await;
+    }
+    assert!(fx.verifier.active_raids().await.unwrap().is_empty());
+    join(&fx, CHAT_ID, 1_000_010).await;
+    let raids = fx.verifier.active_raids().await.unwrap();
+    assert_eq!(raids.len(), 1);
+    assert_eq!(raids[0].trigger, "minute");
+}
+
+#[tokio::test]
 async fn ordinary_day_peaking_at_three_per_minute_and_five_per_five_minutes_does_not_activate() {
     let fx = Fixture::new().await;
     let mut joins = 0;

@@ -115,6 +115,8 @@ When a new member joins a gated group, the gate prompt always shows the group's 
 
 Private replies (`/start`, `/help`, the Mini App open button, link errors and already-passed notices) use the Telegram `language_code` reported in that private message, falling back to the session's group language (or global `GROUP_LANGUAGE` when there is no valid session). Later pass/fail DMs after Mini App completion use the session's group language.
 
+The verification Mini App chooses its initial language from the signed `initData` `language_code` using the same language mapping rules as the gate prompt, except that a missing or unsupported language falls back to the session's group default (`GROUP_LANGUAGE_OVERRIDES`, or global `GROUP_LANGUAGE`) rather than English. A visible language switch on the page lets the member override that hint for the current verification session; the selection is stored in browser `sessionStorage` and sent on API requests via the `X-Gate-Lang` header so server status and error messages use the chosen language. The troubleshooting page (`/help`) follows the `?lang=<tag>` query parameter (defaulting to `zh-TW` when missing or unsupported) and provides its own language switch.
+
 ## Decision AI
 
 | Name | Default | Meaning |

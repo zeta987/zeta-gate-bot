@@ -222,24 +222,39 @@ pub fn lift_failed(user_mention: &str) -> String {
     lift_failed_in(Locale::ZhTw, user_mention)
 }
 
-pub fn web_review_message(kind: &str) -> &'static str {
+pub fn web_review_message_in(locale: Locale, kind: &str) -> &'static str {
+    let catalog = group(locale);
     if kind == "direct" {
-        "已通知群組管理員協助，請回到群組等待。"
+        catalog.web_review_direct
     } else {
-        "已轉交管理員審核你的入群申請，請耐心等候。"
+        catalog.web_review_request
+    }
+}
+
+pub fn web_review_message(kind: &str) -> &'static str {
+    web_review_message_in(Locale::ZhTw, kind)
+}
+
+pub fn web_already_decided_in(locale: Locale, status: &str) -> &'static str {
+    let catalog = group(locale);
+    match status {
+        "passed" => catalog.web_already_passed,
+        "failed" | "expired" => catalog.web_already_ended,
+        _ => catalog.web_gone,
     }
 }
 
 pub fn web_already_decided(status: &str) -> &'static str {
-    match status {
-        "passed" => "你已經通過驗證了，可以回到群組。",
-        "failed" | "expired" => "這次驗證已經結束（逾時或已被處理），請回到 Telegram 重新加入。",
-        _ => WEB_GONE,
-    }
+    web_already_decided_in(Locale::ZhTw, status)
+}
+
+pub fn web_failed_in(locale: Locale, ban_seconds: i64) -> String {
+    let ban_duration = minutes_in(locale, ban_seconds);
+    render(group(locale).web_failed, &[("ban_duration", &ban_duration)])
 }
 
 pub fn web_failed(ban_seconds: i64) -> String {
-    format!("沒有通過驗證，{}後才能再試。", minutes(ban_seconds))
+    web_failed_in(Locale::ZhTw, ban_seconds)
 }
 
 pub fn private_verify_in(locale: Locale, chat_title: &str, timeout_left: i64) -> String {
@@ -505,28 +520,28 @@ pub const COMMAND_UNBAN: &str = "管理員：解除封鎖（直接輸入會列�
 pub const COMMAND_HELP_GROUP: &str = "指令說明";
 pub const COMMAND_HELP_PRIVATE: &str = "這個機器人在做什麼";
 
-pub const WEB_GONE: &str = "這個驗證已經結束了，請回到 Telegram。";
-pub const WEB_EXPIRED: &str = "驗證已逾時，請回到 Telegram 重新開始。";
-pub const WEB_AUTH: &str = "無法確認你的 Telegram 身分，請從 Telegram 內重新開啟。";
-pub const WEB_NOT_YOURS: &str = "這不是你的驗證，請點自己那則訊息裡的按鈕。";
-pub const WEB_STALE: &str = "這個頁面已過期，請回到 Telegram 重新開啟。";
-pub const WEB_QUERY: &str = "無法對應到這次入群申請，請重新申請。";
-pub const WEB_CHAT: &str = "無法對應到這個群組，請重新開啟。";
-pub const WEB_CAP_DOWN: &str = "驗證服務正在啟動，請稍後再試。";
-pub const WEB_PAGE_TOKEN: &str = "頁面憑證無效，請重新開啟。";
-pub const WEB_WAITING_REVIEW: &str = "已轉交管理員確認，請稍候。";
-pub const WEB_MISSING_CAP_TOKEN: &str = "驗證資料不完整，請重試。";
-pub const WEB_RESULT_UNBOUND: &str = "這份驗證結果不屬於這次驗證，請重新驗證。";
-pub const WEB_RETRY: &str = "驗證沒有成功，請再試一次。";
+pub const WEB_GONE: &str = group(Locale::ZhTw).web_gone;
+pub const WEB_EXPIRED: &str = group(Locale::ZhTw).web_expired;
+pub const WEB_AUTH: &str = group(Locale::ZhTw).web_auth;
+pub const WEB_NOT_YOURS: &str = group(Locale::ZhTw).web_not_yours;
+pub const WEB_STALE: &str = group(Locale::ZhTw).web_stale;
+pub const WEB_QUERY: &str = group(Locale::ZhTw).web_query;
+pub const WEB_CHAT: &str = group(Locale::ZhTw).web_chat;
+pub const WEB_CAP_DOWN: &str = group(Locale::ZhTw).web_cap_down;
+pub const WEB_PAGE_TOKEN: &str = group(Locale::ZhTw).web_page_token;
+pub const WEB_WAITING_REVIEW: &str = group(Locale::ZhTw).web_waiting_review;
+pub const WEB_MISSING_CAP_TOKEN: &str = group(Locale::ZhTw).web_missing_cap_token;
+pub const WEB_RESULT_UNBOUND: &str = group(Locale::ZhTw).web_result_unbound;
+pub const WEB_RETRY: &str = group(Locale::ZhTw).web_retry;
 
-pub const WEB_BAD_JSON: &str = "請求格式錯誤。";
-pub const WEB_RATE: &str = "操作太頻繁了，請稍後再試。";
-pub const WEB_REVIEW_BUSY: &str = "群組管理員目前忙碌中，暫時無法送出新的審核請求，請稍後再試。";
-pub const WEB_SID: &str = "驗證連結無效。";
-pub const WEB_WAITING_ADMIN: &str = "這個驗證正在等待管理員確認。";
-pub const WEB_SIZE: &str = "資料太大。";
-pub const WEB_CHALLENGES: &str = "嘗試次數太多，請回到 Telegram 重新開始。";
-pub const WEB_UNBOUND: &str = "驗證資料不屬於這次驗證，請重新整理。";
+pub const WEB_BAD_JSON: &str = group(Locale::ZhTw).web_bad_json;
+pub const WEB_RATE: &str = group(Locale::ZhTw).web_rate;
+pub const WEB_REVIEW_BUSY: &str = group(Locale::ZhTw).web_review_busy;
+pub const WEB_SID: &str = group(Locale::ZhTw).web_sid;
+pub const WEB_WAITING_ADMIN: &str = group(Locale::ZhTw).web_waiting_admin;
+pub const WEB_SIZE: &str = group(Locale::ZhTw).web_size;
+pub const WEB_CHALLENGES: &str = group(Locale::ZhTw).web_challenges;
+pub const WEB_UNBOUND: &str = group(Locale::ZhTw).web_unbound;
 
 pub(super) const MOD_AUDIT_HEADER: &str = "🔨 廣告來源已封鎖";
 pub(super) const MOD_SHADOW_HEADER: &str = "🛡️ 廣告審核（影子模式）";
@@ -1702,5 +1717,107 @@ mod tests {
         let text = learner_digest("", &[], &[proposal], &metrics, [0, 0, 0, 0]);
         assert!(!text.contains(&unstarted));
         assert!(!text.contains("／逾時未驗證"));
+    }
+
+    #[test]
+    fn legacy_web_constants_and_functions_match_zh_tw_byte_for_byte() {
+        let zh = group(Locale::ZhTw);
+        assert_eq!(WEB_GONE, zh.web_gone);
+        assert_eq!(WEB_GONE, "這個驗證已經結束了，請回到 Telegram。");
+        assert_eq!(WEB_EXPIRED, zh.web_expired);
+        assert_eq!(WEB_EXPIRED, "驗證已逾時，請回到 Telegram 重新開始。");
+        assert_eq!(WEB_AUTH, zh.web_auth);
+        assert_eq!(WEB_AUTH, "無法確認你的 Telegram 身分，請從 Telegram 內重新開啟。");
+        assert_eq!(WEB_NOT_YOURS, zh.web_not_yours);
+        assert_eq!(WEB_NOT_YOURS, "這不是你的驗證，請點自己那則訊息裡的按鈕。");
+        assert_eq!(WEB_STALE, zh.web_stale);
+        assert_eq!(WEB_STALE, "這個頁面已過期，請回到 Telegram 重新開啟。");
+        assert_eq!(WEB_QUERY, zh.web_query);
+        assert_eq!(WEB_QUERY, "無法對應到這次入群申請，請重新申請。");
+        assert_eq!(WEB_CHAT, zh.web_chat);
+        assert_eq!(WEB_CHAT, "無法對應到這個群組，請重新開啟。");
+        assert_eq!(WEB_CAP_DOWN, zh.web_cap_down);
+        assert_eq!(WEB_CAP_DOWN, "驗證服務正在啟動，請稍後再試。");
+        assert_eq!(WEB_PAGE_TOKEN, zh.web_page_token);
+        assert_eq!(WEB_PAGE_TOKEN, "頁面憑證無效，請重新開啟。");
+        assert_eq!(WEB_WAITING_REVIEW, zh.web_waiting_review);
+        assert_eq!(WEB_WAITING_REVIEW, "已轉交管理員確認，請稍候。");
+        assert_eq!(WEB_MISSING_CAP_TOKEN, zh.web_missing_cap_token);
+        assert_eq!(WEB_MISSING_CAP_TOKEN, "驗證資料不完整，請重試。");
+        assert_eq!(WEB_RESULT_UNBOUND, zh.web_result_unbound);
+        assert_eq!(WEB_RESULT_UNBOUND, "這份驗證結果不屬於這次驗證，請重新驗證。");
+        assert_eq!(WEB_RETRY, zh.web_retry);
+        assert_eq!(WEB_RETRY, "驗證沒有成功，請再試一次。");
+        assert_eq!(WEB_BAD_JSON, zh.web_bad_json);
+        assert_eq!(WEB_BAD_JSON, "請求格式錯誤。");
+        assert_eq!(WEB_RATE, zh.web_rate);
+        assert_eq!(WEB_RATE, "操作太頻繁了，請稍後再試。");
+        assert_eq!(WEB_REVIEW_BUSY, zh.web_review_busy);
+        assert_eq!(
+            WEB_REVIEW_BUSY,
+            "群組管理員目前忙碌中，暫時無法送出新的審核請求，請稍後再試。"
+        );
+        assert_eq!(WEB_SID, zh.web_sid);
+        assert_eq!(WEB_SID, "驗證連結無效。");
+        assert_eq!(WEB_WAITING_ADMIN, zh.web_waiting_admin);
+        assert_eq!(WEB_WAITING_ADMIN, "這個驗證正在等待管理員確認。");
+        assert_eq!(WEB_SIZE, zh.web_size);
+        assert_eq!(WEB_SIZE, "資料太大。");
+        assert_eq!(WEB_CHALLENGES, zh.web_challenges);
+        assert_eq!(WEB_CHALLENGES, "嘗試次數太多，請回到 Telegram 重新開始。");
+        assert_eq!(WEB_UNBOUND, zh.web_unbound);
+        assert_eq!(WEB_UNBOUND, "驗證資料不屬於這次驗證，請重新整理。");
+
+        assert_eq!(
+            web_review_message("direct"),
+            web_review_message_in(Locale::ZhTw, "direct")
+        );
+        assert_eq!(web_review_message("direct"), "已通知群組管理員協助，請回到群組等待。");
+        assert_eq!(
+            web_review_message("guard"),
+            web_review_message_in(Locale::ZhTw, "guard")
+        );
+        assert_eq!(
+            web_review_message("guard"),
+            "已轉交管理員審核你的入群申請，請耐心等候。"
+        );
+
+        assert_eq!(
+            web_already_decided("passed"),
+            web_already_decided_in(Locale::ZhTw, "passed")
+        );
+        assert_eq!(web_already_decided("passed"), "你已經通過驗證了，可以回到群組。");
+        assert_eq!(
+            web_already_decided("failed"),
+            web_already_decided_in(Locale::ZhTw, "failed")
+        );
+        assert_eq!(
+            web_already_decided("expired"),
+            "這次驗證已經結束（逾時或已被處理），請回到 Telegram 重新加入。"
+        );
+        assert_eq!(web_already_decided("cancelled"), WEB_GONE);
+
+        assert_eq!(web_failed(3600), web_failed_in(Locale::ZhTw, 3600));
+        assert_eq!(web_failed(3600), "沒有通過驗證，1 小時後才能再試。");
+    }
+
+    #[test]
+    fn web_helpers_localize_across_all_five_locales() {
+        for locale in ALL {
+            let catalog = group(locale);
+            assert_eq!(web_review_message_in(locale, "direct"), catalog.web_review_direct);
+            assert_eq!(web_review_message_in(locale, "classic"), catalog.web_review_request);
+            assert_eq!(web_already_decided_in(locale, "passed"), catalog.web_already_passed);
+            assert_eq!(web_already_decided_in(locale, "failed"), catalog.web_already_ended);
+            assert_eq!(web_already_decided_in(locale, "expired"), catalog.web_already_ended);
+            assert_eq!(web_already_decided_in(locale, "cancelled"), catalog.web_gone);
+
+            let failed_1h = web_failed_in(locale, 3600);
+            assert!(failed_1h.contains(&minutes_in(locale, 3600)), "{locale}: {failed_1h}");
+            assert!(!failed_1h.contains("{ban_duration}"), "{locale}: {failed_1h}");
+        }
+        assert!(web_failed_in(Locale::Ru, 60).contains("1 минута"));
+        assert!(web_failed_in(Locale::Ru, 120).contains("2 минуты"));
+        assert!(web_failed_in(Locale::Ru, 300).contains("5 минут"));
     }
 }

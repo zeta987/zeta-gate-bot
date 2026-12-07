@@ -25,7 +25,7 @@ pub(super) async fn help_page(headers: HeaderMap) -> Response {
 }
 
 pub(super) async fn static_asset(Path(name): Path<String>, headers: HeaderMap) -> Response {
-    if matches!(name.as_str(), "verify.js" | "verify.css") {
+    if matches!(name.as_str(), "verify.js" | "verify.css" | "i18n.json") {
         embedded(&name, true, &headers)
     } else {
         (StatusCode::NOT_FOUND, "404: Not Found").into_response()
@@ -148,4 +148,30 @@ fn byte_range(header: &str, size: usize) -> Option<Range<usize>> {
         (decimal(first)?, end)
     };
     (start < end).then_some(start..end)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn static_asset_serves_i18n_json_with_json_content_type_and_no_cache() {
+        let response = static_asset(Path("i18n.json".to_owned()), HeaderMap::new()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        assert_eq!(
+            response.headers().get(CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+            Some("no-cache")
+        );
+        assert!(response.headers().contains_key(ETAG));
+        let body = axum::body::to_bytes(response.into_body(), 256 * 1024).await.unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(parsed.is_object());
+
+        let missing = static_asset(Path("verify.html".to_owned()), HeaderMap::new()).await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    }
 }

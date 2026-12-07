@@ -1,22 +1,113 @@
 <!doctype html>
-<html lang="zh-Hant-TW">
+<html>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="no-referrer">
-  <title>驗證疑難排解</title>
+  <title>zeta-gate</title>
   <link rel="stylesheet" href="/static/verify.css">
 </head>
 <body>
   <main class="card">
+    <div class="lang-bar" id="lang-bar" hidden>
+      <span class="lang-wrap">
+        <span class="lang-icon" aria-hidden="true">🌐</span>
+        <select id="lang-select" class="lang-select"></select>
+      </span>
+    </div>
     <div class="shield" aria-hidden="true">🛠️</div>
-    <h1>驗證一直失敗？</h1>
-    <ol class="help">
-      <li>把 Telegram 更新到最新版本後，重新點群組裡的「開始驗證」。</li>
-      <li>關閉會修改網頁的外掛、廣告封鎖或「隱私強化」功能後再試一次。</li>
-      <li>換一台裝置（手機或電腦）的 Telegram 試試看。</li>
-      <li>還是不行的話，回到驗證頁按「驗證不了？請管理員協助」，管理員會手動放行。</li>
-    </ol>
+    <div class="loader" id="loader" aria-hidden="true">
+      <span class="spinner"></span>
+    </div>
+    <div id="content" hidden>
+      <h1 id="help-heading" data-i18n="help_heading"></h1>
+      <ol class="help">
+        <li data-i18n="help_step_1"></li>
+        <li data-i18n="help_step_2"></li>
+        <li data-i18n="help_step_3"></li>
+        <li data-i18n="help_step_4"></li>
+      </ol>
+    </div>
   </main>
+  <script>
+    "use strict";
+    (function () {
+      const SUPPORTED_LANGS = ["zh-TW", "zh-CN", "en", "ja", "ru"];
+      const DEFAULT_LANG = "zh-TW";
+      const langBar = document.getElementById("lang-bar");
+      const langSelect = document.getElementById("lang-select");
+      const loader = document.getElementById("loader");
+      const content = document.getElementById("content");
+      let catalog = null;
+      let currentLang = DEFAULT_LANG;
+
+      function normalizeLang(value) {
+        if (typeof value !== "string") return null;
+        const lower = value.trim().toLowerCase();
+        for (const tag of SUPPORTED_LANGS) {
+          if (tag.toLowerCase() === lower) return tag;
+        }
+        return null;
+      }
+
+      function t(key, params, lang) {
+        const code = lang || currentLang || DEFAULT_LANG;
+        const table = (catalog && (catalog[code] || catalog[DEFAULT_LANG])) || null;
+        const raw = table && Object.prototype.hasOwnProperty.call(table, key) ? table[key] : "";
+        if (!params) return raw;
+        return raw.replace(/\{([a-zA-Z0-9_]+)\}/g, (match, name) =>
+          Object.prototype.hasOwnProperty.call(params, name) ? String(params[name]) : match
+        );
+      }
+
+      function applyLanguage(lang, updateUrl) {
+        currentLang = normalizeLang(lang) || DEFAULT_LANG;
+        document.documentElement.lang = currentLang;
+        document.title = t("help_title") || "zeta-gate";
+        if (langSelect) {
+          langSelect.value = currentLang;
+          langSelect.setAttribute("aria-label", t("lang_switch_label"));
+        }
+        const nodes = document.querySelectorAll("[data-i18n]");
+        for (const node of nodes) {
+          const key = node.getAttribute("data-i18n");
+          if (key) node.textContent = t(key);
+        }
+        if (updateUrl) {
+          try {
+            const url = new URL(location.href);
+            url.searchParams.set("lang", currentLang);
+            history.replaceState(null, "", url.pathname + url.search);
+          } catch (_) {}
+        }
+      }
+
+      async function init() {
+        const requested = new URLSearchParams(location.search).get("lang");
+        const initialLang = normalizeLang(requested) || DEFAULT_LANG;
+        try {
+          const res = await fetch("/static/i18n.json", { credentials: "omit" });
+          if (res.ok) catalog = await res.json();
+        } catch (_) {}
+        if (langSelect && catalog) {
+          for (const tag of SUPPORTED_LANGS) {
+            const opt = document.createElement("option");
+            opt.value = tag;
+            opt.textContent = t("lang_name", null, tag) || tag;
+            langSelect.appendChild(opt);
+          }
+          langSelect.addEventListener("change", () => {
+            applyLanguage(langSelect.value, true);
+          });
+          if (langBar) langBar.hidden = false;
+        }
+        applyLanguage(initialLang, false);
+        if (loader) loader.hidden = true;
+        if (content) content.hidden = false;
+      }
+
+      init();
+    })();
+  </script>
 </body>
 </html>

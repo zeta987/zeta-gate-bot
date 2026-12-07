@@ -896,26 +896,32 @@ impl Verifier {
         .await;
     }
 
-    fn live_session(&self, session: Option<Session>) -> Result<Session, VerifierError> {
-        let session = session
-            .filter(Session::active)
-            .ok_or_else(|| web_error(StatusCode::GONE, "gone", texts::WEB_GONE))?;
+    fn live_session(&self, session: Option<Session>, client_lang: Option<Locale>) -> Result<Session, VerifierError> {
+        let Some(session) = session else {
+            let locale = client_lang.unwrap_or(self.settings.group_language);
+            return Err(web_error(StatusCode::GONE, "gone", texts::group(locale).web_gone));
+        };
+        let locale = client_lang.unwrap_or_else(|| self.settings.group_language_for(session.chat_id));
+        if !session.active() {
+            return Err(web_error(StatusCode::GONE, "gone", texts::group(locale).web_gone));
+        }
         if session.expires_at <= self.clock.unix_seconds() {
-            return Err(web_error(StatusCode::GONE, "expired", texts::WEB_EXPIRED));
+            return Err(web_error(StatusCode::GONE, "expired", texts::group(locale).web_expired));
         }
         Ok(session)
     }
 
-    async fn current_session(&self, sid: &str) -> Result<Session, VerifierError> {
+    async fn current_session(&self, sid: &str, client_lang: Option<Locale>) -> Result<Session, VerifierError> {
         let session = self.db.get_session(sid).await?;
         if let Some(session) = session.as_ref().filter(|session| !session.active()) {
+            let locale = client_lang.unwrap_or_else(|| self.settings.group_language_for(session.chat_id));
             return Err(web_error(
                 StatusCode::GONE,
                 "gone",
-                texts::web_already_decided(&session.status),
+                texts::web_already_decided_in(locale, &session.status),
             ));
         }
-        self.live_session(session)
+        self.live_session(session, client_lang)
     }
 
     pub async fn open_page(
@@ -926,7 +932,21 @@ impl Verifier {
         ua: &str,
         env: Option<ClientEnv>,
     ) -> Result<Value, VerifierError> {
-        let session = self.live_session(self.db.get_session(sid).await?)?;
+        self.open_page_with_lang(sid, init_data, ip_bucket, ua, env, None).await
+    }
+
+    pub async fn open_page_with_lang(
+        &self,
+        sid: &str,
+        init_data: &str,
+        ip_bucket: &str,
+        ua: &str,
+        env: Option<ClientEnv>,
+        client_lang: Option<Locale>,
+    ) -> Result<Value, VerifierError> {
+        let session = self.live_session(self.db.get_session(sid).await?, client_lang)?;
+        let group_locale = self.settings.group_language_for(session.chat_id);
+        let pre_auth_locale = client_lang.unwrap_or(group_locale);
         let data = validate_init_data(
             &self.settings.bot_token,
             init_data,
@@ -935,28 +955,31 @@ impl Verifier {
         )
         .map_err(|error| {
             tracing::info!(sid = sid_prefix(sid), %error, "initData rejected");
-            web_error(StatusCode::FORBIDDEN, "auth", texts::WEB_AUTH)
+            web_error(StatusCode::FORBIDDEN, "auth", texts::group(pre_auth_locale).web_auth)
         })?;
+        let page_locale = Locale::from_mini_app(data.language_code.as_deref(), group_locale);
+        let msg_locale = client_lang.unwrap_or(page_locale);
+        let catalog = texts::group(msg_locale);
         if data.user_id != session.user_id {
-            return Err(web_error(StatusCode::FORBIDDEN, "not_yours", texts::WEB_NOT_YOURS));
+            return Err(web_error(StatusCode::FORBIDDEN, "not_yours", catalog.web_not_yours));
         }
         if data.auth_date < session.created_at.saturating_sub(60) {
-            return Err(web_error(StatusCode::FORBIDDEN, "stale", texts::WEB_STALE));
+            return Err(web_error(StatusCode::FORBIDDEN, "stale", catalog.web_stale));
         }
         if session.kind == "guard" && data.chat_join_request_query_id != session.query_id {
-            return Err(web_error(StatusCode::FORBIDDEN, "query", texts::WEB_QUERY));
+            return Err(web_error(StatusCode::FORBIDDEN, "query", catalog.web_query));
         }
         if data.chat_id.is_some_and(|chat_id| chat_id != session.chat_id) {
-            return Err(web_error(StatusCode::FORBIDDEN, "chat", texts::WEB_CHAT));
+            return Err(web_error(StatusCode::FORBIDDEN, "chat", catalog.web_chat));
         }
         let _guard = self.user_lock(session.chat_id, session.user_id).await;
-        let session = self.current_session(sid).await?;
+        let session = self.current_session(sid, Some(msg_locale)).await?;
         if !self.cap.ready().await {
             self.record_cap_outage();
             return Err(web_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "cap_down",
-                texts::WEB_CAP_DOWN,
+                catalog.web_cap_down,
             ));
         }
         let page_token = random_token::<24>()?;
@@ -980,8 +1003,8 @@ impl Verifier {
                     .await?
         };
         if !opened {
-            self.current_session(sid).await?;
-            return Err(web_error(StatusCode::GONE, "gone", texts::WEB_GONE));
+            self.current_session(sid, Some(msg_locale)).await?;
+            return Err(web_error(StatusCode::GONE, "gone", catalog.web_gone));
         }
         let display = data.full_name();
         let display = if display.is_empty() {
@@ -990,21 +1013,48 @@ impl Verifier {
             &display
         };
         Ok(json!({
-            "pt":page_token, "chatTitle":session.chat_title, "userName":display,
-            "expiresIn":session.expires_at.saturating_sub(self.clock.unix_seconds()).max(0), "status":session.status,
+            "pt": page_token,
+            "chatTitle": session.chat_title,
+            "userName": display,
+            "expiresIn": session.expires_at.saturating_sub(self.clock.unix_seconds()).max(0),
+            "status": session.status,
+            "lang": page_locale.tag(),
         }))
     }
 
     pub async fn session_for_page(&self, pt: &str) -> Result<Session, VerifierError> {
+        self.session_for_page_with_lang(pt, None).await
+    }
+
+    pub async fn session_for_page_with_lang(
+        &self,
+        pt: &str,
+        client_lang: Option<Locale>,
+    ) -> Result<Session, VerifierError> {
         if pt.is_empty() || pt.chars().take(65).count() > 64 {
-            return Err(web_error(StatusCode::FORBIDDEN, "token", texts::WEB_PAGE_TOKEN));
+            let locale = client_lang.unwrap_or(self.settings.group_language);
+            return Err(web_error(
+                StatusCode::FORBIDDEN,
+                "token",
+                texts::group(locale).web_page_token,
+            ));
         }
-        self.live_session(self.db.session_by_page_token(&digest(pt)).await?)
+        self.live_session(self.db.session_by_page_token(&digest(pt)).await?, client_lang)
     }
 
     pub async fn complete(&self, pt: &str, cap_token: &str, ip_bucket: &str) -> Result<Value, VerifierError> {
-        let session = self.session_for_page(pt).await?;
-        self.complete_session(&session, cap_token, ip_bucket).await
+        self.complete_with_lang(pt, cap_token, ip_bucket, None).await
+    }
+
+    pub async fn complete_with_lang(
+        &self,
+        pt: &str,
+        cap_token: &str,
+        ip_bucket: &str,
+        client_lang: Option<Locale>,
+    ) -> Result<Value, VerifierError> {
+        let session = self.session_for_page_with_lang(pt, client_lang).await?;
+        self.complete_session(&session, cap_token, ip_bucket, client_lang).await
     }
 
     pub(crate) async fn complete_session(
@@ -1012,15 +1062,18 @@ impl Verifier {
         session: &Session,
         cap_token: &str,
         ip_bucket: &str,
+        client_lang: Option<Locale>,
     ) -> Result<Value, VerifierError> {
+        let locale = client_lang.unwrap_or_else(|| self.settings.group_language_for(session.chat_id));
+        let catalog = texts::group(locale);
         if session.status != "pending" {
-            return Ok(json!({"status":session.status,"message":texts::WEB_WAITING_REVIEW}));
+            return Ok(json!({"status":session.status,"message":catalog.web_waiting_review}));
         }
         if cap_token.is_empty() || cap_token.chars().take(201).count() > 200 {
             return Err(web_error(
                 StatusCode::BAD_REQUEST,
                 "token",
-                texts::WEB_MISSING_CAP_TOKEN,
+                catalog.web_missing_cap_token,
             ));
         }
         let Some(attempts) = self
@@ -1028,12 +1081,12 @@ impl Verifier {
             .consume_completion(&session.sid, &digest(cap_token), ip_bucket, self.clock.unix_seconds())
             .await?
         else {
-            let current = self.current_session(&session.sid).await?;
+            let current = self.current_session(&session.sid, Some(locale)).await?;
             if current.status != "pending" {
-                return Ok(json!({"status":current.status,"message":texts::WEB_WAITING_REVIEW}));
+                return Ok(json!({"status":current.status,"message":catalog.web_waiting_review}));
             }
             tracing::warn!(sid = sid_prefix(&session.sid), "unbound Cap result");
-            return Err(web_error(StatusCode::FORBIDDEN, "unbound", texts::WEB_RESULT_UNBOUND));
+            return Err(web_error(StatusCode::FORBIDDEN, "unbound", catalog.web_result_unbound));
         };
         let response = self.cap.siteverify_response(cap_token).await;
         if response.as_ref().is_err_and(CapError::is_unreachable) {
@@ -1090,7 +1143,9 @@ impl Verifier {
             Outcome::Pass => {
                 let _guard = self.user_lock(session.chat_id, session.user_id).await;
                 if self.db.account_flag(&session.sid).await?.is_some() {
-                    return self.review_page(session, "account_flag", &decision.flags, false).await;
+                    return self
+                        .review_page(session, "account_flag", &decision.flags, false, locale)
+                        .await;
                 }
                 if self
                     .finalize_pass_locked(session, Some(&decision.flags), None, cap_status.is_success())
@@ -1098,12 +1153,12 @@ impl Verifier {
                 {
                     return Ok(json!({"status":"passed"}));
                 }
-                Ok(json!({"status":self.current_session(&session.sid).await?.status}))
+                Ok(json!({"status":self.current_session(&session.sid, Some(locale)).await?.status}))
             }
-            Outcome::Retry => Ok(json!({"status":"retry","message":texts::WEB_RETRY})),
+            Outcome::Retry => Ok(json!({"status":"retry","message":catalog.web_retry})),
             Outcome::Review => {
                 let _guard = self.user_lock(session.chat_id, session.user_id).await;
-                self.review_page(session, &decision.reason, &decision.flags, false)
+                self.review_page(session, &decision.reason, &decision.flags, false, locale)
                     .await
             }
             Outcome::Fail => {
@@ -1119,7 +1174,7 @@ impl Verifier {
                     )
                     .await?;
                 if ban == 0 {
-                    return Ok(json!({"status":self.current_session(&session.sid).await?.status}));
+                    return Ok(json!({"status":self.current_session(&session.sid, Some(locale)).await?.status}));
                 }
                 if learner_features::enabled(&self.settings, session.chat_id)
                     && cap_status.is_success()
@@ -1137,18 +1192,27 @@ impl Verifier {
                 {
                     tracing::warn!(%error, "could not record terminal gate policy rejection");
                 }
-                Ok(json!({"status":"failed","message":texts::web_failed(ban)}))
+                Ok(json!({"status":"failed","message":texts::web_failed_in(locale, ban)}))
             }
         }
     }
 
     pub async fn request_review(&self, pt: &str) -> Result<Value, VerifierError> {
-        let session = self.session_for_page(pt).await?;
+        self.request_review_with_lang(pt, None).await
+    }
+
+    pub async fn request_review_with_lang(
+        &self,
+        pt: &str,
+        client_lang: Option<Locale>,
+    ) -> Result<Value, VerifierError> {
+        let session = self.session_for_page_with_lang(pt, client_lang).await?;
         if session.status != "pending" {
             return Ok(json!({"status":session.status}));
         }
+        let locale = client_lang.unwrap_or_else(|| self.settings.group_language_for(session.chat_id));
         let _guard = self.user_lock(session.chat_id, session.user_id).await;
-        self.review_page(&session, "user_request", &[], true).await
+        self.review_page(&session, "user_request", &[], true, locale).await
     }
 
     async fn review_page(
@@ -1157,15 +1221,21 @@ impl Verifier {
         reason: &str,
         flags: &[String],
         manual: bool,
+        locale: Locale,
     ) -> Result<Value, VerifierError> {
         match self.to_review(session, reason, flags, manual).await? {
-            ReviewClaim::Started => Ok(json!({"status":"review","message":texts::web_review_message(&session.kind)})),
+            ReviewClaim::Started => Ok(json!({
+                "status": "review",
+                "message": texts::web_review_message_in(locale, &session.kind),
+            })),
             ReviewClaim::Busy => Err(web_error(
                 StatusCode::TOO_MANY_REQUESTS,
                 "review_busy",
-                texts::WEB_REVIEW_BUSY,
+                texts::group(locale).web_review_busy,
             )),
-            ReviewClaim::Inactive => Ok(json!({"status":self.current_session(&session.sid).await?.status})),
+            ReviewClaim::Inactive => {
+                Ok(json!({"status":self.current_session(&session.sid, Some(locale)).await?.status}))
+            }
         }
     }
 

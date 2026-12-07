@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use axum::body::{Body, Bytes};
 use axum::extract::{FromRequest, Path, Request, State};
-use axum::http::StatusCode;
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, HeaderValue, USER_AGENT};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use serde_json::{Map, Value, json};
@@ -12,6 +12,7 @@ use crate::bot::texts;
 use crate::db::{CapSlot, DbError};
 use crate::gate::capd::{CapError, ProxyResult};
 use crate::gate::verifier::{VerifierError, WebError, digest};
+use crate::locale::Locale;
 use crate::model::ClientEnv;
 
 use super::rate::Route;
@@ -21,6 +22,14 @@ const SID_LEN: usize = 24;
 const PAGE_TOKEN_LEN: usize = 32;
 const MAX_INIT_DATA_CHARS: usize = 8192;
 const MAX_CAP_PROOF_CHARS: usize = 200;
+const HEADER_GATE_LANG: &str = "x-gate-lang";
+
+fn request_lang(headers: &HeaderMap) -> Option<Locale> {
+    headers
+        .get(HEADER_GATE_LANG)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|raw| Locale::parse_config(raw).ok())
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum CapAction {
@@ -58,8 +67,8 @@ impl Failure {
         })
     }
 
-    fn bad_json() -> Self {
-        Self::request(StatusCode::BAD_REQUEST, "bad_json", texts::WEB_BAD_JSON)
+    fn bad_json(locale: Locale) -> Self {
+        Self::request(StatusCode::BAD_REQUEST, "bad_json", texts::group(locale).web_bad_json)
     }
 
     fn server(error: impl std::fmt::Display) -> Self {
@@ -105,19 +114,19 @@ impl IntoResponse for Failure {
     }
 }
 
-fn rate_limited() -> Failure {
-    Failure::request(StatusCode::TOO_MANY_REQUESTS, "rate", texts::WEB_RATE)
+fn rate_limited(locale: Locale) -> Failure {
+    Failure::request(StatusCode::TOO_MANY_REQUESTS, "rate", texts::group(locale).web_rate)
 }
 
-fn limit(state: &WebState, route: Route, client: &Client) -> Result<(), Failure> {
+fn limit(state: &WebState, route: Route, client: &Client, locale: Locale) -> Result<(), Failure> {
     if state.limiter.allow(route, &client.rate_bucket) {
         Ok(())
     } else {
-        Err(rate_limited())
+        Err(rate_limited(locale))
     }
 }
 
-async fn read_body(request: Request) -> Result<Bytes, Failure> {
+async fn read_body(request: Request, locale: Locale) -> Result<Bytes, Failure> {
     let content_length = request
         .headers()
         .get("content-length")
@@ -131,17 +140,17 @@ async fn read_body(request: Request) -> Result<Bytes, Failure> {
                 format!("Maximum request body size {MAX_BODY} exceeded, actual body size {actual}"),
             )
         } else {
-            Failure::bad_json()
+            Failure::bad_json(locale)
         }
     })
 }
 
-async fn read_json(request: Request) -> Result<Map<String, Value>, Failure> {
-    json_object(&read_body(request).await?)
+async fn read_json(request: Request, locale: Locale) -> Result<Map<String, Value>, Failure> {
+    json_object(&read_body(request, locale).await?, locale)
 }
 
-fn json_object(body: &[u8]) -> Result<Map<String, Value>, Failure> {
-    serde_json::from_slice(body).map_err(|_| Failure::bad_json())
+fn json_object(body: &[u8], locale: Locale) -> Result<Map<String, Value>, Failure> {
+    serde_json::from_slice(body).map_err(|_| Failure::bad_json(locale))
 }
 
 fn token_format(token: &str, length: usize) -> bool {
@@ -151,10 +160,10 @@ fn token_format(token: &str, length: usize) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
-fn page_token(value: Option<&str>) -> Result<&str, Failure> {
+fn page_token(value: Option<&str>, locale: Locale) -> Result<&str, Failure> {
     value
         .filter(|token| token_format(token, PAGE_TOKEN_LEN))
-        .ok_or_else(|| Failure::request(StatusCode::FORBIDDEN, "token", texts::WEB_PAGE_TOKEN))
+        .ok_or_else(|| Failure::request(StatusCode::FORBIDDEN, "token", texts::group(locale).web_page_token))
 }
 
 fn required_string(value: Option<&Value>, max_chars: usize) -> Option<&str> {
@@ -216,31 +225,34 @@ pub(super) async fn session(
     Extension(client): Extension<Client>,
     request: Request,
 ) -> Result<Json<Value>, Failure> {
+    let client_lang = request_lang(request.headers());
+    let fallback = client_lang.unwrap_or(state.settings.group_language);
     let user_agent = request
         .headers()
         .get(USER_AGENT)
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default()
         .to_owned();
-    let mut body = read_json(request).await?;
+    let mut body = read_json(request, fallback).await?;
     let env = body.remove("env");
     let sid = body
         .get("sid")
         .and_then(Value::as_str)
         .filter(|sid| token_format(sid, SID_LEN))
-        .ok_or_else(|| Failure::request(StatusCode::BAD_REQUEST, "sid", texts::WEB_SID))?;
+        .ok_or_else(|| Failure::request(StatusCode::BAD_REQUEST, "sid", texts::group(fallback).web_sid))?;
     let init_data = required_string(body.get("initData"), MAX_INIT_DATA_CHARS)
-        .ok_or_else(|| Failure::request(StatusCode::FORBIDDEN, "auth", texts::WEB_AUTH))?;
-    limit(&state, Route::Session, &client)?;
+        .ok_or_else(|| Failure::request(StatusCode::FORBIDDEN, "auth", texts::group(fallback).web_auth))?;
+    limit(&state, Route::Session, &client, fallback)?;
     Ok(Json(
         state
             .verifier
-            .open_page(
+            .open_page_with_lang(
                 sid,
                 init_data,
                 &client.farm_bucket,
                 &user_agent,
                 env.and_then(client_env),
+                client_lang,
             )
             .await?,
     ))
@@ -251,23 +263,35 @@ pub(super) async fn complete(
     Extension(client): Extension<Client>,
     request: Request,
 ) -> Result<Json<Value>, Failure> {
-    let body = read_json(request).await?;
-    let pt = page_token(body.get("pt").and_then(Value::as_str))?;
-    let cap_token = required_string(body.get("token"), MAX_CAP_PROOF_CHARS)
-        .ok_or_else(|| Failure::request(StatusCode::BAD_REQUEST, "token", texts::WEB_MISSING_CAP_TOKEN))?;
+    let client_lang = request_lang(request.headers());
+    let fallback = client_lang.unwrap_or(state.settings.group_language);
+    let body = read_json(request, fallback).await?;
+    let pt = page_token(body.get("pt").and_then(Value::as_str), fallback)?;
+    let cap_token = required_string(body.get("token"), MAX_CAP_PROOF_CHARS).ok_or_else(|| {
+        Failure::request(
+            StatusCode::BAD_REQUEST,
+            "token",
+            texts::group(fallback).web_missing_cap_token,
+        )
+    })?;
     if !state.limiter.allows_completion_lookup(&client.rate_bucket) {
-        return Err(rate_limited());
+        return Err(rate_limited(fallback));
     }
-    let session = state.verifier.session_for_page(pt).await;
+    let session = state.verifier.session_for_page_with_lang(pt, client_lang).await;
     let sid = session.as_ref().ok().map(|session| session.sid.as_str());
+    let rate_locale = client_lang.unwrap_or_else(|| {
+        session.as_ref().ok().map_or(state.settings.group_language, |session| {
+            state.settings.group_language_for(session.chat_id)
+        })
+    });
     if !state.limiter.allow_completion(&client.rate_bucket, sid) {
-        return Err(rate_limited());
+        return Err(rate_limited(rate_locale));
     }
     let session = session?;
     Ok(Json(
         state
             .verifier
-            .complete_session(&session, cap_token, &client.farm_bucket)
+            .complete_session(&session, cap_token, &client.farm_bucket, client_lang)
             .await?,
     ))
 }
@@ -277,10 +301,12 @@ pub(super) async fn state(
     Extension(client): Extension<Client>,
     request: Request,
 ) -> Result<Json<Value>, Failure> {
-    let body = read_json(request).await?;
-    let pt = page_token(body.get("pt").and_then(Value::as_str))?;
-    limit(&state, Route::State, &client)?;
-    let session = state.verifier.session_for_page(pt).await?;
+    let client_lang = request_lang(request.headers());
+    let fallback = client_lang.unwrap_or(state.settings.group_language);
+    let body = read_json(request, fallback).await?;
+    let pt = page_token(body.get("pt").and_then(Value::as_str), fallback)?;
+    limit(&state, Route::State, &client, fallback)?;
+    let session = state.verifier.session_for_page_with_lang(pt, client_lang).await?;
     let remaining = session.expires_at.saturating_sub(state.clock.unix_seconds()).max(0);
     Ok(Json(json!({"status": session.status, "expiresIn": remaining})))
 }
@@ -290,10 +316,12 @@ pub(super) async fn review(
     Extension(client): Extension<Client>,
     request: Request,
 ) -> Result<Json<Value>, Failure> {
-    let body = read_json(request).await?;
-    let pt = page_token(body.get("pt").and_then(Value::as_str))?;
-    limit(&state, Route::Review, &client)?;
-    Ok(Json(state.verifier.request_review(pt).await?))
+    let client_lang = request_lang(request.headers());
+    let fallback = client_lang.unwrap_or(state.settings.group_language);
+    let body = read_json(request, fallback).await?;
+    let pt = page_token(body.get("pt").and_then(Value::as_str), fallback)?;
+    limit(&state, Route::Review, &client, fallback)?;
+    Ok(Json(state.verifier.request_review_with_lang(pt, client_lang).await?))
 }
 
 pub(super) async fn cap_proxy(
@@ -303,38 +331,45 @@ pub(super) async fn cap_proxy(
     Path(pt): Path<String>,
     request: Request,
 ) -> Result<Response, Failure> {
-    let pt = page_token(Some(&pt))?;
+    let client_lang = request_lang(request.headers());
+    let fallback = client_lang.unwrap_or(state.settings.group_language);
+    let pt = page_token(Some(&pt), fallback)?;
     let headers = request.headers().clone();
-    let body = read_body(request).await?;
+    let body = read_body(request, fallback).await?;
     if body.len() > MAX_BODY {
-        return Err(Failure::request(StatusCode::PAYLOAD_TOO_LARGE, "size", texts::WEB_SIZE));
+        return Err(Failure::request(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "size",
+            texts::group(fallback).web_size,
+        ));
     }
     let challenge_token = match action {
         CapAction::Challenge => {
             if !body.is_empty() {
-                json_object(&body)?;
+                json_object(&body, fallback)?;
             }
             None
         }
         CapAction::Redeem => {
             if body.is_empty() {
-                return Err(unbound_challenge());
+                return Err(unbound_challenge(fallback));
             }
-            let mut payload = json_object(&body)?;
+            let mut payload = json_object(&body, fallback)?;
             let token = match payload.remove("token") {
                 Some(Value::String(token)) if !token.is_empty() => token,
-                _ => return Err(unbound_challenge()),
+                _ => return Err(unbound_challenge(fallback)),
             };
             if !payload.get("solutions").is_some_and(Value::is_array) {
-                return Err(Failure::bad_json());
+                return Err(Failure::bad_json(fallback));
             }
             Some(token)
         }
     };
-    limit(&state, action.route(), &client)?;
-    let session = state.verifier.session_for_page(pt).await?;
+    limit(&state, action.route(), &client, fallback)?;
+    let session = state.verifier.session_for_page_with_lang(pt, client_lang).await?;
+    let session_locale = client_lang.unwrap_or_else(|| state.settings.group_language_for(session.chat_id));
     if session.status != "pending" {
-        return Err(cap_not_pending());
+        return Err(cap_not_pending(session_locale));
     }
     let now = state.clock.unix_seconds();
     let challenge_key = challenge_token.as_deref().map(digest);
@@ -368,12 +403,12 @@ pub(super) async fn cap_proxy(
     match slot {
         CapSlot::Allowed => {}
         CapSlot::Inactive => {
-            state.verifier.session_for_page(pt).await?;
-            return Err(cap_not_pending());
+            state.verifier.session_for_page_with_lang(pt, client_lang).await?;
+            return Err(cap_not_pending(session_locale));
         }
         CapSlot::Unbound => {
             tracing::warn!("cap redeem with an unbound challenge");
-            return Err(unbound_challenge());
+            return Err(unbound_challenge(session_locale));
         }
         CapSlot::Limit => {
             let code = match action {
@@ -383,7 +418,7 @@ pub(super) async fn cap_proxy(
             return Err(Failure::request(
                 StatusCode::TOO_MANY_REQUESTS,
                 code,
-                texts::WEB_CHALLENGES,
+                texts::group(session_locale).web_challenges,
             ));
         }
     };
@@ -426,10 +461,43 @@ pub(super) async fn cap_proxy(
     Ok((result.status, [(CONTENT_TYPE, "application/json")], result.body).into_response())
 }
 
-fn cap_not_pending() -> Failure {
-    Failure::request(StatusCode::CONFLICT, "state", texts::WEB_WAITING_ADMIN)
+fn cap_not_pending(locale: Locale) -> Failure {
+    Failure::request(StatusCode::CONFLICT, "state", texts::group(locale).web_waiting_admin)
 }
 
-fn unbound_challenge() -> Failure {
-    Failure::request(StatusCode::FORBIDDEN, "unbound", texts::WEB_UNBOUND)
+fn unbound_challenge(locale: Locale) -> Failure {
+    Failure::request(StatusCode::FORBIDDEN, "unbound", texts::group(locale).web_unbound)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_lang_parses_strict_canonical_tags_and_ignores_invalid_values() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(request_lang(&headers), None);
+
+        for (raw, expected) in [
+            ("zh-TW", Some(Locale::ZhTw)),
+            ("zh-tw", Some(Locale::ZhTw)),
+            ("ZH-CN", Some(Locale::ZhCn)),
+            (" en ", Some(Locale::En)),
+            ("ja", Some(Locale::Ja)),
+            ("RU", Some(Locale::Ru)),
+            ("zh-Hans", None),
+            ("en-US", None),
+            ("zh_TW", None),
+            ("fr", None),
+            ("", None),
+            ("   ", None),
+        ] {
+            headers.insert(HEADER_GATE_LANG, HeaderValue::from_str(raw).unwrap());
+            assert_eq!(request_lang(&headers), expected, "unexpected result for {raw:?}");
+        }
+
+        // Non-UTF-8 header values are ignored rather than failing.
+        headers.insert(HEADER_GATE_LANG, HeaderValue::from_bytes(&[0xff, 0xfe]).unwrap());
+        assert_eq!(request_lang(&headers), None);
+    }
 }

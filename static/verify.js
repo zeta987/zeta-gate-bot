@@ -3,6 +3,10 @@
 (function () {
   const tg = window.Telegram && window.Telegram.WebApp;
   const $ = (id) => document.getElementById(id);
+  const langBar = $("lang-bar");
+  const langSelect = $("lang-select");
+  const loader = $("loader");
+  const content = $("content");
   const subtitle = $("subtitle");
   const statusEl = $("status");
   const timerEl = $("timer");
@@ -11,19 +15,16 @@
   const reviewBtn = $("review");
   const slot = $("widget-slot");
 
-  const I18N = {
-    "initial-state": "我不是機器人",
-    "verifying-label": "驗證中…",
-    "solved-label": "驗證完成",
-    "error-label": "發生錯誤，請重試",
-    "required-label": "請先完成驗證",
-    "troubleshooting-label": "疑難排解",
-    "group-aria-label": "Cap 真人驗證",
-    "verify-aria-label": "點擊以確認你是真人",
-    "verifying-aria-label": "正在確認你是真人，請稍候",
-    "verified-aria-label": "已確認你是真人，可以繼續了",
-    "error-aria-label": "發生錯誤，請重試",
-  };
+  const SUPPORTED_LANGS = ["zh-TW", "zh-CN", "en", "ja", "ru"];
+  const DEFAULT_LANG = "zh-TW";
+  const LANG_STORAGE_PREFIX = "zeta_gate_lang_";
+
+  let catalog = null;
+  let sid = null;
+  let currentLang = null;
+  let revealed = false;
+  let subtitleRender = null;
+  let statusState = null;
 
   let pageToken = null;
   let deadline = 0;
@@ -32,13 +33,139 @@
   let errors = 0;
   let finished = false;
   let submitting = false;
+  let solving = false;
   let stallTimer = null;
   // Cap can start solving and then stall without ever firing an error event; offer help anyway.
   const STALL_MS = 45000;
 
-  function setStatus(text, kind) {
-    statusEl.textContent = text || "";
+  function normalizeLang(value) {
+    if (typeof value !== "string") return null;
+    const lower = value.trim().toLowerCase();
+    for (const tag of SUPPORTED_LANGS) {
+      if (tag.toLowerCase() === lower) return tag;
+    }
+    return null;
+  }
+
+  function storageKey(sessionId) {
+    return sessionId ? `${LANG_STORAGE_PREFIX}${sessionId}` : null;
+  }
+
+  function readSavedLang(sessionId) {
+    const key = storageKey(sessionId);
+    if (!key) return null;
+    try {
+      return normalizeLang(window.sessionStorage.getItem(key));
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function writeSavedLang(sessionId, lang) {
+    const key = storageKey(sessionId);
+    if (!key) return;
+    try {
+      window.sessionStorage.setItem(key, lang);
+    } catch (_) {}
+  }
+
+  function t(key, params, lang) {
+    const code = lang || currentLang || DEFAULT_LANG;
+    const table = (catalog && (catalog[code] || catalog[DEFAULT_LANG])) || null;
+    const raw = table && Object.prototype.hasOwnProperty.call(table, key) ? table[key] : "";
+    if (!params) return raw;
+    return raw.replace(/\{([a-zA-Z0-9_]+)\}/g, (match, name) =>
+      Object.prototype.hasOwnProperty.call(params, name) ? String(params[name]) : match
+    );
+  }
+
+  async function loadCatalog() {
+    try {
+      const res = await fetch("/static/i18n.json", { credentials: "omit" });
+      if (!res.ok) return null;
+      const data = await res.json();
+      return data && typeof data === "object" ? data : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function applyStaticTranslations() {
+    const nodes = document.querySelectorAll("[data-i18n]");
+    for (const node of nodes) {
+      const key = node.getAttribute("data-i18n");
+      if (key) node.textContent = t(key);
+    }
+  }
+
+  function renderSubtitle() {
+    subtitle.textContent = subtitleRender ? subtitleRender() : "";
+  }
+
+  function setSubtitle(render) {
+    subtitleRender = render || null;
+    renderSubtitle();
+  }
+
+  function renderStatus() {
+    const text = statusState && statusState.render ? statusState.render() : "";
+    const kind = statusState && statusState.kind ? statusState.kind : "";
+    statusEl.textContent = text;
     statusEl.className = "status" + (kind ? " " + kind : "");
+  }
+
+  function setStatus(render, kind) {
+    statusState = render ? { render, kind: kind || "" } : null;
+    renderStatus();
+  }
+
+  function errRenderer(err) {
+    const serverMessage = err && err.serverMessage;
+    return () => serverMessage || t("err_server");
+  }
+
+  function buildLangSwitch() {
+    if (!langSelect || !catalog || langSelect.options.length > 0) return;
+    for (const tag of SUPPORTED_LANGS) {
+      const opt = document.createElement("option");
+      opt.value = tag;
+      opt.textContent = t("lang_name", null, tag) || tag;
+      langSelect.appendChild(opt);
+    }
+    langSelect.addEventListener("change", () => {
+      const chosen = normalizeLang(langSelect.value);
+      if (!chosen || chosen === currentLang) return;
+      setLanguage(chosen, true);
+    });
+  }
+
+  function setLanguage(lang, persist) {
+    currentLang = normalizeLang(lang) || DEFAULT_LANG;
+    if (persist) writeSavedLang(sid, currentLang);
+    document.documentElement.lang = currentLang;
+    document.title = t("page_title") || "zeta-gate";
+    buildLangSwitch();
+    if (langSelect) {
+      langSelect.value = currentLang;
+      langSelect.setAttribute("aria-label", t("lang_switch_label"));
+    }
+    applyStaticTranslations();
+    renderSubtitle();
+    renderStatus();
+    if (deadline > 0 && !finished) updateTimer();
+    if (widget && !finished) {
+      if (!submitting && !solving) {
+        mountWidget();
+      } else {
+        applyWidgetAttrs(widget);
+      }
+    }
+    if (!revealed) {
+      revealed = true;
+      if (loader) loader.hidden = true;
+      if (langBar && catalog) langBar.hidden = false;
+      if (content) content.hidden = false;
+    }
   }
 
   function haptic(type) {
@@ -47,21 +174,27 @@
     } catch (_) {}
   }
 
-  function finish(text, kind, closeAfter) {
+  function finish(render, kind, closeAfter) {
     finished = true;
+    solving = false;
     clearTimeout(stallTimer);
-    setStatus(text, kind);
+    setStatus(render, kind);
     actions.hidden = true;
     timerEl.textContent = "";
     if (timerHandle) clearInterval(timerHandle);
-    if (widget) widget.remove();
+    if (widget) {
+      widget.remove();
+      widget = null;
+    }
     if (closeAfter && tg) setTimeout(() => tg.close(), closeAfter);
   }
 
   async function post(path, body) {
+    const headers = { "Content-Type": "application/json" };
+    if (currentLang) headers["X-Gate-Lang"] = currentLang;
     const res = await fetch(path, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers,
       body: JSON.stringify(body),
       credentials: "omit",
     });
@@ -70,7 +203,9 @@
       data = await res.json();
     } catch (_) {}
     if (!res.ok) {
-      const err = new Error(data.message || "伺服器暫時無法處理，請稍後再試。");
+      const serverMessage = typeof data.message === "string" && data.message ? data.message : null;
+      const err = new Error(serverMessage || t("err_server"));
+      err.serverMessage = serverMessage;
       err.code = data.error || String(res.status);
       err.status = res.status;
       throw err;
@@ -78,43 +213,71 @@
     return data;
   }
 
+  function updateTimer() {
+    const left = Math.max(0, Math.round((deadline - Date.now()) / 1000));
+    const m = Math.floor(left / 60);
+    const s = String(left % 60).padStart(2, "0");
+    timerEl.textContent = left > 0 ? t("timer_remaining", { m, s }) : "";
+    if (left <= 0 && !finished) finish(() => t("status_timeout"), "bad", 0);
+  }
+
   function startTimer(seconds) {
     deadline = Date.now() + seconds * 1000;
-    const tick = () => {
-      const left = Math.max(0, Math.round((deadline - Date.now()) / 1000));
-      const m = Math.floor(left / 60);
-      const s = String(left % 60).padStart(2, "0");
-      timerEl.textContent = left > 0 ? `剩餘時間 ${m}:${s}` : "";
-      if (left <= 0 && !finished) finish("驗證已逾時，請回到 Telegram 重新開始。", "bad", 0);
+    if (timerHandle) clearInterval(timerHandle);
+    updateTimer();
+    timerHandle = setInterval(updateTimer, 1000);
+  }
+
+  function applyWidgetAttrs(el) {
+    const lang = currentLang || DEFAULT_LANG;
+    // Our own help page: the default link would carry diagnostics to a third party.
+    el.setAttribute("data-cap-troubleshooting-url", `${location.origin}/help?lang=${encodeURIComponent(lang)}`);
+    const labels = {
+      "initial-state": t("cap_initial_state"),
+      "verifying-label": t("cap_verifying_label"),
+      "solved-label": t("cap_solved_label"),
+      "error-label": t("cap_error_label"),
+      "required-label": t("cap_required_label"),
+      "troubleshooting-label": t("cap_troubleshooting_label"),
+      "group-aria-label": t("cap_group_aria_label"),
+      "verify-aria-label": t("cap_verify_aria_label"),
+      "verifying-aria-label": t("cap_verifying_aria_label"),
+      "verified-aria-label": t("cap_verified_aria_label"),
+      "error-aria-label": t("cap_error_aria_label"),
     };
-    tick();
-    timerHandle = setInterval(tick, 1000);
+    for (const [attr, value] of Object.entries(labels)) {
+      el.setAttribute(`data-cap-i18n-${attr}`, value);
+    }
   }
 
   function mountWidget() {
     if (widget) widget.remove();
+    solving = false;
     widget = document.createElement("cap-widget");
     widget.setAttribute("data-cap-api-endpoint", `/cap/${pageToken}/`);
-    // Our own help page: the default link would carry diagnostics to a third party.
-    widget.setAttribute("data-cap-troubleshooting-url", `${location.origin}/help`);
-    for (const [key, value] of Object.entries(I18N)) {
-      widget.setAttribute(`data-cap-i18n-${key}`, value);
-    }
-    widget.addEventListener("solve", (event) => submit(event.detail.token));
+    applyWidgetAttrs(widget);
+    widget.addEventListener("solve", (event) => {
+      solving = false;
+      submit(event.detail.token);
+    });
     widget.addEventListener("error", async (event) => {
       if (finished) return;
+      solving = false;
       clearTimeout(stallTimer);
       errors += 1;
       const detail = (event && event.detail && (event.detail.message || event.detail.code)) || "";
       console.warn("cap error", detail);
       // The proxy refuses work for sessions that already ended; say so instead of looping.
       if (await checkState()) return;
-      setStatus("驗證沒有完成，請按「重新驗證」再試一次。", "bad");
+      setStatus(() => t("status_cap_error"), "bad");
       actions.hidden = false;
       reviewBtn.hidden = errors < 2;
     });
     // Re-armed on every progress event: only a solve that started and then went quiet counts as stalled.
-    widget.addEventListener("progress", armStallWatch);
+    widget.addEventListener("progress", () => {
+      solving = true;
+      armStallWatch();
+    });
     clearTimeout(stallTimer);
     slot.appendChild(widget);
   }
@@ -123,7 +286,8 @@
     clearTimeout(stallTimer);
     stallTimer = setTimeout(() => {
       if (finished || submitting) return;
-      setStatus("驗證好像沒有反應，可以按「重新驗證」，或請管理員協助。", "bad");
+      solving = false;
+      setStatus(() => t("status_stalled"), "bad");
       actions.hidden = false;
       retryBtn.hidden = false;
       reviewBtn.hidden = false;
@@ -134,13 +298,13 @@
     try {
       const data = await post("/api/state", { pt: pageToken });
       if (data.status === "review") {
-        finish("已轉交管理員確認，請回到群組等待。", "", 0);
+        finish(() => t("status_review"), "", 0);
         return true;
       }
       return false;
     } catch (err) {
       if (err.status === 410 || err.status === 403) {
-        finish(err.message, "bad", 0);
+        finish(errRenderer(err), "bad", 0);
         return true;
       }
       return false;
@@ -151,21 +315,21 @@
     if (finished || submitting) return;
     submitting = true;
     clearTimeout(stallTimer);
-    setStatus("正在確認結果…");
+    setStatus(() => t("status_submitting"));
     try {
       const data = await post("/api/complete", { pt: pageToken, token });
       if (finished) return;
       if (data.status === "passed") {
         haptic("success");
-        finish("✅ 驗證成功！可以回到群組聊天了。", "ok", 2500);
+        finish(() => t("status_passed"), "ok", 2500);
       } else if (data.status === "review") {
-        finish(data.message || "已轉交管理員確認，請回到群組等待。", "", 0);
+        finish(() => data.message || t("status_review"), "", 0);
       } else if (data.status === "failed") {
         haptic("error");
-        finish(data.message || "沒有通過驗證。", "bad", 0);
+        finish(() => data.message || t("status_failed"), "bad", 0);
       } else {
         errors += 1;
-        setStatus(data.message || "驗證沒有成功，請再試一次。", "bad");
+        setStatus(() => data.message || t("status_retry"), "bad");
         actions.hidden = false;
         reviewBtn.hidden = errors < 2;
         mountWidget();
@@ -173,11 +337,11 @@
     } catch (err) {
       if (finished) return;
       if (err.status === 410) {
-        finish(err.message, "bad", 0);
+        finish(errRenderer(err), "bad", 0);
         return;
       }
       errors += 1;
-      setStatus(err.message, "bad");
+      setStatus(errRenderer(err), "bad");
       actions.hidden = false;
       reviewBtn.hidden = errors < 2;
     } finally {
@@ -186,7 +350,7 @@
   }
 
   retryBtn.addEventListener("click", () => {
-    setStatus("");
+    setStatus(null);
     mountWidget();
   });
 
@@ -194,9 +358,9 @@
     reviewBtn.disabled = true;
     try {
       const data = await post("/api/review", { pt: pageToken });
-      finish(data.message || "已通知管理員協助，請回到群組等待。", "", 0);
+      finish(() => data.message || t("status_review_requested"), "", 0);
     } catch (err) {
-      setStatus(err.message, "bad");
+      setStatus(errRenderer(err), "bad");
       reviewBtn.disabled = false;
     }
   });
@@ -257,34 +421,55 @@
   }
 
   async function init() {
-    const sid = new URLSearchParams(location.search).get("sid");
+    sid = new URLSearchParams(location.search).get("sid");
+    const savedLang = readSavedLang(sid);
+    if (savedLang) currentLang = savedLang;
     if (tg) {
       try {
         tg.ready();
         tg.expand();
       } catch (_) {}
     }
+    const catalogPromise = loadCatalog();
     if (!tg || !tg.initData) {
-      subtitle.textContent = "請從 Telegram 裡的「開始驗證」按鈕開啟這個頁面。";
+      catalog = await catalogPromise;
+      setSubtitle(() => t("err_open_from_telegram"));
+      setLanguage(savedLang || DEFAULT_LANG, false);
       return;
     }
     if (!sid) {
-      subtitle.textContent = "驗證連結不完整，請回到 Telegram 重新開啟。";
+      catalog = await catalogPromise;
+      setSubtitle(() => t("err_incomplete_link"));
+      setLanguage(savedLang || DEFAULT_LANG, false);
       return;
     }
     try {
-      const env = await collectEnv();
+      const envPromise = collectEnv();
+      catalog = await catalogPromise;
+      if (savedLang) {
+        setSubtitle(() => t("subtitle_preparing"));
+        setLanguage(savedLang, false);
+      }
+      const env = await envPromise;
       const data = await post("/api/session", { sid, initData: tg.initData, env });
       pageToken = data.pt;
-      const who = data.userName ? `${data.userName}，` : "";
-      subtitle.textContent = `${who}你正在加入「${data.chatTitle || "群組"}」。勾選下方方塊，幾秒鐘就能完成。`;
+      const resolvedLang = currentLang || normalizeLang(data.lang) || DEFAULT_LANG;
+      const userName = data.userName || "";
+      const chatTitle = data.chatTitle || "";
+      setSubtitle(() => {
+        const group = chatTitle || t("default_group_name");
+        return userName
+          ? t("subtitle_named", { user: userName, group })
+          : t("subtitle_anon", { group });
+      });
+      setLanguage(resolvedLang, false);
       if (data.status === "review") {
-        finish("已轉交管理員確認，請回到群組等待。", "", 0);
+        finish(() => t("status_review"), "", 0);
         return;
       }
       startTimer(data.expiresIn || 0);
       if (!customElements.get("cap-widget")) {
-        setStatus("驗證元件載入失敗，請檢查網路後重新開啟。", "bad");
+        setStatus(() => t("status_widget_load_failed"), "bad");
         actions.hidden = false;
         retryBtn.hidden = true;
         reviewBtn.hidden = false;
@@ -292,7 +477,9 @@
       }
       mountWidget();
     } catch (err) {
-      subtitle.textContent = err.message;
+      if (!catalog) catalog = await catalogPromise;
+      setSubtitle(errRenderer(err));
+      setLanguage(currentLang || savedLang || DEFAULT_LANG, false);
     }
   }
 

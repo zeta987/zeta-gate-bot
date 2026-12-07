@@ -44,6 +44,7 @@ pub struct InitData {
     pub first_name: String,
     pub last_name: String,
     pub username: Option<String>,
+    pub language_code: Option<String>,
     pub auth_date: i64,
     pub chat_join_request_query_id: Option<String>,
     pub chat_id: Option<i64>,
@@ -156,6 +157,7 @@ pub fn validate_init_data_with_skew(
         first_name: user["first_name"].as_str().unwrap_or_default().to_owned(),
         last_name: user["last_name"].as_str().unwrap_or_default().to_owned(),
         username: user["username"].as_str().map(str::to_owned),
+        language_code: user["language_code"].as_str().map(str::to_owned),
         chat_join_request_query_id: fields
             .get("chat_join_request_query_id")
             .filter(|value| !value.is_empty())
@@ -168,4 +170,72 @@ pub fn validate_init_data_with_skew(
 
 fn telegram_id(id: &Value) -> Option<i64> {
     id.as_i64().or_else(|| id.as_str().and_then(parse_decimal_i64))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    const TOKEN: &str = "123456:replace-me";
+    const NOW: u64 = 1_700_000_000;
+
+    fn sign(fields: &[(&str, &str)]) -> String {
+        let mut sorted = fields.to_vec();
+        sorted.sort_unstable_by_key(|&(key, _)| key);
+        let check = sorted
+            .iter()
+            .map(|(key, value)| format!("{key}={value}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut secret = Hmac::<Sha256>::new_from_slice(b"WebAppData").unwrap();
+        secret.update(TOKEN.as_bytes());
+        let mut mac = Hmac::<Sha256>::new_from_slice(&secret.finalize().into_bytes()).unwrap();
+        mac.update(check.as_bytes());
+        let hash = hex::encode(mac.finalize().into_bytes());
+        form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(fields.iter().copied())
+            .append_pair("hash", &hash)
+            .finish()
+    }
+
+    #[test]
+    fn extracts_language_code_when_present_and_hides_fields_in_debug() {
+        let now = UNIX_EPOCH + Duration::from_secs(NOW);
+        for lang in ["ja", "zh-Hans", "zh-hant-HK", "en-US", "ru", ""] {
+            let user = serde_json::json!({
+                "id": 42,
+                "first_name": "alice",
+                "language_code": lang,
+            })
+            .to_string();
+            let raw = sign(&[("user", &user), ("auth_date", "1700000000")]);
+            let data = validate_init_data(TOKEN, &raw, 300, now).unwrap();
+            assert_eq!(data.language_code.as_deref(), Some(lang));
+            let debug = format!("{data:?}");
+            assert!(!debug.contains("alice"), "Debug leaked first_name: {debug}");
+            if !lang.is_empty() {
+                assert!(!debug.contains(lang), "Debug leaked language_code: {debug}");
+            }
+        }
+    }
+
+    #[test]
+    fn language_code_is_none_when_absent_or_non_string() {
+        let now = UNIX_EPOCH + Duration::from_secs(NOW);
+        let cases = [
+            serde_json::json!({"id": 42, "first_name": "alice"}),
+            serde_json::json!({"id": 42, "first_name": "alice", "language_code": null}),
+            serde_json::json!({"id": 42, "first_name": "alice", "language_code": 123}),
+            serde_json::json!({"id": 42, "first_name": "alice", "language_code": true}),
+            serde_json::json!({"id": 42, "first_name": "alice", "language_code": ["en"]}),
+            serde_json::json!({"id": 42, "first_name": "alice", "language_code": {"tag": "en"}}),
+        ];
+        for user in cases {
+            let raw = sign(&[("user", &user.to_string()), ("auth_date", "1700000000")]);
+            let data = validate_init_data(TOKEN, &raw, 300, now).unwrap();
+            assert_eq!(data.language_code, None, "unexpected language_code for {user}");
+        }
+    }
 }

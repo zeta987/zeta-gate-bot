@@ -111,6 +111,29 @@ impl Locale {
             Self::En
         }
     }
+
+    /// Resolve a Mini App locale from an optional Telegram `initData` `language_code` and the
+    /// session group's configured locale.
+    ///
+    /// If `code` is present and its trimmed primary subtag (split on `-` or `_`) is one of the
+    /// supported primary subtags (`zh`, `en`, `ja`, `ru`, ASCII case-insensitive), this delegates
+    /// to [`Self::from_telegram`]. Otherwise (missing, empty, or an unsupported primary subtag)
+    /// it falls back to `group`.
+    pub fn from_mini_app(code: Option<&str>, group: Self) -> Self {
+        let Some(raw) = code.map(str::trim).filter(|s| !s.is_empty()) else {
+            return group;
+        };
+        let primary = raw.split(['-', '_']).next().unwrap_or("");
+        if primary.eq_ignore_ascii_case("zh")
+            || primary.eq_ignore_ascii_case("en")
+            || primary.eq_ignore_ascii_case("ja")
+            || primary.eq_ignore_ascii_case("ru")
+        {
+            Self::from_telegram(raw, group)
+        } else {
+            group
+        }
+    }
 }
 
 /// Map a Telegram `language_code` string to a supported [`Locale`].
@@ -118,6 +141,13 @@ impl Locale {
 /// Alias for [`Locale::from_telegram`].
 pub fn from_telegram(code: &str, group: Locale) -> Locale {
     Locale::from_telegram(code, group)
+}
+
+/// Resolve a Mini App locale from an optional Telegram `language_code` and a group [`Locale`].
+///
+/// Alias for [`Locale::from_mini_app`].
+pub fn from_mini_app(code: Option<&str>, group: Locale) -> Locale {
+    Locale::from_mini_app(code, group)
 }
 
 impl fmt::Display for Locale {
@@ -278,6 +308,81 @@ mod tests {
             }
             for code in ["", "   ", "fr", "fr-FR", "de", "ko", "pt-BR", "jp", "zhcn", "-zh-CN"] {
                 assert_eq!(Locale::from_telegram(code, group), Locale::En, "{code:?} in {group}");
+            }
+        }
+    }
+
+    #[test]
+    fn from_mini_app_maps_supported_primary_subtags_and_delegates_zh_rules() {
+        for group in ALL {
+            for code in ["zh-Hans", "zh-hans-TW", "zh_CN", "zh-sg", " zh-CN "] {
+                assert_eq!(
+                    Locale::from_mini_app(Some(code), group),
+                    Locale::ZhCn,
+                    "{code:?} in {group}"
+                );
+                assert_eq!(from_mini_app(Some(code), group), Locale::ZhCn, "{code:?} in {group}");
+            }
+            for code in ["zh-Hant", "zh-hant-CN", "zh_TW", "zh-HK", "zh-mo"] {
+                assert_eq!(
+                    Locale::from_mini_app(Some(code), group),
+                    Locale::ZhTw,
+                    "{code:?} in {group}"
+                );
+            }
+            for code in ["en", "EN", "en-US", "en_GB", " en-au "] {
+                assert_eq!(
+                    Locale::from_mini_app(Some(code), group),
+                    Locale::En,
+                    "{code:?} in {group}"
+                );
+            }
+            for code in ["ja", "JA", "ja-JP", "ja_jp", "\tja\n"] {
+                assert_eq!(
+                    Locale::from_mini_app(Some(code), group),
+                    Locale::Ja,
+                    "{code:?} in {group}"
+                );
+            }
+            for code in ["ru", "RU", "ru-RU", "ru_BY"] {
+                assert_eq!(
+                    Locale::from_mini_app(Some(code), group),
+                    Locale::Ru,
+                    "{code:?} in {group}"
+                );
+            }
+        }
+
+        // Bare and ambiguous `zh` subtags follow a `zh-CN` group or default to `zh-TW`.
+        for code in ["zh", "ZH", "zh-MY", "zh_my", "zh-yue", "zh-"] {
+            assert_eq!(
+                Locale::from_mini_app(Some(code), Locale::ZhCn),
+                Locale::ZhCn,
+                "{code:?}"
+            );
+            for group in [Locale::ZhTw, Locale::En, Locale::Ja, Locale::Ru] {
+                assert_eq!(
+                    Locale::from_mini_app(Some(code), group),
+                    Locale::ZhTw,
+                    "{code:?} in {group}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn from_mini_app_falls_back_to_group_for_missing_blank_or_unsupported_codes() {
+        for group in ALL {
+            assert_eq!(Locale::from_mini_app(None, group), group);
+            assert_eq!(from_mini_app(None, group), group);
+            for code in [
+                "", "   ", "\t\n", "fr", "fr-FR", "ko", "ko-KR", "de", "de_DE", "jp", "pt-BR", "zhcn", "-zh-CN", "_en",
+            ] {
+                assert_eq!(
+                    Locale::from_mini_app(Some(code), group),
+                    group,
+                    "{code:?} should fall back to {group}"
+                );
             }
         }
     }

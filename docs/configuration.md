@@ -111,6 +111,10 @@ The Bot API does not report join dates, so the bot can only count tenure from jo
 | `SHARED_CONFIRMATION_GROUPS` | unset | Semicolon-separated pools of comma-separated chat IDs, e.g. `-100111,-100222;-100333,-100444`. Leave empty to disable sharing. Each pool needs at least two distinct nonzero IDs from an explicit `ALLOWED_CHAT_IDS`. No ID can occur twice or be `ADMIN_CHAT_ID`. Malformed pools are startup errors. |
 | `ADMIN_CHAT_ID` | unset | Chat that receives moderation cards, e.g. a private admin group `-1001234567890`. Unset: no cards, except in `enforce` mode, where cards go to the group itself. |
 
+When a new member joins a gated group, the gate prompt always shows the group's configured language first. If the member's Telegram `language_code` maps to a different supported locale — or is absent or unsupported, in which case English is used — a second section is appended in that language and the verify button becomes bilingual. When the member's language matches the group language, the prompt stays single-section with a monolingual verify button.
+
+Private replies (`/start`, `/help`, the Mini App open button, link errors and already-passed notices) use the Telegram `language_code` reported in that private message, falling back to the session's group language (or global `GROUP_LANGUAGE` when there is no valid session). Later pass/fail DMs after Mini App completion use the session's group language.
+
 ## Decision AI
 
 | Name | Default | Meaning |

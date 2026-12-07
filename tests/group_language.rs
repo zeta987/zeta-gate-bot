@@ -350,13 +350,16 @@ async fn zh_cn_and_ja_overridden_groups_use_group_language_across_gate_timeout_a
         // 1. Join prompt uses the group's language; verify button is localized while admin buttons stay zh-TW.
         h.join(chat_id, NEWCOMER).await;
         let prompt = h.last_send_to(chat_id);
-        let expected_prompt = texts::join_prompt_in(locale, &newcomer_mention, verify_timeout);
+        let expected_prompt = texts::join_prompt_for(locale, Locale::En, &newcomer_mention, verify_timeout);
         assert_eq!(prompt["text"].as_str().unwrap(), expected_prompt);
-        assert_ne!(expected_prompt, texts::join_prompt(&newcomer_mention, verify_timeout));
+        assert_ne!(
+            expected_prompt,
+            texts::join_prompt_for(Locale::ZhTw, Locale::En, &newcomer_mention, verify_timeout)
+        );
         assert_eq!(
             button_texts(&prompt),
             vec![
-                vec![catalog.btn_verify.to_owned()],
+                vec![texts::btn_verify_for(locale, Locale::En)],
                 vec![texts::BTN_ADMIN_PASS.to_owned(), texts::BTN_ADMIN_KICK.to_owned()],
             ]
         );
@@ -429,12 +432,12 @@ async fn unoverridden_group_is_byte_for_byte_identical_to_zh_tw() {
     let prompt = h.last_send_to(CHAT_DEFAULT);
     assert_eq!(
         prompt["text"].as_str().unwrap().as_bytes(),
-        texts::join_prompt(&newcomer_mention, verify_timeout).as_bytes()
+        texts::join_prompt_for(Locale::ZhTw, Locale::En, &newcomer_mention, verify_timeout).as_bytes()
     );
     assert_eq!(
         button_texts(&prompt),
         vec![
-            vec![texts::BTN_VERIFY.to_owned()],
+            vec![texts::btn_verify_for(Locale::ZhTw, Locale::En)],
             vec![texts::BTN_ADMIN_PASS.to_owned(), texts::BTN_ADMIN_KICK.to_owned()],
         ]
     );
@@ -503,12 +506,12 @@ async fn global_group_language_applies_to_unoverridden_groups_while_override_win
             let prompt = h.last_send_to(chat_id);
             assert_eq!(
                 prompt["text"].as_str().unwrap(),
-                texts::join_prompt_in(expected_locale, &newcomer_mention, verify_timeout)
+                texts::join_prompt_for(expected_locale, Locale::En, &newcomer_mention, verify_timeout)
             );
             assert_eq!(
                 button_texts(&prompt),
                 vec![
-                    vec![catalog.btn_verify.to_owned()],
+                    vec![texts::btn_verify_for(expected_locale, Locale::En)],
                     vec![texts::BTN_ADMIN_PASS.to_owned(), texts::BTN_ADMIN_KICK.to_owned()],
                 ]
             );

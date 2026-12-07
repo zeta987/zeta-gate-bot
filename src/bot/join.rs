@@ -1,5 +1,6 @@
 use crate::config::ModerationMode;
 use crate::db::registry::RegistrySignal;
+use crate::gate::verifier::normalize_language_code;
 use crate::learner_features::{self, Event};
 use crate::tg::types::{CallbackQuery, ChatJoinRequest, ChatMember, ChatMemberUpdated, Message, SendMessageOptions};
 
@@ -227,7 +228,14 @@ impl Dispatcher {
             tracing::warn!(chat_id = chat.id, "members cannot be restricted in a basic group");
             return Ok(());
         }
-        self.verifier.start_direct(chat, user, Some(new)).await?;
+        let member_language = normalize_language_code(user.language_code.as_deref()).or_else(|| {
+            (event.from.id == user.id)
+                .then(|| normalize_language_code(event.from.language_code.as_deref()))
+                .flatten()
+        });
+        self.verifier
+            .start_direct_with_language(chat, user, Some(new), member_language)
+            .await?;
         Ok(())
     }
 
@@ -268,7 +276,9 @@ impl Dispatcher {
                 .await?;
             self.send_to_message(message, &text, markup.as_ref(), false).await?;
         } else {
-            self.send_to_message(message, texts::HELP_PRIVATE, None, false).await?;
+            let locale = self.private_fallback_locale(message);
+            self.send_to_message(message, texts::group(locale).help_private, None, false)
+                .await?;
         }
         Ok(())
     }

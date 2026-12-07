@@ -210,6 +210,7 @@ async fn feature_responses_send_only_aggregates_ignore_unknown_ids_and_skip_empt
         api,
         chat: -100999,
         profile_queue: None,
+        join_language: Arc::default(),
     };
     let mut diagnostics = Diagnostics::default();
     service.propose(false, &mut diagnostics).await.unwrap();
@@ -304,6 +305,7 @@ async fn scheduled_digest_offers_verification_evidence_without_moderator_example
         api: Responses::connect(&server.uri(), "fake").unwrap(),
         chat: -100999,
         profile_queue: None,
+        join_language: Arc::default(),
     };
 
     // An empty scheduled run must leave the next scheduled feature run available.
@@ -787,6 +789,7 @@ async fn learner_schedule_survives_restart_and_manual_runs_ignore_the_positive_w
         clock: clock.clone(),
         chat: -10,
         profile_queue: None,
+        join_language: Arc::default(),
         bot: Bot::new(Arc::new(crate::tg::testing::FakeTelegram::default()), 42, "fake"),
         api: Responses::new(reqwest::Client::new(), &server.uri(), "test-only").unwrap(),
     };
@@ -895,4 +898,18 @@ async fn learner_recovery_and_prune_fail_running_rows_and_promote_due_shadow_rul
             .unwrap(),
         0
     );
+}
+
+#[test]
+fn insert_join_language_line_places_line_right_after_first_line() {
+    let mut multiline = String::from("學習診斷\n觀察期間內的正樣本：0 則");
+    insert_join_language_line(&mut multiline, (2, 5));
+    assert_eq!(
+        multiline,
+        "學習診斷\n入群更新附帶語言：2/5（自啟動以來）\n觀察期間內的正樣本：0 則"
+    );
+
+    let mut single = String::from("📝 廣告模式學習摘要");
+    insert_join_language_line(&mut single, (0, 0));
+    assert_eq!(single, "📝 廣告模式學習摘要\n入群更新附帶語言：0/0（自啟動以來）");
 }

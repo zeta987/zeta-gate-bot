@@ -143,6 +143,7 @@ pub async fn run() -> Result<(), Error> {
         bot.clone(),
         crate::learner::OPENAI_BASE_URL,
         profile_queue,
+        verifier.join_language_counter(),
     ) {
         Some((sender, task)) => (dispatcher.with_learner(sender), Some(task)),
         None => (dispatcher, None),

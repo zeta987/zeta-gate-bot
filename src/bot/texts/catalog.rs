@@ -1,11 +1,11 @@
-//! Locale-keyed catalog of group-facing (List A) strings and templates.
+//! Locale-keyed catalog of group-facing and member-facing strings and templates.
 
 use crate::locale::Locale;
 
 use super::duration::Plural;
 use super::{en, ja, ru, zh_cn, zh_tw};
 
-/// All group-facing (List A) strings, templates, and plural unit pieces for one locale.
+/// All localized group-facing and private-reply strings, templates, and plural unit pieces for one locale.
 ///
 /// Each locale defines a `const GroupCatalog`, so missing fields fail at compile time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,8 +34,16 @@ pub struct GroupCatalog {
     pub help_group: &'static str,
     pub mod_auto_ban_notice: &'static str,
 
-    // List A templates (17)
+    // Private reply constants (5)
+    pub btn_open_app: &'static str,
+    pub link_invalid: &'static str,
+    pub link_not_yours: &'static str,
+    pub already_passed: &'static str,
+    pub help_private: &'static str,
+
+    // Group & private templates (21)
     pub join_prompt: &'static str,
+    pub join_prompt_extra: &'static str,
     pub join_prompt_review: &'static str,
     pub passed_notice: &'static str,
     pub failed_notice: &'static str,
@@ -43,6 +51,9 @@ pub struct GroupCatalog {
     pub admin_passed_notice: &'static str,
     pub admin_kicked_notice: &'static str,
     pub lift_failed: &'static str,
+    pub private_verify: &'static str,
+    pub private_passed: &'static str,
+    pub private_failed: &'static str,
     pub kick_need_days: &'static str,
     pub kick_target_too_old: &'static str,
     pub kick_cooldown: &'static str,
@@ -80,7 +91,7 @@ impl GroupCatalog {
     }
 
     #[cfg(test)]
-    pub(super) fn entries(&self) -> [(&'static str, &'static str); 45] {
+    pub(super) fn entries(&self) -> [(&'static str, &'static str); 54] {
         let Self {
             btn_verify,
             admin_only,
@@ -104,7 +115,13 @@ impl GroupCatalog {
             not_allowed_chat,
             help_group,
             mod_auto_ban_notice,
+            btn_open_app,
+            link_invalid,
+            link_not_yours,
+            already_passed,
+            help_private,
             join_prompt,
+            join_prompt_extra,
             join_prompt_review,
             passed_notice,
             failed_notice,
@@ -112,6 +129,9 @@ impl GroupCatalog {
             admin_passed_notice,
             admin_kicked_notice,
             lift_failed,
+            private_verify,
+            private_passed,
+            private_failed,
             kick_need_days,
             kick_target_too_old,
             kick_cooldown,
@@ -151,7 +171,13 @@ impl GroupCatalog {
             ("not_allowed_chat", not_allowed_chat),
             ("help_group", help_group),
             ("mod_auto_ban_notice", mod_auto_ban_notice),
+            ("btn_open_app", btn_open_app),
+            ("link_invalid", link_invalid),
+            ("link_not_yours", link_not_yours),
+            ("already_passed", already_passed),
+            ("help_private", help_private),
             ("join_prompt", join_prompt),
+            ("join_prompt_extra", join_prompt_extra),
             ("join_prompt_review", join_prompt_review),
             ("passed_notice", passed_notice),
             ("failed_notice", failed_notice),
@@ -159,6 +185,9 @@ impl GroupCatalog {
             ("admin_passed_notice", admin_passed_notice),
             ("admin_kicked_notice", admin_kicked_notice),
             ("lift_failed", lift_failed),
+            ("private_verify", private_verify),
+            ("private_passed", private_passed),
+            ("private_failed", private_failed),
             ("kick_need_days", kick_need_days),
             ("kick_target_too_old", kick_target_too_old),
             ("kick_cooldown", kick_cooldown),

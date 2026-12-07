@@ -111,8 +111,41 @@ pub fn join_prompt_in(locale: Locale, user_mention: &str, timeout: i64) -> Strin
     )
 }
 
+pub fn join_prompt_extra_in(locale: Locale, timeout: i64) -> String {
+    let timeout = minutes_in(locale, timeout);
+    render(group(locale).join_prompt_extra, &[("timeout", &timeout)])
+}
+
+pub fn join_prompt_for(group_locale: Locale, member_locale: Locale, user_mention: &str, timeout: i64) -> String {
+    let mut text = join_prompt_in(group_locale, user_mention, timeout);
+    if member_locale != group_locale {
+        text.push_str("\n\n");
+        text.push_str(&join_prompt_extra_in(member_locale, timeout));
+    }
+    text
+}
+
 pub fn join_prompt(user_mention: &str, timeout: i64) -> String {
     join_prompt_in(Locale::ZhTw, user_mention, timeout)
+}
+
+/// Verify button text for `locale` without the leading shield emoji.
+pub fn btn_verify_label(locale: Locale) -> &'static str {
+    let raw = group(locale).btn_verify;
+    raw.strip_prefix("🛡️ ").unwrap_or(raw)
+}
+
+/// Verify button label for a group join prompt.
+///
+/// Returns the group locale's `btn_verify` unchanged when `member_locale == group_locale`,
+/// or `"{group btn_verify} / {member label}"` without repeating the leading emoji when they differ.
+pub fn btn_verify_for(group_locale: Locale, member_locale: Locale) -> String {
+    let primary = group(group_locale).btn_verify;
+    if member_locale == group_locale {
+        primary.to_owned()
+    } else {
+        format!("{primary} / {}", btn_verify_label(member_locale))
+    }
 }
 
 pub fn join_prompt_review_in(locale: Locale, user_mention: &str) -> String {
@@ -209,12 +242,17 @@ pub fn web_failed(ban_seconds: i64) -> String {
     format!("沒有通過驗證，{}後才能再試。", minutes(ban_seconds))
 }
 
-pub fn private_verify(chat_title: &str, timeout_left: i64) -> String {
-    format!(
-        "你正在加入「{}」。\n請在 <b>{}</b>內點下方按鈕完成真人驗證，整個過程只需要幾秒鐘。",
-        escape(chat_title),
-        minutes(timeout_left.max(1))
+pub fn private_verify_in(locale: Locale, chat_title: &str, timeout_left: i64) -> String {
+    let chat_title = escape(chat_title);
+    let timeout = minutes_in(locale, timeout_left.max(1));
+    render(
+        group(locale).private_verify,
+        &[("chat_title", &chat_title), ("timeout", &timeout)],
     )
+}
+
+pub fn private_verify(chat_title: &str, timeout_left: i64) -> String {
+    private_verify_in(Locale::ZhTw, chat_title, timeout_left)
 }
 
 pub fn private_join_request(chat_title: &str, timeout: i64) -> String {
@@ -225,20 +263,30 @@ pub fn private_join_request(chat_title: &str, timeout: i64) -> String {
     )
 }
 
+pub fn private_passed_in(locale: Locale, chat_title: &str) -> String {
+    let chat_title = escape(chat_title);
+    render(group(locale).private_passed, &[("chat_title", &chat_title)])
+}
+
 pub fn private_passed(chat_title: &str) -> String {
-    format!("✅ 驗證成功！你現在可以在「{}」發言了。", escape(chat_title))
+    private_passed_in(Locale::ZhTw, chat_title)
 }
 
 pub fn private_request_passed(chat_title: &str) -> String {
     format!("✅ 驗證成功！你的入群申請已核准，歡迎加入「{}」。", escape(chat_title))
 }
 
-pub fn private_failed(chat_title: &str, ban_seconds: i64) -> String {
-    format!(
-        "🚫 你沒有通過「{}」的驗證，{}後才能重新加入。如果你是真人，請聯絡群組管理員。",
-        escape(chat_title),
-        minutes(ban_seconds)
+pub fn private_failed_in(locale: Locale, chat_title: &str, ban_seconds: i64) -> String {
+    let chat_title = escape(chat_title);
+    let ban_duration = minutes_in(locale, ban_seconds);
+    render(
+        group(locale).private_failed,
+        &[("chat_title", &chat_title), ("ban_duration", &ban_duration)],
     )
+}
+
+pub fn private_failed(chat_title: &str, ban_seconds: i64) -> String {
+    private_failed_in(Locale::ZhTw, chat_title, ban_seconds)
 }
 
 pub fn kick_need_days_in(locale: Locale, min_days: i64, days: i64) -> String {
@@ -409,10 +457,10 @@ pub const BTN_ADMIN_KICK: &str = "❎ 管理員移出";
 pub const ADMIN_ONLY: &str = group(Locale::ZhTw).admin_only;
 pub const SESSION_GONE: &str = "這個驗證已經結束了。";
 pub const DONE: &str = "已處理";
-pub const BTN_OPEN_APP: &str = "🛡️ 開始驗證";
-pub const LINK_INVALID: &str = "這個驗證連結已經失效了。如果你還沒進群，請重新加入群組再試一次。";
-pub const LINK_NOT_YOURS: &str = "這不是你的驗證連結喔，請點自己那則歡迎訊息裡的按鈕。";
-pub const ALREADY_PASSED: &str = "你已經通過驗證了，可以回群組聊天囉！";
+pub const BTN_OPEN_APP: &str = group(Locale::ZhTw).btn_open_app;
+pub const LINK_INVALID: &str = group(Locale::ZhTw).link_invalid;
+pub const LINK_NOT_YOURS: &str = group(Locale::ZhTw).link_not_yours;
+pub const ALREADY_PASSED: &str = group(Locale::ZhTw).already_passed;
 pub const KICK_NEED_REPLY: &str = group(Locale::ZhTw).kick_need_reply;
 pub const KICK_SELF: &str = group(Locale::ZhTw).kick_self;
 pub const KICK_BOT_SELF: &str = group(Locale::ZhTw).kick_bot_self;
@@ -439,17 +487,7 @@ pub const BTN_REJOIN: &str = "重新加入群組";
 pub const ENABLED: &str = group(Locale::ZhTw).enabled;
 pub const NOT_ALLOWED_CHAT: &str = group(Locale::ZhTw).not_allowed_chat;
 
-pub const HELP_PRIVATE: &str = concat!(
-    "我是入群驗證機器人 🛡️\n\n",
-    "新成員加入群組時，我會先暫時禁言，請對方完成一次真人驗證（Cap 工作量證明＋瀏覽器檢查），",
-    "通過後自動解除，擋掉自動加群的廣告機器人。\n\n",
-    "<b>群組指令</b>\n",
-    "/kick － 擊落廣告帳號：永久封鎖對方，並刪掉他 48 小時內的訊息。回覆廣告訊息，或輸入 /kick @對方。\n",
-    "　• 管理員：立即生效，可以擊落任何非管理員成員。\n",
-    "　• 群友：入群滿 30 天才能用，只能擊落入群未滿 30 天的人，要按確認，用完要冷卻。\n",
-    "/unban － 管理員專用，解除封鎖。直接輸入會列出最近的封鎖名單，點按鈕即可；也可以 /unban @對方 或 /unban 名字。\n",
-    "/help － 顯示這段說明",
-);
+pub const HELP_PRIVATE: &str = group(Locale::ZhTw).help_private;
 
 pub const HELP_GROUP: &str = group(Locale::ZhTw).help_group;
 
@@ -1050,6 +1088,32 @@ mod tests {
         );
         assert_eq!(MOD_AUTO_BAN_NOTICE, zh.mod_auto_ban_notice);
         assert_eq!(MOD_AUTO_BAN_NOTICE, "已封鎖廣告來源。");
+        assert_eq!(BTN_OPEN_APP, zh.btn_open_app);
+        assert_eq!(BTN_OPEN_APP, "🛡️ 開始驗證");
+        assert_eq!(LINK_INVALID, zh.link_invalid);
+        assert_eq!(
+            LINK_INVALID,
+            "這個驗證連結已經失效了。如果你還沒進群，請重新加入群組再試一次。"
+        );
+        assert_eq!(LINK_NOT_YOURS, zh.link_not_yours);
+        assert_eq!(LINK_NOT_YOURS, "這不是你的驗證連結喔，請點自己那則歡迎訊息裡的按鈕。");
+        assert_eq!(ALREADY_PASSED, zh.already_passed);
+        assert_eq!(ALREADY_PASSED, "你已經通過驗證了，可以回群組聊天囉！");
+        assert_eq!(HELP_PRIVATE, zh.help_private);
+        assert_eq!(
+            HELP_PRIVATE,
+            concat!(
+                "我是入群驗證機器人 🛡️\n\n",
+                "新成員加入群組時，我會先暫時禁言，請對方完成一次真人驗證（Cap 工作量證明＋瀏覽器檢查），",
+                "通過後自動解除，擋掉自動加群的廣告機器人。\n\n",
+                "<b>群組指令</b>\n",
+                "/kick － 擊落廣告帳號：永久封鎖對方，並刪掉他 48 小時內的訊息。回覆廣告訊息，或輸入 /kick @對方。\n",
+                "　• 管理員：立即生效，可以擊落任何非管理員成員。\n",
+                "　• 群友：入群滿 30 天才能用，只能擊落入群未滿 30 天的人，要按確認，用完要冷卻。\n",
+                "/unban － 管理員專用，解除封鎖。直接輸入會列出最近的封鎖名單，點按鈕即可；也可以 /unban @對方 或 /unban 名字。\n",
+                "/help － 顯示這段說明",
+            )
+        );
     }
 
     #[test]
@@ -1075,8 +1139,36 @@ mod tests {
         assert_eq!(
             join_prompt(&user, 600),
             format!(
-                "👋 歡迎 {user}！\n為了擋掉廣告機器人，請在 <b>10 分鐘</b>內點下方按鈕完成真人驗證。\n驗證完成前暫時無法發言，逾時會被移出群組。"
+                "👋 歡迎 {user}！\n請在 <b>10 分鐘</b>內點下方按鈕完成真人驗證，驗證前暫時無法發言。\n逾時會被移出群組，7 天內再次逾時未開始驗證會被永久封鎖。"
             )
+        );
+        assert_eq!(
+            private_verify("Example <Group>", 600),
+            private_verify_in(Locale::ZhTw, "Example <Group>", 600)
+        );
+        assert_eq!(
+            private_verify("Example <Group>", 600),
+            "你正在加入「Example &lt;Group&gt;」。\n請在 <b>10 分鐘</b>內點下方按鈕完成真人驗證，整個過程只需要幾秒鐘。"
+        );
+        assert_eq!(
+            private_verify("Example Group", 0),
+            "你正在加入「Example Group」。\n請在 <b>1 秒</b>內點下方按鈕完成真人驗證，整個過程只需要幾秒鐘。"
+        );
+        assert_eq!(
+            private_passed("Example <Group>"),
+            private_passed_in(Locale::ZhTw, "Example <Group>")
+        );
+        assert_eq!(
+            private_passed("Example <Group>"),
+            "✅ 驗證成功！你現在可以在「Example &lt;Group&gt;」發言了。"
+        );
+        assert_eq!(
+            private_failed("Example <Group>", 3600),
+            private_failed_in(Locale::ZhTw, "Example <Group>", 3600)
+        );
+        assert_eq!(
+            private_failed("Example <Group>", 3600),
+            "🚫 你沒有通過「Example &lt;Group&gt;」的驗證，1 小時後才能重新加入。如果你是真人，請聯絡群組管理員。"
         );
         assert_eq!(join_prompt_review(&user), join_prompt_review_in(Locale::ZhTw, &user));
         assert_eq!(
@@ -1177,6 +1269,180 @@ mod tests {
         );
     }
 
+    fn assert_balanced_bold_tags(text: &str, context: &str) {
+        let mut depth = 0usize;
+        let mut rest = text;
+        while let Some(start) = rest.find('<') {
+            let after = &rest[start..];
+            let end = after
+                .find('>')
+                .unwrap_or_else(|| panic!("unclosed '<' in {context}: {text}"));
+            match &after[..=end] {
+                "<b>" => depth += 1,
+                "</b>" => {
+                    assert!(depth > 0, "unexpected </b> in {context}: {text}");
+                    depth -= 1;
+                }
+                _ => {}
+            }
+            rest = &after[end + 1..];
+        }
+        assert_eq!(depth, 0, "unclosed <b> in {context}: {text}");
+    }
+
+    #[test]
+    fn join_prompt_for_renders_single_and_two_section_prompts() {
+        let user = mention(1000001, "alice");
+
+        // Same locale -> single section (no blank line separator), identical to join_prompt_in.
+        for locale in ALL {
+            let single = join_prompt_for(locale, locale, &user, 600);
+            assert_eq!(single, join_prompt_in(locale, &user, 600));
+            assert!(
+                !single.contains("\n\n"),
+                "same-locale prompt had blank line for {locale}"
+            );
+            assert_balanced_bold_tags(&single, &format!("single {locale}"));
+        }
+        assert_eq!(
+            join_prompt_for(Locale::ZhTw, Locale::ZhTw, &user, 600),
+            join_prompt(&user, 600)
+        );
+        assert_eq!(
+            join_prompt_for(Locale::En, Locale::En, &user, 600),
+            join_prompt_in(Locale::En, &user, 600)
+        );
+
+        // Cross-locale -> two sections separated by "\n\n", section 2 omits mention and uses member timeout format.
+        let pairs = [
+            (Locale::ZhTw, Locale::Ja, "10 分鐘", "10分"),
+            (Locale::ZhTw, Locale::Ru, "10 分鐘", "10 минут"),
+            (Locale::ZhTw, Locale::En, "10 分鐘", "10 minutes"),
+            (Locale::ZhTw, Locale::ZhCn, "10 分鐘", "10 分钟"),
+            (Locale::En, Locale::Ja, "10 minutes", "10分"),
+        ];
+        for (group_locale, member_locale, group_timeout, member_timeout) in pairs {
+            let rendered = join_prompt_for(group_locale, member_locale, &user, 600);
+            let sections: Vec<&str> = rendered.split("\n\n").collect();
+            assert_eq!(
+                sections.len(),
+                2,
+                "expected 2 sections for {group_locale}/{member_locale}"
+            );
+            assert_eq!(sections[0], join_prompt_in(group_locale, &user, 600));
+            assert_eq!(sections[1], join_prompt_extra_in(member_locale, 600));
+            assert!(sections[0].contains(&user));
+            assert!(sections[0].contains(&format!("<b>{group_timeout}</b>")));
+            assert!(!sections[1].contains(&user));
+            assert!(!sections[1].contains("alice"));
+            assert!(sections[1].contains(&format!("<b>{member_timeout}</b>")));
+            assert_balanced_bold_tags(&rendered, &format!("{group_locale}/{member_locale}"));
+        }
+
+        // All 20 distinct locale pairs produce valid two-section prompts.
+        for group_locale in ALL {
+            for member_locale in ALL {
+                if group_locale == member_locale {
+                    continue;
+                }
+                let rendered = join_prompt_for(group_locale, member_locale, &user, 300);
+                assert_eq!(
+                    rendered,
+                    format!(
+                        "{}\n\n{}",
+                        join_prompt_in(group_locale, &user, 300),
+                        join_prompt_extra_in(member_locale, 300)
+                    )
+                );
+                assert_balanced_bold_tags(&rendered, &format!("{group_locale}/{member_locale}"));
+            }
+        }
+    }
+
+    #[test]
+    fn japanese_catalog_follows_terminology_rules() {
+        let ja = group(Locale::Ja);
+        for (name, val) in ja.entries() {
+            assert!(
+                !val.contains("本人認証"),
+                "ja field {name} must use 認証 instead of 本人認証: {val}"
+            );
+        }
+        for (name, val) in [
+            ("join_prompt", ja.join_prompt),
+            ("join_prompt_extra", ja.join_prompt_extra),
+        ] {
+            assert!(val.contains("認証"), "ja field {name} missing 認証");
+            assert!(
+                val.contains("グループから削除"),
+                "ja field {name} missing グループから削除"
+            );
+            assert!(!val.contains("退出"), "ja field {name} must not use 退出");
+        }
+    }
+
+    #[test]
+    fn btn_verify_for_handles_single_and_bilingual_labels_for_all_pairs() {
+        assert_eq!(btn_verify_label(Locale::ZhTw), "開始驗證");
+        assert_eq!(btn_verify_label(Locale::ZhCn), "开始验证");
+        assert_eq!(btn_verify_label(Locale::En), "Start verification");
+        assert_eq!(btn_verify_label(Locale::Ja), "認証を始める");
+        assert_eq!(btn_verify_label(Locale::Ru), "Начать проверку");
+
+        assert_eq!(btn_verify_for(Locale::ZhTw, Locale::Ja), "🛡️ 開始驗證 / 認証を始める");
+        assert_eq!(btn_verify_for(Locale::ZhTw, Locale::ZhTw), BTN_VERIFY);
+
+        for group_locale in ALL {
+            let label = btn_verify_label(group_locale);
+            assert!(!label.contains("🛡️"));
+            assert_eq!(group(group_locale).btn_verify, format!("🛡️ {label}"));
+
+            for member_locale in ALL {
+                let button = btn_verify_for(group_locale, member_locale);
+                if group_locale == member_locale {
+                    assert_eq!(button, group(group_locale).btn_verify);
+                    assert_eq!(button.matches("🛡️").count(), 1);
+                    assert!(!button.contains(" / "));
+                } else {
+                    assert_eq!(
+                        button,
+                        format!(
+                            "{} / {}",
+                            group(group_locale).btn_verify,
+                            btn_verify_label(member_locale)
+                        )
+                    );
+                    assert_eq!(button.matches("🛡️").count(), 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn private_reply_strings_render_and_escape_across_all_locales() {
+        for locale in ALL {
+            let catalog = group(locale);
+            assert!(!catalog.btn_open_app.is_empty());
+            assert!(!catalog.link_invalid.is_empty());
+            assert!(!catalog.link_not_yours.is_empty());
+            assert!(!catalog.already_passed.is_empty());
+            assert!(!catalog.help_private.is_empty());
+            assert_balanced_bold_tags(catalog.help_private, &format!("help_private {locale}"));
+
+            let verify = private_verify_in(locale, "Example <Group> & {timeout}", 0);
+            assert!(verify.contains("Example &lt;Group&gt; &amp; {timeout}"));
+            assert!(verify.contains(&format!("<b>{}</b>", minutes_in(locale, 1))));
+            assert_balanced_bold_tags(&verify, &format!("private_verify {locale}"));
+
+            let passed = private_passed_in(locale, "Example <Group>");
+            assert!(passed.contains("Example &lt;Group&gt;"));
+
+            let failed = private_failed_in(locale, "Example <Group> & {ban_duration}", 3600);
+            assert!(failed.contains("Example &lt;Group&gt; &amp; {ban_duration}"));
+            assert!(failed.contains(&minutes_in(locale, 3600)));
+        }
+    }
+
     #[test]
     fn all_locales_have_complete_parity_with_zh_tw() {
         let base = group(Locale::ZhTw).entries();
@@ -1211,6 +1477,7 @@ mod tests {
                     extract_emojis(base_val),
                     "locale {locale} field {name} emoji mismatch"
                 );
+                assert_balanced_bold_tags(val, &format!("{locale}.{name}"));
             }
         }
     }

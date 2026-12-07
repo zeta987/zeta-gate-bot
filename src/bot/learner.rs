@@ -154,10 +154,14 @@ impl Dispatcher {
                     chat,
                     reply,
                     self.clock.unix_seconds(),
-                    self.moderation
-                        .profile_queue
-                        .as_ref()
-                        .map_or(0, |queue| queue.dropped()),
+                    learner::BusyMetrics {
+                        profile_queue_dropped: self
+                            .moderation
+                            .profile_queue
+                            .as_ref()
+                            .map_or(0, |queue| queue.dropped()),
+                        join_language: self.verifier.join_language_counts(),
+                    },
                 )
                 .await;
             }

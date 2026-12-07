@@ -1,4 +1,4 @@
-//! Supported group-facing locales and strict configuration tag parsing.
+//! Supported group-facing locales, strict configuration tag parsing, and Telegram language mapping.
 
 use std::fmt;
 
@@ -60,6 +60,64 @@ impl Locale {
             )),
         }
     }
+
+    /// Map a Telegram `language_code` string to a supported [`Locale`].
+    ///
+    /// Matching is ASCII case-insensitive and treats `_` as `-`.
+    /// For Chinese tags (`zh`), script subtags (`hans`/`hant`) take precedence over region subtags
+    /// (`cn`/`sg` vs `tw`/`hk`/`mo`); bare `zh` and other `zh-*` tags follow `group` when `group`
+    /// is [`Locale::ZhCn`], otherwise defaulting to [`Locale::ZhTw`].
+    /// Any other recognized primary subtag (`en`, `ja`, `ru`) maps directly; everything else
+    /// (including empty input) falls back to [`Locale::En`].
+    ///
+    /// Absence of a Telegram `language_code` (`Option<&str>::None`) is handled by callers.
+    pub fn from_telegram(code: &str, group: Self) -> Self {
+        let mut parts = code.trim().split(['-', '_']);
+        let Some(primary) = parts.next() else {
+            return Self::En;
+        };
+        if primary.eq_ignore_ascii_case("zh") {
+            let mut region: Option<Self> = None;
+            for subtag in parts {
+                if subtag.len() == 1 {
+                    break;
+                }
+                if subtag.eq_ignore_ascii_case("hans") {
+                    return Self::ZhCn;
+                }
+                if subtag.eq_ignore_ascii_case("hant") {
+                    return Self::ZhTw;
+                }
+                if region.is_none() {
+                    if subtag.eq_ignore_ascii_case("cn") || subtag.eq_ignore_ascii_case("sg") {
+                        region = Some(Self::ZhCn);
+                    } else if subtag.eq_ignore_ascii_case("tw")
+                        || subtag.eq_ignore_ascii_case("hk")
+                        || subtag.eq_ignore_ascii_case("mo")
+                    {
+                        region = Some(Self::ZhTw);
+                    }
+                }
+            }
+            return region.unwrap_or(if group == Self::ZhCn { Self::ZhCn } else { Self::ZhTw });
+        }
+        if primary.eq_ignore_ascii_case("en") {
+            Self::En
+        } else if primary.eq_ignore_ascii_case("ja") {
+            Self::Ja
+        } else if primary.eq_ignore_ascii_case("ru") {
+            Self::Ru
+        } else {
+            Self::En
+        }
+    }
+}
+
+/// Map a Telegram `language_code` string to a supported [`Locale`].
+///
+/// Alias for [`Locale::from_telegram`].
+pub fn from_telegram(code: &str, group: Locale) -> Locale {
+    Locale::from_telegram(code, group)
 }
 
 impl fmt::Display for Locale {
@@ -129,6 +187,98 @@ mod tests {
         ] {
             let err = Locale::parse_config(raw).expect_err(&format!("unexpectedly accepted {raw:?}"));
             assert!(err.contains(ACCEPTED_TAGS), "error {err:?} did not list accepted tags");
+        }
+    }
+
+    #[test]
+    fn from_telegram_maps_zh_script_subtags_before_region() {
+        for group in ALL {
+            for code in [
+                "zh-hans",
+                "zh-Hans",
+                "ZH-HANS",
+                "zh_hans",
+                "zh-Hans-CN",
+                "zh-Hans-SG",
+                "zh-Hans-TW",
+                "zh-Hans-HK",
+                "zh-Hans-MO",
+                "zh_Hans_TW",
+                "zh-cmn-Hans-TW",
+                " zh-hans-hk ",
+            ] {
+                assert_eq!(Locale::from_telegram(code, group), Locale::ZhCn, "{code:?} in {group}");
+                assert_eq!(from_telegram(code, group), Locale::ZhCn, "{code:?} in {group}");
+            }
+
+            for code in [
+                "zh-hant",
+                "zh-Hant",
+                "ZH-HANT",
+                "zh_hant",
+                "zh-Hant-TW",
+                "zh-Hant-HK",
+                "zh-Hant-MO",
+                "zh-Hant-CN",
+                "zh-Hant-SG",
+                "zh_Hant_CN",
+                "zh-cmn-Hant-CN",
+            ] {
+                assert_eq!(Locale::from_telegram(code, group), Locale::ZhTw, "{code:?} in {group}");
+                assert_eq!(from_telegram(code, group), Locale::ZhTw, "{code:?} in {group}");
+            }
+        }
+    }
+
+    #[test]
+    fn from_telegram_maps_zh_region_subtags_regardless_of_group() {
+        for group in ALL {
+            for code in ["zh-CN", "zh-cn", "ZH_CN", "zh-SG", "zh_SG", "zh-sg", "zh-Latn-CN"] {
+                assert_eq!(Locale::from_telegram(code, group), Locale::ZhCn, "{code:?} in {group}");
+            }
+            for code in [
+                "zh-TW",
+                "zh-tw",
+                "ZH_TW",
+                "zh-HK",
+                "zh_hk",
+                "zh-MO",
+                "zh_MO",
+                "zh-Latn-HK",
+                "zh-tw-x-hans",
+            ] {
+                assert_eq!(Locale::from_telegram(code, group), Locale::ZhTw, "{code:?} in {group}");
+            }
+        }
+    }
+
+    #[test]
+    fn from_telegram_bare_and_other_zh_follows_zh_cn_group_or_defaults_to_zh_tw() {
+        for code in [
+            "zh", "ZH", "zh-MY", "zh_my", "zh-US", "zh-Latn", "zh-yue", "zh-", "zh-x-cn",
+        ] {
+            assert_eq!(Locale::from_telegram(code, Locale::ZhCn), Locale::ZhCn, "{code:?}");
+            for group in [Locale::ZhTw, Locale::En, Locale::Ja, Locale::Ru] {
+                assert_eq!(Locale::from_telegram(code, group), Locale::ZhTw, "{code:?} in {group}");
+            }
+        }
+    }
+
+    #[test]
+    fn from_telegram_maps_non_zh_primary_subtags_and_falls_back_to_en() {
+        for group in ALL {
+            for code in ["en", "EN", "en-US", "en_GB", "en-AU", " en-us "] {
+                assert_eq!(Locale::from_telegram(code, group), Locale::En, "{code:?} in {group}");
+            }
+            for code in ["ja", "JA", "ja-JP", "ja_jp"] {
+                assert_eq!(Locale::from_telegram(code, group), Locale::Ja, "{code:?} in {group}");
+            }
+            for code in ["ru", "RU", "ru-RU", "ru_RU", "ru-BY"] {
+                assert_eq!(Locale::from_telegram(code, group), Locale::Ru, "{code:?} in {group}");
+            }
+            for code in ["", "   ", "fr", "fr-FR", "de", "ko", "pt-BR", "jp", "zhcn", "-zh-CN"] {
+                assert_eq!(Locale::from_telegram(code, group), Locale::En, "{code:?} in {group}");
+            }
         }
     }
 }

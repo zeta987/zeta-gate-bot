@@ -17,6 +17,7 @@ use crate::config::Settings;
 use crate::db::learner::{Example, Proposal};
 use crate::db::{Db, DbError};
 use crate::feature_rules;
+use crate::gate::verifier::JoinLanguageCounter;
 use crate::learner_features::{self, ProfileQueue};
 use crate::spam::learned::{Matcher, Pattern, PatternError, ad_categories, canonical, lexicon_terms};
 use crate::tg::Bot;
@@ -71,6 +72,7 @@ struct Service {
     api: Responses,
     chat: i64,
     profile_queue: Option<Arc<ProfileQueue>>,
+    join_language: Arc<JoinLanguageCounter>,
 }
 
 pub(crate) fn launch(
@@ -80,6 +82,7 @@ pub(crate) fn launch(
     bot: Bot,
     base_url: &str,
     profile_queue: Option<Arc<ProfileQueue>>,
+    join_language: Arc<JoinLanguageCounter>,
 ) -> Option<(mpsc::Sender<Trigger>, tokio::task::JoinHandle<()>)> {
     let Some((chat, key)) = settings.learner_credentials() else {
         if settings.learner_on {
@@ -98,6 +101,7 @@ pub(crate) fn launch(
         api,
         chat,
         profile_queue,
+        join_language,
     };
     let (send, recv) = mpsc::channel(1);
     Some((send.clone(), tokio::spawn(service.run(send, recv))))
@@ -164,6 +168,7 @@ impl Service {
                     if let Some(reply) = reply {
                         diagnostics.profile_queue_dropped = self.profile_queue.as_ref().map_or(0, |queue| queue.dropped());
                         let mut text = texts::learner_diagnostics(self.settings.learner_min_senders, &diagnostics);
+                        insert_join_language_line(&mut text, self.join_language.snapshot());
                         learner_features::append_lookup_counts(&self.db, self.clock.unix_seconds(), &mut text).await;
                         if let Some(features) = &diagnostics.features {
                             features.append(&mut text);
@@ -218,6 +223,7 @@ impl Service {
             let metrics = self.db.learner_metrics(now).await?;
             let accounts = evidence_accounts(&self.db, self.settings.clone(), now).await;
             let mut text = texts::learner_digest(&summary, &proposals, &features, &metrics, accounts);
+            insert_join_language_line(&mut text, self.join_language.snapshot());
             // An edited digest can append status for up to eight candidates.
             learner_features::append_stats(&self.db, &self.settings, now, &mut text, 4096 - 192).await;
             text
@@ -482,6 +488,20 @@ pub(crate) fn excerpts(pattern: Pattern, examples: Vec<Example>) -> Vec<String> 
         .collect()
 }
 
+fn insert_join_language_line(text: &mut String, (with, total): (u64, u64)) {
+    let line = format!("\n入群更新附帶語言：{with}/{total}（自啟動以來）");
+    match text.find('\n') {
+        Some(pos) => text.insert_str(pos, &line),
+        None => text.push_str(&line),
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct BusyMetrics {
+    pub profile_queue_dropped: u64,
+    pub join_language: (u64, u64),
+}
+
 pub(crate) async fn busy(
     bot: &Bot,
     db: &Db,
@@ -489,11 +509,11 @@ pub(crate) async fn busy(
     chat: i64,
     reply: Reply,
     now: i64,
-    profile_queue_dropped: u64,
+    metrics: BusyMetrics,
 ) {
     let mut diagnostics = Diagnostics {
         api: "skipped（已有學習請求在排隊）".into(),
-        profile_queue_dropped,
+        profile_queue_dropped: metrics.profile_queue_dropped,
         ..Default::default()
     };
     match db.learner_examples(since(settings, now)).await {
@@ -501,6 +521,7 @@ pub(crate) async fn busy(
         Err(error) => tracing::warn!(%error, "could not count learner examples for diagnostics"),
     }
     let mut text = texts::learner_diagnostics(settings.learner_min_senders, &diagnostics);
+    insert_join_language_line(&mut text, metrics.join_language);
     learner_features::append_lookup_counts(db, now, &mut text).await;
     append_diagnostics_stats(db, settings, now, &mut text).await;
     send_diagnostics(bot, chat, reply, &text).await;

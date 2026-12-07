@@ -7,8 +7,9 @@ use tokio::time::Instant;
 use crate::clock::Clock;
 use crate::config::Settings;
 use crate::db::{Db, DbError};
-use crate::gate::verifier::{Verifier, VerifierError};
+use crate::gate::verifier::{Verifier, VerifierError, resolve_private_locale};
 use crate::learner_features::{self, Event, ProfileQueue};
+use crate::locale::Locale;
 use crate::model::Authored;
 use crate::moderation::Moderation;
 use crate::tg::extract::{self, utf16_slice};
@@ -113,6 +114,7 @@ impl Dispatcher {
             self.bot.clone(),
             base_url,
             None,
+            self.verifier.join_language_counter(),
         ) {
             Some((sender, task)) => (self.with_learner(sender), Some(task)),
             None => (self, None),
@@ -246,7 +248,9 @@ impl Dispatcher {
             }
             (false, "private", Some(("start", args))) => self.on_private_start(message, args).await,
             (false, "private", Some(("help", _))) => {
-                self.send_to_message(message, texts::HELP_PRIVATE, None, false).await?;
+                let locale = self.private_fallback_locale(message);
+                self.send_to_message(message, texts::group(locale).help_private, None, false)
+                    .await?;
                 Ok(())
             }
             _ => {
@@ -325,6 +329,13 @@ impl Dispatcher {
         {
             tracing::warn!(chat_id = chat.id, user_id, %error, "could not record initial member observation");
         }
+    }
+
+    pub(super) fn private_fallback_locale(&self, message: &Message) -> Locale {
+        resolve_private_locale(
+            message.from.as_ref().and_then(|user| user.language_code.as_deref()),
+            self.settings.group_language,
+        )
     }
 
     pub(super) fn command_allowed(&self, message: &Message) -> bool {

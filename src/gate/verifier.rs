@@ -4,6 +4,7 @@ mod raid;
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -138,6 +139,39 @@ impl Drop for Joining<'_> {
     }
 }
 
+/// In-memory counter of gated direct joins with a non-empty `language_code` vs total gated joins.
+#[derive(Default)]
+pub struct JoinLanguageCounter {
+    with_language: AtomicU64,
+    total: AtomicU64,
+}
+
+impl JoinLanguageCounter {
+    pub fn record(&self, has_language: bool) {
+        self.total.fetch_add(1, Ordering::Release);
+        if has_language {
+            self.with_language.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    pub fn snapshot(&self) -> (u64, u64) {
+        let with = self.with_language.load(Ordering::Acquire);
+        let total = self.total.load(Ordering::Acquire);
+        (with, total)
+    }
+}
+
+pub(crate) fn normalize_language_code(code: Option<&str>) -> Option<&str> {
+    code.map(str::trim).filter(|code| !code.is_empty())
+}
+
+pub(crate) fn resolve_private_locale(language_code: Option<&str>, fallback_group: Locale) -> Locale {
+    match normalize_language_code(language_code) {
+        Some(code) => Locale::from_telegram(code, fallback_group),
+        None => fallback_group,
+    }
+}
+
 pub struct Verifier {
     bot: Bot,
     db: Db,
@@ -146,6 +180,7 @@ pub struct Verifier {
     cap_probe_lock: AsyncMutex<()>,
     settings: Arc<Settings>,
     clock: Arc<dyn Clock>,
+    join_language: Arc<JoinLanguageCounter>,
     profile_queue: OnceLock<Arc<ProfileQueue>>,
     admin_cache: Mutex<HashMap<(MemberKey, AdminCheck), (Instant, bool)>>,
     chat_administrators: Mutex<HashMap<i64, (Instant, Vec<ChatAdministrator>)>>,
@@ -165,6 +200,7 @@ impl Verifier {
             cap_probe_lock: AsyncMutex::default(),
             settings,
             clock,
+            join_language: Arc::default(),
             profile_queue: OnceLock::new(),
             admin_cache: Mutex::default(),
             chat_administrators: Mutex::default(),
@@ -209,6 +245,14 @@ impl Verifier {
             .lock()
             .expect("cap health lock poisoned")
             .outage(self.clock.unix_seconds());
+    }
+
+    pub fn join_language_counts(&self) -> (u64, u64) {
+        self.join_language.snapshot()
+    }
+
+    pub(crate) fn join_language_counter(&self) -> Arc<JoinLanguageCounter> {
+        Arc::clone(&self.join_language)
     }
 
     pub(crate) fn profile_lookup_queue(&self) -> Arc<ProfileQueue> {
@@ -357,11 +401,17 @@ impl Verifier {
         }
     }
 
-    fn prompt_markup(&self, locale: Locale, sid: &str, with_verify: bool) -> InlineKeyboardMarkup {
+    fn prompt_markup(
+        &self,
+        group_locale: Locale,
+        member_locale: Locale,
+        sid: &str,
+        with_verify: bool,
+    ) -> InlineKeyboardMarkup {
         let mut rows = Vec::new();
         if with_verify {
             rows.push(vec![button(
-                texts::group(locale).btn_verify,
+                &texts::btn_verify_for(group_locale, member_locale),
                 ButtonAction::Url(self.deep_link(sid)),
             )]);
         }
@@ -372,10 +422,10 @@ impl Verifier {
         InlineKeyboardMarkup { inline_keyboard: rows }
     }
 
-    fn app_markup(&self, sid: &str) -> InlineKeyboardMarkup {
+    fn app_markup(&self, locale: Locale, sid: &str) -> InlineKeyboardMarkup {
         InlineKeyboardMarkup {
             inline_keyboard: vec![vec![button(
-                texts::BTN_OPEN_APP,
+                texts::group(locale).btn_open_app,
                 ButtonAction::WebApp { url: self.app_url(sid) },
             )]],
         }
@@ -388,6 +438,19 @@ impl Verifier {
         user: &User,
         member: Option<&ChatMember>,
     ) -> Result<(), VerifierError> {
+        self.start_direct_with_language(chat, user, member, user.language_code.as_deref())
+            .await
+    }
+
+    /// Mute a direct join before sending the prompt, using an explicitly extracted member language code.
+    pub async fn start_direct_with_language(
+        &self,
+        chat: &Chat,
+        user: &User,
+        member: Option<&ChatMember>,
+        member_language: Option<&str>,
+    ) -> Result<(), VerifierError> {
+        let member_language = normalize_language_code(member_language);
         let key = (chat.id, user.id);
         self.joining.lock().expect("joining members lock poisoned").insert(key);
         let _joining = Joining {
@@ -509,9 +572,19 @@ impl Verifier {
                 .expect("cap health lock poisoned")
                 .remember_start(sid.clone(), now);
         }
-        let locale = self.settings.group_language_for(chat.id);
-        let text = texts::join_prompt_in(locale, &texts::mention(user.id, &name), self.settings.verify_timeout);
-        let markup = self.prompt_markup(locale, &sid, true);
+        self.join_language.record(member_language.is_some());
+        let group_locale = self.settings.group_language_for(chat.id);
+        let member_locale = match member_language {
+            Some(code) => Locale::from_telegram(code, group_locale),
+            None => Locale::En,
+        };
+        let text = texts::join_prompt_for(
+            group_locale,
+            member_locale,
+            &texts::mention(user.id, &name),
+            self.settings.verify_timeout,
+        );
+        let markup = self.prompt_markup(group_locale, member_locale, &sid, true);
         match self.bot.send_message(chat.id, &text, prompt_options(&markup)).await {
             Ok(prompt) => {
                 let prompt_at = self.clock.unix_seconds();
@@ -595,8 +668,11 @@ impl Verifier {
         } else {
             let text = texts::private_join_request(title, self.settings.verify_timeout);
             safe(
-                self.bot
-                    .send_message(req.user_chat_id, &text, prompt_options(&self.app_markup(&sid))),
+                self.bot.send_message(
+                    req.user_chat_id,
+                    &text,
+                    prompt_options(&self.app_markup(Locale::ZhTw, &sid)),
+                ),
                 "join request DM",
             )
             .await;
@@ -738,21 +814,30 @@ impl Verifier {
         chat_id: i64,
         at: i64,
     ) -> Result<(String, Option<InlineKeyboardMarkup>), DbError> {
+        let global_locale = resolve_private_locale(user.language_code.as_deref(), self.settings.group_language);
         let Some(session) = self.db.get_session(sid).await? else {
-            return Ok((texts::LINK_INVALID.to_owned(), None));
+            return Ok((texts::group(global_locale).link_invalid.to_owned(), None));
         };
+        let session_locale = resolve_private_locale(
+            user.language_code.as_deref(),
+            self.settings.group_language_for(session.chat_id),
+        );
         if session.user_id != user.id {
-            return Ok((texts::LINK_NOT_YOURS.to_owned(), None));
+            return Ok((texts::group(session_locale).link_not_yours.to_owned(), None));
         }
         let _guard = self.user_lock(session.chat_id, session.user_id).await;
         let Some(session) = self.db.get_session(sid).await? else {
-            return Ok((texts::LINK_INVALID.to_owned(), None));
+            return Ok((texts::group(global_locale).link_invalid.to_owned(), None));
         };
+        let session_locale = resolve_private_locale(
+            user.language_code.as_deref(),
+            self.settings.group_language_for(session.chat_id),
+        );
         if session.status == "passed" {
-            return Ok((texts::ALREADY_PASSED.to_owned(), None));
+            return Ok((texts::group(session_locale).already_passed.to_owned(), None));
         }
         if !session.active() || session.expires_at <= self.clock.unix_seconds() {
-            return Ok((texts::LINK_INVALID.to_owned(), None));
+            return Ok((texts::group(global_locale).link_invalid.to_owned(), None));
         }
         {
             let raid_chat = self.raid_chat(session.chat_id);
@@ -768,7 +853,7 @@ impl Verifier {
             (None, None)
         };
         if session.expires_at <= self.clock.unix_seconds() {
-            return Ok((texts::LINK_INVALID.to_owned(), None));
+            return Ok((texts::group(global_locale).link_invalid.to_owned(), None));
         }
         if let Some(flag) = flag {
             self.db.set_account_flag(sid, flag).await?;
@@ -793,8 +878,8 @@ impl Verifier {
         }
         let remaining = session.expires_at.saturating_sub(self.clock.unix_seconds());
         Ok((
-            texts::private_verify(&session.chat_title, remaining),
-            Some(self.app_markup(sid)),
+            texts::private_verify_in(session_locale, &session.chat_title, remaining),
+            Some(self.app_markup(session_locale, sid)),
         ))
     }
 
@@ -1456,7 +1541,7 @@ impl Verifier {
         };
         self.notice(session.chat_id, &text, NOTICE_TTL).await;
         if let Some(chat_id) = session.user_chat_id.filter(|id| *id != 0) {
-            let text = texts::private_passed(&session.chat_title);
+            let text = texts::private_passed_in(locale, &session.chat_title);
             safe(
                 self.bot.send_message(chat_id, &text, SendMessageOptions::default()),
                 "pass DM",
@@ -1723,7 +1808,8 @@ impl Verifier {
         if admin.is_none()
             && let Some(chat_id) = session.user_chat_id.filter(|id| *id != 0)
         {
-            let text = texts::private_failed(&session.chat_title, ban);
+            let locale = self.settings.group_language_for(session.chat_id);
+            let text = texts::private_failed_in(locale, &session.chat_title, ban);
             safe(
                 self.bot.send_message(chat_id, &text, SendMessageOptions::default()),
                 "fail DM",
@@ -1807,7 +1893,7 @@ impl Verifier {
         if session.kind == "direct" {
             let locale = self.settings.group_language_for(session.chat_id);
             let text = texts::join_prompt_review_in(locale, &texts::mention(session.user_id, &session.user_name));
-            let markup = self.prompt_markup(locale, &session.sid, false);
+            let markup = self.prompt_markup(locale, locale, &session.sid, false);
             if let Some(prompt) = session.prompt_message_id.filter(|id| *id != 0)
                 && safe(
                     self.bot
@@ -2055,5 +2141,37 @@ fn transition_at<'a>(status: &'a str, now: i64, reason: &'a str) -> Transition<'
         now: Some(now),
         reason: Some(reason),
         ..Transition::to(status)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn join_language_counter_tracks_present_and_total() {
+        let counter = JoinLanguageCounter::default();
+        assert_eq!(counter.snapshot(), (0, 0));
+        counter.record(true);
+        counter.record(false);
+        counter.record(true);
+        assert_eq!(counter.snapshot(), (2, 3));
+    }
+
+    #[test]
+    fn normalize_language_code_trims_and_ignores_blank() {
+        assert_eq!(normalize_language_code(None), None);
+        assert_eq!(normalize_language_code(Some("")), None);
+        assert_eq!(normalize_language_code(Some("  \t\n ")), None);
+        assert_eq!(normalize_language_code(Some(" ja-JP ")), Some("ja-JP"));
+    }
+
+    #[test]
+    fn resolve_private_locale_uses_code_or_fallback_group() {
+        assert_eq!(resolve_private_locale(Some("ja"), Locale::ZhTw), Locale::Ja);
+        assert_eq!(resolve_private_locale(Some("zh"), Locale::ZhCn), Locale::ZhCn);
+        assert_eq!(resolve_private_locale(Some("fr"), Locale::ZhTw), Locale::En);
+        assert_eq!(resolve_private_locale(Some("   "), Locale::Ja), Locale::Ja);
+        assert_eq!(resolve_private_locale(None, Locale::Ru), Locale::Ru);
     }
 }

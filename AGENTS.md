@@ -224,3 +224,21 @@ handles, pasted message text, and images.
 - Branch from `main` with a `feat/`, `fix/` or `dev/` prefix. Use lowercase letters, digits, `-` and `/`.
 - Write Conventional Commits.
 - Every commit passes the checks above.
+
+## Agent skills
+
+The files in `docs/agents/` configure the engineering skills for agents. They are English only and have no
+`docs/zh-TW/` pair.
+
+### Issue tracker
+
+Issues live in this repository's GitHub Issues, handled with the `gh` CLI. The repository is public, so issues are
+public too. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+The five default triage labels, each named after its role. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: one `GLOSSARY.md` and `docs/adr/` at the repository root. See `docs/agents/domain.md`.

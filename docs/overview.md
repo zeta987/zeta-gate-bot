@@ -11,7 +11,7 @@ English · [正體中文](zh-TW/overview.md) · [README](../README.md)
 - Join requests work too: in the classic flow the bot messages the requester; in the guard-bot flow the Mini App opens inside the join request itself.
 - After passing, the member is on probation for 24 hours by default (text and photos only), then gets full rights. A failure or timeout gives a temporary ban that grows with repeated failures within 24 hours (1 minute, 10 minutes, 1 hour, 1 day), and anything they posted meanwhile is deleted.
 - Admin review instead of a hard fail for configurable risk markers, for the per-IP farm rule, for accounts whose profile shows a destination already confirmed as spam, and when a real person cannot get through and asks for help.
-- Admins with the right to ban users can release or remove any pending member with buttons on the prompt. Join and leave service messages are deleted (configurable).
+- Admins with the right to ban users can release or remove pending members with buttons on the prompt. Removing a member from the in-group verification prompt bans them permanently until an admin lifts the ban with `/unban`. After a declined join request, repeat requests still follow the cooldown ladder. Join and leave service messages are deleted (configurable).
 
 **Post-join spam analysis**
 

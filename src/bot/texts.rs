@@ -91,7 +91,7 @@ pub fn admin_passed_notice(admin_mention: &str, user_mention: &str) -> String {
 }
 
 pub fn admin_kicked_notice(admin_mention: &str, user_mention: &str) -> String {
-    format!("❎ {admin_mention} 已將 {user_mention} 移出群組。")
+    format!("❎ {admin_mention} 已將 {user_mention} 移出群組並永久封鎖。")
 }
 
 pub fn lift_failed(user_mention: &str) -> String {

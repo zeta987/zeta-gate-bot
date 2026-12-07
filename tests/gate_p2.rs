@@ -335,6 +335,191 @@ fn moderator() -> Value {
     json!({"status":"administrator","can_restrict_members":true,"user":{"id":7}})
 }
 
+const GATE_MODERATOR_ID: i64 = 1_000_001;
+
+fn gate_moderator() -> Value {
+    json!({"status":"administrator","can_restrict_members":true,"user":{"id":GATE_MODERATOR_ID}})
+}
+
+async fn press_gate_remove(fx: &Fixture, session: &Session) {
+    fx.dispatcher()
+        .dispatch(Update::from_raw(json!({
+            "update_id":2,"callback_query":{
+                "id":"gate-remove","from":{"id":GATE_MODERATOR_ID,"first_name":"alice"},
+                "data":format!("g:k:{}", session.sid),
+            }
+        })))
+        .await;
+}
+
+#[tokio::test]
+async fn gate_remove_permanently_bans_until_unban_then_rejoin_starts_fresh() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = Db::open(directory.path().join("gate.db")).await.unwrap();
+    let fx = Fixture::with_options(db, "http://127.0.0.1:1", "log", &[("LEARNER_MODE", "off")]);
+    let joined = ChatMember::from_raw(json!({"status":"member","user":{
+        "id":USER_ID,"first_name":"example_seller","username":"example_seller",
+    }}));
+    fx.db.add_failure(CHAT_ID, USER_ID, NOW as i64 - 1).await.unwrap();
+    fx.dispatch_membership(USER_ID, NOW, member("left"), joined.clone())
+        .await;
+    let initial = fx.active().await;
+    fx.fake.push_result("getChatMember", Ok(gate_moderator()));
+    fx.fake.push_result("getChatMember", Ok(joined.raw.clone()));
+    press_gate_remove(&fx, &initial).await;
+
+    let calls = fx.fake.calls();
+    let bans: Vec<_> = calls
+        .iter()
+        .filter_map(|(method, body)| (method == "banChatMember").then_some(body))
+        .collect();
+    assert_eq!(bans, [&json!({"chat_id":CHAT_ID,"user_id":USER_ID})]);
+    assert!(!calls.iter().any(|(method, _)| method == "unbanChatMember"));
+    let notice = fx.last_call("sendMessage");
+    let admin_mention = format!(r#"<a href="tg://user?id={GATE_MODERATOR_ID}">alice</a>"#);
+    let user_mention = format!(r#"<a href="tg://user?id={USER_ID}">example_seller</a>"#);
+    assert_eq!(notice["chat_id"], CHAT_ID);
+    assert_eq!(
+        notice["text"],
+        format!("❎ {admin_mention} 已將 {user_mention} 移出群組並永久封鎖。")
+    );
+    let ban = fx.db.ban_record(CHAT_ID, USER_ID).await.unwrap().unwrap();
+    assert_eq!(ban.username.as_deref(), Some("example_seller"));
+    assert!(fx.db.active_session(CHAT_ID, USER_ID).await.unwrap().is_none());
+    assert_eq!(fx.db.failures_since(CHAT_ID, USER_ID, 0).await.unwrap(), 2);
+
+    fx.fake.push_result("getChatMember", Ok(gate_moderator()));
+    fx.fake.push_result("getChatMember", Ok(member("kicked").raw));
+    fx.dispatcher()
+        .dispatch(Update::from_raw(json!({"update_id":3,"message":{
+            "date":NOW,"chat":fx.chat.raw,"from":{"id":GATE_MODERATOR_ID,"first_name":"alice"},"message_id":21,
+            "text":format!("/unban {USER_ID}"),
+        }})))
+        .await;
+    assert_eq!(
+        fx.last_call("unbanChatMember"),
+        json!({"chat_id":CHAT_ID,"user_id":USER_ID,"only_if_banned":true})
+    );
+    assert!(fx.db.ban_record(CHAT_ID, USER_ID).await.unwrap().is_none());
+    assert_eq!(fx.db.failures_since(CHAT_ID, USER_ID, 0).await.unwrap(), 0);
+
+    let rejoin_at = NOW + 1;
+    fx.clock.advance(Duration::from_secs(1));
+    fx.dispatch_membership(USER_ID, rejoin_at, member("left"), joined).await;
+    let rejoined = fx.active().await;
+    assert_ne!(rejoined.sid, initial.sid);
+    let prompt = fx.last_call("sendMessage");
+    assert_eq!(prompt["chat_id"], CHAT_ID);
+    let remove = format!("g:k:{}", rejoined.sid);
+    assert!(
+        prompt["reply_markup"]["inline_keyboard"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|row| row.as_array().unwrap())
+            .any(|button| button["callback_data"] == remove)
+    );
+
+    let elapsed = fx.settings.verify_timeout as u64 + 1;
+    fx.clock.advance(Duration::from_secs(elapsed));
+    assert_eq!(fx.verifier.sweep_once().await.unwrap(), 1);
+    assert_eq!(fx.last_call("banChatMember")["until_date"], rejoin_at + elapsed + 60);
+    fx.verifier.cancel_background().await;
+}
+
+#[tokio::test]
+async fn direct_gate_timeout_bans_for_sixty_seconds_on_first_failure() {
+    let fx = Fixture::new().await;
+    let session = fx.direct(None).await;
+    assert!(session.prompt_message_id.is_some());
+    let elapsed = fx.settings.verify_timeout as u64 + 1;
+    fx.clock.advance(Duration::from_secs(elapsed));
+
+    assert_eq!(fx.verifier.sweep_once().await.unwrap(), 1);
+    assert_eq!(
+        fx.last_call("banChatMember"),
+        json!({"chat_id":CHAT_ID,"user_id":USER_ID,"until_date":NOW + elapsed + 60})
+    );
+    assert!(fx.db.ban_record(CHAT_ID, USER_ID).await.unwrap().is_none());
+    fx.verifier.cancel_background().await;
+}
+
+#[tokio::test]
+async fn direct_gate_rejection_bans_for_sixty_seconds_on_first_failure() {
+    let server = mock_cap().await;
+    let fx = Fixture::with_db(Db::open(":memory:").await.unwrap(), &server.uri(), "log");
+    fx.cap.bootstrap().await.unwrap();
+    let session = fx.direct(None).await;
+    let token = "rejected-fixture";
+    let bucket = "192.0.2.4";
+    mock_siteverify(
+        &server,
+        token,
+        json!({"success":true,"behavior":{"verdict":"no_interaction"}}),
+    )
+    .await;
+    let page = fx
+        .verifier
+        .open_page(&session.sid, SIGNED_USER, bucket, "fixture", None)
+        .await
+        .unwrap();
+    fx.db
+        .bind(&digest(token), "token", &session.sid, NOW as i64)
+        .await
+        .unwrap();
+
+    let outcome = fx
+        .verifier
+        .complete(page["pt"].as_str().unwrap(), token, bucket)
+        .await
+        .unwrap();
+    assert_eq!(outcome["status"], "failed");
+    assert_eq!(
+        fx.last_call("banChatMember"),
+        json!({"chat_id":CHAT_ID,"user_id":USER_ID,"until_date":NOW + 60})
+    );
+    assert!(fx.db.ban_record(CHAT_ID, USER_ID).await.unwrap().is_none());
+    fx.verifier.cancel_background().await;
+}
+
+#[tokio::test]
+async fn gate_admin_decline_keeps_the_first_join_request_cooldown() {
+    let fx = Fixture::new().await;
+    let dispatcher = fx.dispatcher();
+    let mut request = fx.request(None).raw;
+    dispatcher
+        .dispatch(Update::from_raw(json!({"update_id":1,"chat_join_request":request})))
+        .await;
+    let initial = fx.active().await;
+    fx.fake.push_result("getChatMember", Ok(gate_moderator()));
+    press_gate_remove(&fx, &initial).await;
+    let decline = json!({"chat_id":CHAT_ID,"user_id":USER_ID});
+    assert_eq!(fx.last_call("declineChatJoinRequest"), decline);
+    assert_eq!(fx.db.failures_since(CHAT_ID, USER_ID, 0).await.unwrap(), 1);
+
+    fx.clock.advance(Duration::from_secs(59));
+    request["date"] = json!(NOW + 59);
+    dispatcher
+        .dispatch(Update::from_raw(json!({"update_id":3,"chat_join_request":request})))
+        .await;
+    assert!(fx.db.active_session(CHAT_ID, USER_ID).await.unwrap().is_none());
+
+    fx.clock.advance(Duration::from_secs(2));
+    request["date"] = json!(NOW + 61);
+    dispatcher
+        .dispatch(Update::from_raw(json!({"update_id":4,"chat_join_request":request})))
+        .await;
+    assert_ne!(fx.active().await.sid, initial.sid);
+    let calls = fx.fake.calls();
+    let declines: Vec<_> = calls
+        .iter()
+        .filter_map(|(method, body)| (method == "declineChatJoinRequest").then_some(body))
+        .collect();
+    assert_eq!(declines, [&decline, &decline]);
+    assert!(!calls.iter().any(|(method, _)| method == "banChatMember"));
+    assert!(fx.db.ban_record(CHAT_ID, USER_ID).await.unwrap().is_none());
+}
+
 #[tokio::test]
 async fn gate_callback_learns_only_a_completed_moderator_kick() {
     for (case, expected, attempts) in [

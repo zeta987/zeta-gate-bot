@@ -27,7 +27,7 @@ A CAPTCHA alone stops only the cheapest bots. zeta-gate adds:
 
 ## Features
 
-- **Join gate**: mute on arrival, Mini App verification, join-request support, a 24-hour probation by default, and temporary bans that grow with repeated failures.
+- **Join gate**: mute on arrival, Mini App verification, join-request support, and a 24-hour probation by default. Verification failures and timeouts lead to escalating temporary bans. If an admin removes a member from the in-group verification prompt, the ban lasts until lifted with `/unban`.
 - **Spam analysis**: ad lexicon, promoted handles and links, a per-group campaign registry, message fingerprints, edit tracking and sender tenure. Text is normalised first to defeat look-alike and invisible-character tricks.
 - **Moderation modes**: `off`, `shadow`, `confirmed` (default) and `enforce`, with review cards and one-tap undo in a private admin chat.
 - **Community tools**: `/kick` for admins and long-standing members, `/unban` with a picker, and `/sweep` member checks for moderators.

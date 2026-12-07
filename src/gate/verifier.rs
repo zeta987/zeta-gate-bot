@@ -187,14 +187,6 @@ impl Verifier {
             .unwrap_or(false)
     }
 
-    async fn is_current_human_member(&self, chat_id: i64, user_id: i64) -> bool {
-        self.bot.get_chat_member(chat_id, user_id).await.is_ok_and(|member| {
-            member.user.id == user_id
-                && !member.user.is_bot
-                && (member.status == "member" || (member.status == "restricted" && member.is_member))
-        })
-    }
-
     pub(crate) async fn admin_status(&self, chat_id: i64, user_id: i64) -> Option<bool> {
         self.check_admin(chat_id, user_id, AdminCheck::ContactIsAdmin).await
     }
@@ -1352,25 +1344,43 @@ impl Verifier {
         }
         // Failure to deliver the prompt must not count against the member.
         let no_prompt = session.kind == "direct" && session.prompt_message_id.unwrap_or(0) == 0;
+        let permanent_admin = admin.filter(|_| session.kind == "direct" && !expired);
+        let permanent = permanent_admin.is_some();
         let previous = self
             .db
             .failures_since(session.chat_id, session.user_id, now.saturating_sub(FAILURE_WINDOW))
             .await?;
-        let ban = fail_ban_seconds(if no_prompt { 0 } else { previous });
+        let ban = if permanent {
+            0
+        } else {
+            fail_ban_seconds(if no_prompt { 0 } else { previous })
+        };
         if !no_prompt {
             self.db.add_failure(session.chat_id, session.user_id, now).await?;
         }
         if session.kind == "direct" {
+            let target = if permanent {
+                self.bot
+                    .get_chat_member(session.chat_id, session.user_id)
+                    .await
+                    .ok()
+                    .filter(|member| member.user.id == session.user_id)
+            } else {
+                None
+            };
             let admin_kick = !expired
                 && learner_features::enabled(&self.settings, session.chat_id)
                 && admin.is_some_and(|actor| {
                     !actor.is_bot && actor.id > 0 && actor.id != self.bot.id && actor.id != session.user_id
                 })
-                && self.is_current_human_member(session.chat_id, session.user_id).await;
+                && target.as_ref().is_some_and(|member| {
+                    !member.user.is_bot
+                        && (member.status == "member" || (member.status == "restricted" && member.is_member))
+                });
+            let until = (!permanent).then(|| now.saturating_add(ban));
             let banned = safe(
-                self.bot
-                    .ban_chat_member(session.chat_id, session.user_id, Some(now.saturating_add(ban))),
-                "temporary ban",
+                self.bot.ban_chat_member(session.chat_id, session.user_id, until),
+                if permanent { "permanent ban" } else { "temporary ban" },
             )
             .await;
             if banned == Some(true) {
@@ -1380,6 +1390,32 @@ impl Verifier {
                     Event::Action { freeze: true }
                 };
                 self.capture_gate(session, now, event).await;
+                if let Some(admin) = permanent_admin {
+                    let name = target
+                        .as_ref()
+                        .map(|member| user_name(&member.user))
+                        .filter(|name| !name.is_empty());
+                    let username = target.as_ref().and_then(|member| member.user.username.as_deref());
+                    if let Err(error) = self
+                        .db
+                        .record_ban(
+                            session.chat_id,
+                            session.user_id,
+                            name.as_deref().unwrap_or(&session.user_name),
+                            username,
+                            now,
+                            Some(admin.id),
+                        )
+                        .await
+                    {
+                        tracing::warn!(
+                            chat_id = session.chat_id,
+                            user_id = session.user_id,
+                            %error,
+                            "gate ban record failed"
+                        );
+                    }
+                }
             }
             let posted = self
                 .db
@@ -1399,15 +1435,17 @@ impl Verifier {
                 self.db.forget_messages(session.chat_id, &posted).await?;
             }
             self.delete_prompt(session).await;
-            let user_link = texts::mention(session.user_id, &session.user_name);
-            let text = if let Some(admin) = admin {
-                texts::admin_kicked_notice(&texts::mention(admin.id, &user_name(admin)), &user_link)
-            } else if expired {
-                texts::expired_notice(&user_link, ban)
-            } else {
-                texts::failed_notice(&user_link, ban)
-            };
-            self.notice(session.chat_id, &text, NOTICE_TTL).await;
+            if !permanent || banned == Some(true) {
+                let user_link = texts::mention(session.user_id, &session.user_name);
+                let text = if let Some(admin) = permanent_admin {
+                    texts::admin_kicked_notice(&texts::mention(admin.id, &user_name(admin)), &user_link)
+                } else if expired {
+                    texts::expired_notice(&user_link, ban)
+                } else {
+                    texts::failed_notice(&user_link, ban)
+                };
+                self.notice(session.chat_id, &text, NOTICE_TTL).await;
+            }
         }
         if admin.is_none()
             && let Some(chat_id) = session.user_chat_id.filter(|id| *id != 0)
@@ -1430,6 +1468,7 @@ impl Verifier {
             status,
             reason,
             ban,
+            permanent,
             "verification ended"
         );
         Ok(ban)

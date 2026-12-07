@@ -36,7 +36,7 @@ impl Session {
         ACTIVE.contains(&self.status.as_str())
     }
 
-    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+    pub(super) fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
             sid: row.get("sid")?,
             kind: row.get("kind")?,

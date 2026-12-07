@@ -47,25 +47,31 @@ const POSITIVE: &str = "f.actioned_at IS NOT NULL AND f.reversed_at IS NULL
                 WHERE (e.chat_id,e.user_id,e.episode)=(f.chat_id,f.user_id,f.episode))";
 const VETERAN: &str = "coalesce(f.joined_at,member.joined_at)<=?2-2592000";
 
-// Rejections and unstarted timeouts share episode matching and exclusion rules, while each counts its
-// own evidence. The session marker outlives the strike used for the seven-day ban decision.
+// Gate evidence shares episode matching and exclusions, while each group counts its own evidence.
+// The timeout marker outlives the strike used for the seven-day ban decision.
 pub(super) const VERIFICATION_EPISODES: &str = "
-WITH gate_evidence(chat_id,user_id,created_at,at,attempt_key,unstarted) AS (
-    SELECT s.chat_id,s.user_id,s.created_at,r.at,r.attempt_key,0
+WITH gate_evidence(chat_id,user_id,created_at,at,attempt_key,kind) AS (
+    SELECT s.chat_id,s.user_id,s.created_at,r.at,r.attempt_key,'rejected'
     FROM sessions s JOIN verification_rejections r USING(sid)
     WHERE s.kind='direct' AND s.review_requested=0 AND (
         s.status='failed' AND (s.reason GLOB 'cap_failed:*' OR s.reason GLOB 'risk:*') OR
         s.status='expired' AND s.reason='timeout' AND s.flags IS NULL
     ) AND s.decided_at<=?2 AND r.at BETWEEN max(s.created_at,?1) AND s.decided_at AND r.at<s.expires_at
     UNION ALL
-    SELECT chat_id,user_id,created_at,unstarted_timeout_at,NULL,1 FROM sessions
+    SELECT chat_id,user_id,created_at,unstarted_timeout_at,NULL,'unstarted' FROM sessions
     WHERE kind='direct' AND unstarted_timeout_at BETWEEN ?1 AND ?2
     UNION ALL
-    SELECT s.chat_id,s.user_id,s.created_at,g.at,NULL,1 FROM gate_strikes g
+    SELECT s.chat_id,s.user_id,s.created_at,g.at,NULL,'unstarted' FROM gate_strikes g
     JOIN sessions s USING(sid,chat_id,user_id)
     WHERE s.kind='direct' AND s.unstarted_timeout_at IS NULL AND g.at BETWEEN ?1 AND ?2
+    UNION ALL
+    SELECT j.chat_id,j.user_id,coalesce((
+        SELECT max(s.created_at) FROM sessions s WHERE s.chat_id=j.chat_id AND s.user_id=j.user_id
+            AND s.kind='direct' AND s.reason='raid' AND s.decided_at=j.at
+    ),j.at),j.at,NULL,'raid'
+    FROM gate_raid_joiners j WHERE j.at BETWEEN ?1 AND ?2
 ), eligible_evidence AS MATERIALIZED (
-    SELECT f.chat_id,f.user_id,f.episode,r.at,r.attempt_key,r.unstarted
+    SELECT f.chat_id,f.user_id,f.episode,r.at,r.attempt_key,r.kind
     FROM gate_evidence r JOIN learner_member_features f USING(chat_id,user_id)
     WHERE f.joined_at<=r.created_at AND (f.left_at IS NULL OR r.at<=f.left_at)
       AND f.joined_at>?2-2592000 AND f.expires_at>?2 AND f.profile_sampled_at IS NULL AND coalesce(f.is_admin,0)=0
@@ -73,7 +79,7 @@ WITH gate_evidence(chat_id,user_id,created_at,at,attempt_key,unstarted) AS (
       AND NOT EXISTS (
           SELECT 1 FROM learner_member_features n
           WHERE n.chat_id=f.chat_id AND n.user_id=f.user_id
-            AND n.joined_at BETWEEN f.joined_at AND CASE WHEN r.unstarted THEN r.created_at ELSE r.at END
+            AND n.joined_at BETWEEN f.joined_at AND CASE WHEN r.kind='rejected' THEN r.at ELSE r.created_at END
             AND (n.joined_at,n.episode)>(f.joined_at,f.episode)
       ) AND NOT EXISTS (
           SELECT 1 FROM member_meta m WHERE m.chat_id=f.chat_id AND m.user_id=f.user_id
@@ -103,13 +109,16 @@ WITH gate_evidence(chat_id,user_id,created_at,at,attempt_key,unstarted) AS (
               AND e.label=-1 AND e.source='not_ad' AND e.created_at BETWEEN r.at AND ?2
       )
 ), verification_members AS (
-    SELECT chat_id,user_id,max(at) AS at FROM eligible_evidence WHERE NOT unstarted
+    SELECT chat_id,user_id,max(at) AS at FROM eligible_evidence WHERE kind='rejected'
     GROUP BY chat_id,user_id HAVING count(DISTINCT attempt_key)>=2
 ), verification_episodes AS (
     SELECT DISTINCT a.chat_id,a.user_id,a.episode,a.at
-    FROM eligible_evidence a JOIN verification_members m USING(chat_id,user_id,at) WHERE NOT a.unstarted
+    FROM eligible_evidence a JOIN verification_members m USING(chat_id,user_id,at) WHERE a.kind='rejected'
 ), unstarted_episodes AS (
-    SELECT chat_id,user_id,episode,max(at) AS at FROM eligible_evidence WHERE unstarted
+    SELECT chat_id,user_id,episode,max(at) AS at FROM eligible_evidence WHERE kind='unstarted'
+    GROUP BY chat_id,user_id,episode
+), raid_episodes AS (
+    SELECT chat_id,user_id,episode,max(at) AS at FROM eligible_evidence WHERE kind='raid'
     GROUP BY chat_id,user_id,episode
 )";
 
@@ -403,10 +412,11 @@ fn query_episodes(conn: &Connection, since: i64, now: i64) -> rusqlite::Result<V
                         SELECT 1 FROM learner_member_features p WHERE p.chat_id=f.chat_id AND p.avatar_hmac=f.avatar_hmac
                           AND (p.user_id,p.episode)<>(f.user_id,f.episode) AND {AVATAR_PEERS} LIMIT 2
                     )
-                ) END,f.profile_sampled_at IS NOT NULL,v.at,({moderator}) IS TRUE,({filter}) IS TRUE,u.at {EPISODES}
+                ) END,f.profile_sampled_at IS NOT NULL,v.at,({moderator}) IS TRUE,({filter}) IS TRUE,u.at,r.at {EPISODES}
                 LEFT JOIN verification_episodes v USING(chat_id,user_id,episode)
                 LEFT JOIN unstarted_episodes u USING(chat_id,user_id,episode)
-                WHERE {IN_SCOPE} AND (({filter}) OR v.at IS NOT NULL OR u.at IS NOT NULL)"))?;
+                LEFT JOIN raid_episodes r USING(chat_id,user_id,episode)
+                WHERE {IN_SCOPE} AND (({filter}) OR v.at IS NOT NULL OR u.at IS NOT NULL OR r.at IS NOT NULL)"))?;
     let rows = stmt.query_map([since, now], |row| {
         let snapshot = Snapshot::from_row(row)?;
         let outcome = snapshot.outcome_at;
@@ -443,12 +453,21 @@ fn query_episodes(conn: &Connection, since: i64, now: i64) -> rusqlite::Result<V
                 cohort: Cohort::UnstartedTimeout { at },
                 cells,
             });
-        Ok((original, unstarted))
+        let raid = row
+            .get::<_, Option<i64>>(29)?
+            .filter(|_| !snapshot.facts.trusted(now))
+            .map(|at| Episode {
+                chat: snapshot.chat,
+                user: snapshot.user,
+                day: at.div_euclid(DAY),
+                cohort: Cohort::RaidJoin { at },
+                cells,
+            });
+        Ok([original, unstarted, raid])
     })?;
     let mut episodes = Vec::new();
     for row in rows {
-        let (original, unstarted) = row?;
-        episodes.extend([original, unstarted].into_iter().flatten());
+        episodes.extend(row?.into_iter().flatten());
     }
     Ok(episodes)
 }
@@ -462,17 +481,18 @@ impl Db {
         &self,
         settings: Arc<Settings>,
         now: i64,
-    ) -> Result<[usize; 3], DbError> {
+    ) -> Result<[usize; 4], DbError> {
         self.call(move |conn| {
             let mut stmt = conn.prepare_cached(&format!(
                 "{VERIFICATION_EPISODES}
                  SELECT f.chat_id,f.user_id,0 FROM learner_member_features f
                  WHERE {IN_SCOPE} AND f.profile_sampled_at IS NULL AND {POSITIVE} AND f.outcome_at BETWEEN ?1 AND ?2
                  UNION SELECT chat_id,user_id,1 FROM verification_episodes
-                 UNION SELECT chat_id,user_id,2 FROM unstarted_episodes"
+                 UNION SELECT chat_id,user_id,2 FROM unstarted_episodes
+                 UNION SELECT chat_id,user_id,3 FROM raid_episodes"
             ))?;
             let mut rows = stmt.query([now.saturating_sub(30 * DAY), now])?;
-            let mut accounts = [HashSet::<i64>::new(), HashSet::new(), HashSet::new()];
+            let mut accounts: [HashSet<i64>; 4] = std::array::from_fn(|_| HashSet::new());
             while let Some(row) = rows.next()? {
                 if learner_features::enabled(&settings, row.get(0)?) {
                     accounts[usize::from(row.get::<_, u8>(2)?)].insert(row.get(1)?);
@@ -811,7 +831,7 @@ mod tests {
         assert_eq!(db.expire_with_gate_strike("retained", NOW).await.unwrap(), None);
         assert_eq!(
             db.feature_evidence_accounts(settings.clone(), NOW).await.unwrap(),
-            [0, 0, 5]
+            [0, 0, 5, 0]
         );
         assert_eq!(
             db.call(|conn| conn.query_row("SELECT count(*) FROM gate_strikes", [], |r| r.get::<_, i64>(0)))
@@ -830,7 +850,7 @@ mod tests {
         assert!(db.get_session("retained").await.unwrap().is_some());
         assert_eq!(
             db.feature_evidence_accounts(settings.clone(), NOW).await.unwrap(),
-            [0, 0, 5]
+            [0, 0, 5, 0]
         );
         assert!(
             db.sweep_repeat_rejections(CHAT, NOW - 30 * DAY, NOW)
@@ -861,7 +881,7 @@ mod tests {
         );
 
         db.clear_gate_strikes(CHAT, 1).await.unwrap();
-        assert_eq!(db.feature_evidence_accounts(settings, NOW).await.unwrap(), [0, 0, 4]);
+        assert_eq!(db.feature_evidence_accounts(settings, NOW).await.unwrap(), [0, 0, 4, 0]);
         let (candidates, _) =
             feature_rules::mine(db.feature_episodes(NOW - 14 * DAY, NOW).await.unwrap(), HashSet::new());
         assert!(candidates.is_empty());

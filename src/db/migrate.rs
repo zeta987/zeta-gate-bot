@@ -498,6 +498,7 @@ pub(super) fn apply(conn: &mut Connection) -> rusqlite::Result<()> {
             PRIMARY KEY(sid, attempt_key)
         )",
     )?;
+    super::raid::migrate(&tx)?;
     tx.execute_batch(POST_AND_LEAVE)?;
     super::probe::migrate(&tx)?;
     super::sweep_state::migrate(&tx)?;

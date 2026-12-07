@@ -11,6 +11,7 @@ mod migrate;
 pub mod moderation;
 mod permissions;
 pub(crate) mod probe;
+mod raid;
 pub mod registry;
 mod sessions;
 pub(crate) mod sweep_scoring;
@@ -25,6 +26,7 @@ pub(crate) use self::gate::RejectionSource;
 pub use self::gate::{CapSlot, ReviewClaim, ReviewRequest};
 pub use self::members::{BanRecord, KickPrompt, Member};
 pub use self::permissions::{PermissionAction, PermissionActionResult};
+pub use self::raid::Raid;
 pub use self::sessions::{ACTIVE, NewSession, Session, SessionCounter, Transition};
 
 #[derive(Debug, thiserror::Error)]
@@ -107,6 +109,7 @@ impl Db {
             )?;
             tx.execute("DELETE FROM cooldowns WHERE until<?", [now])?;
             tx.execute("DELETE FROM gate_strikes WHERE at<?", [now.saturating_sub(8 * 86400)])?;
+            raid::prune(&tx, now)?;
             tx.execute(
                 "DELETE FROM kick_prompts WHERE created_at<?",
                 [now.saturating_sub(86400)],

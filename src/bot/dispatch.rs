@@ -157,6 +157,12 @@ impl Dispatcher {
         }
         if !edited
             && self.settings.admin_chat_id == Some(message.chat.id)
+            && let Some(("raid", args)) = targets::command(message, &self.bot.username)
+        {
+            return self.cmd_raid(message, args).await;
+        }
+        if !edited
+            && self.settings.admin_chat_id == Some(message.chat.id)
             && let Some((name @ ("sweep" | "sweepstatus"), args)) = targets::command(message, &self.bot.username)
         {
             return if name == "sweep" {
@@ -230,6 +236,7 @@ impl Dispatcher {
             }
             (true, _, Some(("kick", args))) => self.cmd_kick(message, args).await,
             (true, _, Some(("unban", args))) => self.cmd_unban(message, args).await,
+            (true, "supergroup", Some(("raid", args))) => self.cmd_raid(message, args).await,
             (true, _, Some(("help", _))) => {
                 if self.command_allowed(message) {
                     self.reply_temp(message, texts::HELP_GROUP, 60).await;
@@ -367,7 +374,7 @@ pub(super) fn is_group(chat: &Chat) -> bool {
 
 fn moderation_authored(message: &Message, command: Option<(&str, &str)>) -> Option<Authored> {
     let mut authored = extract::authored(&message.raw);
-    let Some((name @ ("kick" | "unban" | "help" | "start"), args)) = command else {
+    let Some((name @ ("kick" | "unban" | "help" | "start" | "raid"), args)) = command else {
         return Some(authored);
     };
     let Some(prefix) = authored.text.strip_suffix(args) else {

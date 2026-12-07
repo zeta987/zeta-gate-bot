@@ -105,6 +105,10 @@ pub async fn run() -> Result<(), Error> {
         settings.clone(),
         clock.clone(),
     ));
+    let active_raids = verifier.active_raids().await?.len();
+    if active_raids != 0 {
+        tracing::info!(active_raids, "restored active raid mode from the database");
+    }
     let dispatcher = Dispatcher::new(
         verifier.clone(),
         bot.clone(),

@@ -394,7 +394,7 @@ async fn scheduled_digest_offers_verification_evidence_without_moderator_example
 #[test]
 fn feature_digest_fits_with_five_phrase_and_three_feature_candidates() {
     use crate::db::learner::Metrics;
-    use crate::feature_rules::{Candidate, Conjunction, Counts, UnstartedTimeoutCounts, VerificationCounts};
+    use crate::feature_rules::{Candidate, Conjunction, Counts, EvidenceCounts};
 
     let phrase = Proposal {
         pattern: Pattern::Term {
@@ -424,14 +424,14 @@ fn feature_digest_fits_with_five_phrase_and_three_feature_candidates() {
                 positive_days: 5,
                 lift: 100.00,
                 chats: (1..=50).map(|id| (-100_123_000_000 - id, (20, 0, 0))).collect(),
-                verification: VerificationCounts {
+                verification: EvidenceCounts {
                     hits: 500,
                     known: 600,
                     days: 15,
                     lift: 50.00,
                     chats: (1..=50).map(|id| (-100_123_000_000 - id, 10)).collect(),
                 },
-                unstarted_timeout: UnstartedTimeoutCounts {
+                unstarted_timeout: EvidenceCounts {
                     hits: 200,
                     known: 250,
                     days: 10,
@@ -440,6 +440,7 @@ fn feature_digest_fits_with_five_phrase_and_three_feature_candidates() {
                 },
                 baseline_hits: 0,
                 trusted_hits: 0,
+                raid_join: EvidenceCounts::default(),
             },
         },
         rationale: "🌕".repeat(120),
@@ -455,7 +456,7 @@ fn feature_digest_fits_with_five_phrase_and_three_feature_candidates() {
             hits: 10,
             shadow_rules: 10,
         },
-        [1000, 600, 250],
+        [1000, 600, 250, 0],
     );
     assert_eq!(
         text.matches("管理員處置命中 1000 人｜一般 0/1000｜可信任 0/1000")

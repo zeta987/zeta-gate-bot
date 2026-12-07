@@ -169,7 +169,7 @@ impl Service {
                             features.append(&mut text);
                         }
                         if diagnostics.offered == 0 {
-                            learner_features::append_stats(&self.db, &self.settings, self.clock.unix_seconds(), &mut text, 4096).await;
+                            append_diagnostics_stats(&self.db, &self.settings, self.clock.unix_seconds(), &mut text).await;
                         }
                         send_diagnostics(&self.bot, self.chat, reply, &text).await;
                     }
@@ -216,14 +216,8 @@ impl Service {
             String::new()
         } else {
             let metrics = self.db.learner_metrics(now).await?;
-            let evidence_accounts = match self.db.feature_evidence_accounts(self.settings.clone(), now).await {
-                Ok(accounts) => accounts,
-                Err(error) => {
-                    tracing::warn!(%error, "could not count learner evidence accounts");
-                    [0; 3]
-                }
-            };
-            let mut text = texts::learner_digest(&summary, &proposals, &features, &metrics, evidence_accounts);
+            let accounts = evidence_accounts(&self.db, self.settings.clone(), now).await;
+            let mut text = texts::learner_digest(&summary, &proposals, &features, &metrics, accounts);
             // An edited digest can append status for up to eight candidates.
             learner_features::append_stats(&self.db, &self.settings, now, &mut text, 4096 - 192).await;
             text
@@ -491,7 +485,7 @@ pub(crate) fn excerpts(pattern: Pattern, examples: Vec<Example>) -> Vec<String> 
 pub(crate) async fn busy(
     bot: &Bot,
     db: &Db,
-    settings: &Settings,
+    settings: &Arc<Settings>,
     chat: i64,
     reply: Reply,
     now: i64,
@@ -508,8 +502,26 @@ pub(crate) async fn busy(
     }
     let mut text = texts::learner_diagnostics(settings.learner_min_senders, &diagnostics);
     learner_features::append_lookup_counts(db, now, &mut text).await;
-    learner_features::append_stats(db, settings, now, &mut text, 4096).await;
+    append_diagnostics_stats(db, settings, now, &mut text).await;
     send_diagnostics(bot, chat, reply, &text).await;
+}
+
+async fn evidence_accounts(db: &Db, settings: Arc<Settings>, now: i64) -> [usize; 4] {
+    match db.feature_evidence_accounts(settings, now).await {
+        Ok(accounts) => accounts,
+        Err(error) => {
+            tracing::warn!(%error, "could not count learner evidence accounts");
+            [0; 4]
+        }
+    }
+}
+
+async fn append_diagnostics_stats(db: &Db, settings: &Arc<Settings>, now: i64, text: &mut String) {
+    let accounts = evidence_accounts(db, settings.clone(), now).await;
+    if accounts[3] != 0 {
+        texts::append_learner_evidence(text, accounts);
+    }
+    learner_features::append_stats(db, settings, now, text, 4096).await;
 }
 
 async fn send_diagnostics(bot: &Bot, chat: i64, reply: Reply, text: &str) {

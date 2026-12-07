@@ -56,6 +56,48 @@ pub fn duration(seconds: i64) -> String {
     }
 }
 
+pub fn raid_notice() -> String {
+    "🚨 偵測到大量帳號同時加入，入群驗證暫停中。新加入的成員會先被移出，請過幾分鐘再重新加入。\n🚨 A flood of new accounts is joining, so verification is paused. New members are removed for now; please try joining again in a few minutes."
+        .to_owned()
+}
+
+pub fn raid_start_card(chat_id: i64, trigger: &str, threshold: Option<usize>) -> String {
+    let trigger = match (trigger, threshold) {
+        ("minute", Some(n)) => format!("1 分鐘內 {n} 人加入"),
+        ("five_minutes", Some(n)) => format!("5 分鐘內 {n} 人加入"),
+        ("rate_limit", _) => "驗證提示遭 Telegram 限速".into(),
+        _ => "管理員手動開啟".into(),
+    };
+    format!("🚨 群組 <code>{chat_id}</code> 進入突襲模式：{trigger}")
+}
+
+pub fn raid_end_card(chat_id: i64, duration_seconds: i64, joins: i64, removals: i64, bans: i64) -> String {
+    let duration = duration(duration_seconds);
+    format!(
+        "✅ 群組 <code>{chat_id}</code> 結束突襲模式，持續 {duration}。\n加入 {joins} 人｜靜默移出 {removals} 人｜規則封鎖 {bans} 人"
+    )
+}
+
+pub(super) const RAID_ON: &str = "🚨 已手動開啟突襲模式，關閉前不會自動結束。";
+pub(super) const RAID_OFF: &str = "✅ 已關閉突襲模式。";
+pub(super) const RAID_ALREADY_OFF: &str = "突襲模式本來就沒有開啟。";
+pub(super) const RAID_INACTIVE: &str = "突襲模式未開啟。";
+pub(super) const RAID_NONE: &str = "目前沒有群組在突襲模式。";
+pub(super) const RAID_USAGE: &str = "用法：/raid on、/raid off 或 /raid status（管理員聊天室需加上群組 ID）。";
+
+pub(super) fn raid_status(raid: &crate::db::Raid, now: i64, admin_chat: bool) -> String {
+    let mode = if raid.manual { "手動" } else { "自動" };
+    let elapsed = duration(now.saturating_sub(raid.started_at));
+    let mut status = format!(
+        "🚨 突襲模式開啟中（{mode}），已持續 {elapsed}。\n加入 {} 人｜靜默移出 {} 人",
+        raid.joins, raid.silent_removals
+    );
+    if admin_chat {
+        status = format!("<code>{}</code> {}", raid.chat_id, status.replace('\n', " "));
+    }
+    status
+}
+
 pub fn join_prompt(user_mention: &str, timeout: i64) -> String {
     format!(
         "👋 歡迎 {}！\n為了擋掉廣告機器人，請在 <b>{}</b>內點下方按鈕完成真人驗證。\n驗證完成前暫時無法發言，逾時會被移出群組。",
@@ -479,7 +521,7 @@ pub(crate) fn learner_digest(
     proposals: &[crate::db::learner::Proposal],
     features: &[crate::feature_rules::Proposal],
     metrics: &crate::db::learner::Metrics,
-    [moderator_accounts, verification_accounts, unstarted_accounts]: [usize; 3],
+    evidence_accounts: [usize; 4],
 ) -> String {
     use crate::spam::learned::Pattern;
     let mixed = !features.is_empty();
@@ -551,6 +593,14 @@ pub(crate) fn learner_digest(
                 unstarted.hits, unstarted.known, unstarted.days, unstarted.lift
             );
         }
+        let raid = &counts.raid_join;
+        if raid.known != 0 {
+            let _ = write!(
+                text,
+                "\n突襲期間加入帳號的特徵命中 {}/{} 人｜{} 天｜相對一般組 {:.2} 倍",
+                raid.hits, raid.known, raid.days, raid.lift
+            );
+        }
         if verification.known != 0 || unstarted.known != 0 {
             text.push_str("\n驗證結果反映帳號特徵相似性，供管理員審查。");
         } else {
@@ -558,13 +608,7 @@ pub(crate) fn learner_digest(
             let _ = write!(text, "\n{}", utf16_prefix(&rationale, 120));
         }
     }
-    if moderator_accounts != 0 || verification_accounts != 0 || unstarted_accounts != 0 {
-        let _ = write!(
-            text,
-            "\n\n近 30 天證據群組：管理員移出 {} 人、反覆驗證失敗 {} 人、逾時未開始驗證 {} 人。",
-            moderator_accounts, verification_accounts, unstarted_accounts
-        );
-    }
+    append_learner_evidence(&mut text, evidence_accounts);
     let _ = write!(
         text,
         "\n\n近 7 天：正樣本 {} 則、負樣本 {} 則、影子命中 {} 則、新增且仍在影子模式的規則 {} 條。",
@@ -576,10 +620,11 @@ pub(crate) fn learner_digest(
         let counts = &proposal.candidate.counts;
         let has_verification = counts.verification.known != 0;
         let has_unstarted = counts.unstarted_timeout.known != 0;
+        let has_raid = counts.raid_join.known != 0;
         let mut chats = std::collections::BTreeMap::new();
         for (&chat, &(p, b, t)) in &counts.chats {
             if p + b + t != 0 {
-                chats.insert(chat, [p, b, t, 0, 0]);
+                chats.insert(chat, [p, b, t, 0, 0, 0]);
             }
         }
         for (&chat, &hits) in &counts.verification.chats {
@@ -592,15 +637,21 @@ pub(crate) fn learner_digest(
                 chats.entry(chat).or_default()[4] = hits;
             }
         }
+        for (&chat, &hits) in &counts.raid_join.chats {
+            if hits != 0 {
+                chats.entry(chat).or_default()[5] = hits;
+            }
+        }
         let count = chats.len();
         let verification_column = if has_verification { "／驗證失敗" } else { "" };
         let unstarted_column = if has_unstarted { "／逾時未驗證" } else { "" };
+        let raid_column = if has_raid { "／突襲加入" } else { "" };
         let header = format!(
-            "\n\n提案 {} 各群命中（管理員處置／一般／可信任{verification_column}{unstarted_column}，{count} 群）",
+            "\n\n提案 {} 各群命中（管理員處置／一般／可信任{verification_column}{unstarted_column}{raid_column}，{count} 群）",
             proposals.len() + index + 1
         );
         let mut lines = header;
-        for (chat, [p, b, t, v, u]) in chats.iter().take(4) {
+        for (chat, [p, b, t, v, u, r]) in chats.iter().take(4) {
             let _ = write!(lines, "\n{chat}　{p}／{b}／{t}");
             if has_verification {
                 let _ = write!(lines, "／{v}");
@@ -608,9 +659,12 @@ pub(crate) fn learner_digest(
             if has_unstarted {
                 let _ = write!(lines, "／{u}");
             }
+            if has_raid {
+                let _ = write!(lines, "／{r}");
+            }
         }
         if count > 4 {
-            let [p, b, t, v, u] = chats.values().skip(4).fold([0; 5], |mut totals, hits| {
+            let [p, b, t, v, u, r] = chats.values().skip(4).fold([0; 6], |mut totals, hits| {
                 for (total, hit) in totals.iter_mut().zip(hits) {
                     *total += hit;
                 }
@@ -623,6 +677,9 @@ pub(crate) fn learner_digest(
             if has_unstarted {
                 let _ = write!(lines, "／{u}");
             }
+            if has_raid {
+                let _ = write!(lines, "／{r}");
+            }
         }
         let size = lines.encode_utf16().count();
         if size <= remaining {
@@ -631,6 +688,24 @@ pub(crate) fn learner_digest(
         }
     }
     text
+}
+
+pub(crate) fn append_learner_evidence(
+    text: &mut String,
+    [
+        moderator_accounts,
+        verification_accounts,
+        unstarted_accounts,
+        raid_accounts,
+    ]: [usize; 4],
+) {
+    if moderator_accounts != 0 || verification_accounts != 0 || unstarted_accounts != 0 || raid_accounts != 0 {
+        let _ = write!(
+            text,
+            "\n\n近 30 天證據群組：管理員移出 {} 人、反覆驗證失敗 {} 人、逾時未開始驗證 {} 人、突襲加入 {} 人。",
+            moderator_accounts, verification_accounts, unstarted_accounts, raid_accounts
+        );
+    }
 }
 
 pub(crate) fn learner_diagnostics(minimum: usize, info: &crate::learner::Diagnostics) -> String {
@@ -768,15 +843,15 @@ mod tests {
             shadow_rules: 0,
         };
         let summary = format!(
-            "\n\n近 30 天證據群組：管理員移出 {} 人、反覆驗證失敗 {} 人、逾時未開始驗證 {} 人。",
-            1, 4, 6
+            "\n\n近 30 天證據群組：管理員移出 {} 人、反覆驗證失敗 {} 人、逾時未開始驗證 {} 人、突襲加入 {} 人。",
+            1, 4, 6, 0
         );
         let unstarted = format!(
             "\n逾時未開始驗證帳號的特徵命中 {}/{} 人｜{} 天｜相對一般組 {:.2} 倍",
             5, 6, 2, 8.25
         );
 
-        let text = learner_digest("", &[], std::slice::from_ref(&proposal), &metrics, [1, 4, 6]);
+        let text = learner_digest("", &[], std::slice::from_ref(&proposal), &metrics, [1, 4, 6, 0]);
         let (body, footer) = text.split_once(&summary).unwrap();
         assert!(body.contains(&unstarted));
         assert!(footer.starts_with("\n\n"));
@@ -785,7 +860,7 @@ mod tests {
         assert!(text.encode_utf16().count() <= 4096);
 
         proposal.candidate.counts.unstarted_timeout = Default::default();
-        let text = learner_digest("", &[], &[proposal], &metrics, [0, 0, 0]);
+        let text = learner_digest("", &[], &[proposal], &metrics, [0, 0, 0, 0]);
         assert!(!text.contains(&unstarted));
         assert!(!text.contains("／逾時未驗證"));
     }

@@ -1,5 +1,7 @@
 //! Join verification lifecycle and Telegram side effects.
 
+mod raid;
+
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -14,6 +16,7 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+use self::raid::{RaidChat, raid_can_remove};
 use super::account::account_flag_with_profile;
 use super::capd::{CapClient, CapError};
 use super::health::CapHealth;
@@ -34,7 +37,7 @@ use crate::learner_features::{self, Event, ProfileQueue};
 use crate::model::ClientEnv;
 use crate::tg::types::{
     ButtonAction, Chat, ChatAdministrator, ChatJoinRequest, ChatMember, ChatMemberUpdated, InlineKeyboardButton,
-    InlineKeyboardMarkup, JoinRequestResult, Message, SendMessageOptions, User,
+    InlineKeyboardMarkup, JoinRequestResult, SendMessageOptions, User,
 };
 use crate::tg::{Bot, TgError};
 
@@ -147,6 +150,7 @@ pub struct Verifier {
     chat_administrators: Mutex<HashMap<i64, (Instant, Vec<ChatAdministrator>)>>,
     locks: Mutex<HashMap<MemberKey, Arc<AsyncMutex<()>>>>,
     joining: Mutex<HashSet<MemberKey>>,
+    raids: Mutex<HashMap<i64, Arc<RaidChat>>>,
     background: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -165,6 +169,7 @@ impl Verifier {
             chat_administrators: Mutex::default(),
             locks: Mutex::default(),
             joining: Mutex::default(),
+            raids: Mutex::default(),
             background: Mutex::default(),
         }
     }
@@ -385,6 +390,9 @@ impl Verifier {
             members: &self.joining,
             key,
         };
+        if self.admit_raid_join(chat.id, user.id).await? {
+            return Ok(());
+        }
         let (now, starts_in_baseline_second) = {
             let health = self.cap_health.lock().expect("cap health lock poisoned");
             let now = self.clock.unix_seconds();
@@ -427,11 +435,22 @@ impl Verifier {
         {
             safe(self.bot.delete_message(chat.id, prompt), "delete old prompt").await;
         }
-        if let Err(error) = self
+        let restricted = self
             .bot
             .restrict_chat_member(chat.id, user.id, &NO_PERMISSIONS, None)
-            .await
-        {
+            .await;
+        let raid_chat = self.raid_chat(chat.id);
+        let settlement = raid_chat.settlement.read().await;
+        let joins = raid_chat.joins.lock().await;
+        if let Some(raid) = self.db.active_raid(chat.id).await? {
+            self.db
+                .record_raid_join(raid.id, chat.id, user.id, self.clock.unix_seconds())
+                .await?;
+            drop(joins);
+            self.ban_raid_joiner(&raid, user.id, None).await?;
+            return Ok(());
+        }
+        if let Err(error) = restricted {
             tracing::error!(chat_id = chat.id, user_id = user.id, %error, "cannot restrict new member");
             return Ok(());
         }
@@ -452,49 +471,32 @@ impl Verifier {
                 restore_perms: restore.as_deref(),
             })
             .await?;
+        drop(joins);
+        drop(settlement);
         if starts_in_baseline_second {
             self.cap_health
                 .lock()
                 .expect("cap health lock poisoned")
                 .remember_start(sid.clone(), now);
         }
-        if let Some(prompt) = self.send_prompt(chat.id, user.id, &name, &sid).await {
-            let prompt_at = self.clock.unix_seconds();
-            self.db.set_delivered_prompt(&sid, prompt.message_id, prompt_at).await?;
-            tracing::info!(
-                chat_id = chat.id,
-                user_id = user.id,
-                sid = sid_prefix(&sid),
-                kind = "direct",
-                "verification started"
-            );
-        } else {
-            tracing::error!(
-                chat_id = chat.id,
-                user_id = user.id,
-                "verification prompt failed, member remains muted until timeout"
-            );
+        let text = texts::join_prompt(&texts::mention(user.id, &name), self.settings.verify_timeout);
+        let markup = self.prompt_markup(&sid, true);
+        match self.bot.send_message(chat.id, &text, prompt_options(&markup)).await {
+            Ok(prompt) => {
+                let prompt_at = self.clock.unix_seconds();
+                self.db.set_delivered_prompt(&sid, prompt.message_id, prompt_at).await?;
+                tracing::info!(
+                    chat_id = chat.id,
+                    user_id = user.id,
+                    sid = sid_prefix(&sid),
+                    kind = "direct",
+                    "verification started"
+                );
+            }
+            Err(error) if error.retry_after.is_some() => self.start_rate_limited_raid(chat.id, user.id).await?,
+            Err(error) => tracing::warn!(chat_id = chat.id, user_id = user.id, %error, "verification prompt failed"),
         }
         Ok(())
-    }
-
-    async fn send_prompt(&self, chat_id: i64, user_id: i64, name: &str, sid: &str) -> Option<Message> {
-        let text = texts::join_prompt(&texts::mention(user_id, name), self.settings.verify_timeout);
-        let markup = self.prompt_markup(sid, true);
-        for _ in 0..3 {
-            match self.bot.send_message(chat_id, &text, prompt_options(&markup)).await {
-                Ok(message) => return Some(message),
-                Err(error) => {
-                    if let Some(seconds) = error.retry_after {
-                        tokio::time::sleep(Duration::from_secs(seconds.min(30))).await;
-                    } else {
-                        tracing::warn!(%error, "verification prompt failed");
-                        return None;
-                    }
-                }
-            }
-        }
-        None
     }
 
     pub async fn start_join_request(&self, req: &ChatJoinRequest) -> Result<(), VerifierError> {
@@ -719,7 +721,14 @@ impl Verifier {
         if !session.active() || session.expires_at <= self.clock.unix_seconds() {
             return Ok((texts::LINK_INVALID.to_owned(), None));
         }
-        self.db.set_user_chat(sid, chat_id).await?;
+        {
+            let raid_chat = self.raid_chat(session.chat_id);
+            let _joins = raid_chat.joins.lock().await;
+            if self.waits_for_raid_removal(&session).await? {
+                return Ok((texts::LINK_INVALID.to_owned(), None));
+            }
+            self.db.set_user_chat(sid, chat_id).await?;
+        }
         let (flag, profile) = if self.settings.account_scan {
             account_flag_with_profile(&self.bot, &self.db, session.chat_id, session.user_id).await
         } else {
@@ -836,18 +845,23 @@ impl Verifier {
         let env = env
             .filter(|_| self.settings.attest_mode == AttestMode::Log)
             .and_then(encode_env);
-        if !self
-            .db
-            .open_page_with_env(
-                &session.sid,
-                &digest(&page_token),
-                ip_bucket,
-                ua,
-                env,
-                self.clock.unix_seconds(),
-            )
-            .await?
-        {
+        let opened = {
+            let raid_chat = self.raid_chat(session.chat_id);
+            let _joins = raid_chat.joins.lock().await;
+            !self.waits_for_raid_removal(&session).await?
+                && self
+                    .db
+                    .open_page_with_env(
+                        &session.sid,
+                        &digest(&page_token),
+                        ip_bucket,
+                        ua,
+                        env,
+                        self.clock.unix_seconds(),
+                    )
+                    .await?
+        };
+        if !opened {
             self.current_session(sid).await?;
             return Err(web_error(StatusCode::GONE, "gone", texts::WEB_GONE));
         }
@@ -1403,7 +1417,7 @@ impl Verifier {
         self.finalize_fail_locked(&session, reason, flags, expired, admin).await
     }
 
-    fn eligible_for_unstarted_strike(&self, session: &Session, now: i64) -> bool {
+    async fn eligible_for_unstarted_strike(&self, session: &Session, now: i64) -> Result<bool, DbError> {
         let delivered = session.prompt_message_id.is_some_and(|id| id != 0)
             && session
                 .prompt_at
@@ -1414,8 +1428,9 @@ impl Verifier {
             .lock()
             .expect("cap health lock poisoned")
             .healthy_whole_window(&session.sid, session.created_at, now);
-        let raid_active = false; // ticket #4
-        unstarted_strike(delivered, started, healthy, raid_active)
+        let raid_overlap =
+            delivered && !started && healthy && self.db.raid_overlaps(session.chat_id, session.created_at, now).await?;
+        Ok(unstarted_strike(delivered, started, healthy, raid_overlap))
     }
 
     async fn finalize_fail_locked(
@@ -1432,18 +1447,36 @@ impl Verifier {
             flags,
             ..transition_at(status, now, reason)
         };
-        let second_strike = if session.kind == "direct"
-            && expired
-            && reason == "timeout"
-            && flags.is_none()
-            && admin.is_none()
-            && session.expires_at <= now
-            && self.eligible_for_unstarted_strike(session, now)
-        {
-            let Some(repeat) = self.db.expire_with_gate_strike(&session.sid, now).await? else {
+        let direct_timeout = session.kind == "direct" && expired && reason == "timeout";
+        let second_strike = if direct_timeout {
+            let raid_chat = self.raid_chat(session.chat_id);
+            let _settlement = raid_chat.settlement.read().await;
+            let joins = raid_chat.joins.lock().await;
+            if let Some(raid) = self
+                .db
+                .active_raid(session.chat_id)
+                .await?
+                .filter(|raid| raid_can_remove(session, raid))
+            {
+                drop(joins);
+                self.remove_raid_session(&raid, session).await?;
                 return Ok(0);
-            };
-            repeat
+            }
+            if flags.is_none()
+                && admin.is_none()
+                && session.expires_at <= now
+                && self.eligible_for_unstarted_strike(session, now).await?
+            {
+                let Some(repeat) = self.db.expire_with_gate_strike(&session.sid, now).await? else {
+                    return Ok(0);
+                };
+                repeat
+            } else {
+                if !self.db.transition(&session.sid, transition).await? {
+                    return Ok(0);
+                }
+                false
+            }
         } else {
             if !self.db.transition(&session.sid, transition).await? {
                 return Ok(0);
@@ -1546,7 +1579,8 @@ impl Verifier {
                 self.db.forget_messages(session.chat_id, &posted).await?;
             }
             self.delete_prompt(session).await;
-            if !permanent || banned == Some(true) {
+            let suppressed = (expired || second_strike) && self.db.active_raid(session.chat_id).await?.is_some();
+            if (!permanent || banned == Some(true)) && !suppressed {
                 let user_link = texts::mention(session.user_id, &session.user_name);
                 let text = if let Some(admin) = permanent_admin {
                     texts::admin_kicked_notice(&texts::mention(admin.id, &user_name(admin)), &user_link)
@@ -1735,6 +1769,7 @@ impl Verifier {
     }
 
     pub async fn sweep_once(&self) -> Result<usize, DbError> {
+        self.sweep_raids().await?;
         let due = self.db.due_sessions(self.clock.unix_seconds()).await?;
         for session in &due {
             if let Err(error) = self.expire_if_due(session).await {
@@ -1765,13 +1800,18 @@ impl Verifier {
         {
             tokio::join!(
                 self.sweep_loop(interval),
+                self.cap_probe_loop(interval),
                 self.learner_card_loop(interval),
                 trim_memory_loop()
             );
         }
         #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
         {
-            tokio::join!(self.sweep_loop(interval), self.learner_card_loop(interval));
+            tokio::join!(
+                self.sweep_loop(interval),
+                self.cap_probe_loop(interval),
+                self.learner_card_loop(interval)
+            );
         }
     }
 
@@ -1786,7 +1826,6 @@ impl Verifier {
     async fn sweep_loop(&self, interval: Duration) {
         let mut last_prune: Option<Instant> = None;
         loop {
-            self.probe_cap_health().await;
             match self.sweep_once().await {
                 Ok(_) if last_prune.is_none_or(|last| last.elapsed() > PRUNE_INTERVAL) => {
                     match self.db.prune(self.clock.unix_seconds()).await {
@@ -1797,6 +1836,13 @@ impl Verifier {
                 Ok(_) => {}
                 Err(error) => tracing::error!(%error, "verification sweeper failed"),
             }
+            tokio::time::sleep(interval).await;
+        }
+    }
+
+    async fn cap_probe_loop(&self, interval: Duration) {
+        loop {
+            self.probe_cap_health().await;
             tokio::time::sleep(interval).await;
         }
     }

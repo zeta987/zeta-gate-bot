@@ -57,21 +57,32 @@ pub(super) fn clear_gate_strikes(conn: &Connection, chat: i64, user: i64) -> rus
 }
 
 impl Db {
-    /// Atomically expire an eligible session and record its strike. Returns whether it was a repeat.
+    /// Atomically expire an eligible session and record its strike if no raid overlaps it.
+    /// Returns whether a recorded strike was a repeat.
     pub async fn expire_with_gate_strike(&self, sid: &str, at: i64) -> Result<Option<bool>, DbError> {
         let sid = sid.to_owned();
         self.call(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let member = tx
                 .query_row(
-                    "UPDATE sessions SET status='expired',decided_at=?2,reason='timeout',unstarted_timeout_at=?2
+                    "UPDATE sessions SET status='expired',decided_at=?2,reason='timeout',unstarted_timeout_at=(
+                        SELECT ?2 WHERE NOT EXISTS (
+                            SELECT 1 FROM gate_raids AS raid
+                            WHERE raid.chat_id=sessions.chat_id AND raid.started_at<=?2
+                              AND (raid.ended_at IS NULL OR raid.ended_at>=sessions.created_at)))
                  WHERE sid=?1 AND kind='direct' AND status IN ('pending','review') AND expires_at<=?2
-                 RETURNING chat_id,user_id",
+                 RETURNING chat_id,user_id,unstarted_timeout_at IS NOT NULL",
                     params![sid, at],
-                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, bool>(2)?)),
                 )
                 .optional()?;
-            let Some((chat, user)) = member else { return Ok(None) };
+            let Some((chat, user, strike)) = member else {
+                return Ok(None);
+            };
+            if !strike {
+                tx.commit()?;
+                return Ok(Some(false));
+            }
             tx.execute(
                 "INSERT INTO gate_strikes(sid,chat_id,user_id,at) VALUES(?1,?2,?3,?4)",
                 params![sid, chat, user, at],

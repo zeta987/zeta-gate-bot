@@ -2,7 +2,7 @@
 
 [English](../configuration.md) · 正體中文 · [README](../../README.zh-TW.md)
 
-全部 62 項設定皆透過環境變數傳入。解析規則如下：
+設定皆透過環境變數傳入。解析規則如下：
 
 - 必填變數不可為空。
 - **嚴格布林值**（`RISK_FAIL_DEFAULTS`、`CAP_DETECT_AUTOMATED_INTERACTIONS`、`ACCOUNT_SCAN`、`PROBATION_ALLOW_PHOTOS`）僅接受不分大小寫的 `1`/`true`/`yes`/`on` 或 `0`/`false`/`no`/`off`。任何其他值（包含空值）都會導致啟動中止。
@@ -32,6 +32,19 @@
 | `DELETE_SERVICE_MESSAGES` | `true` | 是否刪除入群與退群系統訊息。 |
 | `ACCOUNT_SCAN` | `true` | 嚴格布林值。直接入群的驗證開始時，檢查入群者的個人簡介、個人頻道標題與使用者名稱，以及最多 5 則個人頻道貼文，比對是否包含本群已確認為垃圾訊息的宣傳目標。命中時，即使通過驗證也會送交審核，並對該成員日後的訊息加計 2 分。 |
 | `ATTEST_MODE` | `log` | `off` 或 `log`。`log` 會將 Mini App 的用戶端環境回報存入工作階段，並附加於判定記錄中，絕不會改變判定結果。 |
+
+## 突襲模式
+
+這四項設定都必須是正整數。時間窗會在各群組分別計算需經入群驗證的直接加入人數。驗證提示若收到 Telegram 回傳的 `retry_after`，也會讓該群組進入突襲模式。
+
+| 名稱 | 預設值 | 說明 |
+|---|---|---|
+| `RAID_JOINS_PER_MINUTE` | `10` | 最近 60 秒內的加入人數達到此值時，進入突襲模式。 |
+| `RAID_JOINS_PER_5_MINUTES` | `15` | 最近 300 秒內的加入人數達到此值時，進入突襲模式。 |
+| `RAID_MIN_SECONDS` | `600` | 自動進入的突襲模式至少要持續的秒數。 |
+| `RAID_END_BELOW_JOINS_PER_5_MINUTES` | `5` | 自動進入的突襲模式在達到最短持續時間後，若最近五分鐘的加入人數嚴格低於此值，就會結束。 |
+
+驗證行為與管理員操作請見[突襲模式](overview.md#突襲模式)。
 
 ## Cap
 

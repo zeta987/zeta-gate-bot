@@ -76,9 +76,11 @@ including trusted hits, and never open review cards. A later legit, undo, unban 
 member the rule hit suspends it. `/learned` shows the hit and outcome counts and allows admins to disable
 the rule.
 
-The feature digest reports three evidence groups separately. A moderator removal counts after a verified action against a current member. Repeated verification rejections require at least two distinct, session-bound attempts rejected during direct membership verification. Service outages, expired tokens, review requests and duplicate submissions contribute no evidence to that group. Historical attempt totals cannot reconstruct individual verdicts.
+The feature digest reports four evidence groups separately. A moderator removal counts after a verified action against a current member. Repeated verification rejections require at least two distinct, session-bound attempts rejected during direct membership verification. Service outages, expired tokens, review requests and duplicate submissions contribute no evidence to that group. Historical attempt totals cannot reconstruct individual verdicts.
 
 A qualifying unstarted timeout counts in its own group from the first strike. The direct-join prompt must arrive within five seconds, verification must stay healthy throughout the window, and the chat must stay out of raid mode. The member must reach the deadline without opening the bot conversation or the verification page. The digest can use that evidence for up to 30 days even after the strike is too old to count toward a ban. A later admission or legitimate reversal excludes the earlier verification evidence for that member in the group. Each evidence group independently meets its account, day, lift and control thresholds before it supports a shadow feature proposal.
+
+Raid joiners are a separate evidence group in `/digest`. The group includes gated joiners enrolled during raid mode and in-flight direct joiners removed before they started verification. The same exclusions and independent support thresholds as for unstarted timeouts apply. The learner classifies these as raid evidence. The removals leave the existing shared hourly profile-lookup budget in place and start no join-time profile lookup.
 
 The evidence table distinguishes a provider's explicit invalid-solution response (`provider_solution`) from a terminal rejection by the configured gate policy after successful proof validation (`gate_policy`). Applying a newly generated proposal rechecks current support and controls before creating the shadow rule.
 

@@ -1,5 +1,8 @@
 #![cfg(feature = "lab")]
 
+#[path = "gate_p2/raid.rs"]
+mod raid;
+
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -142,6 +145,16 @@ impl Fixture {
             self.settings.clone(),
             self.clock.clone(),
         )
+    }
+
+    fn replace_telegram(&mut self, api: Arc<dyn TelegramApi>) {
+        self.verifier = Arc::new(Verifier::new(
+            Bot::new(api, BOT_ID, "gatebot"),
+            self.db.clone(),
+            self.cap.clone(),
+            self.settings.clone(),
+            self.clock.clone(),
+        ));
     }
 
     async fn change_permissions(&self, actor: i64, date: u64, new: ChatMember) {
@@ -479,28 +492,40 @@ async fn opening_bot_conversation_or_page_before_timeout_has_no_strike() {
     }
 }
 
+struct DelayedPrompt {
+    fake: Arc<FakeTelegram>,
+    clock: Arc<TestClock>,
+}
+
+impl TelegramApi for DelayedPrompt {
+    fn call_raw<'a>(
+        &'a self,
+        method: &'a str,
+        body: Value,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, TgError>> + Send + 'a>> {
+        Box::pin(async move {
+            let result = self.fake.call_raw(method, body).await;
+            if method == "sendMessage" {
+                self.clock.advance(Duration::from_secs(6));
+            }
+            result
+        })
+    }
+}
+
 #[tokio::test]
 async fn missing_or_late_prompt_does_not_strike() {
     let server = mock_cap().await;
     for delivered_late in [false, true] {
-        let (fx, directory) = timeout_fixture(&server).await;
+        let (mut fx, directory) = timeout_fixture(&server).await;
         let session = if delivered_late {
-            fx.fake.push_result(
-                "sendMessage",
-                Err(TgError {
-                    retry_after: Some(6),
-                    ..TgError::new(429, "fixture wait before delivery")
-                }),
-            );
-            tokio::time::pause();
-            let (session, ()) = tokio::join!(fx.direct(None), async {
-                while !fx.fake.calls().iter().any(|(method, _)| method == "sendMessage") {
-                    tokio::task::yield_now().await;
-                }
-                fx.clock.advance(Duration::from_secs(6));
-                tokio::time::advance(Duration::from_secs(6)).await;
-            });
-            tokio::time::resume();
+            fx.replace_telegram(Arc::new(DelayedPrompt {
+                fake: fx.fake.clone(),
+                clock: fx.clock.clone(),
+            }));
+            fx.verifier.bootstrap_cap().await.unwrap();
+            assert_eq!(timeout_sweep_tick(&fx).await, 0);
+            let session = fx.direct(None).await;
             assert!(session.prompt_message_id.is_some());
             assert_eq!(session.prompt_at, Some(NOW as i64 + 6));
             session

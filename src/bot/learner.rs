@@ -96,7 +96,7 @@ fn rule_markup(page: &RulePage) -> InlineKeyboardMarkup {
 }
 
 impl Dispatcher {
-    async fn learner_admin(&self, chat: i64, user: i64) -> bool {
+    pub(super) async fn learner_admin(&self, chat: i64, user: i64) -> bool {
         match self.bot.get_chat_member(chat, user).await {
             Ok(member) => matches!(member.status.as_str(), "creator" | "administrator"),
             Err(error) => {

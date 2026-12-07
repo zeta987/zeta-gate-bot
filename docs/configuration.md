@@ -2,7 +2,7 @@
 
 English · [正體中文](zh-TW/configuration.md) · [README](../README.md)
 
-All 62 settings are environment variables. Parsing rules:
+Settings are environment variables. Parsing rules:
 
 - Required variables must be non-empty.
 - **Strict booleans** (`RISK_FAIL_DEFAULTS`, `CAP_DETECT_AUTOMATED_INTERACTIONS`, `ACCOUNT_SCAN`, `PROBATION_ALLOW_PHOTOS`) accept `1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off` in any case. Anything else, an empty value included, stops startup.
@@ -32,6 +32,19 @@ All 62 settings are environment variables. Parsing rules:
 | `DELETE_SERVICE_MESSAGES` | `true` | Delete join and leave service messages. |
 | `ACCOUNT_SCAN` | `true` | Strict boolean. For direct joins, when verification starts, check the joiner's bio, personal channel title and username, and up to 5 personal-channel posts against destinations confirmed as spam in this group. A hit sends a passing verification to review and adds 2 points to that member's later messages. |
 | `ATTEST_MODE` | `log` | `off` or `log`. `log` stores the Mini App's client-environment report with the session and adds it to the verdict log line. It never changes a verdict. |
+
+## Raid mode
+
+All four settings must be positive integers. The windows count direct joins subject to the gate in each group independently. A Telegram verification-prompt response with `retry_after` also activates raid mode in that group.
+
+| Name | Default | Meaning |
+|---|---|---|
+| `RAID_JOINS_PER_MINUTE` | `10` | Activate raid mode at this many joins in a rolling 60 seconds. |
+| `RAID_JOINS_PER_5_MINUTES` | `15` | Activate raid mode at this many joins in a rolling 300 seconds. |
+| `RAID_MIN_SECONDS` | `600` | Minimum duration before an automatically activated raid can end. |
+| `RAID_END_BELOW_JOINS_PER_5_MINUTES` | `5` | End an automatic raid once the minimum duration has elapsed and the rolling five-minute count is strictly below this number. |
+
+See [Raid mode](overview.md#raid-mode) for verification behavior and admin controls.
 
 ## Cap
 

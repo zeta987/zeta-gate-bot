@@ -85,6 +85,84 @@ impl Dispatcher {
         })
     }
 
+    pub(super) async fn cmd_raid(&self, message: &Message, args: &str) -> HandlerResult {
+        let chat_id = message.chat.id;
+        let admin_chat = self.settings.admin_chat_id == Some(chat_id);
+        let mut authorized = false;
+        if message.sender_chat.is_none()
+            && let Some(actor) = message.from.as_ref().filter(|user| user.id > 0 && !user.is_bot)
+        {
+            authorized = if admin_chat {
+                self.learner_admin(chat_id, actor.id).await
+            } else {
+                self.verifier.can_moderate(chat_id, actor.id).await
+            };
+        }
+        let args: Vec<_> = args.split_whitespace().collect();
+        let text = match (authorized, admin_chat, args.as_slice()) {
+            (false, true, _) if is_anonymous_admin(message) => texts::LEARNER_ANONYMOUS.into(),
+            (false, true, _) => texts::ADMIN_ONLY_COMMAND.into(),
+            (false, false, _) => texts::PERMISSION_DENIED.into(),
+            (true, _, ["status"]) => {
+                let now = self.clock.unix_seconds();
+                let mut raids = self.verifier.active_raids().await?;
+                if admin_chat {
+                    raids.retain(|raid| self.settings.chat_allowed(raid.chat_id));
+                    if raids.is_empty() {
+                        texts::RAID_NONE.into()
+                    } else {
+                        raids
+                            .iter()
+                            .map(|raid| texts::raid_status(raid, now, true))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    }
+                } else {
+                    raids.iter().find(|raid| raid.chat_id == chat_id).map_or_else(
+                        || texts::RAID_INACTIVE.into(),
+                        |raid| texts::raid_status(raid, now, false),
+                    )
+                }
+            }
+            (true, false, [action @ ("on" | "off")]) => self.set_raid(chat_id, action).await?.into(),
+            (true, true, [action @ ("on" | "off"), target]) => {
+                if let Some(target) = targets::numeric_id(target).filter(|id| *id < 0)
+                    && self.settings.chat_allowed(target)
+                    && self
+                        .bot
+                        .get_chat(target)
+                        .await
+                        .is_ok_and(|chat| chat.id == target && chat.kind == "supergroup")
+                    && self.bot.get_chat_member(target, self.bot.id).await.is_ok_and(|member| {
+                        member.user.id == self.bot.id && matches!(member.status.as_str(), "creator" | "administrator")
+                    })
+                {
+                    self.set_raid(target, action).await?.into()
+                } else {
+                    texts::RAID_USAGE.into()
+                }
+            }
+            _ => texts::RAID_USAGE.into(),
+        };
+        if admin_chat {
+            self.send_to_message(message, &text, None, true).await?;
+        } else {
+            self.reply_temp(message, &text, REPLY_TTL).await;
+        }
+        Ok(())
+    }
+
+    async fn set_raid(&self, chat_id: i64, action: &str) -> Result<&'static str, DbError> {
+        if action == "on" {
+            self.verifier.raid_on(chat_id).await?;
+            Ok(texts::RAID_ON)
+        } else if self.verifier.raid_off(chat_id).await? {
+            Ok(texts::RAID_OFF)
+        } else {
+            Ok(texts::RAID_ALREADY_OFF)
+        }
+    }
+
     pub(super) async fn cmd_kick(&self, message: &Message, args: &str) -> HandlerResult {
         if !self.command_allowed(message) {
             return Ok(());

@@ -224,15 +224,17 @@ pub(crate) enum Cohort {
     Positive,
     VerificationRejected { at: i64 },
     UnstartedTimeout { at: i64 },
+    RaidJoin { at: i64 },
     Baseline,
     Trusted,
 }
 
 impl Cohort {
-    fn gate_evidence(&self) -> Option<(bool, i64)> {
+    fn gate_evidence(&self) -> Option<(u8, i64)> {
         match *self {
-            Self::VerificationRejected { at } => Some((false, at)),
-            Self::UnstartedTimeout { at } => Some((true, at)),
+            Self::VerificationRejected { at } => Some((0, at)),
+            Self::UnstartedTimeout { at } => Some((1, at)),
+            Self::RaidJoin { at } => Some((2, at)),
             _ => None,
         }
     }
@@ -247,7 +249,7 @@ pub(crate) struct Episode {
 }
 
 #[derive(Default, Serialize)]
-pub(crate) struct VerificationCounts {
+pub(crate) struct EvidenceCounts {
     pub hits: usize,
     pub known: usize,
     pub days: usize,
@@ -256,25 +258,18 @@ pub(crate) struct VerificationCounts {
     pub chats: BTreeMap<i64, usize>,
 }
 
-impl VerificationCounts {
+impl EvidenceCounts {
     fn is_empty(&self) -> bool {
         self.known == 0
     }
-}
 
-#[derive(Default, Serialize)]
-pub(crate) struct UnstartedTimeoutCounts {
-    pub hits: usize,
-    pub known: usize,
-    pub days: usize,
-    pub lift: f64,
-    #[serde(skip)]
-    pub chats: BTreeMap<i64, usize>,
-}
-
-impl UnstartedTimeoutCounts {
-    fn is_empty(&self) -> bool {
-        self.known == 0
+    fn count(&mut self, row: &Episode, hit: bool, days: &mut HashSet<i64>) {
+        self.known += 1;
+        if hit {
+            self.hits += 1;
+            days.insert(row.day);
+            *self.chats.entry(row.chat).or_default() += 1;
+        }
     }
 }
 
@@ -289,27 +284,30 @@ pub(crate) struct Counts {
     pub trusted_hits: usize,
     pub trusted_known: usize,
     pub lift: f64,
-    #[serde(skip_serializing_if = "VerificationCounts::is_empty")]
-    pub verification: VerificationCounts,
-    #[serde(skip_serializing_if = "UnstartedTimeoutCounts::is_empty")]
-    pub unstarted_timeout: UnstartedTimeoutCounts,
+    #[serde(skip_serializing_if = "EvidenceCounts::is_empty")]
+    pub verification: EvidenceCounts,
+    #[serde(skip_serializing_if = "EvidenceCounts::is_empty")]
+    pub unstarted_timeout: EvidenceCounts,
+    #[serde(skip_serializing_if = "EvidenceCounts::is_empty")]
+    pub raid_join: EvidenceCounts,
     #[serde(skip)]
     pub chats: BTreeMap<i64, (usize, usize, usize)>,
 }
 
 impl Counts {
-    fn qualification(&self) -> ([bool; 7], [Option<f64>; 3]) {
+    fn qualification(&self) -> ([bool; 7], [Option<f64>; 4]) {
         let moderator = self.accounts >= MIN_ACCOUNTS && self.positive_days >= 2;
-        let verification = self.verification.hits >= MIN_ACCOUNTS && self.verification.days >= 2;
-        let timeout = self.unstarted_timeout.hits >= MIN_ACCOUNTS && self.unstarted_timeout.days >= 2;
+        let evidence = [&self.verification, &self.unstarted_timeout, &self.raid_join];
+        let [verification, timeout, raid] = evidence.map(|counts| counts.hits >= MIN_ACCOUNTS && counts.days >= 2);
         let lifts = [
             (moderator && self.lift >= MIN_LIFT).then_some(self.lift),
             (verification && self.verification.lift >= MIN_LIFT).then_some(self.verification.lift),
             (timeout && self.unstarted_timeout.lift >= MIN_LIFT).then_some(self.unstarted_timeout.lift),
+            (raid && self.raid_join.lift >= MIN_LIFT).then_some(self.raid_join.lift),
         ];
         let gates = [
             true,
-            moderator || verification || timeout,
+            moderator || verification || timeout || raid,
             self.baseline_known >= MIN_BASELINE,
             self.trusted_known >= MIN_TRUSTED,
             lifts.iter().any(Option::is_some),
@@ -375,6 +373,7 @@ fn measure(rule: Conjunction, episodes: &[Episode]) -> Counts {
     let mut days = HashSet::new();
     let mut verification_days = HashSet::new();
     let mut unstarted_days = HashSet::new();
+    let mut raid_days = HashSet::new();
     for row in episodes.iter().filter(|row| rule.known(&row.cells)) {
         let hit = rule.hits(&row.cells);
         let chat = counts.chats.entry(row.chat).or_default();
@@ -389,22 +388,13 @@ fn measure(rule: Conjunction, episodes: &[Episode]) -> Counts {
                 }
             }
             Cohort::VerificationRejected { .. } => {
-                let evidence = &mut counts.verification;
-                evidence.known += 1;
-                if hit {
-                    evidence.hits += 1;
-                    verification_days.insert(row.day);
-                    *evidence.chats.entry(row.chat).or_default() += 1;
-                }
+                counts.verification.count(row, hit, &mut verification_days);
             }
             Cohort::UnstartedTimeout { .. } => {
-                let evidence = &mut counts.unstarted_timeout;
-                evidence.known += 1;
-                if hit {
-                    evidence.hits += 1;
-                    unstarted_days.insert(row.day);
-                    *evidence.chats.entry(row.chat).or_default() += 1;
-                }
+                counts.unstarted_timeout.count(row, hit, &mut unstarted_days);
+            }
+            Cohort::RaidJoin { .. } => {
+                counts.raid_join.count(row, hit, &mut raid_days);
             }
             Cohort::Baseline => {
                 counts.baseline_known += 1;
@@ -422,17 +412,20 @@ fn measure(rule: Conjunction, episodes: &[Episode]) -> Counts {
     counts.positive_days = days.len();
     counts.verification.days = verification_days.len();
     counts.unstarted_timeout.days = unstarted_days.len();
+    counts.raid_join.days = raid_days.len();
     let frequency = |hits, known| (hits as f64 + 0.5) / (known as f64 + 1.0);
     let baseline_frequency = frequency(counts.baseline_hits, counts.baseline_known);
     if counts.positive_known > 0 {
         counts.lift = frequency(counts.positive_hits, counts.positive_known) / baseline_frequency;
     }
-    if !counts.verification.is_empty() {
-        counts.verification.lift = frequency(counts.verification.hits, counts.verification.known) / baseline_frequency;
-    }
-    if !counts.unstarted_timeout.is_empty() {
-        let timeout = &mut counts.unstarted_timeout;
-        timeout.lift = frequency(timeout.hits, timeout.known) / baseline_frequency;
+    for evidence in [
+        &mut counts.verification,
+        &mut counts.unstarted_timeout,
+        &mut counts.raid_join,
+    ] {
+        if !evidence.is_empty() {
+            evidence.lift = frequency(evidence.hits, evidence.known) / baseline_frequency;
+        }
     }
     counts
 }
@@ -441,10 +434,10 @@ pub(crate) fn dedup_gate_evidence(episodes: Vec<Episode>) -> Vec<Episode> {
     // Choose one eligible episode per account in each group before measuring any predicate.
     let mut latest = BTreeMap::new();
     for (index, row) in episodes.iter().enumerate() {
-        if let Some((unstarted, at)) = row.cohort.gate_evidence() {
+        if let Some((group, at)) = row.cohort.gate_evidence() {
             let current = (at, row.chat, index);
             latest
-                .entry((row.user, unstarted))
+                .entry((row.user, group))
                 .and_modify(|previous| *previous = current.max(*previous))
                 .or_insert(current);
         }
@@ -455,7 +448,7 @@ pub(crate) fn dedup_gate_evidence(episodes: Vec<Episode>) -> Vec<Episode> {
         .filter(|(index, row)| {
             row.cohort
                 .gate_evidence()
-                .is_none_or(|(unstarted, _)| latest[&(row.user, unstarted)].2 == *index)
+                .is_none_or(|(group, _)| latest[&(row.user, group)].2 == *index)
         })
         .map(|(_, row)| row)
         .collect()

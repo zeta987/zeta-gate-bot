@@ -81,6 +81,45 @@ fn legacy_snapshot(conn: &Connection, tables: &[String]) -> BTreeMap<String, (Ro
 }
 
 #[tokio::test]
+async fn raid_migration_adds_tables_and_preserves_their_data_on_reopen() {
+    let (_dir, path) = fixture_copy();
+    let tables = ["gate_raids".to_owned(), "gate_raid_joiners".to_owned()];
+    let before = Connection::open(&path).unwrap();
+    assert!(
+        rows(
+            &before,
+            "SELECT name FROM sqlite_schema WHERE name IN ('gate_raids','gate_raid_joiners')"
+        )
+        .is_empty()
+    );
+    drop(before);
+
+    let db = Db::open(&path).await.unwrap();
+    let session = db.get_session(PENDING).await.unwrap().unwrap();
+    let migrated = Connection::open(&path).unwrap();
+    migrated
+        .execute(
+            "INSERT INTO gate_raids(id,chat_id,started_at,manual,trigger,joins,silent_removals)
+             VALUES (1,?1,?2,1,'manual',1,1)",
+            rusqlite::params![CHAT, NOW],
+        )
+        .unwrap();
+    migrated
+        .execute(
+            "INSERT INTO gate_raid_joiners(raid_id,chat_id,user_id,at) VALUES (1,?1,42,?2)",
+            rusqlite::params![CHAT, NOW],
+        )
+        .unwrap();
+    let snapshot = legacy_snapshot(&migrated, &tables);
+    drop(migrated);
+    db.close().await.unwrap();
+
+    let reopened = Db::open(&path).await.unwrap();
+    assert_eq!(reopened.get_session(PENDING).await.unwrap(), Some(session));
+    assert_eq!(legacy_snapshot(&Connection::open(&path).unwrap(), &tables), snapshot);
+}
+
+#[tokio::test]
 async fn adopts_python_fixture_in_place_without_changing_legacy_schema_or_rows() {
     let (_dir, path) = fixture_copy();
     let before = Connection::open(&path).unwrap();

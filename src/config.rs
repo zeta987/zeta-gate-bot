@@ -138,6 +138,10 @@ pub struct Settings {
     pub rate_limit_max_keys: i64,
     pub attest_mode: AttestMode,
     pub account_scan: bool,
+    pub raid_joins_per_minute: usize,
+    pub raid_joins_per_5_minutes: usize,
+    pub raid_min_seconds: i64,
+    pub raid_end_below_joins_per_5_minutes: usize,
     pub probation_seconds: i64,
     pub probation_allow_photos: bool,
     pub moderation_mode: ModerationMode,
@@ -185,6 +189,13 @@ impl fmt::Debug for Settings {
             .field("gemini_api_key", &self.gemini_api_key.as_ref().map(|_| "[redacted]"))
             .field("web_port", &self.web_port)
             .field("attest_mode", &self.attest_mode)
+            .field("raid_joins_per_minute", &self.raid_joins_per_minute)
+            .field("raid_joins_per_5_minutes", &self.raid_joins_per_5_minutes)
+            .field("raid_min_seconds", &self.raid_min_seconds)
+            .field(
+                "raid_end_below_joins_per_5_minutes",
+                &self.raid_end_below_joins_per_5_minutes,
+            )
             .field("moderation_mode", &self.moderation_mode)
             .field("moderation_mode_overrides", &self.moderation_mode_overrides)
             .field("llm_mode", &self.llm_mode)
@@ -303,6 +314,22 @@ impl Settings {
                     },
                 })
             }
+        };
+        let raid_positive = |name, default| {
+            let value = match lookup(name)? {
+                Some(value) => integer(name, &value)?,
+                None => default,
+            };
+            (value > 0).then_some(value).ok_or(SettingsError::Invalid {
+                name,
+                expected: "a positive integer",
+            })
+        };
+        let raid_count = |name, default| {
+            usize::try_from(raid_positive(name, default)?).map_err(|_| SettingsError::Invalid {
+                name,
+                expected: "a positive join count",
+            })
         };
 
         let bot_token = required("BOT_TOKEN")?;
@@ -439,6 +466,10 @@ impl Settings {
                 "off or log",
             )?,
             account_scan: strict_boolean("ACCOUNT_SCAN", true)?,
+            raid_joins_per_minute: raid_count("RAID_JOINS_PER_MINUTE", 10)?,
+            raid_joins_per_5_minutes: raid_count("RAID_JOINS_PER_5_MINUTES", 15)?,
+            raid_min_seconds: raid_positive("RAID_MIN_SECONDS", 600)?,
+            raid_end_below_joins_per_5_minutes: raid_count("RAID_END_BELOW_JOINS_PER_5_MINUTES", 5)?,
             probation_seconds,
             probation_allow_photos: strict_boolean("PROBATION_ALLOW_PHOTOS", true)?,
             moderation_mode: optional("MODERATION_MODE")?
@@ -963,6 +994,25 @@ mod tests {
                 matches!(result, Err(SettingsError::Invalid { name: NAME, .. })),
                 "{key}={value:?} unexpectedly produced {result:?}"
             );
+        }
+    }
+
+    #[test]
+    fn raid_settings_require_positive_integers() {
+        let defaults = load(&[]).unwrap();
+        assert_eq!(defaults.raid_joins_per_minute, 10);
+        assert_eq!(defaults.raid_joins_per_5_minutes, 15);
+        assert_eq!(defaults.raid_min_seconds, 600);
+        assert_eq!(defaults.raid_end_below_joins_per_5_minutes, 5);
+        for key in [
+            "RAID_JOINS_PER_MINUTE",
+            "RAID_JOINS_PER_5_MINUTES",
+            "RAID_MIN_SECONDS",
+            "RAID_END_BELOW_JOINS_PER_5_MINUTES",
+        ] {
+            for invalid in ["", "0", "-1", "broken"] {
+                assert!(matches!(load(&[(key, invalid)]), Err(SettingsError::Invalid { name, .. }) if name == key));
+            }
         }
     }
 

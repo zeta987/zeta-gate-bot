@@ -1,14 +1,17 @@
 #![cfg(feature = "lab")]
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 use wiremock::matchers::{body_json, method, path, path_regex};
 use wiremock::{Mock, MockServer, ResponseTemplate};
-use zeta_gate::bot::Dispatcher;
-use zeta_gate::clock::TestClock;
+use zeta_gate::bot::{Dispatcher, texts};
+use zeta_gate::clock::{Clock, TestClock};
 use zeta_gate::config::Settings;
 use zeta_gate::db::moderation::Case;
 use zeta_gate::db::{Db, NewSession, Session};
@@ -19,7 +22,7 @@ use zeta_gate::model::ClientEnv;
 use zeta_gate::tg::testing::FakeTelegram;
 use zeta_gate::tg::types::{Chat, ChatJoinRequest, ChatMember, User};
 use zeta_gate::tg::update::Update;
-use zeta_gate::tg::{Bot, TgError};
+use zeta_gate::tg::{Bot, TelegramApi, TgError};
 
 const CHAT_ID: i64 = -1001234567890;
 const USER_ID: i64 = 42;
@@ -251,6 +254,341 @@ async fn mock_siteverify(server: &MockServer, token: &str, report: Value) {
         .expect(1)
         .mount(server)
         .await;
+}
+
+async fn timeout_fixture(server: &MockServer) -> (Fixture, tempfile::TempDir) {
+    let directory = tempfile::tempdir().unwrap();
+    let db = Db::open(directory.path().join("gate.db")).await.unwrap();
+    let fx = Fixture::with_options(db, &server.uri(), "log", &[("VERIFY_TIMEOUT", "45")]);
+    fx.verifier.bootstrap_cap().await.unwrap();
+    assert_eq!(timeout_sweep_tick(&fx).await, 0);
+    (fx, directory)
+}
+
+fn timeout_evidence(directory: &tempfile::TempDir, session: &Session) -> (i64, Option<i64>) {
+    rusqlite::Connection::open(directory.path().join("gate.db"))
+        .unwrap()
+        .query_row(
+            "SELECT (SELECT count(*) FROM gate_strikes WHERE sid=sessions.sid), unstarted_timeout_at
+             FROM sessions WHERE sid=?1",
+            [&session.sid],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+}
+
+async fn timeout_sweep_tick(fx: &Fixture) -> usize {
+    fx.verifier.probe_cap_health().await;
+    fx.verifier.sweep_once().await.unwrap()
+}
+
+async fn sweep_until(fx: &Fixture, at: i64) -> usize {
+    let mut expired = 0;
+    while fx.clock.unix_seconds() < at {
+        let delay = (at - fx.clock.unix_seconds()).min(5) as u64;
+        fx.clock.advance(Duration::from_secs(delay));
+        expired += timeout_sweep_tick(fx).await;
+    }
+    expired
+}
+
+fn assert_normal_timeout(fx: &Fixture, session: &Session) {
+    assert_eq!(
+        fx.last_call("banChatMember"),
+        json!({"chat_id":session.chat_id,"user_id":USER_ID,"until_date":fx.clock.unix_seconds() + 60})
+    );
+    let notice = fx
+        .fake
+        .calls()
+        .into_iter()
+        .rev()
+        .find(|(method, body)| method == "sendMessage" && body["chat_id"] == session.chat_id)
+        .unwrap()
+        .1;
+    assert_eq!(
+        notice["text"],
+        texts::expired_notice(&texts::mention(USER_ID, &session.user_name), 60)
+    );
+}
+
+async fn dispatch_start(fx: &Fixture, session: &Session) {
+    fx.dispatcher()
+        .dispatch(Update::from_raw(json!({"update_id":4,"message":{
+            "message_id":22,"date":fx.clock.unix_seconds(),"chat":{"id":USER_ID,"type":"private"},
+            "from":fx.user.raw,"text":format!("/start v_{}", session.sid),
+        }})))
+        .await;
+}
+
+#[tokio::test]
+async fn healthy_unstarted_timeout_strikes_and_second_same_group_bans_until_unban() {
+    let server = mock_cap().await;
+    let (fx, directory) = timeout_fixture(&server).await;
+    let first = fx.direct(None).await;
+    assert_eq!(first.prompt_at, Some(NOW as i64));
+    assert_eq!(sweep_until(&fx, first.expires_at).await, 1);
+    assert_eq!(timeout_evidence(&directory, &first), (1, Some(first.expires_at)));
+    assert_normal_timeout(&fx, &first);
+    assert!(fx.db.ban_record(CHAT_ID, USER_ID).await.unwrap().is_none());
+
+    fx.clock.advance(Duration::from_secs(61));
+    timeout_sweep_tick(&fx).await;
+    let second = fx.direct(None).await;
+    assert_eq!(sweep_until(&fx, second.expires_at).await, 1);
+    assert_eq!(timeout_evidence(&directory, &second), (1, Some(second.expires_at)));
+    assert_eq!(
+        fx.last_call("banChatMember"),
+        json!({"chat_id":CHAT_ID,"user_id":USER_ID})
+    );
+    let notice = fx.last_call("sendMessage");
+    assert_eq!(notice["chat_id"], CHAT_ID);
+    let user_mention = texts::mention(USER_ID, &second.user_name);
+    assert_eq!(
+        notice["text"],
+        format!("⌛ {user_mention} 再次逾時未開始驗證，已移出群組並永久封鎖。")
+    );
+    let ban = fx.db.ban_record(CHAT_ID, USER_ID).await.unwrap().unwrap();
+    assert_eq!(ban.banned_at, second.expires_at);
+
+    fx.fake.push_result("getChatMember", Ok(gate_moderator()));
+    fx.fake.push_result("getChatMember", Ok(member("kicked").raw));
+    fx.dispatcher()
+        .dispatch(Update::from_raw(json!({"update_id":5,"message":{
+            "date":fx.clock.unix_seconds(),"chat":fx.chat.raw,"from":{"id":GATE_MODERATOR_ID,"first_name":"alice"},
+            "message_id":23,"text":format!("/unban {USER_ID}"),
+        }})))
+        .await;
+    assert_eq!(
+        fx.last_call("unbanChatMember"),
+        json!({"chat_id":CHAT_ID,"user_id":USER_ID,"only_if_banned":true})
+    );
+    assert!(fx.db.ban_record(CHAT_ID, USER_ID).await.unwrap().is_none());
+    assert_eq!(timeout_evidence(&directory, &first), (0, None));
+    assert_eq!(timeout_evidence(&directory, &second), (0, None));
+
+    fx.clock.advance(Duration::from_secs(1));
+    fx.dispatch_membership(
+        USER_ID,
+        fx.clock.unix_seconds() as u64,
+        member("left"),
+        member("member"),
+    )
+    .await;
+    let rejoined = fx.active().await;
+    assert_eq!(sweep_until(&fx, rejoined.expires_at).await, 1);
+    assert_normal_timeout(&fx, &rejoined);
+    assert_eq!(timeout_evidence(&directory, &rejoined), (1, Some(rejoined.expires_at)));
+}
+
+#[tokio::test]
+async fn timeout_strikes_are_scoped_to_group_and_seven_day_window() {
+    let server = mock_cap().await;
+    let (fx, directory) = timeout_fixture(&server).await;
+    let first = fx.direct(None).await;
+    assert_eq!(sweep_until(&fx, first.expires_at).await, 1);
+    assert_eq!(timeout_evidence(&directory, &first), (1, Some(first.expires_at)));
+
+    let other_chat = Chat::from_raw(json!({"id":-1001234567891i64,"type":"supergroup","title":"Example Group"}));
+    fx.verifier.start_direct(&other_chat, &fx.user, None).await.unwrap();
+    let other = fx.db.active_session(other_chat.id, USER_ID).await.unwrap().unwrap();
+    assert_eq!(sweep_until(&fx, other.expires_at).await, 1);
+    assert_normal_timeout(&fx, &other);
+    assert_eq!(timeout_evidence(&directory, &other), (1, Some(other.expires_at)));
+
+    fx.clock.advance(Duration::from_secs(7 * 86400));
+    timeout_sweep_tick(&fx).await;
+    let after_window = fx.direct(None).await;
+    assert_eq!(sweep_until(&fx, after_window.expires_at).await, 1);
+    assert_normal_timeout(&fx, &after_window);
+    assert_eq!(
+        timeout_evidence(&directory, &after_window),
+        (1, Some(after_window.expires_at))
+    );
+}
+
+#[tokio::test]
+async fn refused_second_strike_ban_keeps_evidence_without_claiming_success() {
+    let server = mock_cap().await;
+    let (fx, directory) = timeout_fixture(&server).await;
+    let first = fx.direct(None).await;
+    assert_eq!(sweep_until(&fx, first.expires_at).await, 1);
+    assert_eq!(timeout_evidence(&directory, &first), (1, Some(first.expires_at)));
+    fx.clock.advance(Duration::from_secs(61));
+    timeout_sweep_tick(&fx).await;
+    let second = fx.direct(None).await;
+    fx.fake.push_result("banChatMember", Ok(json!(false)));
+    let before = fx.fake.calls().len();
+    assert_eq!(sweep_until(&fx, second.expires_at).await, 1);
+    assert_eq!(
+        fx.last_call("banChatMember"),
+        json!({"chat_id":CHAT_ID,"user_id":USER_ID})
+    );
+    assert_eq!(timeout_evidence(&directory, &second), (1, Some(second.expires_at)));
+    assert!(fx.db.ban_record(CHAT_ID, USER_ID).await.unwrap().is_none());
+    let notice = texts::second_strike_notice(&texts::mention(USER_ID, &second.user_name));
+    assert!(
+        !fx.fake.calls()[before..]
+            .iter()
+            .any(|(method, body)| { method == "sendMessage" && body["text"] == notice })
+    );
+}
+
+#[tokio::test]
+async fn restart_in_same_second_does_not_inherit_healthy_verification_window() {
+    let server = mock_cap().await;
+    let (mut fx, directory) = timeout_fixture(&server).await;
+    let session = fx.direct(None).await;
+    assert_eq!(session.prompt_at, Some(NOW as i64));
+    assert_eq!(session.created_at, fx.clock.unix_seconds());
+    fx.verifier = Arc::new(Verifier::new(
+        Bot::new(fx.fake.clone(), BOT_ID, "gatebot"),
+        fx.db.clone(),
+        fx.cap.clone(),
+        fx.settings.clone(),
+        fx.clock.clone(),
+    ));
+    fx.verifier.bootstrap_cap().await.unwrap();
+    assert_eq!(sweep_until(&fx, session.expires_at).await, 1);
+    assert_normal_timeout(&fx, &session);
+    assert_eq!(timeout_evidence(&directory, &session), (0, None));
+}
+
+#[tokio::test]
+async fn opening_bot_conversation_or_page_before_timeout_has_no_strike() {
+    let server = mock_cap().await;
+    for opens_page in [false, true] {
+        let (fx, directory) = timeout_fixture(&server).await;
+        let session = fx.direct(None).await;
+        fx.clock.advance(Duration::from_secs(1));
+        if opens_page {
+            let page = fx
+                .verifier
+                .open_page(&session.sid, SIGNED_USER, "192.0.2.1", "fixture", None)
+                .await
+                .unwrap();
+            assert!(page["pt"].is_string());
+        } else {
+            dispatch_start(&fx, &session).await;
+            let reply = fx.last_call("sendMessage");
+            assert_eq!(reply["chat_id"], USER_ID);
+            assert!(reply["reply_markup"]["inline_keyboard"][0][0]["web_app"]["url"].is_string());
+        }
+        assert_eq!(sweep_until(&fx, session.expires_at).await, 1);
+        assert_normal_timeout(&fx, &session);
+        assert_eq!(timeout_evidence(&directory, &session), (0, None));
+    }
+}
+
+#[tokio::test]
+async fn missing_or_late_prompt_does_not_strike() {
+    let server = mock_cap().await;
+    for delivered_late in [false, true] {
+        let (fx, directory) = timeout_fixture(&server).await;
+        let session = if delivered_late {
+            fx.fake.push_result(
+                "sendMessage",
+                Err(TgError {
+                    retry_after: Some(6),
+                    ..TgError::new(429, "fixture wait before delivery")
+                }),
+            );
+            tokio::time::pause();
+            let (session, ()) = tokio::join!(fx.direct(None), async {
+                while !fx.fake.calls().iter().any(|(method, _)| method == "sendMessage") {
+                    tokio::task::yield_now().await;
+                }
+                fx.clock.advance(Duration::from_secs(6));
+                tokio::time::advance(Duration::from_secs(6)).await;
+            });
+            tokio::time::resume();
+            assert!(session.prompt_message_id.is_some());
+            assert_eq!(session.prompt_at, Some(NOW as i64 + 6));
+            session
+        } else {
+            fx.fake
+                .push_result("sendMessage", Err(TgError::new(403, "fixture denies prompt")));
+            let session = fx.direct(None).await;
+            assert_eq!(session.prompt_message_id, None);
+            assert_eq!(session.prompt_at, None);
+            session
+        };
+        assert_eq!(sweep_until(&fx, session.expires_at).await, 1);
+        assert_eq!(fx.last_call("banChatMember")["until_date"], session.expires_at + 60);
+        assert_eq!(timeout_evidence(&directory, &session), (0, None));
+    }
+}
+
+#[tokio::test]
+async fn recovery_after_cap_outage_inside_the_window_does_not_restore_strike_eligibility() {
+    let server = mock_cap().await;
+    let (fx, directory) = timeout_fixture(&server).await;
+    let session = fx.direct(None).await;
+    let outage = Mock::given(method("GET"))
+        .and(path("/health"))
+        .respond_with(ResponseTemplate::new(503))
+        .with_priority(1)
+        .expect(1..)
+        .mount_as_scoped(&server)
+        .await;
+    assert_eq!(sweep_until(&fx, session.created_at + 20).await, 0);
+    drop(outage);
+    assert_eq!(sweep_until(&fx, session.expires_at).await, 1);
+    assert_normal_timeout(&fx, &session);
+    assert_eq!(timeout_evidence(&directory, &session), (0, None));
+}
+
+struct SlowScan {
+    fake: Arc<FakeTelegram>,
+    entered: Notify,
+    resume: Notify,
+}
+
+impl TelegramApi for SlowScan {
+    fn call_raw<'a>(
+        &'a self,
+        method: &'a str,
+        body: Value,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, TgError>> + Send + 'a>> {
+        Box::pin(async move {
+            if method == "getChat" && body["chat_id"] == USER_ID {
+                self.entered.notify_one();
+                self.resume.notified().await;
+            }
+            self.fake.call_raw(method, body).await
+        })
+    }
+}
+
+#[tokio::test]
+async fn profile_scan_that_outlasts_deadline_preserves_in_window_start() {
+    let server = mock_cap().await;
+    let (mut fx, directory) = timeout_fixture(&server).await;
+    let scan = Arc::new(SlowScan {
+        fake: fx.fake.clone(),
+        entered: Notify::new(),
+        resume: Notify::new(),
+    });
+    fx.verifier = Arc::new(Verifier::new(
+        Bot::new(scan.clone(), BOT_ID, "gatebot"),
+        fx.db.clone(),
+        fx.cap.clone(),
+        fx.settings.clone(),
+        fx.clock.clone(),
+    ));
+    fx.verifier.bootstrap_cap().await.unwrap();
+    let session = fx.direct(None).await;
+    assert_eq!(sweep_until(&fx, session.expires_at - 5).await, 0);
+    let ((), ()) = tokio::join!(dispatch_start(&fx, &session), async {
+        tokio::time::timeout(Duration::from_secs(3), scan.entered.notified())
+            .await
+            .unwrap();
+        fx.clock.advance(Duration::from_secs(6));
+        scan.resume.notify_one();
+    });
+    assert_eq!(fx.last_call("sendMessage")["text"], texts::LINK_INVALID);
+    assert_eq!(timeout_sweep_tick(&fx).await, 1);
+    assert_normal_timeout(&fx, &session);
+    assert_eq!(timeout_evidence(&directory, &session), (0, None));
 }
 
 fn member(status: &str) -> ChatMember {

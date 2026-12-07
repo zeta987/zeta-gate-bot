@@ -13,6 +13,10 @@ pub fn fail_ban_seconds(previous_failures: i64) -> i64 {
     FAIL_BAN_STEPS[previous_failures.clamp(0, FAIL_BAN_STEPS.len() as i64 - 1) as usize]
 }
 
+pub fn unstarted_strike(delivered: bool, started: bool, healthy_whole_window: bool, raid_active: bool) -> bool {
+    delivered && !started && healthy_whole_window && !raid_active
+}
+
 pub fn tenure_days(joined_at: Option<i64>, now: i64) -> Option<i64> {
     joined_at.map(|joined_at| (now.saturating_sub(joined_at) / DAY).max(0))
 }
@@ -177,5 +181,24 @@ fn truthy(value: &Value) -> bool {
         Value::String(value) => !value.is_empty(),
         Value::Array(value) => !value.is_empty(),
         Value::Object(value) => !value.is_empty(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unstarted_strike;
+
+    #[test]
+    fn unstarted_strike_truth_table() {
+        for inputs in 0..16 {
+            let delivered = inputs & 1 != 0;
+            let started = inputs & 2 != 0;
+            let healthy = inputs & 4 != 0;
+            let raid_active = inputs & 8 != 0;
+            assert_eq!(
+                unstarted_strike(delivered, started, healthy, raid_active),
+                inputs == 0b0101
+            );
+        }
     }
 }

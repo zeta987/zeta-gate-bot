@@ -2,6 +2,7 @@
 
 pub mod account;
 pub mod capd;
+mod health;
 pub mod netutil;
 pub mod permissions;
 pub mod policy;

@@ -213,6 +213,7 @@ impl Db {
                 queue_moderation_expiry_restore(&tx, chat_id, user_id, now)?;
             }
             tx.execute("DELETE FROM failures WHERE chat_id=? AND user_id=?", [chat_id, user_id])?;
+            super::gate::clear_gate_strikes(&tx, chat_id, user_id)?;
             tx.commit()?;
             Ok(Some(action_id))
         })

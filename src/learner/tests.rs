@@ -394,7 +394,7 @@ async fn scheduled_digest_offers_verification_evidence_without_moderator_example
 #[test]
 fn feature_digest_fits_with_five_phrase_and_three_feature_candidates() {
     use crate::db::learner::Metrics;
-    use crate::feature_rules::{Candidate, Conjunction, Counts, VerificationCounts};
+    use crate::feature_rules::{Candidate, Conjunction, Counts, UnstartedTimeoutCounts, VerificationCounts};
 
     let phrase = Proposal {
         pattern: Pattern::Term {
@@ -431,6 +431,13 @@ fn feature_digest_fits_with_five_phrase_and_three_feature_candidates() {
                     lift: 50.00,
                     chats: (1..=50).map(|id| (-100_123_000_000 - id, 10)).collect(),
                 },
+                unstarted_timeout: UnstartedTimeoutCounts {
+                    hits: 200,
+                    known: 250,
+                    days: 10,
+                    lift: 25.00,
+                    chats: (1..=50).map(|id| (-100_123_000_000 - id, 4)).collect(),
+                },
                 baseline_hits: 0,
                 trusted_hits: 0,
             },
@@ -448,6 +455,7 @@ fn feature_digest_fits_with_five_phrase_and_three_feature_candidates() {
             hits: 10,
             shadow_rules: 10,
         },
+        [1000, 600, 250],
     );
     assert_eq!(
         text.matches("管理員處置命中 1000 人｜一般 0/1000｜可信任 0/1000")

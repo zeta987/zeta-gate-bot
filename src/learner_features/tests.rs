@@ -1561,7 +1561,7 @@ async fn feature_digest_apply_shadow_trusted_later_outcomes_and_disable() {
     };
     let proposals = vec![candidate("premium+profile_pointer"), candidate("premium+quick_leave")];
     let metrics = f.db.learner_metrics(NOW).await.unwrap();
-    let rendered = crate::bot::texts::learner_digest("", &[], &proposals, &metrics);
+    let rendered = crate::bot::texts::learner_digest("", &[], &proposals, &metrics, [0, 0, 0]);
     assert!(rendered.contains("特徵規則提案"));
     assert!(rendered.contains("Premium ＋ 引導查看個人檔案"));
     assert!(!rendered.contains("@example.test"));

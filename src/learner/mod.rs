@@ -216,7 +216,14 @@ impl Service {
             String::new()
         } else {
             let metrics = self.db.learner_metrics(now).await?;
-            let mut text = texts::learner_digest(&summary, &proposals, &features, &metrics);
+            let evidence_accounts = match self.db.feature_evidence_accounts(self.settings.clone(), now).await {
+                Ok(accounts) => accounts,
+                Err(error) => {
+                    tracing::warn!(%error, "could not count learner evidence accounts");
+                    [0; 3]
+                }
+            };
+            let mut text = texts::learner_digest(&summary, &proposals, &features, &metrics, evidence_accounts);
             // An edited digest can append status for up to eight candidates.
             learner_features::append_stats(&self.db, &self.settings, now, &mut text, 4096 - 192).await;
             text

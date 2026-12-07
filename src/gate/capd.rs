@@ -69,6 +69,13 @@ pub enum CapError {
     InvalidClientIp,
 }
 
+impl CapError {
+    pub(crate) fn is_outage(&self) -> bool {
+        matches!(self, Self::Http(_) | Self::NotReady)
+            || matches!(self, Self::Rejected { status, .. } if status.is_server_error())
+    }
+}
+
 impl From<reqwest::Error> for CapError {
     fn from(error: reqwest::Error) -> Self {
         Self::Http(error.without_url())
@@ -170,14 +177,16 @@ impl CapClient {
         self.http.request(method, url).timeout(REQUEST_TIMEOUT)
     }
 
+    pub async fn health_ok(&self) -> bool {
+        self.request(Method::GET, &["health"])
+            .send()
+            .await
+            .is_ok_and(|resp| resp.status() == StatusCode::OK)
+    }
+
     pub async fn wait_healthy(&self, attempts: usize, delay: Duration) -> Result<(), CapError> {
         for _ in 0..attempts {
-            if self
-                .request(Method::GET, &["health"])
-                .send()
-                .await
-                .is_ok_and(|resp| resp.status() == StatusCode::OK)
-            {
+            if self.health_ok().await {
                 return Ok(());
             }
             tokio::time::sleep(delay).await;
@@ -339,7 +348,16 @@ impl CapClient {
             .send()
             .await?;
         let status = response.status();
-        let data: Value = read_json(response, "siteverify").await?;
+        let data: Value = read_json(response, "siteverify").await.map_err(|error| {
+            if status.is_server_error() && matches!(error, CapError::Malformed(_)) {
+                CapError::Rejected {
+                    operation: "siteverify",
+                    status,
+                }
+            } else {
+                error
+            }
+        })?;
         if !data.is_object() {
             return Ok((
                 status,

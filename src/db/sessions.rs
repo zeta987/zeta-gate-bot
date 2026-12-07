@@ -15,6 +15,7 @@ pub struct Session {
     pub query_id: Option<String>,
     pub user_chat_id: Option<i64>,
     pub prompt_message_id: Option<i64>,
+    pub prompt_at: Option<i64>,
     pub status: String,
     pub created_at: i64,
     pub expires_at: i64,
@@ -46,6 +47,7 @@ impl Session {
             query_id: row.get("query_id")?,
             user_chat_id: row.get("user_chat_id")?,
             prompt_message_id: row.get("prompt_message_id")?,
+            prompt_at: row.get("prompt_at")?,
             status: row.get("status")?,
             created_at: row.get("created_at")?,
             expires_at: row.get("expires_at")?,
@@ -222,8 +224,21 @@ impl Db {
         let sid = sid.to_owned();
         self.call(move |conn| {
             conn.execute(
-                "UPDATE sessions SET prompt_message_id=? WHERE sid=?",
+                "UPDATE sessions SET prompt_message_id=?, prompt_at=NULL WHERE sid=?",
                 params![message_id, sid],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Persist a delivered gate prompt, with the start of its availability window.
+    pub async fn set_delivered_prompt(&self, sid: &str, message_id: i64, at: i64) -> Result<(), DbError> {
+        let sid = sid.to_owned();
+        self.call(move |conn| {
+            conn.execute(
+                "UPDATE sessions SET prompt_message_id=?1, prompt_at=?2 WHERE sid=?3",
+                params![message_id, at, sid],
             )?;
             Ok(())
         })

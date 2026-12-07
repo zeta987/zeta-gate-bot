@@ -16,12 +16,13 @@ use tokio::time::Instant;
 
 use super::account::account_flag_with_profile;
 use super::capd::{CapClient, CapError};
+use super::health::CapHealth;
 use super::permissions::{
     ALL_PERMISSIONS, NO_PERMISSIONS, PermissionPayload, TELEGRAM_MIN_UNTIL_SECS, apply_permission, choose_restore,
     is_our_mute, is_verification_mute, permission_changed, plan_permissions, restriction_after, restriction_snapshot,
     retry_delay, user_name,
 };
-use super::policy::{CapPolicy, Outcome, decide, fail_ban_seconds};
+use super::policy::{CapPolicy, Outcome, decide, fail_ban_seconds, unstarted_strike};
 use super::tgauth::validate_init_data;
 use crate::bot::texts;
 use crate::clock::Clock;
@@ -40,6 +41,7 @@ use crate::tg::{Bot, TgError};
 const NOTICE_TTL: u64 = 20;
 const ADMIN_CACHE_TTL: Duration = Duration::from_secs(60);
 const FAILURE_WINDOW: i64 = 86_400;
+const PROMPT_DELIVERY_WINDOW: i64 = 5;
 const PRUNE_INTERVAL: Duration = Duration::from_secs(600);
 
 type MemberKey = (i64, i64);
@@ -136,6 +138,8 @@ pub struct Verifier {
     bot: Bot,
     db: Db,
     cap: Arc<CapClient>,
+    cap_health: Mutex<CapHealth>,
+    cap_probe_lock: AsyncMutex<()>,
     settings: Arc<Settings>,
     clock: Arc<dyn Clock>,
     profile_queue: OnceLock<Arc<ProfileQueue>>,
@@ -152,6 +156,8 @@ impl Verifier {
             bot,
             db,
             cap,
+            cap_health: Mutex::default(),
+            cap_probe_lock: AsyncMutex::default(),
             settings,
             clock,
             profile_queue: OnceLock::new(),
@@ -161,6 +167,42 @@ impl Verifier {
             joining: Mutex::default(),
             background: Mutex::default(),
         }
+    }
+
+    pub async fn bootstrap_cap(&self) -> Result<(), CapError> {
+        let _guard = self.cap_probe_lock.lock().await;
+        self.cap.bootstrap().await?;
+        self.cap_health
+            .lock()
+            .expect("cap health lock poisoned")
+            .bootstrapped(self.clock.unix_seconds());
+        Ok(())
+    }
+
+    pub async fn probe_cap_health(&self) {
+        let Ok(_guard) = self.cap_probe_lock.try_lock() else {
+            return;
+        };
+        let generation = self
+            .cap_health
+            .lock()
+            .expect("cap health lock poisoned")
+            .start_probe(self.clock.unix_seconds());
+        if let Some(generation) = generation {
+            let healthy = self.cap.health_ok().await;
+            self.cap_health.lock().expect("cap health lock poisoned").finish_probe(
+                self.clock.unix_seconds(),
+                healthy,
+                generation,
+            );
+        }
+    }
+
+    pub(crate) fn record_cap_outage(&self) {
+        self.cap_health
+            .lock()
+            .expect("cap health lock poisoned")
+            .outage(self.clock.unix_seconds());
     }
 
     pub(crate) fn profile_lookup_queue(&self) -> Arc<ProfileQueue> {
@@ -343,7 +385,11 @@ impl Verifier {
             members: &self.joining,
             key,
         };
-        let now = self.clock.unix_seconds();
+        let (now, starts_in_baseline_second) = {
+            let health = self.cap_health.lock().expect("cap health lock poisoned");
+            let now = self.clock.unix_seconds();
+            (now, health.starts_in_baseline_second(now))
+        };
         let moderation_mute = self
             .db
             .moderation_mute(chat.id, user.id)
@@ -406,8 +452,15 @@ impl Verifier {
                 restore_perms: restore.as_deref(),
             })
             .await?;
+        if starts_in_baseline_second {
+            self.cap_health
+                .lock()
+                .expect("cap health lock poisoned")
+                .remember_start(sid.clone(), now);
+        }
         if let Some(prompt) = self.send_prompt(chat.id, user.id, &name, &sid).await {
-            self.db.set_prompt(&sid, prompt.message_id).await?;
+            let prompt_at = self.clock.unix_seconds();
+            self.db.set_delivered_prompt(&sid, prompt.message_id, prompt_at).await?;
             tracing::info!(
                 chat_id = chat.id,
                 user_id = user.id,
@@ -612,6 +665,7 @@ impl Verifier {
                 {
                     self.delete_prompt(&session).await;
                     self.db.clear_failures(chat_id, user_id).await?;
+                    self.db.clear_gate_strikes(chat_id, user_id).await?;
                     self.capture_gate(&session, self.clock.unix_seconds(), Event::Verified)
                         .await;
                     tracing::info!(
@@ -665,6 +719,7 @@ impl Verifier {
         if !session.active() || session.expires_at <= self.clock.unix_seconds() {
             return Ok((texts::LINK_INVALID.to_owned(), None));
         }
+        self.db.set_user_chat(sid, chat_id).await?;
         let (flag, profile) = if self.settings.account_scan {
             account_flag_with_profile(&self.bot, &self.db, session.chat_id, session.user_id).await
         } else {
@@ -676,7 +731,6 @@ impl Verifier {
         if let Some(flag) = flag {
             self.db.set_account_flag(sid, flag).await?;
         }
-        self.db.set_user_chat(sid, chat_id).await?;
         if at > 0 && !user.is_bot && user.raw.is_object() && learner_features::enabled(&self.settings, session.chat_id)
         {
             let profile = match profile.filter(|p| p.id == user.id) {
@@ -768,7 +822,10 @@ impl Verifier {
         if data.chat_id.is_some_and(|chat_id| chat_id != session.chat_id) {
             return Err(web_error(StatusCode::FORBIDDEN, "chat", texts::WEB_CHAT));
         }
+        let _guard = self.user_lock(session.chat_id, session.user_id).await;
+        let session = self.current_session(sid).await?;
         if !self.cap.ready().await {
+            self.record_cap_outage();
             return Err(web_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "cap_down",
@@ -846,7 +903,14 @@ impl Verifier {
             tracing::warn!(sid = sid_prefix(&session.sid), "unbound Cap result");
             return Err(web_error(StatusCode::FORBIDDEN, "unbound", texts::WEB_RESULT_UNBOUND));
         };
-        let (cap_status, result) = self.cap.siteverify_response(cap_token).await?;
+        let response = self.cap.siteverify_response(cap_token).await;
+        if response
+            .as_ref()
+            .map_or_else(CapError::is_outage, |(status, _)| status.is_server_error())
+        {
+            self.record_cap_outage();
+        }
+        let (cap_status, result) = response?;
         let since = self.clock.unix_seconds().saturating_sub(3600);
         let ip_users = self.db.max_recent_redeemers(&session.sid, since).await?;
         let decision = decide(
@@ -905,6 +969,7 @@ impl Verifier {
             }
             Outcome::Retry => Ok(json!({"status":"retry","message":texts::WEB_RETRY})),
             Outcome::Review => {
+                let _guard = self.user_lock(session.chat_id, session.user_id).await;
                 self.review_page(session, &decision.reason, &decision.flags, false)
                     .await
             }
@@ -941,6 +1006,7 @@ impl Verifier {
         if session.status != "pending" {
             return Ok(json!({"status":session.status}));
         }
+        let _guard = self.user_lock(session.chat_id, session.user_id).await;
         self.review_page(&session, "user_request", &[], true).await
     }
 
@@ -1041,6 +1107,7 @@ impl Verifier {
             .await;
         }
         self.db.clear_failures(session.chat_id, session.user_id).await?;
+        self.db.clear_gate_strikes(session.chat_id, session.user_id).await?;
         self.capture_gate(session, now, Event::Verified).await;
         tracing::info!(chat_id = session.chat_id, user_id = session.user_id, sid = sid_prefix(&session.sid), %reason, "verification passed");
         Ok(true)
@@ -1333,19 +1400,63 @@ impl Verifier {
         admin: Option<&User>,
     ) -> Result<i64, DbError> {
         let _guard = self.user_lock(session.chat_id, session.user_id).await;
+        let Some(session) = self.db.get_session(&session.sid).await?.filter(Session::active) else {
+            return Ok(0);
+        };
+        self.finalize_fail_locked(&session, reason, flags, expired, admin).await
+    }
+
+    fn eligible_for_unstarted_strike(&self, session: &Session, now: i64) -> bool {
+        let delivered = session.prompt_message_id.is_some_and(|id| id != 0)
+            && session
+                .prompt_at
+                .is_some_and(|at| (0..=PROMPT_DELIVERY_WINDOW).contains(&at.saturating_sub(session.created_at)));
+        let started = session.user_chat_id.is_some() || session.page_token_hash.is_some();
+        let healthy = self
+            .cap_health
+            .lock()
+            .expect("cap health lock poisoned")
+            .healthy_whole_window(&session.sid, session.created_at, now);
+        let raid_active = false; // ticket #4
+        unstarted_strike(delivered, started, healthy, raid_active)
+    }
+
+    async fn finalize_fail_locked(
+        &self,
+        session: &Session,
+        reason: &str,
+        flags: Option<&[String]>,
+        expired: bool,
+        admin: Option<&User>,
+    ) -> Result<i64, DbError> {
         let now = self.clock.unix_seconds();
         let status = if expired { "expired" } else { "failed" };
         let transition = Transition {
             flags,
             ..transition_at(status, now, reason)
         };
-        if !self.db.transition(&session.sid, transition).await? {
-            return Ok(0);
-        }
+        let second_strike = if session.kind == "direct"
+            && expired
+            && reason == "timeout"
+            && flags.is_none()
+            && admin.is_none()
+            && session.expires_at <= now
+            && self.eligible_for_unstarted_strike(session, now)
+        {
+            let Some(repeat) = self.db.expire_with_gate_strike(&session.sid, now).await? else {
+                return Ok(0);
+            };
+            repeat
+        } else {
+            if !self.db.transition(&session.sid, transition).await? {
+                return Ok(0);
+            }
+            false
+        };
         // Failure to deliver the prompt must not count against the member.
         let no_prompt = session.kind == "direct" && session.prompt_message_id.unwrap_or(0) == 0;
         let permanent_admin = admin.filter(|_| session.kind == "direct" && !expired);
-        let permanent = permanent_admin.is_some();
+        let permanent = permanent_admin.is_some() || second_strike;
         let previous = self
             .db
             .failures_since(session.chat_id, session.user_id, now.saturating_sub(FAILURE_WINDOW))
@@ -1359,7 +1470,7 @@ impl Verifier {
             self.db.add_failure(session.chat_id, session.user_id, now).await?;
         }
         if session.kind == "direct" {
-            let target = if permanent {
+            let target = if permanent_admin.is_some() {
                 self.bot
                     .get_chat_member(session.chat_id, session.user_id)
                     .await
@@ -1390,7 +1501,7 @@ impl Verifier {
                     Event::Action { freeze: true }
                 };
                 self.capture_gate(session, now, event).await;
-                if let Some(admin) = permanent_admin {
+                if permanent {
                     let name = target
                         .as_ref()
                         .map(|member| user_name(&member.user))
@@ -1404,7 +1515,7 @@ impl Verifier {
                             name.as_deref().unwrap_or(&session.user_name),
                             username,
                             now,
-                            Some(admin.id),
+                            permanent_admin.map(|admin| admin.id),
                         )
                         .await
                     {
@@ -1416,6 +1527,9 @@ impl Verifier {
                         );
                     }
                 }
+            }
+            if second_strike && banned == Some(false) {
+                tracing::warn!(sid = sid_prefix(&session.sid), "Telegram declined second-strike ban");
             }
             let posted = self
                 .db
@@ -1439,6 +1553,8 @@ impl Verifier {
                 let user_link = texts::mention(session.user_id, &session.user_name);
                 let text = if let Some(admin) = permanent_admin {
                     texts::admin_kicked_notice(&texts::mention(admin.id, &user_name(admin)), &user_link)
+                } else if second_strike {
+                    texts::second_strike_notice(&user_link)
                 } else if expired {
                     texts::expired_notice(&user_link, ban)
                 } else {
@@ -1624,7 +1740,7 @@ impl Verifier {
     pub async fn sweep_once(&self) -> Result<usize, DbError> {
         let due = self.db.due_sessions(self.clock.unix_seconds()).await?;
         for session in &due {
-            if let Err(error) = self.finalize_fail(session, "timeout", None, true, None).await {
+            if let Err(error) = self.expire_if_due(session).await {
                 tracing::error!(sid = sid_prefix(&session.sid), %error, "verification timeout handling failed");
             }
         }
@@ -1635,6 +1751,16 @@ impl Verifier {
             }
         }
         Ok(due.len())
+    }
+
+    async fn expire_if_due(&self, session: &Session) -> Result<(), DbError> {
+        let _guard = self.user_lock(session.chat_id, session.user_id).await;
+        if let Some(session) = self.db.get_session(&session.sid).await?.filter(Session::active)
+            && session.expires_at <= self.clock.unix_seconds()
+        {
+            self.finalize_fail_locked(&session, "timeout", None, true, None).await?;
+        }
+        Ok(())
     }
 
     pub async fn run_sweeper(&self, interval: Duration) {
@@ -1663,6 +1789,7 @@ impl Verifier {
     async fn sweep_loop(&self, interval: Duration) {
         let mut last_prune: Option<Instant> = None;
         loop {
+            self.probe_cap_health().await;
             match self.sweep_once().await {
                 Ok(_) if last_prune.is_none_or(|last| last.elapsed() > PRUNE_INTERVAL) => {
                     match self.db.prune(self.clock.unix_seconds()).await {

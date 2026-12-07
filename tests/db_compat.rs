@@ -111,6 +111,19 @@ async fn adopts_python_fixture_in_place_without_changing_legacy_schema_or_rows()
     assert!(expected.values().all(|(_, rows)| !rows.is_empty()));
     drop(before);
 
+    let (_expected_dir, expected_path) = fixture_copy();
+    let migrated_fixture = Connection::open(expected_path).unwrap();
+    migrated_fixture
+        .execute_batch(
+            "ALTER TABLE sessions ADD COLUMN prompt_at INTEGER;
+         ALTER TABLE sessions ADD COLUMN unstarted_timeout_at INTEGER;
+         CREATE INDEX IF NOT EXISTS sessions_unstarted_timeout ON sessions(unstarted_timeout_at)
+            WHERE unstarted_timeout_at IS NOT NULL;",
+        )
+        .unwrap();
+    let mut expected = expected;
+    expected.extend(legacy_snapshot(&migrated_fixture, &["sessions".into()]));
+
     for _ in 0..2 {
         let db = Db::open(&path).await.unwrap();
         assert!(db.get_session(PENDING).await.unwrap().unwrap().active());
@@ -547,4 +560,93 @@ async fn prunes_service_notices_at_the_message_cutoff() {
 
     assert_eq!(db.user_messages(CHAT, 1000002, 0, 10).await.unwrap(), [2]);
     assert_eq!(rows(&conn, notices), [[Value::Integer(2), Value::Integer(cutoff)]]);
+}
+
+#[tokio::test]
+async fn upgrades_pre_strike_rust_schema_and_reopening_preserves_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("gate.db");
+    Db::open(&path).await.unwrap().close().await.unwrap();
+    let legacy = Connection::open(&path).unwrap();
+    // Recreate the pre-ticket schema in this synthetic database while retaining all other tables.
+    legacy
+        .execute_batch(
+            "DROP TABLE gate_strikes;
+             DROP INDEX sessions_unstarted_timeout;
+             ALTER TABLE sessions DROP COLUMN unstarted_timeout_at;
+             ALTER TABLE sessions DROP COLUMN prompt_at;",
+        )
+        .unwrap();
+    assert_eq!(rows(&legacy, "PRAGMA user_version"), [[Value::Integer(9)]]);
+    legacy.execute(
+        "INSERT INTO sessions (sid,kind,chat_id,user_id,status,created_at,expires_at,prompt_message_id,restore_perms)
+         VALUES ('pre-strike','direct',?1,42,'pending',?2,?3,77,'{}')",
+        [CHAT, NOW, NOW + 60],
+    ).unwrap();
+    drop(legacy);
+
+    let db = Db::open(&path).await.unwrap();
+    let session = db.get_session("pre-strike").await.unwrap().unwrap();
+    assert!(session.active());
+    assert_eq!(session.prompt_message_id, Some(77));
+    assert_eq!(session.prompt_at, None);
+    assert_eq!(session.restore_perms.as_deref(), Some("{}"));
+    assert_eq!(
+        rows(
+            &Connection::open(&path).unwrap(),
+            "SELECT unstarted_timeout_at FROM sessions"
+        ),
+        [[Value::Null]]
+    );
+
+    db.set_delivered_prompt("pre-strike", 78, NOW + 1).await.unwrap();
+    assert_eq!(
+        db.expire_with_gate_strike("pre-strike", NOW + 60).await.unwrap(),
+        Some(false)
+    );
+    db.close().await.unwrap();
+
+    let tables = ["sessions".into(), "gate_strikes".into()];
+    let expected = legacy_snapshot(&Connection::open(&path).unwrap(), &tables);
+    let db = Db::open(&path).await.unwrap();
+    let saved = db.get_session("pre-strike").await.unwrap().unwrap();
+    assert_eq!(saved.status, "expired");
+    assert_eq!(saved.prompt_message_id, Some(78));
+    assert_eq!(saved.prompt_at, Some(NOW + 1));
+    db.close().await.unwrap();
+    assert_eq!(legacy_snapshot(&Connection::open(&path).unwrap(), &tables), expected);
+}
+
+#[tokio::test]
+async fn pruning_at_seven_days_keeps_strike_and_longer_learner_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("gate.db");
+    let db = Db::open(&path).await.unwrap();
+    let strike_at = NOW + 60;
+    let session = NewSession {
+        kind: "direct",
+        query_id: None,
+        ..new_session("test-timeout")
+    };
+    db.create_session(session).await.unwrap();
+    assert_eq!(
+        db.expire_with_gate_strike("test-timeout", strike_at).await.unwrap(),
+        Some(false)
+    );
+
+    let conn = Connection::open(path).unwrap();
+    db.prune(strike_at + 7 * DAY).await.unwrap();
+    assert_eq!(
+        rows(&conn, "SELECT at FROM gate_strikes"),
+        [[Value::Integer(strike_at)]]
+    );
+    db.prune(strike_at + 8 * DAY + 1).await.unwrap();
+    assert!(rows(&conn, "SELECT at FROM gate_strikes").is_empty());
+    db.prune(strike_at + 30 * DAY).await.unwrap();
+    assert_eq!(
+        rows(&conn, "SELECT unstarted_timeout_at FROM sessions"),
+        [[Value::Integer(strike_at)]]
+    );
+    db.prune(strike_at + 30 * DAY + 1).await.unwrap();
+    assert!(db.get_session("test-timeout").await.unwrap().is_none());
 }

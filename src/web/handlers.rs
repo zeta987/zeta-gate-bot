@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 
 use crate::bot::texts;
 use crate::db::{CapSlot, DbError};
-use crate::gate::capd::CapError;
+use crate::gate::capd::{CapError, ProxyResult};
 use crate::gate::verifier::{VerifierError, WebError, digest};
 use crate::model::ClientEnv;
 
@@ -179,11 +179,21 @@ pub(super) async fn health(State(state): State<Arc<WebState>>, Extension(client)
     Json(json!({"ok": true, "cap": state.cap.ready().await, "edge": edge}))
 }
 
+fn record_proxy_health(state: &WebState, result: Result<ProxyResult, CapError>) -> Result<ProxyResult, Failure> {
+    if result
+        .as_ref()
+        .map_or_else(CapError::is_outage, |result| result.status.is_server_error())
+    {
+        state.verifier.record_cap_outage();
+    }
+    result.map_err(Failure::from)
+}
+
 pub(super) async fn cap_asset(
     State(state): State<Arc<WebState>>,
     Path(name): Path<String>,
 ) -> Result<Response, Failure> {
-    let asset = state.cap.asset(&name).await?;
+    let asset = record_proxy_health(&state, state.cap.asset(&name).await)?;
     let mut response = Response::new(Body::from(asset.body));
     *response.status_mut() = asset.status;
     let content_type = asset
@@ -380,7 +390,10 @@ pub(super) async fn cap_proxy(
             ));
         }
     };
-    let result = state.cap.forward(action.name(), body, &headers, &client.ip).await?;
+    let result = record_proxy_health(
+        &state,
+        state.cap.forward(action.name(), body, &headers, &client.ip).await,
+    )?;
     let data = (result.status == StatusCode::OK).then(|| result.json()).flatten();
     if let Some(token) = data.as_ref().and_then(|data| data.get("token")).and_then(Value::as_str) {
         state

@@ -556,6 +556,61 @@ async fn timeout_sweeper_kicks() {
 }
 
 #[tokio::test]
+async fn cap_proxy_outage_in_another_session_prevents_timeout_strike() {
+    const OTHER_USER_ID: i64 = 1_000_001;
+
+    for proxy_status in [StatusCode::OK, StatusCode::SERVICE_UNAVAILABLE] {
+        let flow = Flow::normal().await;
+        flow.verifier.probe_cap_health().await;
+        let sid = flow.start(USER_ID).await;
+        let session = flow.db.get_session(&sid).await.unwrap().unwrap();
+        assert!(session.prompt_message_id.is_some_and(|id| id != 0));
+        assert_eq!(session.prompt_at, Some(NOW));
+
+        flow.clock.advance(Duration::from_secs(5));
+        let other_sid = flow.start(OTHER_USER_ID).await;
+        let pt = flow.open(&other_sid, OTHER_USER_ID, None, CLIENT_IP).await;
+        if proxy_status.is_server_error() {
+            Mock::given(method("POST"))
+                .and(path("/test-site/challenge"))
+                .respond_with(ResponseTemplate::new(proxy_status.as_u16()).set_body_json(json!({})))
+                .with_priority(1)
+                .expect(1)
+                .mount(&flow.cap)
+                .await;
+        }
+        assert_eq!(flow.challenge(&pt, CLIENT_IP).await.0, proxy_status);
+
+        let swept_at = session.expires_at + 1;
+        flow.clock.set(UNIX_EPOCH + Duration::from_secs(swept_at as u64));
+        flow.verifier.probe_cap_health().await;
+        assert_eq!(flow.verifier.sweep_once().await.unwrap(), 1);
+        assert_eq!(flow.db.get_session(&sid).await.unwrap().unwrap().status, "expired");
+        assert_eq!(flow.sid(OTHER_USER_ID).await, other_sid);
+        assert_eq!(
+            flow.last("banChatMember"),
+            json!({"chat_id":CHAT_ID,"user_id":USER_ID,"until_date":swept_at + 60})
+        );
+
+        let db = rusqlite::Connection::open(&flow.db_path).unwrap();
+        let evidence: (i64, Option<i64>) = db
+            .query_row(
+                "SELECT (SELECT count(*) FROM gate_strikes WHERE sid=sessions.sid), unstarted_timeout_at
+                 FROM sessions WHERE sid=?1",
+                [&sid],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let expected = if proxy_status.is_success() {
+            (1, Some(swept_at))
+        } else {
+            (0, None)
+        };
+        assert_eq!(evidence, expected, "Cap proxy returned {proxy_status}");
+    }
+}
+
+#[tokio::test]
 async fn review_then_admin_pass() {
     let flow = Flow::normal().await;
     let sid = flow.start(USER_ID).await;

@@ -194,7 +194,7 @@ impl Conjunction {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct Cells {
     known: u32,
     yes: u32,
@@ -223,8 +223,19 @@ impl Cells {
 pub(crate) enum Cohort {
     Positive,
     VerificationRejected { at: i64 },
+    UnstartedTimeout { at: i64 },
     Baseline,
     Trusted,
+}
+
+impl Cohort {
+    fn gate_evidence(&self) -> Option<(bool, i64)> {
+        match *self {
+            Self::VerificationRejected { at } => Some((false, at)),
+            Self::UnstartedTimeout { at } => Some((true, at)),
+            _ => None,
+        }
+    }
 }
 
 pub(crate) struct Episode {
@@ -252,6 +263,22 @@ impl VerificationCounts {
 }
 
 #[derive(Default, Serialize)]
+pub(crate) struct UnstartedTimeoutCounts {
+    pub hits: usize,
+    pub known: usize,
+    pub days: usize,
+    pub lift: f64,
+    #[serde(skip)]
+    pub chats: BTreeMap<i64, usize>,
+}
+
+impl UnstartedTimeoutCounts {
+    fn is_empty(&self) -> bool {
+        self.known == 0
+    }
+}
+
+#[derive(Default, Serialize)]
 pub(crate) struct Counts {
     pub positive_hits: usize,
     pub positive_known: usize,
@@ -264,21 +291,25 @@ pub(crate) struct Counts {
     pub lift: f64,
     #[serde(skip_serializing_if = "VerificationCounts::is_empty")]
     pub verification: VerificationCounts,
+    #[serde(skip_serializing_if = "UnstartedTimeoutCounts::is_empty")]
+    pub unstarted_timeout: UnstartedTimeoutCounts,
     #[serde(skip)]
     pub chats: BTreeMap<i64, (usize, usize, usize)>,
 }
 
 impl Counts {
-    fn qualification(&self) -> ([bool; 7], [Option<f64>; 2]) {
+    fn qualification(&self) -> ([bool; 7], [Option<f64>; 3]) {
         let moderator = self.accounts >= MIN_ACCOUNTS && self.positive_days >= 2;
         let verification = self.verification.hits >= MIN_ACCOUNTS && self.verification.days >= 2;
+        let timeout = self.unstarted_timeout.hits >= MIN_ACCOUNTS && self.unstarted_timeout.days >= 2;
         let lifts = [
             (moderator && self.lift >= MIN_LIFT).then_some(self.lift),
             (verification && self.verification.lift >= MIN_LIFT).then_some(self.verification.lift),
+            (timeout && self.unstarted_timeout.lift >= MIN_LIFT).then_some(self.unstarted_timeout.lift),
         ];
         let gates = [
             true,
-            moderator || verification,
+            moderator || verification || timeout,
             self.baseline_known >= MIN_BASELINE,
             self.trusted_known >= MIN_TRUSTED,
             lifts.iter().any(Option::is_some),
@@ -343,6 +374,7 @@ fn measure(rule: Conjunction, episodes: &[Episode]) -> Counts {
     let mut accounts = HashSet::new();
     let mut days = HashSet::new();
     let mut verification_days = HashSet::new();
+    let mut unstarted_days = HashSet::new();
     for row in episodes.iter().filter(|row| rule.known(&row.cells)) {
         let hit = rule.hits(&row.cells);
         let chat = counts.chats.entry(row.chat).or_default();
@@ -357,11 +389,21 @@ fn measure(rule: Conjunction, episodes: &[Episode]) -> Counts {
                 }
             }
             Cohort::VerificationRejected { .. } => {
-                counts.verification.known += 1;
+                let evidence = &mut counts.verification;
+                evidence.known += 1;
                 if hit {
-                    counts.verification.hits += 1;
+                    evidence.hits += 1;
                     verification_days.insert(row.day);
-                    *counts.verification.chats.entry(row.chat).or_default() += 1;
+                    *evidence.chats.entry(row.chat).or_default() += 1;
+                }
+            }
+            Cohort::UnstartedTimeout { .. } => {
+                let evidence = &mut counts.unstarted_timeout;
+                evidence.known += 1;
+                if hit {
+                    evidence.hits += 1;
+                    unstarted_days.insert(row.day);
+                    *evidence.chats.entry(row.chat).or_default() += 1;
                 }
             }
             Cohort::Baseline => {
@@ -379,6 +421,7 @@ fn measure(rule: Conjunction, episodes: &[Episode]) -> Counts {
     counts.accounts = accounts.len();
     counts.positive_days = days.len();
     counts.verification.days = verification_days.len();
+    counts.unstarted_timeout.days = unstarted_days.len();
     let frequency = |hits, known| (hits as f64 + 0.5) / (known as f64 + 1.0);
     let baseline_frequency = frequency(counts.baseline_hits, counts.baseline_known);
     if counts.positive_known > 0 {
@@ -387,18 +430,21 @@ fn measure(rule: Conjunction, episodes: &[Episode]) -> Counts {
     if !counts.verification.is_empty() {
         counts.verification.lift = frequency(counts.verification.hits, counts.verification.known) / baseline_frequency;
     }
+    if !counts.unstarted_timeout.is_empty() {
+        let timeout = &mut counts.unstarted_timeout;
+        timeout.lift = frequency(timeout.hits, timeout.known) / baseline_frequency;
+    }
     counts
 }
 
-pub(crate) fn dedup_verification(episodes: Vec<Episode>) -> Vec<Episode> {
-    // Choose the latest eligible episode before measuring any predicate. Counting every
-    // rejoin could make one repeatedly returning account dominate hits and days.
+pub(crate) fn dedup_gate_evidence(episodes: Vec<Episode>) -> Vec<Episode> {
+    // Choose one eligible episode per account in each group before measuring any predicate.
     let mut latest = BTreeMap::new();
     for (index, row) in episodes.iter().enumerate() {
-        if let Cohort::VerificationRejected { at } = row.cohort {
+        if let Some((unstarted, at)) = row.cohort.gate_evidence() {
             let current = (at, row.chat, index);
             latest
-                .entry(row.user)
+                .entry((row.user, unstarted))
                 .and_modify(|previous| *previous = current.max(*previous))
                 .or_insert(current);
         }
@@ -407,7 +453,9 @@ pub(crate) fn dedup_verification(episodes: Vec<Episode>) -> Vec<Episode> {
         .into_iter()
         .enumerate()
         .filter(|(index, row)| {
-            !matches!(row.cohort, Cohort::VerificationRejected { .. }) || latest[&row.user].2 == *index
+            row.cohort
+                .gate_evidence()
+                .is_none_or(|(unstarted, _)| latest[&(row.user, unstarted)].2 == *index)
         })
         .map(|(_, row)| row)
         .collect()
@@ -418,7 +466,7 @@ pub(crate) fn still_supported(rule: Conjunction, episodes: &[Episode]) -> bool {
 }
 
 pub(crate) fn mine(episodes: Vec<Episode>, existing: HashSet<String>) -> (Vec<Candidate>, Diagnostics) {
-    let episodes = dedup_verification(episodes);
+    let episodes = dedup_gate_evidence(episodes);
     let known_positive = episodes
         .iter()
         .filter(|row| row.cohort == Cohort::Positive && row.cells.known != 0);

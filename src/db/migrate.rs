@@ -449,6 +449,12 @@ pub(super) fn apply(conn: &mut Connection) -> rusqlite::Result<()> {
     if !has_column(&tx, "sessions", "restore_perms")? {
         tx.execute_batch("ALTER TABLE sessions ADD COLUMN restore_perms TEXT")?;
     }
+    if !has_column(&tx, "sessions", "prompt_at")? {
+        tx.execute_batch("ALTER TABLE sessions ADD COLUMN prompt_at INTEGER")?;
+    }
+    if !has_column(&tx, "sessions", "unstarted_timeout_at")? {
+        tx.execute_batch("ALTER TABLE sessions ADD COLUMN unstarted_timeout_at INTEGER")?;
+    }
     tx.execute_batch(V2)?;
     let needs_member_history = !has_column(&tx, "member_meta", "first_seen")?;
     tx.execute_batch(V3)?;
@@ -475,7 +481,16 @@ pub(super) fn apply(conn: &mut Connection) -> rusqlite::Result<()> {
     }
     tx.execute_batch(V4)?;
     tx.execute_batch(
-        "CREATE TABLE IF NOT EXISTS verification_rejections (
+        "CREATE TABLE IF NOT EXISTS gate_strikes (
+            sid TEXT PRIMARY KEY,
+            chat_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS gate_strikes_member ON gate_strikes(chat_id,user_id,at);
+        CREATE INDEX IF NOT EXISTS sessions_unstarted_timeout ON sessions(unstarted_timeout_at)
+            WHERE unstarted_timeout_at IS NOT NULL;
+        CREATE TABLE IF NOT EXISTS verification_rejections (
             sid TEXT NOT NULL,
             attempt_key TEXT NOT NULL,
             at INTEGER NOT NULL,

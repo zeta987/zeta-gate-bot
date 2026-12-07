@@ -106,6 +106,7 @@ impl Db {
                 [now.saturating_sub(gate::REVIEW_WINDOW_SECS)],
             )?;
             tx.execute("DELETE FROM cooldowns WHERE until<?", [now])?;
+            tx.execute("DELETE FROM gate_strikes WHERE at<?", [now.saturating_sub(8 * 86400)])?;
             tx.execute(
                 "DELETE FROM kick_prompts WHERE created_at<?",
                 [now.saturating_sub(86400)],
@@ -117,7 +118,8 @@ impl Db {
             )?;
             tx.execute("DELETE FROM moderation_mutes WHERE until_date<=?", [now])?;
             tx.execute(
-                "DELETE FROM sessions WHERE status NOT IN ('pending','review') AND created_at<?",
+                "DELETE FROM sessions WHERE status NOT IN ('pending','review') AND created_at<?1
+                 AND (unstarted_timeout_at IS NULL OR unstarted_timeout_at<?1)",
                 [now.saturating_sub(30 * 86400)],
             )?;
             registry::prune(&tx, now)?;

@@ -143,8 +143,7 @@ pub async fn run() -> Result<(), Error> {
         Some((sender, task)) => (dispatcher.with_learner(sender), Some(task)),
         None => (dispatcher, None),
     };
-    let (router, limiter) =
-        crate::web::router_and_limiter(settings.clone(), verifier.clone(), cap.clone(), db.clone(), clock);
+    let (router, limiter) = crate::web::router_and_limiter(settings.clone(), verifier.clone(), cap, db.clone(), clock);
     let (stop, shutdown) = watch::channel(false);
     let (first_batch_ready, first_batch) = oneshot::channel();
 
@@ -162,7 +161,7 @@ pub async fn run() -> Result<(), Error> {
             Ok("web server")
         }
     });
-    let cap_task = tokio::spawn(bootstrap_cap(cap));
+    let cap_task = tokio::spawn(bootstrap_cap(verifier.clone()));
     let sweeper = tokio::spawn({
         let verifier = verifier.clone();
         let dispatcher = dispatcher.clone();
@@ -262,10 +261,10 @@ async fn start_services(settings: &Settings) -> Result<(Db, Arc<CapClient>, Bot,
     Ok((db, Arc::new(cap), bot, listener))
 }
 
-async fn bootstrap_cap(cap: Arc<CapClient>) {
+async fn bootstrap_cap(verifier: Arc<Verifier>) {
     let mut delay = 5;
     loop {
-        match cap.bootstrap().await {
+        match verifier.bootstrap_cap().await {
             Ok(()) => {
                 tracing::info!("capd is ready");
                 return;

@@ -245,6 +245,7 @@ mod tests {
             query_id: None,
             user_chat_id: None,
             prompt_message_id: None,
+            prompt_at: None,
             status: "pending".to_owned(),
             created_at: NOW - 100,
             expires_at: NOW + 200,

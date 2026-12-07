@@ -216,6 +216,7 @@ impl Dispatcher {
         )
         .await;
         self.db.clear_failures(chat_id, user_id).await?;
+        self.db.clear_gate_strikes(chat_id, user_id).await?;
         Ok(true)
     }
 

@@ -6,6 +6,7 @@ use super::sessions::{encode_flags, write_page_token};
 use super::{Db, DbError};
 
 pub(super) const REVIEW_WINDOW_SECS: i64 = 600;
+const STRIKE_WINDOW_SECS: i64 = 7 * 86400;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RejectionSource {
@@ -45,7 +46,57 @@ fn append_ip(conn: &Connection, sid: &str, bucket: &str, stage: &str, now: i64) 
     Ok(())
 }
 
+pub(super) fn clear_gate_strikes(conn: &Connection, chat: i64, user: i64) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM gate_strikes WHERE chat_id=?1 AND user_id=?2", [chat, user])?;
+    conn.execute(
+        "UPDATE sessions SET unstarted_timeout_at=NULL
+         WHERE chat_id=?1 AND user_id=?2 AND unstarted_timeout_at IS NOT NULL",
+        [chat, user],
+    )?;
+    Ok(())
+}
+
 impl Db {
+    /// Atomically expire an eligible session and record its strike. Returns whether it was a repeat.
+    pub async fn expire_with_gate_strike(&self, sid: &str, at: i64) -> Result<Option<bool>, DbError> {
+        let sid = sid.to_owned();
+        self.call(move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let member = tx
+                .query_row(
+                    "UPDATE sessions SET status='expired',decided_at=?2,reason='timeout',unstarted_timeout_at=?2
+                 WHERE sid=?1 AND kind='direct' AND status IN ('pending','review') AND expires_at<=?2
+                 RETURNING chat_id,user_id",
+                    params![sid, at],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                )
+                .optional()?;
+            let Some((chat, user)) = member else { return Ok(None) };
+            tx.execute(
+                "INSERT INTO gate_strikes(sid,chat_id,user_id,at) VALUES(?1,?2,?3,?4)",
+                params![sid, chat, user, at],
+            )?;
+            let repeat = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM gate_strikes
+                 WHERE chat_id=?1 AND user_id=?2 AND at>?3 AND at<=?4 AND sid<>?5)",
+                params![chat, user, at.saturating_sub(STRIKE_WINDOW_SECS), at, sid],
+                |row| row.get(0),
+            )?;
+            tx.commit()?;
+            Ok(Some(repeat))
+        })
+        .await
+    }
+
+    pub async fn clear_gate_strikes(&self, chat: i64, user: i64) -> Result<(), DbError> {
+        self.call(move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            clear_gate_strikes(&tx, chat, user)?;
+            tx.commit()
+        })
+        .await
+    }
+
     /// Store only an already-hashed, session-bound challenge or verification token.
     pub(crate) async fn record_verification_rejection(
         &self,

@@ -86,6 +86,10 @@ pub fn expired_notice(user_mention: &str, ban_seconds: i64) -> String {
     )
 }
 
+pub fn second_strike_notice(user_mention: &str) -> String {
+    format!("⌛ {user_mention} 再次逾時未開始驗證，已移出群組並永久封鎖。")
+}
+
 pub fn admin_passed_notice(admin_mention: &str, user_mention: &str) -> String {
     format!("✅ {admin_mention} 已放行 {user_mention}。")
 }
@@ -475,6 +479,7 @@ pub(crate) fn learner_digest(
     proposals: &[crate::db::learner::Proposal],
     features: &[crate::feature_rules::Proposal],
     metrics: &crate::db::learner::Metrics,
+    [moderator_accounts, verification_accounts, unstarted_accounts]: [usize; 3],
 ) -> String {
     use crate::spam::learned::Pattern;
     let mixed = !features.is_empty();
@@ -537,11 +542,28 @@ pub(crate) fn learner_digest(
                 "\n反覆驗證失敗帳號的特徵命中 {}/{} 人｜{} 天｜相對一般組 {:.2} 倍",
                 verification.hits, verification.known, verification.days, verification.lift
             );
+        }
+        let unstarted = &counts.unstarted_timeout;
+        if unstarted.known != 0 {
+            let _ = write!(
+                text,
+                "\n逾時未開始驗證帳號的特徵命中 {}/{} 人｜{} 天｜相對一般組 {:.2} 倍",
+                unstarted.hits, unstarted.known, unstarted.days, unstarted.lift
+            );
+        }
+        if verification.known != 0 || unstarted.known != 0 {
             text.push_str("\n驗證結果反映帳號特徵相似性，供管理員審查。");
         } else {
             let rationale = learner_evidence(&proposal.rationale, 120);
             let _ = write!(text, "\n{}", utf16_prefix(&rationale, 120));
         }
+    }
+    if moderator_accounts != 0 || verification_accounts != 0 || unstarted_accounts != 0 {
+        let _ = write!(
+            text,
+            "\n\n近 30 天證據群組：管理員移出 {} 人、反覆驗證失敗 {} 人、逾時未開始驗證 {} 人。",
+            moderator_accounts, verification_accounts, unstarted_accounts
+        );
     }
     let _ = write!(
         text,
@@ -553,10 +575,11 @@ pub(crate) fn learner_digest(
     for (index, proposal) in features.iter().enumerate() {
         let counts = &proposal.candidate.counts;
         let has_verification = counts.verification.known != 0;
+        let has_unstarted = counts.unstarted_timeout.known != 0;
         let mut chats = std::collections::BTreeMap::new();
         for (&chat, &(p, b, t)) in &counts.chats {
             if p + b + t != 0 {
-                chats.insert(chat, [p, b, t, 0]);
+                chats.insert(chat, [p, b, t, 0, 0]);
             }
         }
         for (&chat, &hits) in &counts.verification.chats {
@@ -564,21 +587,30 @@ pub(crate) fn learner_digest(
                 chats.entry(chat).or_default()[3] = hits;
             }
         }
+        for (&chat, &hits) in &counts.unstarted_timeout.chats {
+            if hits != 0 {
+                chats.entry(chat).or_default()[4] = hits;
+            }
+        }
         let count = chats.len();
         let verification_column = if has_verification { "／驗證失敗" } else { "" };
+        let unstarted_column = if has_unstarted { "／逾時未驗證" } else { "" };
         let header = format!(
-            "\n\n提案 {} 各群命中（管理員處置／一般／可信任{verification_column}，{count} 群）",
+            "\n\n提案 {} 各群命中（管理員處置／一般／可信任{verification_column}{unstarted_column}，{count} 群）",
             proposals.len() + index + 1
         );
         let mut lines = header;
-        for (chat, [p, b, t, v]) in chats.iter().take(4) {
+        for (chat, [p, b, t, v, u]) in chats.iter().take(4) {
             let _ = write!(lines, "\n{chat}　{p}／{b}／{t}");
             if has_verification {
                 let _ = write!(lines, "／{v}");
             }
+            if has_unstarted {
+                let _ = write!(lines, "／{u}");
+            }
         }
         if count > 4 {
-            let [p, b, t, v] = chats.values().skip(4).fold([0; 4], |mut totals, hits| {
+            let [p, b, t, v, u] = chats.values().skip(4).fold([0; 5], |mut totals, hits| {
                 for (total, hit) in totals.iter_mut().zip(hits) {
                     *total += hit;
                 }
@@ -587,6 +619,9 @@ pub(crate) fn learner_digest(
             let _ = write!(lines, "\n其餘 {} 群　{p}／{b}／{t}", count - 4);
             if has_verification {
                 let _ = write!(lines, "／{v}");
+            }
+            if has_unstarted {
+                let _ = write!(lines, "／{u}");
             }
         }
         let size = lines.encode_utf16().count();
@@ -698,4 +733,60 @@ pub(crate) fn learner_review_card(
     }
     text.push_str("\n\n此訊息未經一般審核處置，因命中學習規則而送審");
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::learner_digest;
+    use crate::db::learner::Metrics;
+    use crate::feature_rules::{Candidate, Conjunction, Counts, Proposal};
+
+    #[test]
+    fn learner_digest_reports_unstarted_timeout_summary_and_chat_breakdown() {
+        let chat = -1001234567890;
+        let mut counts = Counts::default();
+        counts.chats.insert(chat, (1, 2, 0));
+        counts.verification.known = 4;
+        counts.verification.hits = 3;
+        counts.verification.chats.insert(chat, 3);
+        counts.unstarted_timeout.known = 6;
+        counts.unstarted_timeout.hits = 5;
+        counts.unstarted_timeout.days = 2;
+        counts.unstarted_timeout.lift = 8.25;
+        counts.unstarted_timeout.chats.insert(chat, 5);
+        let mut proposal = Proposal {
+            candidate: Candidate {
+                rule: Conjunction::parse("premium+bio_destination").unwrap(),
+                counts,
+            },
+            rationale: String::new(),
+        };
+        let metrics = Metrics {
+            positives: 0,
+            negatives: 0,
+            hits: 0,
+            shadow_rules: 0,
+        };
+        let summary = format!(
+            "\n\n近 30 天證據群組：管理員移出 {} 人、反覆驗證失敗 {} 人、逾時未開始驗證 {} 人。",
+            1, 4, 6
+        );
+        let unstarted = format!(
+            "\n逾時未開始驗證帳號的特徵命中 {}/{} 人｜{} 天｜相對一般組 {:.2} 倍",
+            5, 6, 2, 8.25
+        );
+
+        let text = learner_digest("", &[], std::slice::from_ref(&proposal), &metrics, [1, 4, 6]);
+        let (body, footer) = text.split_once(&summary).unwrap();
+        assert!(body.contains(&unstarted));
+        assert!(footer.starts_with("\n\n"));
+        assert!(footer.contains("／逾時未驗證"));
+        assert!(footer.contains(&format!("\n{chat}\u{3000}1\u{ff0f}2\u{ff0f}0\u{ff0f}3\u{ff0f}5")));
+        assert!(text.encode_utf16().count() <= 4096);
+
+        proposal.candidate.counts.unstarted_timeout = Default::default();
+        let text = learner_digest("", &[], &[proposal], &metrics, [0, 0, 0]);
+        assert!(!text.contains(&unstarted));
+        assert!(!text.contains("／逾時未驗證"));
+    }
 }

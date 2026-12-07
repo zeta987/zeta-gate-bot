@@ -34,6 +34,7 @@ use crate::db::{
     Db, DbError, NewSession, PermissionAction, PermissionActionResult, ReviewClaim, ReviewRequest, Session, Transition,
 };
 use crate::learner_features::{self, Event, ProfileQueue};
+use crate::locale::Locale;
 use crate::model::ClientEnv;
 use crate::tg::types::{
     ButtonAction, Chat, ChatAdministrator, ChatJoinRequest, ChatMember, ChatMemberUpdated, InlineKeyboardButton,
@@ -356,10 +357,13 @@ impl Verifier {
         }
     }
 
-    fn prompt_markup(&self, sid: &str, with_verify: bool) -> InlineKeyboardMarkup {
+    fn prompt_markup(&self, locale: Locale, sid: &str, with_verify: bool) -> InlineKeyboardMarkup {
         let mut rows = Vec::new();
         if with_verify {
-            rows.push(vec![button(texts::BTN_VERIFY, ButtonAction::Url(self.deep_link(sid)))]);
+            rows.push(vec![button(
+                texts::group(locale).btn_verify,
+                ButtonAction::Url(self.deep_link(sid)),
+            )]);
         }
         rows.push(vec![
             button(texts::BTN_ADMIN_PASS, ButtonAction::CallbackData(format!("g:p:{sid}"))),
@@ -505,8 +509,9 @@ impl Verifier {
                 .expect("cap health lock poisoned")
                 .remember_start(sid.clone(), now);
         }
-        let text = texts::join_prompt(&texts::mention(user.id, &name), self.settings.verify_timeout);
-        let markup = self.prompt_markup(&sid, true);
+        let locale = self.settings.group_language_for(chat.id);
+        let text = texts::join_prompt_in(locale, &texts::mention(user.id, &name), self.settings.verify_timeout);
+        let markup = self.prompt_markup(locale, &sid, true);
         match self.bot.send_message(chat.id, &text, prompt_options(&markup)).await {
             Ok(prompt) => {
                 let prompt_at = self.clock.unix_seconds();
@@ -1298,7 +1303,8 @@ impl Verifier {
             if !raid_lift {
                 self.delete_prompt(&session).await;
                 let user_link = texts::mention(session.user_id, &session.user_name);
-                self.notice(session.chat_id, &texts::lift_failed(&user_link), 3600)
+                let locale = self.settings.group_language_for(session.chat_id);
+                self.notice(session.chat_id, &texts::lift_failed_in(locale, &user_link), 3600)
                     .await;
             }
         }
@@ -1442,10 +1448,11 @@ impl Verifier {
     async fn announce_direct_pass(&self, session: &Session, payload: &PermissionPayload) {
         self.delete_prompt(session).await;
         let user_link = texts::mention(session.user_id, &session.user_name);
+        let locale = self.settings.group_language_for(session.chat_id);
         let text = if let Some(admin) = &payload.admin {
-            texts::admin_passed_notice(&texts::mention(admin.id, &admin.name), &user_link)
+            texts::admin_passed_notice_in(locale, &texts::mention(admin.id, &admin.name), &user_link)
         } else {
-            texts::passed_notice(&user_link)
+            texts::passed_notice_in(locale, &user_link)
         };
         self.notice(session.chat_id, &text, NOTICE_TTL).await;
         if let Some(chat_id) = session.user_chat_id.filter(|id| *id != 0) {
@@ -1700,14 +1707,15 @@ impl Verifier {
             let suppressed = (expired || second_strike) && self.db.active_raid(session.chat_id).await?.is_some();
             if ((!permanent && !raid_pending_expiry) || banned == Some(true)) && !suppressed {
                 let user_link = texts::mention(session.user_id, &session.user_name);
+                let locale = self.settings.group_language_for(session.chat_id);
                 let text = if let Some(admin) = permanent_admin {
-                    texts::admin_kicked_notice(&texts::mention(admin.id, &user_name(admin)), &user_link)
+                    texts::admin_kicked_notice_in(locale, &texts::mention(admin.id, &user_name(admin)), &user_link)
                 } else if second_strike {
                     texts::second_strike_notice(&user_link)
                 } else if expired {
-                    texts::expired_notice(&user_link, ban)
+                    texts::expired_notice_in(locale, &user_link, ban)
                 } else {
-                    texts::failed_notice(&user_link, ban)
+                    texts::failed_notice_in(locale, &user_link, ban)
                 };
                 self.notice(session.chat_id, &text, NOTICE_TTL).await;
             }
@@ -1797,8 +1805,9 @@ impl Verifier {
             return Ok(claim);
         }
         if session.kind == "direct" {
-            let text = texts::join_prompt_review(&texts::mention(session.user_id, &session.user_name));
-            let markup = self.prompt_markup(&session.sid, false);
+            let locale = self.settings.group_language_for(session.chat_id);
+            let text = texts::join_prompt_review_in(locale, &texts::mention(session.user_id, &session.user_name));
+            let markup = self.prompt_markup(locale, &session.sid, false);
             if let Some(prompt) = session.prompt_message_id.filter(|id| *id != 0)
                 && safe(
                     self.bot
@@ -1855,7 +1864,7 @@ impl Verifier {
                             || (member.status == "administrator" && member.can_restrict_members))
                 })
         {
-            return Ok(texts::ADMIN_ONLY);
+            return Ok(texts::group(self.settings.group_language_for(session.chat_id)).admin_only);
         }
         if approve {
             self.finalize_pass(&session, None, Some(admin)).await?;

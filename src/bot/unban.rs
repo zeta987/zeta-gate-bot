@@ -27,7 +27,9 @@ impl Dispatcher {
                 allowed = self.verifier.can_moderate(chat_id, user.id).await;
             }
             if !allowed {
-                self.reply_temp(message, texts::PERMISSION_DENIED, REPLY_TTL).await;
+                let locale = self.settings.group_language_for(chat_id);
+                self.reply_temp(message, texts::group(locale).permission_denied, REPLY_TTL)
+                    .await;
                 return Ok(());
             }
         }

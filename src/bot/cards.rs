@@ -348,9 +348,14 @@ impl Dispatcher {
         {
             tracing::warn!(case_id = case.id, %error, "could not record moderation learning from automatic ban");
         }
+        let locale = self.settings.group_language_for(case.chat_id);
         match self
             .bot
-            .send_message(case.chat_id, texts::MOD_AUTO_BAN_NOTICE, SendMessageOptions::default())
+            .send_message(
+                case.chat_id,
+                texts::group(locale).mod_auto_ban_notice,
+                SendMessageOptions::default(),
+            )
             .await
         {
             Ok(notice) => self.verifier.delete_later(case.chat_id, vec![notice.message_id], 60),

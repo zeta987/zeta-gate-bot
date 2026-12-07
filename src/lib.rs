@@ -12,6 +12,7 @@ pub mod gate;
 pub mod judge;
 mod learner;
 mod learner_features;
+pub mod locale;
 pub mod model;
 pub mod moderation;
 pub mod spam;

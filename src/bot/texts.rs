@@ -3,8 +3,22 @@
 use std::fmt::Write as _;
 
 use crate::db::moderation::Case;
+use crate::locale::Locale;
 use crate::model::Authored;
 use crate::spam::Tenure;
+
+mod catalog;
+mod duration;
+mod en;
+mod ja;
+mod ru;
+mod zh_cn;
+mod zh_tw;
+
+use catalog::render;
+pub use catalog::{GroupCatalog, group};
+pub use duration::{duration_in, minutes_in};
+use duration::{plural_i64, plural_u64};
 
 pub fn escape(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
@@ -34,26 +48,11 @@ pub fn mention(user_id: i64, name: &str) -> String {
 }
 
 pub fn minutes(seconds: i64) -> String {
-    match seconds {
-        ..60 => format!("{seconds} 秒"),
-        60..3600 => format!("{} 分鐘", seconds / 60),
-        3600..86_400 => format!("{} 小時", seconds / 3600),
-        _ => format!("{} 天", seconds / 86_400),
-    }
+    minutes_in(Locale::ZhTw, seconds)
 }
 
 pub fn duration(seconds: i64) -> String {
-    let seconds = seconds.max(0);
-    let hours = seconds / 3600;
-    let minutes = seconds / 60 % 60;
-    let seconds = seconds % 60;
-    match (hours, minutes, seconds) {
-        (0, 0, seconds) => format!("{seconds} 秒"),
-        (0, minutes, 0) => format!("{minutes} 分鐘"),
-        (0, minutes, seconds) => format!("{minutes} 分 {seconds} 秒"),
-        (hours, 0, _) => format!("{hours} 小時"),
-        (hours, minutes, _) => format!("{hours} 小時 {minutes} 分"),
-    }
+    duration_in(Locale::ZhTw, seconds)
 }
 
 pub fn raid_notice() -> String {
@@ -104,33 +103,62 @@ pub(super) fn raid_status(raid: &crate::db::Raid, now: i64, admin_chat: bool) ->
     status
 }
 
-pub fn join_prompt(user_mention: &str, timeout: i64) -> String {
-    format!(
-        "👋 歡迎 {}！\n為了擋掉廣告機器人，請在 <b>{}</b>內點下方按鈕完成真人驗證。\n驗證完成前暫時無法發言，逾時會被移出群組。",
-        user_mention,
-        minutes(timeout)
+pub fn join_prompt_in(locale: Locale, user_mention: &str, timeout: i64) -> String {
+    let timeout = minutes_in(locale, timeout);
+    render(
+        group(locale).join_prompt,
+        &[("user", user_mention), ("timeout", &timeout)],
     )
 }
 
+pub fn join_prompt(user_mention: &str, timeout: i64) -> String {
+    join_prompt_in(Locale::ZhTw, user_mention, timeout)
+}
+
+pub fn join_prompt_review_in(locale: Locale, user_mention: &str) -> String {
+    render(group(locale).join_prompt_review, &[("user", user_mention)])
+}
+
 pub fn join_prompt_review(user_mention: &str) -> String {
-    format!("⚠️ {user_mention} 的驗證需要管理員確認。\n管理員請用下方按鈕放行或移出。")
+    join_prompt_review_in(Locale::ZhTw, user_mention)
+}
+
+pub fn passed_notice_in(locale: Locale, user_mention: &str) -> String {
+    render(group(locale).passed_notice, &[("user", user_mention)])
 }
 
 pub fn passed_notice(user_mention: &str) -> String {
-    format!("✅ {user_mention} 已通過驗證，歡迎加入！")
+    passed_notice_in(Locale::ZhTw, user_mention)
+}
+
+pub fn failed_notice_in(locale: Locale, user_mention: &str, ban_seconds: i64) -> String {
+    let ban_duration = minutes_in(locale, ban_seconds);
+    render(
+        group(locale).failed_notice,
+        &[("user", user_mention), ("ban_duration", &ban_duration)],
+    )
 }
 
 pub fn failed_notice(user_mention: &str, ban_seconds: i64) -> String {
-    format!(
-        "🚫 {user_mention} 未通過驗證，已移出群組（{}內無法再加入）。",
-        minutes(ban_seconds)
+    failed_notice_in(Locale::ZhTw, user_mention, ban_seconds)
+}
+
+pub fn expired_notice_in(locale: Locale, user_mention: &str, ban_seconds: i64) -> String {
+    let ban_duration = minutes_in(locale, ban_seconds);
+    render(
+        group(locale).expired_notice,
+        &[("user", user_mention), ("ban_duration", &ban_duration)],
     )
 }
 
 pub fn expired_notice(user_mention: &str, ban_seconds: i64) -> String {
-    format!(
-        "⌛ {user_mention} 驗證逾時，已移出群組（{}內無法再加入）。",
-        minutes(ban_seconds)
+    expired_notice_in(Locale::ZhTw, user_mention, ban_seconds)
+}
+
+pub fn admin_passed_notice_in(locale: Locale, admin_mention: &str, user_mention: &str) -> String {
+    render(
+        group(locale).admin_passed_notice,
+        &[("admin", admin_mention), ("user", user_mention)],
     )
 }
 
@@ -139,15 +167,26 @@ pub fn second_strike_notice(user_mention: &str) -> String {
 }
 
 pub fn admin_passed_notice(admin_mention: &str, user_mention: &str) -> String {
-    format!("✅ {admin_mention} 已放行 {user_mention}。")
+    admin_passed_notice_in(Locale::ZhTw, admin_mention, user_mention)
+}
+
+pub fn admin_kicked_notice_in(locale: Locale, admin_mention: &str, user_mention: &str) -> String {
+    render(
+        group(locale).admin_kicked_notice,
+        &[("admin", admin_mention), ("user", user_mention)],
+    )
 }
 
 pub fn admin_kicked_notice(admin_mention: &str, user_mention: &str) -> String {
-    format!("❎ {admin_mention} 已將 {user_mention} 移出群組並永久封鎖。")
+    admin_kicked_notice_in(Locale::ZhTw, admin_mention, user_mention)
+}
+
+pub fn lift_failed_in(locale: Locale, user_mention: &str) -> String {
+    render(group(locale).lift_failed, &[("user", user_mention)])
 }
 
 pub fn lift_failed(user_mention: &str) -> String {
-    format!("⚠️ {user_mention} 已通過驗證，但我無法解除禁言，請管理員手動解除。")
+    lift_failed_in(Locale::ZhTw, user_mention)
 }
 
 pub fn web_review_message(kind: &str) -> &'static str {
@@ -202,50 +241,123 @@ pub fn private_failed(chat_title: &str, ban_seconds: i64) -> String {
     )
 }
 
-pub fn kick_need_days(min_days: i64, days: i64) -> String {
-    format!("群友需要入群滿 <b>{min_days}</b> 天才能使用 /kick（你目前入群 {days} 天）。")
-}
-
-pub fn kick_target_too_old(target_mention: &str, days: i64, max_days: i64) -> String {
-    format!("{target_mention} 已入群 {days} 天（超過 {max_days} 天），群友無法擊落，請管理員處理。")
-}
-
-pub fn kick_cooldown(remaining: i64) -> String {
-    format!(
-        "⏳ 冷卻中，還要等 {}。\n看到廣告可以請其他群友幫忙擊落。",
-        duration(remaining)
+pub fn kick_need_days_in(locale: Locale, min_days: i64, days: i64) -> String {
+    let catalog = group(locale);
+    let min_days_str = min_days.to_string();
+    let days_str = days.to_string();
+    let min_days_unit = catalog.day_unit(plural_i64(locale, min_days));
+    let days_unit = catalog.day_unit(plural_i64(locale, days));
+    render(
+        catalog.kick_need_days,
+        &[
+            ("min_days", &min_days_str),
+            ("min_days_unit", min_days_unit),
+            ("days", &days_str),
+            ("days_unit", days_unit),
+        ],
     )
 }
 
-pub fn kick_confirm(target_mention: &str) -> String {
-    format!("確定要擊落 {target_mention} 嗎？\n\n<b>這個功能只能用來處理廣告帳號，請勿意氣用事。</b>")
+pub fn kick_need_days(min_days: i64, days: i64) -> String {
+    kick_need_days_in(Locale::ZhTw, min_days, days)
 }
 
-fn deleted_notice(deleted: usize) -> String {
+pub fn kick_target_too_old_in(locale: Locale, target_mention: &str, days: i64, max_days: i64) -> String {
+    let catalog = group(locale);
+    let days_str = days.to_string();
+    let max_days_str = max_days.to_string();
+    let days_unit = catalog.day_unit(plural_i64(locale, days));
+    let max_days_unit = catalog.day_unit(plural_i64(locale, max_days));
+    render(
+        catalog.kick_target_too_old,
+        &[
+            ("target", target_mention),
+            ("days", &days_str),
+            ("days_unit", days_unit),
+            ("max_days", &max_days_str),
+            ("max_days_unit", max_days_unit),
+        ],
+    )
+}
+
+pub fn kick_target_too_old(target_mention: &str, days: i64, max_days: i64) -> String {
+    kick_target_too_old_in(Locale::ZhTw, target_mention, days, max_days)
+}
+
+pub fn kick_cooldown_in(locale: Locale, remaining: i64) -> String {
+    let remaining = duration_in(locale, remaining);
+    render(group(locale).kick_cooldown, &[("remaining", &remaining)])
+}
+
+pub fn kick_cooldown(remaining: i64) -> String {
+    kick_cooldown_in(Locale::ZhTw, remaining)
+}
+
+pub fn kick_confirm_in(locale: Locale, target_mention: &str) -> String {
+    render(group(locale).kick_confirm, &[("target", target_mention)])
+}
+
+pub fn kick_confirm(target_mention: &str) -> String {
+    kick_confirm_in(Locale::ZhTw, target_mention)
+}
+
+fn deleted_notice_in(locale: Locale, deleted: usize) -> String {
     if deleted == 0 {
         String::new()
     } else {
-        format!("，並清除 {deleted} 則訊息")
+        let catalog = group(locale);
+        let count = deleted.to_string();
+        let unit = catalog.message_unit(plural_u64(locale, deleted as u64));
+        render(catalog.deleted_notice, &[("count", &count), ("unit", unit)])
     }
 }
 
+pub fn kick_done_in(locale: Locale, actor_mention: &str, target_mention: &str, deleted: usize) -> String {
+    let deleted_notice = deleted_notice_in(locale, deleted);
+    render(
+        group(locale).kick_done,
+        &[
+            ("actor", actor_mention),
+            ("target", target_mention),
+            ("deleted_notice", &deleted_notice),
+        ],
+    )
+}
+
 pub fn kick_done(actor_mention: &str, target_mention: &str, deleted: usize) -> String {
-    format!(
-        "🎯 {actor_mention} 已擊落 {target_mention}{}。",
-        deleted_notice(deleted)
+    kick_done_in(Locale::ZhTw, actor_mention, target_mention, deleted)
+}
+
+pub fn kick_partial_in(locale: Locale, actor_mention: &str, target_mention: &str) -> String {
+    render(
+        group(locale).kick_partial,
+        &[("actor", actor_mention), ("target", target_mention)],
     )
 }
 
 pub fn kick_partial(actor_mention: &str, target_mention: &str) -> String {
-    format!("{actor_mention} 已刪除廣告訊息，但封鎖 {target_mention} 失敗。")
+    kick_partial_in(Locale::ZhTw, actor_mention, target_mention)
+}
+
+pub fn admin_ban_done_in(locale: Locale, target_mention: &str, deleted: usize) -> String {
+    let deleted_notice = deleted_notice_in(locale, deleted);
+    render(
+        group(locale).admin_ban_done,
+        &[("target", target_mention), ("deleted_notice", &deleted_notice)],
+    )
 }
 
 pub fn admin_ban_done(target_mention: &str, deleted: usize) -> String {
-    format!("🔨 已封鎖 {target_mention}{}。", deleted_notice(deleted))
+    admin_ban_done_in(Locale::ZhTw, target_mention, deleted)
+}
+
+pub fn channel_banned_in(locale: Locale, name: &str) -> String {
+    let escaped = escape(name);
+    render(group(locale).channel_banned, &[("name", &escaped)])
 }
 
 pub fn channel_banned(name: &str) -> String {
-    format!("🔨 已封鎖頻道「{}」。", escape(name))
+    channel_banned_in(Locale::ZhTw, name)
 }
 
 pub fn kicked_dm(actor_mention: &str, chat_title: &str) -> String {
@@ -291,32 +403,32 @@ pub fn missing_rights(missing: &[&str]) -> String {
     format!("⚠️ 我缺少以下管理員權限，入群驗證可能無法正常運作：\n• {labels}")
 }
 
-pub const BTN_VERIFY: &str = "🛡️ 開始驗證";
+pub const BTN_VERIFY: &str = group(Locale::ZhTw).btn_verify;
 pub const BTN_ADMIN_PASS: &str = "✅ 管理員放行";
 pub const BTN_ADMIN_KICK: &str = "❎ 管理員移出";
-pub const ADMIN_ONLY: &str = "只有管理員可以操作這個按鈕。";
+pub const ADMIN_ONLY: &str = group(Locale::ZhTw).admin_only;
 pub const SESSION_GONE: &str = "這個驗證已經結束了。";
 pub const DONE: &str = "已處理";
 pub const BTN_OPEN_APP: &str = "🛡️ 開始驗證";
 pub const LINK_INVALID: &str = "這個驗證連結已經失效了。如果你還沒進群，請重新加入群組再試一次。";
 pub const LINK_NOT_YOURS: &str = "這不是你的驗證連結喔，請點自己那則歡迎訊息裡的按鈕。";
 pub const ALREADY_PASSED: &str = "你已經通過驗證了，可以回群組聊天囉！";
-pub const KICK_NEED_REPLY: &str = "用法：回覆廣告訊息輸入 /kick，或輸入 /kick 再 @ 對方（可以從成員清單點選）。";
-pub const KICK_SELF: &str = "不能擊落自己喔 🙃";
-pub const KICK_BOT_SELF: &str = "想擊落我？沒那麼容易 😼";
-pub const KICK_TARGET_ADMIN: &str = "不能擊落管理員。";
-pub const KICK_UNKNOWN_TARGET: &str = "無法辨識要擊落的對象。";
-pub const KICK_CHANNEL_ADMIN_ONLY: &str = "封鎖頻道身分只有管理員可以操作。";
-pub const KICK_NOT_MEMBER: &str = "你不是這個群組的成員，請先加入群組。";
-pub const KICK_FAILED: &str = "擊落失敗，請確認我有封鎖成員的權限。";
-pub const KICK_TARGET_UNKNOWN_TENURE: &str = "無法確認對方的入群時間（可能是我上線前就在群裡的成員），請管理員處理。";
-pub const BTN_KICK_CONFIRM: &str = "🎯 是廣告，擊落！";
-pub const BTN_KICK_CANCEL: &str = "🙈 手滑了";
-pub const KICK_NOT_YOURS: &str = "這不是你的操作。";
-pub const KICK_CANCELLED: &str = "已取消。";
-pub const KICK_STALE: &str = "這個擊落請求已經處理過了。";
-pub const KICK_EXPIRED: &str = "⌛ 擊落確認已逾時，需要的話請重新使用 /kick。";
-pub const PERMISSION_DENIED: &str = "權限不足，只有管理員可以使用這個指令。";
+pub const KICK_NEED_REPLY: &str = group(Locale::ZhTw).kick_need_reply;
+pub const KICK_SELF: &str = group(Locale::ZhTw).kick_self;
+pub const KICK_BOT_SELF: &str = group(Locale::ZhTw).kick_bot_self;
+pub const KICK_TARGET_ADMIN: &str = group(Locale::ZhTw).kick_target_admin;
+pub const KICK_UNKNOWN_TARGET: &str = group(Locale::ZhTw).kick_unknown_target;
+pub const KICK_CHANNEL_ADMIN_ONLY: &str = group(Locale::ZhTw).kick_channel_admin_only;
+pub const KICK_NOT_MEMBER: &str = group(Locale::ZhTw).kick_not_member;
+pub const KICK_FAILED: &str = group(Locale::ZhTw).kick_failed;
+pub const KICK_TARGET_UNKNOWN_TENURE: &str = group(Locale::ZhTw).kick_target_unknown_tenure;
+pub const BTN_KICK_CONFIRM: &str = group(Locale::ZhTw).btn_kick_confirm;
+pub const BTN_KICK_CANCEL: &str = group(Locale::ZhTw).btn_kick_cancel;
+pub const KICK_NOT_YOURS: &str = group(Locale::ZhTw).kick_not_yours;
+pub const KICK_CANCELLED: &str = group(Locale::ZhTw).kick_cancelled;
+pub const KICK_STALE: &str = group(Locale::ZhTw).kick_stale;
+pub const KICK_EXPIRED: &str = group(Locale::ZhTw).kick_expired;
+pub const PERMISSION_DENIED: &str = group(Locale::ZhTw).permission_denied;
 pub const ANONYMOUS_MODERATION_DENIED: &str = "匿名管理員中有人沒有封鎖權限，請改用本人帳號操作。";
 pub const UNBAN_USAGE: &str = "用法：/unban 會列出最近的封鎖名單；也可以 /unban @使用者名稱 或 /unban 名字。";
 pub const UNBAN_LIST_TITLE: &str = "最近被封鎖的成員，點按鈕解除封鎖：";
@@ -324,8 +436,8 @@ pub const UNBAN_LIST_EMPTY: &str = "目前沒有我記錄的封鎖名單。也�
 pub const UNBAN_PICK: &str = "找到多位符合的成員，請選擇要解除封鎖的人：";
 pub const ADMIN_ONLY_COMMAND: &str = "只有能封鎖成員的管理員可以操作。";
 pub const BTN_REJOIN: &str = "重新加入群組";
-pub const ENABLED: &str = "🛡️ 入群驗證已啟用。\n新成員加入時會先禁言，完成真人驗證後自動解除。輸入 /help 查看指令。";
-pub const NOT_ALLOWED_CHAT: &str = "這個機器人只服務特定群組，現在自動離開。";
+pub const ENABLED: &str = group(Locale::ZhTw).enabled;
+pub const NOT_ALLOWED_CHAT: &str = group(Locale::ZhTw).not_allowed_chat;
 
 pub const HELP_PRIVATE: &str = concat!(
     "我是入群驗證機器人 🛡️\n\n",
@@ -339,14 +451,7 @@ pub const HELP_PRIVATE: &str = concat!(
     "/help － 顯示這段說明",
 );
 
-pub const HELP_GROUP: &str = concat!(
-    "<b>指令列表</b>\n",
-    "/kick － 擊落廣告帳號（永久封鎖＋刪除他 48 小時內的訊息）：回覆廣告訊息或 /kick @對方\n",
-    "　• 管理員：立即生效，對象不限（管理員除外）\n",
-    "　• 群友：需入群滿 30 天、只能擊落入群未滿 30 天的人，要按確認，有冷卻\n",
-    "/unban － 管理員專用，解除封鎖：直接輸入會列出封鎖名單\n",
-    "/help － 顯示這段說明",
-);
+pub const HELP_GROUP: &str = group(Locale::ZhTw).help_group;
 
 pub const RIGHT_NAMES: [(&str, &str); 3] = [
     ("can_restrict_members", "封鎖使用者（禁言／移出）"),
@@ -388,7 +493,7 @@ pub const WEB_UNBOUND: &str = "驗證資料不屬於這次驗證，請重新整�
 pub(super) const MOD_AUDIT_HEADER: &str = "🔨 廣告來源已封鎖";
 pub(super) const MOD_SHADOW_HEADER: &str = "🛡️ 廣告審核（影子模式）";
 pub(super) const MOD_REVIEW_HEADER: &str = "🛡️ 廣告審核";
-pub(super) const MOD_AUTO_BAN_NOTICE: &str = "已封鎖廣告來源。";
+pub const MOD_AUTO_BAN_NOTICE: &str = group(Locale::ZhTw).mod_auto_ban_notice;
 pub(super) const MOD_AUTO_DELETED_MUTED: &str = "已刪除訊息並暫時禁言。";
 pub(super) const MOD_AUTO_DELETED: &str = "已刪除訊息。";
 pub(super) const MOD_AUTO_MUTED: &str = "已暫時禁言，未能刪除訊息。";
@@ -818,9 +923,470 @@ pub(crate) fn learner_review_card(
 
 #[cfg(test)]
 mod tests {
-    use super::learner_digest;
+    use std::collections::BTreeMap;
+
+    use super::*;
     use crate::db::learner::Metrics;
     use crate::feature_rules::{Candidate, Conjunction, Counts, Proposal};
+    use crate::locale::ALL;
+
+    fn extract_placeholders(text: &str) -> BTreeMap<&str, usize> {
+        let mut counts = BTreeMap::new();
+        let mut rest = text;
+        while let Some(start) = rest.find('{') {
+            let after = &rest[start + 1..];
+            if let Some(end) = after.find('}') {
+                *counts.entry(&after[..end]).or_insert(0) += 1;
+                rest = &after[end + 1..];
+            } else {
+                break;
+            }
+        }
+        counts
+    }
+
+    fn extract_html_tags(text: &str) -> BTreeMap<&str, usize> {
+        let mut counts = BTreeMap::new();
+        let mut rest = text;
+        while let Some(start) = rest.find('<') {
+            let after = &rest[start..];
+            if let Some(end) = after.find('>') {
+                *counts.entry(&after[..=end]).or_insert(0) += 1;
+                rest = &after[end + 1..];
+            } else {
+                break;
+            }
+        }
+        counts
+    }
+
+    fn count_commands(text: &str) -> BTreeMap<&'static str, usize> {
+        let mut counts = BTreeMap::new();
+        for cmd in ["/kick", "/unban", "/help"] {
+            let n = text.matches(cmd).count();
+            if n > 0 {
+                counts.insert(cmd, n);
+            }
+        }
+        counts
+    }
+
+    fn extract_emojis(text: &str) -> BTreeMap<&'static str, usize> {
+        let mut counts = BTreeMap::new();
+        for emoji in [
+            "🛡️", "🙃", "😼", "🎯", "🙈", "⌛", "👋", "⚠️", "✅", "🚫", "❎", "⏳", "🔨",
+        ] {
+            let n = text.matches(emoji).count();
+            if n > 0 {
+                counts.insert(emoji, n);
+            }
+        }
+        counts
+    }
+
+    #[test]
+    fn legacy_constants_match_zh_tw_catalog_byte_for_byte() {
+        let zh = group(Locale::ZhTw);
+        assert_eq!(BTN_VERIFY, zh.btn_verify);
+        assert_eq!(BTN_VERIFY, "🛡️ 開始驗證");
+        assert_eq!(ADMIN_ONLY, zh.admin_only);
+        assert_eq!(ADMIN_ONLY, "只有管理員可以操作這個按鈕。");
+        assert_eq!(KICK_NEED_REPLY, zh.kick_need_reply);
+        assert_eq!(
+            KICK_NEED_REPLY,
+            "用法：回覆廣告訊息輸入 /kick，或輸入 /kick 再 @ 對方（可以從成員清單點選）。"
+        );
+        assert_eq!(KICK_SELF, zh.kick_self);
+        assert_eq!(KICK_SELF, "不能擊落自己喔 🙃");
+        assert_eq!(KICK_BOT_SELF, zh.kick_bot_self);
+        assert_eq!(KICK_BOT_SELF, "想擊落我？沒那麼容易 😼");
+        assert_eq!(KICK_TARGET_ADMIN, zh.kick_target_admin);
+        assert_eq!(KICK_TARGET_ADMIN, "不能擊落管理員。");
+        assert_eq!(KICK_UNKNOWN_TARGET, zh.kick_unknown_target);
+        assert_eq!(KICK_UNKNOWN_TARGET, "無法辨識要擊落的對象。");
+        assert_eq!(KICK_CHANNEL_ADMIN_ONLY, zh.kick_channel_admin_only);
+        assert_eq!(KICK_CHANNEL_ADMIN_ONLY, "封鎖頻道身分只有管理員可以操作。");
+        assert_eq!(KICK_NOT_MEMBER, zh.kick_not_member);
+        assert_eq!(KICK_NOT_MEMBER, "你不是這個群組的成員，請先加入群組。");
+        assert_eq!(KICK_FAILED, zh.kick_failed);
+        assert_eq!(KICK_FAILED, "擊落失敗，請確認我有封鎖成員的權限。");
+        assert_eq!(KICK_TARGET_UNKNOWN_TENURE, zh.kick_target_unknown_tenure);
+        assert_eq!(
+            KICK_TARGET_UNKNOWN_TENURE,
+            "無法確認對方的入群時間（可能是我上線前就在群裡的成員），請管理員處理。"
+        );
+        assert_eq!(BTN_KICK_CONFIRM, zh.btn_kick_confirm);
+        assert_eq!(BTN_KICK_CONFIRM, "🎯 是廣告，擊落！");
+        assert_eq!(BTN_KICK_CANCEL, zh.btn_kick_cancel);
+        assert_eq!(BTN_KICK_CANCEL, "🙈 手滑了");
+        assert_eq!(KICK_NOT_YOURS, zh.kick_not_yours);
+        assert_eq!(KICK_NOT_YOURS, "這不是你的操作。");
+        assert_eq!(KICK_CANCELLED, zh.kick_cancelled);
+        assert_eq!(KICK_CANCELLED, "已取消。");
+        assert_eq!(KICK_STALE, zh.kick_stale);
+        assert_eq!(KICK_STALE, "這個擊落請求已經處理過了。");
+        assert_eq!(KICK_EXPIRED, zh.kick_expired);
+        assert_eq!(KICK_EXPIRED, "⌛ 擊落確認已逾時，需要的話請重新使用 /kick。");
+        assert_eq!(PERMISSION_DENIED, zh.permission_denied);
+        assert_eq!(PERMISSION_DENIED, "權限不足，只有管理員可以使用這個指令。");
+        assert_eq!(ENABLED, zh.enabled);
+        assert_eq!(
+            ENABLED,
+            "🛡️ 入群驗證已啟用。\n新成員加入時會先禁言，完成真人驗證後自動解除。輸入 /help 查看指令。"
+        );
+        assert_eq!(NOT_ALLOWED_CHAT, zh.not_allowed_chat);
+        assert_eq!(NOT_ALLOWED_CHAT, "這個機器人只服務特定群組，現在自動離開。");
+        assert_eq!(HELP_GROUP, zh.help_group);
+        assert_eq!(
+            HELP_GROUP,
+            concat!(
+                "<b>指令列表</b>\n",
+                "/kick － 擊落廣告帳號（永久封鎖＋刪除他 48 小時內的訊息）：回覆廣告訊息或 /kick @對方\n",
+                "　• 管理員：立即生效，對象不限（管理員除外）\n",
+                "　• 群友：需入群滿 30 天、只能擊落入群未滿 30 天的人，要按確認，有冷卻\n",
+                "/unban － 管理員專用，解除封鎖：直接輸入會列出封鎖名單\n",
+                "/help － 顯示這段說明",
+            )
+        );
+        assert_eq!(MOD_AUTO_BAN_NOTICE, zh.mod_auto_ban_notice);
+        assert_eq!(MOD_AUTO_BAN_NOTICE, "已封鎖廣告來源。");
+    }
+
+    #[test]
+    fn legacy_functions_match_zh_tw_byte_for_byte() {
+        let user = mention(1000001, "alice");
+        let admin = mention(1000002, "admin");
+
+        assert_eq!(minutes(30), minutes_in(Locale::ZhTw, 30));
+        assert_eq!(minutes(30), "30 秒");
+        assert_eq!(minutes(600), minutes_in(Locale::ZhTw, 600));
+        assert_eq!(minutes(600), "10 分鐘");
+        assert_eq!(minutes(3600), minutes_in(Locale::ZhTw, 3600));
+        assert_eq!(minutes(3600), "1 小時");
+        assert_eq!(minutes(86_400), minutes_in(Locale::ZhTw, 86_400));
+        assert_eq!(minutes(86_400), "1 天");
+
+        assert_eq!(duration(3900), duration_in(Locale::ZhTw, 3900));
+        assert_eq!(duration(3900), "1 小時 5 分");
+        assert_eq!(duration(65), duration_in(Locale::ZhTw, 65));
+        assert_eq!(duration(65), "1 分 5 秒");
+
+        assert_eq!(join_prompt(&user, 600), join_prompt_in(Locale::ZhTw, &user, 600));
+        assert_eq!(
+            join_prompt(&user, 600),
+            format!(
+                "👋 歡迎 {user}！\n為了擋掉廣告機器人，請在 <b>10 分鐘</b>內點下方按鈕完成真人驗證。\n驗證完成前暫時無法發言，逾時會被移出群組。"
+            )
+        );
+        assert_eq!(join_prompt_review(&user), join_prompt_review_in(Locale::ZhTw, &user));
+        assert_eq!(
+            join_prompt_review(&user),
+            format!("⚠️ {user} 的驗證需要管理員確認。\n管理員請用下方按鈕放行或移出。")
+        );
+        assert_eq!(passed_notice(&user), passed_notice_in(Locale::ZhTw, &user));
+        assert_eq!(passed_notice(&user), format!("✅ {user} 已通過驗證，歡迎加入！"));
+        assert_eq!(failed_notice(&user, 3600), failed_notice_in(Locale::ZhTw, &user, 3600));
+        assert_eq!(
+            failed_notice(&user, 3600),
+            format!("🚫 {user} 未通過驗證，已移出群組（1 小時內無法再加入）。")
+        );
+        assert_eq!(
+            expired_notice(&user, 3600),
+            expired_notice_in(Locale::ZhTw, &user, 3600)
+        );
+        assert_eq!(
+            expired_notice(&user, 3600),
+            format!("⌛ {user} 驗證逾時，已移出群組（1 小時內無法再加入）。")
+        );
+        assert_eq!(
+            admin_passed_notice(&admin, &user),
+            admin_passed_notice_in(Locale::ZhTw, &admin, &user)
+        );
+        assert_eq!(
+            admin_passed_notice(&admin, &user),
+            format!("✅ {admin} 已放行 {user}。")
+        );
+        assert_eq!(
+            admin_kicked_notice(&admin, &user),
+            admin_kicked_notice_in(Locale::ZhTw, &admin, &user)
+        );
+        assert_eq!(
+            admin_kicked_notice(&admin, &user),
+            format!("❎ {admin} 已將 {user} 移出群組並永久封鎖。")
+        );
+        assert_eq!(lift_failed(&user), lift_failed_in(Locale::ZhTw, &user));
+        assert_eq!(
+            lift_failed(&user),
+            format!("⚠️ {user} 已通過驗證，但我無法解除禁言，請管理員手動解除。")
+        );
+        assert_eq!(kick_need_days(30, 5), kick_need_days_in(Locale::ZhTw, 30, 5));
+        assert_eq!(
+            kick_need_days(30, 5),
+            "群友需要入群滿 <b>30</b> 天才能使用 /kick（你目前入群 5 天）。"
+        );
+        assert_eq!(
+            kick_target_too_old(&user, 45, 30),
+            kick_target_too_old_in(Locale::ZhTw, &user, 45, 30)
+        );
+        assert_eq!(
+            kick_target_too_old(&user, 45, 30),
+            format!("{user} 已入群 45 天（超過 30 天），群友無法擊落，請管理員處理。")
+        );
+        assert_eq!(kick_cooldown(3900), kick_cooldown_in(Locale::ZhTw, 3900));
+        assert_eq!(
+            kick_cooldown(3900),
+            "⏳ 冷卻中，還要等 1 小時 5 分。\n看到廣告可以請其他群友幫忙擊落。"
+        );
+        assert_eq!(kick_confirm(&user), kick_confirm_in(Locale::ZhTw, &user));
+        assert_eq!(
+            kick_confirm(&user),
+            format!("確定要擊落 {user} 嗎？\n\n<b>這個功能只能用來處理廣告帳號，請勿意氣用事。</b>")
+        );
+        assert_eq!(
+            kick_done(&admin, &user, 0),
+            kick_done_in(Locale::ZhTw, &admin, &user, 0)
+        );
+        assert_eq!(kick_done(&admin, &user, 0), format!("🎯 {admin} 已擊落 {user}。"));
+        assert_eq!(
+            kick_done(&admin, &user, 3),
+            kick_done_in(Locale::ZhTw, &admin, &user, 3)
+        );
+        assert_eq!(
+            kick_done(&admin, &user, 3),
+            format!("🎯 {admin} 已擊落 {user}，並清除 3 則訊息。")
+        );
+        assert_eq!(
+            kick_partial(&admin, &user),
+            kick_partial_in(Locale::ZhTw, &admin, &user)
+        );
+        assert_eq!(
+            kick_partial(&admin, &user),
+            format!("{admin} 已刪除廣告訊息，但封鎖 {user} 失敗。")
+        );
+        assert_eq!(admin_ban_done(&user, 0), admin_ban_done_in(Locale::ZhTw, &user, 0));
+        assert_eq!(admin_ban_done(&user, 0), format!("🔨 已封鎖 {user}。"));
+        assert_eq!(admin_ban_done(&user, 2), admin_ban_done_in(Locale::ZhTw, &user, 2));
+        assert_eq!(admin_ban_done(&user, 2), format!("🔨 已封鎖 {user}，並清除 2 則訊息。"));
+        assert_eq!(
+            channel_banned("Example <Group>"),
+            channel_banned_in(Locale::ZhTw, "Example <Group>")
+        );
+        assert_eq!(
+            channel_banned("Example <Group>"),
+            "🔨 已封鎖頻道「Example &lt;Group&gt;」。"
+        );
+    }
+
+    #[test]
+    fn all_locales_have_complete_parity_with_zh_tw() {
+        let base = group(Locale::ZhTw).entries();
+        for locale in ALL {
+            let entries = group(locale).entries();
+            assert_eq!(entries.len(), base.len());
+            for ((base_name, base_val), (name, val)) in base.iter().zip(entries.iter()) {
+                assert_eq!(base_name, name);
+                assert!(!val.trim().is_empty(), "locale {locale} has empty field {name}");
+                assert_eq!(
+                    extract_placeholders(val),
+                    extract_placeholders(base_val),
+                    "locale {locale} field {name} placeholder mismatch"
+                );
+                assert_eq!(
+                    extract_html_tags(val),
+                    extract_html_tags(base_val),
+                    "locale {locale} field {name} HTML tag mismatch"
+                );
+                assert_eq!(
+                    count_commands(val),
+                    count_commands(base_val),
+                    "locale {locale} field {name} command mismatch"
+                );
+                assert_eq!(
+                    val.matches('\n').count(),
+                    base_val.matches('\n').count(),
+                    "locale {locale} field {name} newline count mismatch"
+                );
+                assert_eq!(
+                    extract_emojis(val),
+                    extract_emojis(base_val),
+                    "locale {locale} field {name} emoji mismatch"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn admin_kicked_notice_uses_permanent_ban_wording_in_every_locale() {
+        let admin = mention(1000002, "admin");
+        let user = mention(1000001, "alice");
+        assert_eq!(
+            admin_kicked_notice_in(Locale::ZhTw, &admin, &user),
+            format!("❎ {admin} 已將 {user} 移出群組並永久封鎖。")
+        );
+        assert!(admin_kicked_notice_in(Locale::ZhCn, &admin, &user).contains("永久封禁"));
+        assert!(admin_kicked_notice_in(Locale::En, &admin, &user).contains("banned them permanently"));
+        assert!(admin_kicked_notice_in(Locale::Ja, &admin, &user).contains("永久BAN"));
+        assert!(admin_kicked_notice_in(Locale::Ru, &admin, &user).contains("навсегда заблокировал"));
+    }
+
+    #[test]
+    fn template_rendering_does_not_reexpand_substituted_values() {
+        let evil_user = "<a href=\"tg://user?id=1000001\">{timeout}</a>";
+        for locale in ALL {
+            let rendered = join_prompt_in(locale, evil_user, 600);
+            assert!(
+                rendered.contains("{timeout}"),
+                "locale {locale} re-expanded placeholder inside user mention: {rendered}"
+            );
+            let channel = channel_banned_in(locale, "<script>&\"test\"");
+            assert!(channel.contains("&lt;script&gt;&amp;&quot;test&quot;"));
+        }
+    }
+
+    #[test]
+    fn minutes_in_formats_all_five_locales_and_plurals() {
+        assert_eq!(minutes_in(Locale::ZhTw, 30), "30 秒");
+        assert_eq!(minutes_in(Locale::ZhTw, 600), "10 分鐘");
+        assert_eq!(minutes_in(Locale::ZhTw, 3600), "1 小時");
+        assert_eq!(minutes_in(Locale::ZhTw, 86_400), "1 天");
+
+        assert_eq!(minutes_in(Locale::ZhCn, 30), "30 秒");
+        assert_eq!(minutes_in(Locale::ZhCn, 600), "10 分钟");
+        assert_eq!(minutes_in(Locale::ZhCn, 3600), "1 小时");
+        assert_eq!(minutes_in(Locale::ZhCn, 86_400), "1 天");
+
+        assert_eq!(minutes_in(Locale::En, 0), "0 seconds");
+        assert_eq!(minutes_in(Locale::En, 1), "1 second");
+        assert_eq!(minutes_in(Locale::En, 30), "30 seconds");
+        assert_eq!(minutes_in(Locale::En, 60), "1 minute");
+        assert_eq!(minutes_in(Locale::En, 600), "10 minutes");
+        assert_eq!(minutes_in(Locale::En, 3600), "1 hour");
+        assert_eq!(minutes_in(Locale::En, 7200), "2 hours");
+        assert_eq!(minutes_in(Locale::En, 86_400), "1 day");
+        assert_eq!(minutes_in(Locale::En, 172_800), "2 days");
+
+        assert_eq!(minutes_in(Locale::Ja, 30), "30秒");
+        assert_eq!(minutes_in(Locale::Ja, 600), "10分");
+        assert_eq!(minutes_in(Locale::Ja, 3600), "1時間");
+        assert_eq!(minutes_in(Locale::Ja, 86_400), "1日");
+
+        // Russian Slavic plurals: 1, 2, 5, 11, 21, 22 across all four units
+        assert_eq!(minutes_in(Locale::Ru, 1), "1 секунда");
+        assert_eq!(minutes_in(Locale::Ru, 2), "2 секунды");
+        assert_eq!(minutes_in(Locale::Ru, 5), "5 секунд");
+        assert_eq!(minutes_in(Locale::Ru, 11), "11 секунд");
+        assert_eq!(minutes_in(Locale::Ru, 21), "21 секунда");
+        assert_eq!(minutes_in(Locale::Ru, 22), "22 секунды");
+
+        assert_eq!(minutes_in(Locale::Ru, 60), "1 минута");
+        assert_eq!(minutes_in(Locale::Ru, 2 * 60), "2 минуты");
+        assert_eq!(minutes_in(Locale::Ru, 5 * 60), "5 минут");
+        assert_eq!(minutes_in(Locale::Ru, 11 * 60), "11 минут");
+        assert_eq!(minutes_in(Locale::Ru, 21 * 60), "21 минута");
+        assert_eq!(minutes_in(Locale::Ru, 22 * 60), "22 минуты");
+
+        assert_eq!(minutes_in(Locale::Ru, 3600), "1 час");
+        assert_eq!(minutes_in(Locale::Ru, 2 * 3600), "2 часа");
+        assert_eq!(minutes_in(Locale::Ru, 5 * 3600), "5 часов");
+        assert_eq!(minutes_in(Locale::Ru, 11 * 3600), "11 часов");
+        assert_eq!(minutes_in(Locale::Ru, 21 * 3600), "21 час");
+        assert_eq!(minutes_in(Locale::Ru, 22 * 3600), "22 часа");
+
+        assert_eq!(minutes_in(Locale::Ru, 86_400), "1 день");
+        assert_eq!(minutes_in(Locale::Ru, 2 * 86_400), "2 дня");
+        assert_eq!(minutes_in(Locale::Ru, 5 * 86_400), "5 дней");
+        assert_eq!(minutes_in(Locale::Ru, 11 * 86_400), "11 дней");
+        assert_eq!(minutes_in(Locale::Ru, 21 * 86_400), "21 день");
+        assert_eq!(minutes_in(Locale::Ru, 22 * 86_400), "22 дня");
+    }
+
+    #[test]
+    fn duration_in_formats_all_five_locales_and_composites() {
+        // Negative clamps to 0
+        assert_eq!(duration_in(Locale::ZhTw, -5), "0 秒");
+        assert_eq!(duration_in(Locale::En, -5), "0 seconds");
+        assert_eq!(duration_in(Locale::Ru, -5), "0 секунд");
+
+        // All 5 branches for each locale
+        assert_eq!(duration_in(Locale::ZhTw, 30), "30 秒");
+        assert_eq!(duration_in(Locale::ZhTw, 600), "10 分鐘");
+        assert_eq!(duration_in(Locale::ZhTw, 125), "2 分 5 秒");
+        assert_eq!(duration_in(Locale::ZhTw, 3600), "1 小時");
+        assert_eq!(duration_in(Locale::ZhTw, 3900), "1 小時 5 分");
+
+        assert_eq!(duration_in(Locale::ZhCn, 30), "30 秒");
+        assert_eq!(duration_in(Locale::ZhCn, 600), "10 分钟");
+        assert_eq!(duration_in(Locale::ZhCn, 125), "2 分 5 秒");
+        assert_eq!(duration_in(Locale::ZhCn, 3600), "1 小时");
+        assert_eq!(duration_in(Locale::ZhCn, 3900), "1 小时 5 分");
+
+        assert_eq!(duration_in(Locale::En, 1), "1 second");
+        assert_eq!(duration_in(Locale::En, 30), "30 seconds");
+        assert_eq!(duration_in(Locale::En, 60), "1 minute");
+        assert_eq!(duration_in(Locale::En, 600), "10 minutes");
+        assert_eq!(duration_in(Locale::En, 125), "2 min 5 sec");
+        assert_eq!(duration_in(Locale::En, 3600), "1 hour");
+        assert_eq!(duration_in(Locale::En, 7200), "2 hours");
+        assert_eq!(duration_in(Locale::En, 3900), "1 hour 5 min");
+        assert_eq!(duration_in(Locale::En, 7500), "2 hours 5 min");
+
+        assert_eq!(duration_in(Locale::Ja, 30), "30秒");
+        assert_eq!(duration_in(Locale::Ja, 600), "10分");
+        assert_eq!(duration_in(Locale::Ja, 125), "2分5秒");
+        assert_eq!(duration_in(Locale::Ja, 3600), "1時間");
+        assert_eq!(duration_in(Locale::Ja, 3900), "1時間5分");
+
+        assert_eq!(duration_in(Locale::Ru, 1), "1 секунда");
+        assert_eq!(duration_in(Locale::Ru, 2), "2 секунды");
+        assert_eq!(duration_in(Locale::Ru, 5), "5 секунд");
+        assert_eq!(duration_in(Locale::Ru, 11), "11 секунд");
+        assert_eq!(duration_in(Locale::Ru, 21), "21 секунда");
+        assert_eq!(duration_in(Locale::Ru, 22), "22 секунды");
+        assert_eq!(duration_in(Locale::Ru, 60), "1 минута");
+        assert_eq!(duration_in(Locale::Ru, 120), "2 минуты");
+        assert_eq!(duration_in(Locale::Ru, 300), "5 минут");
+        assert_eq!(duration_in(Locale::Ru, 660), "11 минут");
+        assert_eq!(duration_in(Locale::Ru, 1260), "21 минута");
+        assert_eq!(duration_in(Locale::Ru, 1320), "22 минуты");
+        assert_eq!(duration_in(Locale::Ru, 61), "1 минута 1 секунда");
+        assert_eq!(duration_in(Locale::Ru, 125), "2 минуты 5 секунд");
+        assert_eq!(duration_in(Locale::Ru, 3600), "1 час");
+        assert_eq!(duration_in(Locale::Ru, 7200), "2 часа");
+        assert_eq!(duration_in(Locale::Ru, 18_000), "5 часов");
+        assert_eq!(duration_in(Locale::Ru, 39_600), "11 часов");
+        assert_eq!(duration_in(Locale::Ru, 75_600), "21 час");
+        assert_eq!(duration_in(Locale::Ru, 79_200), "22 часа");
+        assert_eq!(duration_in(Locale::Ru, 3900), "1 час 5 минут");
+        assert_eq!(duration_in(Locale::Ru, 7260), "2 часа 1 минута");
+    }
+
+    #[test]
+    fn template_plurals_work_for_days_and_deleted_messages() {
+        let actor = mention(1000002, "admin");
+        let target = mention(1000001, "alice");
+
+        assert!(kick_need_days_in(Locale::En, 1, 0).contains("<b>1</b> day"));
+        assert!(kick_need_days_in(Locale::En, 1, 1).contains("1 day)"));
+        assert!(kick_need_days_in(Locale::En, 30, 5).contains("<b>30</b> days"));
+        assert!(kick_need_days_in(Locale::En, 30, 5).contains("5 days)"));
+
+        assert!(kick_need_days_in(Locale::Ru, 1, 1).contains("<b>1</b> день"));
+        assert!(kick_need_days_in(Locale::Ru, 2, 2).contains("<b>2</b> дня"));
+        assert!(kick_need_days_in(Locale::Ru, 5, 11).contains("<b>5</b> дней"));
+        assert!(kick_need_days_in(Locale::Ru, 21, 22).contains("<b>21</b> день"));
+        assert!(kick_need_days_in(Locale::Ru, 21, 22).contains("22 дня"));
+
+        assert!(kick_done_in(Locale::En, &actor, &target, 0).ends_with(&format!("{target}.")));
+        assert!(kick_done_in(Locale::En, &actor, &target, 1).contains("1 message."));
+        assert!(kick_done_in(Locale::En, &actor, &target, 2).contains("2 messages."));
+
+        assert!(admin_ban_done_in(Locale::Ru, &target, 1).contains("удалено 1 сообщение."));
+        assert!(admin_ban_done_in(Locale::Ru, &target, 2).contains("удалено 2 сообщения."));
+        assert!(admin_ban_done_in(Locale::Ru, &target, 5).contains("удалено 5 сообщений."));
+        assert!(admin_ban_done_in(Locale::Ru, &target, 11).contains("удалено 11 сообщений."));
+        assert!(admin_ban_done_in(Locale::Ru, &target, 21).contains("удалено 21 сообщение."));
+        assert!(admin_ban_done_in(Locale::Ru, &target, 22).contains("удалено 22 сообщения."));
+    }
 
     #[test]
     fn learner_digest_reports_unstarted_timeout_summary_and_chat_breakdown() {

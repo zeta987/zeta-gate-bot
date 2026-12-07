@@ -168,6 +168,8 @@ impl Dispatcher {
             return Ok(());
         }
         let chat_id = message.chat.id;
+        let locale = self.settings.group_language_for(chat_id);
+        let catalog = texts::group(locale);
         let anonymous = is_anonymous_admin(message);
         if anonymous && !self.require_anonymous_moderation_rights(message).await {
             return Ok(());
@@ -180,7 +182,7 @@ impl Dispatcher {
         if actor.is_none() && !anonymous {
             return Ok(());
         }
-        let target = match targets::resolve_kick_target(message, args, &self.bot, &self.db).await? {
+        let target = match targets::resolve_kick_target(message, args, &self.bot, &self.db, locale).await? {
             KickTarget::Unresolved(text) => {
                 self.reply_temp(message, &text, REPLY_TTL).await;
                 return Ok(());
@@ -205,22 +207,22 @@ impl Dispatcher {
                     self.ban_channel(message, id, title.as_deref(), anchor, learning_actor, learning_signal)
                         .await?;
                 } else {
-                    self.reply_temp(message, texts::KICK_CHANNEL_ADMIN_ONLY, REPLY_TTL)
+                    self.reply_temp(message, catalog.kick_channel_admin_only, REPLY_TTL)
                         .await;
                 }
                 return Ok(());
             }
             KickTarget::AnonymousPost => {
-                self.reply_temp(message, texts::KICK_TARGET_ADMIN, REPLY_TTL).await;
+                self.reply_temp(message, catalog.kick_target_admin, REPLY_TTL).await;
                 return Ok(());
             }
             KickTarget::Unresolved(_) => unreachable!("unresolved targets are handled above"),
         };
 
         let problem = if actor.is_some_and(|actor| actor.id == target.id) {
-            Some(texts::KICK_SELF)
+            Some(catalog.kick_self)
         } else if target.id == self.bot.id {
-            Some(texts::KICK_BOT_SELF)
+            Some(catalog.kick_bot_self)
         } else {
             None
         };
@@ -238,7 +240,7 @@ impl Dispatcher {
                 Ok(member) if member.user.id == target.id && membership(&member).is_some() => Some(member),
                 _ => {
                     drop(guard);
-                    self.reply_temp(message, texts::KICK_FAILED, REPLY_TTL).await;
+                    self.reply_temp(message, catalog.kick_failed, REPLY_TTL).await;
                     return Ok(());
                 }
             }
@@ -254,7 +256,7 @@ impl Dispatcher {
         };
         if protected {
             drop(guard);
-            self.reply_temp(message, texts::KICK_TARGET_ADMIN, REPLY_TTL).await;
+            self.reply_temp(message, catalog.kick_target_admin, REPLY_TTL).await;
             return Ok(());
         }
         let target_link = texts::mention(target.id, &full_name(&target));
@@ -273,7 +275,7 @@ impl Dispatcher {
                 .await?
             {
                 drop(guard);
-                self.reply_temp(message, texts::KICK_FAILED, REPLY_TTL).await;
+                self.reply_temp(message, catalog.kick_failed, REPLY_TTL).await;
                 return Ok(());
             }
             let purge = self.messages_to_purge(chat_id, target.id, anchor).await?;
@@ -290,7 +292,7 @@ impl Dispatcher {
                         .await;
                 }
             }
-            self.reply_temp(message, &texts::admin_ban_done(&target_link, deleted), 10)
+            self.reply_temp(message, &texts::admin_ban_done_in(locale, &target_link, deleted), 10)
                 .await;
             tracing::info!(chat_id, user_id = target.id, deleted, "administrator kick");
         } else if let Some(actor) = actor {
@@ -309,6 +311,7 @@ impl Dispatcher {
         target_link: &str,
     ) -> HandlerResult {
         let chat_id = message.chat.id;
+        let locale = self.settings.group_language_for(chat_id);
         let now = self.clock.unix_seconds();
         let initiator = match self
             .kick_eligibility(chat_id, actor_id, target_id, now, target_link)
@@ -328,7 +331,7 @@ impl Dispatcher {
             .reserve_cooldown(chat_id, actor_id, initiator.cooldown, now)
             .await?;
         if remaining != 0 {
-            self.reply_temp(message, &texts::kick_cooldown(remaining), REPLY_TTL)
+            self.reply_temp(message, &texts::kick_cooldown_in(locale, remaining), REPLY_TTL)
                 .await;
             return Ok(());
         }
@@ -342,10 +345,11 @@ impl Dispatcher {
             created_at: now,
             state: "pending".to_owned(),
         };
+        let catalog = texts::group(locale);
         let markup = InlineKeyboardMarkup {
             inline_keyboard: vec![vec![
-                callback_button(texts::BTN_KICK_CONFIRM, format!("k:c:{}", prompt.id)),
-                callback_button(texts::BTN_KICK_CANCEL, format!("k:x:{}", prompt.id)),
+                callback_button(catalog.btn_kick_confirm, format!("k:c:{}", prompt.id)),
+                callback_button(catalog.btn_kick_cancel, format!("k:x:{}", prompt.id)),
             ]],
         };
         if let Err(error) = self.db.create_kick_prompt(&prompt).await {
@@ -353,7 +357,12 @@ impl Dispatcher {
             return Err(error.into());
         }
         if let Err(error) = self
-            .send_to_message(message, &texts::kick_confirm(target_link), Some(&markup), true)
+            .send_to_message(
+                message,
+                &texts::kick_confirm_in(locale, target_link),
+                Some(&markup),
+                true,
+            )
             .await
         {
             tracing::warn!(chat_id, code = error.code, "kick confirmation could not be sent");
@@ -371,10 +380,11 @@ impl Dispatcher {
         now: i64,
         target_link: &str,
     ) -> Result<Result<InitiatorCheck, String>, DbError> {
+        let locale = self.settings.group_language_for(chat_id);
         let actor_member = self.bot.get_chat_member(chat_id, actor_id).await;
         let present = actor_member.is_ok_and(|member| membership(&member) == Some(true));
         if !present {
-            return Ok(Err(texts::KICK_NOT_MEMBER.to_owned()));
+            return Ok(Err(texts::group(locale).kick_not_member.to_owned()));
         }
         let actor_join = self
             .db
@@ -388,7 +398,8 @@ impl Dispatcher {
             self.settings.legacy_initiator_allowed,
         );
         if !initiator.allowed {
-            return Ok(Err(texts::kick_need_days(
+            return Ok(Err(texts::kick_need_days_in(
+                locale,
                 self.settings.kick_min_days,
                 initiator.days.unwrap_or_default(),
             )));
@@ -401,8 +412,9 @@ impl Dispatcher {
         let target = check_target(target_join, now, self.settings.kick_target_max_days);
         Ok(match target.verdict {
             TargetVerdict::Ok => Ok(initiator),
-            TargetVerdict::Unknown => Err(texts::KICK_TARGET_UNKNOWN_TENURE.to_owned()),
-            TargetVerdict::TooOld => Err(texts::kick_target_too_old(
+            TargetVerdict::Unknown => Err(texts::group(locale).kick_target_unknown_tenure.to_owned()),
+            TargetVerdict::TooOld => Err(texts::kick_target_too_old_in(
+                locale,
                 target_link,
                 target.days.unwrap_or_default(),
                 self.settings.kick_target_max_days,
@@ -422,12 +434,14 @@ impl Dispatcher {
             return Ok(());
         }
         let chat_id = message.chat.id;
+        let locale = self.settings.group_language_for(chat_id);
+        let catalog = texts::group(locale);
         let Some(prompt) = self.db.take_kick_prompt(prompt_id, chat_id, query.from.id).await? else {
             let owner = self.db.kick_prompt_owner(prompt_id).await?;
             let text = if owner.is_some_and(|owner| owner != query.from.id) {
-                texts::KICK_NOT_YOURS
+                catalog.kick_not_yours
             } else {
-                texts::KICK_STALE
+                catalog.kick_stale
             };
             self.bot.answer_callback_query(&query.id, Some(text), true).await?;
             return Ok(());
@@ -440,21 +454,21 @@ impl Dispatcher {
             .filter(|&id| id != 0);
         if action == "x" {
             self.clear_prompt_cooldown(&prompt).await?;
-            self.edit_and_expire_prompt(message, texts::KICK_CANCELLED, command_id, 5)
+            self.edit_and_expire_prompt(message, catalog.kick_cancelled, command_id, 5)
                 .await;
             return Ok(());
         }
 
         let now = self.clock.unix_seconds();
         if now.saturating_sub(prompt.created_at) > KICK_PROMPT_TTL {
-            self.edit_and_expire_prompt(message, texts::KICK_EXPIRED, command_id, 10)
+            self.edit_and_expire_prompt(message, catalog.kick_expired, command_id, 10)
                 .await;
             return Ok(());
         }
         let target = member_user(&self.bot, chat_id, prompt.target_id).await;
         let target_link = texts::mention(target.id, &full_name(&target));
         let problem = if self.verifier.is_admin(chat_id, prompt.target_id).await {
-            Some(texts::KICK_TARGET_ADMIN.to_owned())
+            Some(catalog.kick_target_admin.to_owned())
         } else {
             self.kick_eligibility(chat_id, prompt.actor_id, prompt.target_id, now, &target_link)
                 .await?
@@ -481,7 +495,7 @@ impl Dispatcher {
                 .edit_message_text(
                     chat_id,
                     message.message_id,
-                    &texts::kick_done(&actor, &target_link, deleted),
+                    &texts::kick_done_in(locale, &actor, &target_link, deleted),
                     None,
                 )
                 .await?;
@@ -501,7 +515,7 @@ impl Dispatcher {
                 .edit_message_text(
                     chat_id,
                     message.message_id,
-                    &texts::kick_partial(&actor, &target_link),
+                    &texts::kick_partial_in(locale, &actor, &target_link),
                     None,
                 )
                 .await?;
@@ -616,6 +630,7 @@ impl Dispatcher {
         signal: RegistrySignal,
     ) -> HandlerResult {
         let chat_id = message.chat.id;
+        let locale = self.settings.group_language_for(chat_id);
         let epoch = if signal == RegistrySignal::AdminConfirmation
             && targets::explicit_reply(message).is_some_and(|reply| Some(reply.message_id) == anchor)
         {
@@ -628,14 +643,16 @@ impl Dispatcher {
             .await?
             .is_none()
         {
-            self.reply_temp(message, texts::KICK_FAILED, REPLY_TTL).await;
+            self.reply_temp(message, texts::group(locale).kick_failed, REPLY_TTL)
+                .await;
             return Ok(());
         }
         self.learn_admin_kick(message, channel_id, anchor, actor_id, signal, epoch)
             .await;
         let id_text = channel_id.to_string();
         let label = title.filter(|title| !title.is_empty()).unwrap_or(&id_text);
-        self.reply_temp(message, &texts::channel_banned(label), REPLY_TTL).await;
+        self.reply_temp(message, &texts::channel_banned_in(locale, label), REPLY_TTL)
+            .await;
         Ok(())
     }
 

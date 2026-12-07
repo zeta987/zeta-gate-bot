@@ -239,7 +239,8 @@ impl Dispatcher {
             (true, "supergroup", Some(("raid", args))) => self.cmd_raid(message, args).await,
             (true, _, Some(("help", _))) => {
                 if self.command_allowed(message) {
-                    self.reply_temp(message, texts::HELP_GROUP, 60).await;
+                    let locale = self.settings.group_language_for(message.chat.id);
+                    self.reply_temp(message, texts::group(locale).help_group, 60).await;
                 }
                 Ok(())
             }

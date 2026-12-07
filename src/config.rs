@@ -8,6 +8,7 @@ use thiserror::Error;
 use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 
 use crate::gate::netutil::parse_networks;
+use crate::locale::Locale;
 
 pub const DEFAULT_FAIL_PREFIXES: &[&str] = &[
     "cdp_",
@@ -149,6 +150,8 @@ pub struct Settings {
     pub probation_allow_photos: bool,
     pub moderation_mode: ModerationMode,
     pub moderation_mode_overrides: BTreeMap<i64, ModerationMode>,
+    pub group_language: Locale,
+    pub group_language_overrides: BTreeMap<i64, Locale>,
     pub shared_confirmation_groups: Vec<Vec<i64>>,
     pub probe_delete_chats: BTreeSet<i64>,
     pub probe_delete_action: ProbeDeleteAction,
@@ -207,6 +210,8 @@ impl fmt::Debug for Settings {
             )
             .field("moderation_mode", &self.moderation_mode)
             .field("moderation_mode_overrides", &self.moderation_mode_overrides)
+            .field("group_language", &self.group_language)
+            .field("group_language_overrides", &self.group_language_overrides)
             .field("llm_mode", &self.llm_mode)
             .field("llm_provider", &self.llm_provider)
             .field("llm_fallback_provider", &self.llm_fallback_provider)
@@ -257,6 +262,13 @@ impl Settings {
             .get(&chat_id)
             .copied()
             .unwrap_or(self.moderation_mode)
+    }
+
+    pub fn group_language_for(&self, chat_id: i64) -> Locale {
+        self.group_language_overrides
+            .get(&chat_id)
+            .copied()
+            .unwrap_or(self.group_language)
     }
 
     pub(crate) fn shared_confirmation_peers(&self, chat_id: i64) -> Vec<i64> {
@@ -497,6 +509,10 @@ impl Settings {
                 .unwrap_or(ModerationMode::Confirmed),
             moderation_mode_overrides: parse_moderation_mode_overrides(
                 &lookup("MODERATION_MODE_OVERRIDES")?.unwrap_or_default(),
+            )?,
+            group_language: parse_group_language("GROUP_LANGUAGE", &lookup("GROUP_LANGUAGE")?.unwrap_or_default())?,
+            group_language_overrides: parse_group_language_overrides(
+                &lookup("GROUP_LANGUAGE_OVERRIDES")?.unwrap_or_default(),
             )?,
             shared_confirmation_groups,
             probe_delete_chats: lookup("PROBE_DELETE_CHAT_IDS")?
@@ -745,6 +761,43 @@ fn parse_moderation_mode_overrides(raw: &str) -> Result<BTreeMap<i64, Moderation
     Ok(overrides)
 }
 
+fn parse_locale(name: &'static str, value: &str) -> Result<Locale, SettingsError> {
+    Locale::parse_config(value).map_err(|_| SettingsError::Invalid {
+        name,
+        expected: Locale::ACCEPTED_TAGS,
+    })
+}
+
+fn parse_group_language(name: &'static str, raw: &str) -> Result<Locale, SettingsError> {
+    if raw.trim().is_empty() {
+        return Ok(Locale::default());
+    }
+    parse_locale(name, raw)
+}
+
+fn parse_group_language_overrides(raw: &str) -> Result<BTreeMap<i64, Locale>, SettingsError> {
+    const NAME: &str = "GROUP_LANGUAGE_OVERRIDES";
+    let mut overrides = BTreeMap::new();
+    if raw.trim().is_empty() {
+        return Ok(overrides);
+    }
+    for pair in raw.split(',') {
+        let (chat_id, value) = pair.split_once(':').ok_or(SettingsError::Invalid {
+            name: NAME,
+            expected: "comma-separated chat_id:tag pairs",
+        })?;
+        let chat_id = integer(NAME, chat_id)?;
+        let locale = parse_locale(NAME, value)?;
+        if overrides.insert(chat_id, locale).is_some() {
+            return Err(SettingsError::Invalid {
+                name: NAME,
+                expected: "unique chat IDs",
+            });
+        }
+    }
+    Ok(overrides)
+}
+
 fn parse_shared_confirmation_groups(
     raw: &str,
     allowed: &BTreeSet<i64>,
@@ -898,6 +951,140 @@ mod tests {
                 ),
                 "accepted {raw:?}"
             );
+        }
+    }
+
+    #[test]
+    fn group_language_defaults_and_accepts_canonical_tags_case_insensitively() {
+        for raw in [None, Some(""), Some(" \t ")] {
+            let pairs: Vec<_> = raw.into_iter().map(|value| ("GROUP_LANGUAGE", value)).collect();
+            let settings = load(&pairs).unwrap();
+            assert_eq!(settings.group_language, Locale::ZhTw);
+            assert!(settings.group_language_overrides.is_empty());
+            assert_eq!(settings.group_language_for(-1001234567890), Locale::ZhTw);
+        }
+
+        for (raw, expected) in [
+            ("zh-TW", Locale::ZhTw),
+            ("zh-tw", Locale::ZhTw),
+            (" ZH-TW \t", Locale::ZhTw),
+            ("zh-CN", Locale::ZhCn),
+            (" zh-cn ", Locale::ZhCn),
+            ("en", Locale::En),
+            (" EN ", Locale::En),
+            ("ja", Locale::Ja),
+            ("\tJa ", Locale::Ja),
+            ("ru", Locale::Ru),
+            (" RU ", Locale::Ru),
+        ] {
+            let settings = load(&[("GROUP_LANGUAGE", raw)]).unwrap();
+            assert_eq!(settings.group_language, expected, "{raw:?}");
+            assert_eq!(settings.group_language_for(-1001234567890), expected, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_group_language_with_var_name_and_accepted_tags() {
+        for raw in ["fr", "zh", "zh-Hans", "zh_TW", "en-US", "ja-JP", "ru-RU", "en,ja"] {
+            let err = load(&[("GROUP_LANGUAGE", raw)]).expect_err(&format!("accepted {raw:?}"));
+            assert!(
+                matches!(
+                    err,
+                    SettingsError::Invalid {
+                        name: "GROUP_LANGUAGE",
+                        expected,
+                    } if expected == Locale::ACCEPTED_TAGS
+                ),
+                "unexpected error for {raw:?}: {err:?}"
+            );
+            let message = err.to_string();
+            assert!(message.contains("GROUP_LANGUAGE"), "{message:?}");
+            assert!(message.contains(Locale::ACCEPTED_TAGS), "{message:?}");
+        }
+    }
+
+    #[test]
+    fn group_language_overrides_are_optional_and_fall_back_to_group_language() {
+        use Locale::{En, Ja, Ru, ZhCn, ZhTw};
+
+        let settings = load(&[
+            ("GROUP_LANGUAGE", " en "),
+            (
+                "GROUP_LANGUAGE_OVERRIDES",
+                " -1001234567890:zh-CN ,\t-1009876543210 : JA, 12:en, 34:RU, 56:zh-tw ",
+            ),
+        ])
+        .unwrap();
+        assert_eq!(settings.group_language, En);
+        assert_eq!(settings.group_language_overrides.len(), 5);
+        assert_eq!(settings.group_language_for(-1001234567890), ZhCn);
+        assert_eq!(settings.group_language_for(-1009876543210), Ja);
+        assert_eq!(settings.group_language_for(12), En);
+        assert_eq!(settings.group_language_for(34), Ru);
+        assert_eq!(settings.group_language_for(56), ZhTw);
+        assert_eq!(settings.group_language_for(78), En);
+
+        let debug = format!("{settings:?}");
+        assert!(debug.contains("group_language"));
+        assert!(debug.contains("group_language_overrides"));
+
+        for extra in [None, Some(""), Some(" \t ")] {
+            let mut pairs = vec![("GROUP_LANGUAGE", "ja")];
+            pairs.extend(extra.map(|value| ("GROUP_LANGUAGE_OVERRIDES", value)));
+            let settings = load(&pairs).unwrap();
+            assert!(settings.group_language_overrides.is_empty());
+            assert_eq!(settings.group_language_for(-1001234567890), Ja);
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_group_language_overrides() {
+        for raw in [
+            "-1001234567890:zh-CN,-1001234567890:ja",
+            "-100:zh-CN,-0100:ja",
+            "chat:en",
+            "9223372036854775808:en",
+            ":en",
+            "-100",
+            "-100:en,",
+            "-100:en, ,12:ja",
+        ] {
+            assert!(
+                matches!(
+                    load(&[("GROUP_LANGUAGE_OVERRIDES", raw)]),
+                    Err(SettingsError::Invalid {
+                        name: "GROUP_LANGUAGE_OVERRIDES",
+                        ..
+                    })
+                ),
+                "accepted {raw:?}"
+            );
+        }
+
+        for raw in [
+            "-1001234567890:fr",
+            "-1001234567890:zh",
+            "-1001234567890:zh_CN",
+            "-1001234567890:en-US",
+            "-1001234567890:",
+            "-1001234567890:   ",
+            "-1001234567890:ja:en",
+            "-1001234567890:zh-CN,-1009876543210:ko",
+        ] {
+            let err = load(&[("GROUP_LANGUAGE_OVERRIDES", raw)]).expect_err(&format!("accepted {raw:?}"));
+            assert!(
+                matches!(
+                    err,
+                    SettingsError::Invalid {
+                        name: "GROUP_LANGUAGE_OVERRIDES",
+                        expected,
+                    } if expected == Locale::ACCEPTED_TAGS
+                ),
+                "unexpected error for {raw:?}: {err:?}"
+            );
+            let message = err.to_string();
+            assert!(message.contains("GROUP_LANGUAGE_OVERRIDES"), "{message:?}");
+            assert!(message.contains(Locale::ACCEPTED_TAGS), "{message:?}");
         }
     }
 
@@ -1144,6 +1331,8 @@ mod tests {
         assert_eq!(settings.probation_seconds, 86_400);
         assert!(settings.probation_allow_photos);
         assert_eq!(settings.moderation_mode, ModerationMode::Confirmed);
+        assert_eq!(settings.group_language, Locale::ZhTw);
+        assert!(settings.group_language_overrides.is_empty());
         assert_eq!(settings.admin_chat_id, None);
         assert_eq!(settings.llm_mode, LlmMode::Off);
         assert_eq!(settings.llm_provider, LlmProvider::OpenAi);

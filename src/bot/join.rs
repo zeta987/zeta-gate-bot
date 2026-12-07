@@ -311,9 +311,14 @@ impl Dispatcher {
         if !self.settings.chat_allowed(chat.id) {
             if membership(&event.new_chat_member) == Some(true) {
                 tracing::warn!(chat_id = chat.id, "leaving non-allowed chat");
+                let locale = self.settings.group_language_for(chat.id);
                 let _ = self
                     .bot
-                    .send_message(chat.id, texts::NOT_ALLOWED_CHAT, SendMessageOptions::default())
+                    .send_message(
+                        chat.id,
+                        texts::group(locale).not_allowed_chat,
+                        SendMessageOptions::default(),
+                    )
                     .await;
                 self.bot.leave_chat(chat.id).await?;
             }
@@ -328,7 +333,8 @@ impl Dispatcher {
             .await?;
         if event.new_chat_member.status == "administrator" && event.old_chat_member.status != "administrator" {
             let missing = missing_rights(&event.new_chat_member);
-            let mut text = texts::ENABLED.to_owned();
+            let locale = self.settings.group_language_for(chat.id);
+            let mut text = texts::group(locale).enabled.to_owned();
             if !missing.is_empty() {
                 text.push_str("\n\n");
                 text.push_str(&texts::missing_rights(&missing));

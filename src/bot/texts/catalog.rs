@@ -1,0 +1,212 @@
+//! Locale-keyed catalog of group-facing (List A) strings and templates.
+
+use crate::locale::Locale;
+
+use super::duration::Plural;
+use super::{en, ja, ru, zh_cn, zh_tw};
+
+/// All group-facing (List A) strings, templates, and plural unit pieces for one locale.
+///
+/// Each locale defines a `const GroupCatalog`, so missing fields fail at compile time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroupCatalog {
+    // List A constants (22)
+    pub btn_verify: &'static str,
+    pub admin_only: &'static str,
+    pub kick_need_reply: &'static str,
+    pub kick_self: &'static str,
+    pub kick_bot_self: &'static str,
+    pub kick_target_admin: &'static str,
+    pub kick_unknown_target: &'static str,
+    pub kick_channel_admin_only: &'static str,
+    pub kick_not_member: &'static str,
+    pub kick_failed: &'static str,
+    pub kick_target_unknown_tenure: &'static str,
+    pub btn_kick_confirm: &'static str,
+    pub btn_kick_cancel: &'static str,
+    pub kick_not_yours: &'static str,
+    pub kick_cancelled: &'static str,
+    pub kick_stale: &'static str,
+    pub kick_expired: &'static str,
+    pub permission_denied: &'static str,
+    pub enabled: &'static str,
+    pub not_allowed_chat: &'static str,
+    pub help_group: &'static str,
+    pub mod_auto_ban_notice: &'static str,
+
+    // List A templates (17)
+    pub join_prompt: &'static str,
+    pub join_prompt_review: &'static str,
+    pub passed_notice: &'static str,
+    pub failed_notice: &'static str,
+    pub expired_notice: &'static str,
+    pub admin_passed_notice: &'static str,
+    pub admin_kicked_notice: &'static str,
+    pub lift_failed: &'static str,
+    pub kick_need_days: &'static str,
+    pub kick_target_too_old: &'static str,
+    pub kick_cooldown: &'static str,
+    pub kick_confirm: &'static str,
+    pub deleted_notice: &'static str,
+    pub kick_done: &'static str,
+    pub kick_partial: &'static str,
+    pub admin_ban_done: &'static str,
+    pub channel_banned: &'static str,
+
+    // Plural unit pieces used by templates (6)
+    pub unit_day_one: &'static str,
+    pub unit_day_few: &'static str,
+    pub unit_day_many: &'static str,
+    pub unit_message_one: &'static str,
+    pub unit_message_few: &'static str,
+    pub unit_message_many: &'static str,
+}
+
+impl GroupCatalog {
+    pub(super) const fn day_unit(&self, plural: Plural) -> &'static str {
+        match plural {
+            Plural::One => self.unit_day_one,
+            Plural::Few => self.unit_day_few,
+            Plural::Many => self.unit_day_many,
+        }
+    }
+
+    pub(super) const fn message_unit(&self, plural: Plural) -> &'static str {
+        match plural {
+            Plural::One => self.unit_message_one,
+            Plural::Few => self.unit_message_few,
+            Plural::Many => self.unit_message_many,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn entries(&self) -> [(&'static str, &'static str); 45] {
+        let Self {
+            btn_verify,
+            admin_only,
+            kick_need_reply,
+            kick_self,
+            kick_bot_self,
+            kick_target_admin,
+            kick_unknown_target,
+            kick_channel_admin_only,
+            kick_not_member,
+            kick_failed,
+            kick_target_unknown_tenure,
+            btn_kick_confirm,
+            btn_kick_cancel,
+            kick_not_yours,
+            kick_cancelled,
+            kick_stale,
+            kick_expired,
+            permission_denied,
+            enabled,
+            not_allowed_chat,
+            help_group,
+            mod_auto_ban_notice,
+            join_prompt,
+            join_prompt_review,
+            passed_notice,
+            failed_notice,
+            expired_notice,
+            admin_passed_notice,
+            admin_kicked_notice,
+            lift_failed,
+            kick_need_days,
+            kick_target_too_old,
+            kick_cooldown,
+            kick_confirm,
+            deleted_notice,
+            kick_done,
+            kick_partial,
+            admin_ban_done,
+            channel_banned,
+            unit_day_one,
+            unit_day_few,
+            unit_day_many,
+            unit_message_one,
+            unit_message_few,
+            unit_message_many,
+        } = *self;
+        [
+            ("btn_verify", btn_verify),
+            ("admin_only", admin_only),
+            ("kick_need_reply", kick_need_reply),
+            ("kick_self", kick_self),
+            ("kick_bot_self", kick_bot_self),
+            ("kick_target_admin", kick_target_admin),
+            ("kick_unknown_target", kick_unknown_target),
+            ("kick_channel_admin_only", kick_channel_admin_only),
+            ("kick_not_member", kick_not_member),
+            ("kick_failed", kick_failed),
+            ("kick_target_unknown_tenure", kick_target_unknown_tenure),
+            ("btn_kick_confirm", btn_kick_confirm),
+            ("btn_kick_cancel", btn_kick_cancel),
+            ("kick_not_yours", kick_not_yours),
+            ("kick_cancelled", kick_cancelled),
+            ("kick_stale", kick_stale),
+            ("kick_expired", kick_expired),
+            ("permission_denied", permission_denied),
+            ("enabled", enabled),
+            ("not_allowed_chat", not_allowed_chat),
+            ("help_group", help_group),
+            ("mod_auto_ban_notice", mod_auto_ban_notice),
+            ("join_prompt", join_prompt),
+            ("join_prompt_review", join_prompt_review),
+            ("passed_notice", passed_notice),
+            ("failed_notice", failed_notice),
+            ("expired_notice", expired_notice),
+            ("admin_passed_notice", admin_passed_notice),
+            ("admin_kicked_notice", admin_kicked_notice),
+            ("lift_failed", lift_failed),
+            ("kick_need_days", kick_need_days),
+            ("kick_target_too_old", kick_target_too_old),
+            ("kick_cooldown", kick_cooldown),
+            ("kick_confirm", kick_confirm),
+            ("deleted_notice", deleted_notice),
+            ("kick_done", kick_done),
+            ("kick_partial", kick_partial),
+            ("admin_ban_done", admin_ban_done),
+            ("channel_banned", channel_banned),
+            ("unit_day_one", unit_day_one),
+            ("unit_day_few", unit_day_few),
+            ("unit_day_many", unit_day_many),
+            ("unit_message_one", unit_message_one),
+            ("unit_message_few", unit_message_few),
+            ("unit_message_many", unit_message_many),
+        ]
+    }
+}
+
+/// Return the static group-facing catalog for `locale`.
+pub const fn group(locale: Locale) -> &'static GroupCatalog {
+    match locale {
+        Locale::ZhTw => &zh_tw::CATALOG,
+        Locale::ZhCn => &zh_cn::CATALOG,
+        Locale::En => &en::CATALOG,
+        Locale::Ja => &ja::CATALOG,
+        Locale::Ru => &ru::CATALOG,
+    }
+}
+
+/// Single-pass `{key}` template renderer. Substituted values are never re-scanned.
+pub(super) fn render(template: &str, vars: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len() + 32);
+    let mut rest = template;
+    while let Some(start) = rest.find('{') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        if let Some(end) = after.find('}') {
+            let key = &after[..end];
+            if let Some((_, value)) = vars.iter().find(|(k, _)| *k == key) {
+                out.push_str(value);
+                rest = &after[end + 1..];
+                continue;
+            }
+        }
+        out.push('{');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}

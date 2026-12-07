@@ -1,4 +1,5 @@
 use crate::db::{Db, DbError};
+use crate::locale::Locale;
 use crate::tg::Bot;
 use crate::tg::extract::utf16_slice;
 use crate::tg::types::{Message, User};
@@ -143,6 +144,7 @@ pub(super) async fn resolve_kick_target(
     args: &str,
     bot: &Bot,
     db: &Db,
+    locale: Locale,
 ) -> Result<KickTarget, DbError> {
     let chat_id = message.chat.id;
     match first_mention(message) {
@@ -173,7 +175,7 @@ pub(super) async fn resolve_kick_target(
         });
     }
     let Some(reply) = explicit_reply(message) else {
-        return Ok(KickTarget::Unresolved(texts::KICK_NEED_REPLY.to_owned()));
+        return Ok(KickTarget::Unresolved(texts::group(locale).kick_need_reply.to_owned()));
     };
     let anchor = (reply.message_id != 0).then_some(reply.message_id);
     if let Some(channel) = &reply.sender_chat {
@@ -189,7 +191,7 @@ pub(super) async fn resolve_kick_target(
     }
     Ok(match reply.from.clone().filter(|user| user.id > 0) {
         Some(user) => KickTarget::User { user, anchor },
-        None => KickTarget::Unresolved(texts::KICK_UNKNOWN_TARGET.to_owned()),
+        None => KickTarget::Unresolved(texts::group(locale).kick_unknown_target.to_owned()),
     })
 }
 

@@ -1,0 +1,1712 @@
+//! Join verification lifecycle and Telegram side effects.
+
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use axum::http::StatusCode;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
+
+use super::account::account_flag_with_profile;
+use super::capd::{CapClient, CapError};
+use super::permissions::{
+    ALL_PERMISSIONS, NO_PERMISSIONS, PermissionPayload, TELEGRAM_MIN_UNTIL_SECS, apply_permission, choose_restore,
+    is_our_mute, is_verification_mute, permission_changed, plan_permissions, restriction_after, restriction_snapshot,
+    retry_delay, user_name,
+};
+use super::policy::{CapPolicy, Outcome, decide, fail_ban_seconds};
+use super::tgauth::validate_init_data;
+use crate::bot::texts;
+use crate::clock::Clock;
+use crate::config::{AttestMode, Settings};
+use crate::db::{
+    Db, DbError, NewSession, PermissionAction, PermissionActionResult, ReviewClaim, ReviewRequest, Session, Transition,
+};
+use crate::learner_features::{self, Event, ProfileQueue};
+use crate::model::ClientEnv;
+use crate::tg::types::{
+    ButtonAction, Chat, ChatAdministrator, ChatJoinRequest, ChatMember, ChatMemberUpdated, InlineKeyboardButton,
+    InlineKeyboardMarkup, JoinRequestResult, Message, SendMessageOptions, User,
+};
+use crate::tg::{Bot, TgError};
+
+const NOTICE_TTL: u64 = 20;
+const ADMIN_CACHE_TTL: Duration = Duration::from_secs(60);
+const FAILURE_WINDOW: i64 = 86_400;
+const PRUNE_INTERVAL: Duration = Duration::from_secs(600);
+
+type MemberKey = (i64, i64);
+
+#[derive(Deserialize)]
+struct ModerationRestore {
+    muted_until: i64,
+    restore: Option<String>,
+    after_unban: bool,
+}
+
+pub fn digest(value: &str) -> String {
+    hex::encode(Sha256::digest(value.as_bytes()))
+}
+
+fn random_token<const N: usize>() -> Result<String, VerifierError> {
+    let mut bytes = [0; N];
+    getrandom::fill(&mut bytes).map_err(|_| VerifierError::Random)?;
+    Ok(URL_SAFE_NO_PAD.encode(bytes))
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{code}")]
+pub struct WebError {
+    pub status: StatusCode,
+    pub code: &'static str,
+    pub message: String,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum VerifierError {
+    #[error(transparent)]
+    Web(#[from] WebError),
+    #[error(transparent)]
+    Db(#[from] DbError),
+    #[error(transparent)]
+    Cap(#[from] CapError),
+    #[error("could not generate verification token")]
+    Random,
+}
+
+fn web_error(status: StatusCode, code: &'static str, message: impl Into<String>) -> VerifierError {
+    WebError {
+        status,
+        code,
+        message: message.into(),
+    }
+    .into()
+}
+
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+enum AdminCheck {
+    IsAdmin,
+    CanModerate,
+    ContactIsAdmin,
+}
+
+fn anonymous_admins_can_restrict(administrators: &[ChatAdministrator]) -> bool {
+    let mut found_anonymous_admin = false;
+    for admin in administrators {
+        match admin {
+            ChatAdministrator::Creator { is_anonymous: true }
+            | ChatAdministrator::Administrator {
+                is_anonymous: true,
+                can_restrict_members: true,
+            } => {
+                found_anonymous_admin = true;
+            }
+            ChatAdministrator::Administrator {
+                is_anonymous: true,
+                can_restrict_members: false,
+            } => return false,
+            _ => {}
+        }
+    }
+    found_anonymous_admin
+}
+
+struct Joining<'a> {
+    members: &'a Mutex<HashSet<MemberKey>>,
+    key: MemberKey,
+}
+
+impl Drop for Joining<'_> {
+    fn drop(&mut self) {
+        self.members
+            .lock()
+            .expect("joining members lock poisoned")
+            .remove(&self.key);
+    }
+}
+
+pub struct Verifier {
+    bot: Bot,
+    db: Db,
+    cap: Arc<CapClient>,
+    settings: Arc<Settings>,
+    clock: Arc<dyn Clock>,
+    profile_queue: OnceLock<Arc<ProfileQueue>>,
+    admin_cache: Mutex<HashMap<(MemberKey, AdminCheck), (Instant, bool)>>,
+    chat_administrators: Mutex<HashMap<i64, (Instant, Vec<ChatAdministrator>)>>,
+    locks: Mutex<HashMap<MemberKey, Arc<AsyncMutex<()>>>>,
+    joining: Mutex<HashSet<MemberKey>>,
+    background: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl Verifier {
+    pub fn new(bot: Bot, db: Db, cap: Arc<CapClient>, settings: Arc<Settings>, clock: Arc<dyn Clock>) -> Self {
+        Self {
+            bot,
+            db,
+            cap,
+            settings,
+            clock,
+            profile_queue: OnceLock::new(),
+            admin_cache: Mutex::default(),
+            chat_administrators: Mutex::default(),
+            locks: Mutex::default(),
+            joining: Mutex::default(),
+            background: Mutex::default(),
+        }
+    }
+
+    pub(crate) fn profile_lookup_queue(&self) -> Arc<ProfileQueue> {
+        Arc::clone(self.profile_queue.get_or_init(Arc::default))
+    }
+
+    pub fn app_url(&self, sid: &str) -> String {
+        format!("{}/v?sid={sid}", self.settings.public_origin())
+    }
+
+    pub fn deep_link(&self, sid: &str) -> String {
+        format!("https://t.me/{}?start=v_{sid}", self.bot.username)
+    }
+
+    pub async fn can_moderate(&self, chat_id: i64, user_id: i64) -> bool {
+        self.check_admin(chat_id, user_id, AdminCheck::CanModerate)
+            .await
+            .unwrap_or(false)
+    }
+
+    pub async fn is_admin(&self, chat_id: i64, user_id: i64) -> bool {
+        self.check_admin(chat_id, user_id, AdminCheck::IsAdmin)
+            .await
+            .unwrap_or(false)
+    }
+
+    async fn is_current_human_member(&self, chat_id: i64, user_id: i64) -> bool {
+        self.bot.get_chat_member(chat_id, user_id).await.is_ok_and(|member| {
+            member.user.id == user_id
+                && !member.user.is_bot
+                && (member.status == "member" || (member.status == "restricted" && member.is_member))
+        })
+    }
+
+    pub(crate) async fn admin_status(&self, chat_id: i64, user_id: i64) -> Option<bool> {
+        self.check_admin(chat_id, user_id, AdminCheck::ContactIsAdmin).await
+    }
+
+    async fn check_admin(&self, chat_id: i64, user_id: i64, check: AdminCheck) -> Option<bool> {
+        let key = ((chat_id, user_id), check);
+        if let Some(&(expires, result)) = self.admin_cache.lock().expect("admin cache lock poisoned").get(&key)
+            && expires > Instant::now()
+        {
+            return Some(result);
+        }
+        let result = match self.bot.get_chat_member(chat_id, user_id).await {
+            Ok(member) => {
+                member.status == "creator"
+                    || (member.status == "administrator"
+                        && (check != AdminCheck::CanModerate || member.can_restrict_members))
+            }
+            Err(_) if check == AdminCheck::ContactIsAdmin => return None,
+            Err(_) => false,
+        };
+        self.admin_cache
+            .lock()
+            .expect("admin cache lock poisoned")
+            .insert(key, (Instant::now() + ADMIN_CACHE_TTL, result));
+        Some(result)
+    }
+
+    pub(crate) async fn can_moderate_anonymously(&self, chat_id: i64) -> bool {
+        let started_at = Instant::now();
+        if let Some((expires, admins)) = self
+            .chat_administrators
+            .lock()
+            .expect("administrator cache poisoned")
+            .get(&chat_id)
+            && *expires > Instant::now()
+        {
+            return anonymous_admins_can_restrict(admins);
+        }
+        let admins = match self.bot.get_chat_administrators(chat_id).await {
+            Ok(admins) => admins,
+            Err(error) => {
+                tracing::warn!(
+                    chat_id,
+                    code = error.code,
+                    "could not verify anonymous administrator rights"
+                );
+                return false;
+            }
+        };
+        let expires = started_at + ADMIN_CACHE_TTL;
+        let mut cache = self.chat_administrators.lock().expect("administrator cache poisoned");
+        let now = Instant::now();
+        cache.retain(|_, (expires, _)| *expires > now);
+        if let Some((cached_expiry, cached_admins)) = cache.get(&chat_id)
+            && *cached_expiry > expires
+        {
+            return anonymous_admins_can_restrict(cached_admins);
+        }
+        if expires <= now {
+            return false;
+        }
+        let allowed = anonymous_admins_can_restrict(&admins);
+        cache.insert(chat_id, (expires, admins));
+        allowed
+    }
+
+    /// Serialize chat membership updates for one member. Retain queued locks while pruning idle keys.
+    pub async fn user_lock(&self, chat_id: i64, user_id: i64) -> OwnedMutexGuard<()> {
+        self.user_mutex(chat_id, user_id).lock_owned().await
+    }
+
+    pub(crate) fn try_user_lock(&self, chat_id: i64, user_id: i64) -> Option<OwnedMutexGuard<()>> {
+        self.user_mutex(chat_id, user_id).try_lock_owned().ok()
+    }
+
+    fn user_mutex(&self, chat_id: i64, user_id: i64) -> Arc<AsyncMutex<()>> {
+        let mut locks = self.locks.lock().expect("user lock map poisoned");
+        let key = (chat_id, user_id);
+        if locks.len() > 10_000 && !locks.contains_key(&key) {
+            locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
+        Arc::clone(locks.entry(key).or_default())
+    }
+
+    pub fn is_joining(&self, chat_id: i64, user_id: i64) -> bool {
+        self.joining
+            .lock()
+            .expect("joining members lock poisoned")
+            .contains(&(chat_id, user_id))
+    }
+
+    pub fn delete_later(&self, chat_id: i64, message_ids: Vec<i64>, delay_secs: u64) {
+        let bot = self.bot.clone();
+        let mut background = self.background.lock().expect("background tasks lock poisoned");
+        background.retain(|task| !task.is_finished());
+        background.push(tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+            safe(bot.delete_messages(chat_id, &message_ids), "delete_later").await;
+        }));
+    }
+
+    pub async fn cancel_background(&self) {
+        let tasks = std::mem::take(&mut *self.background.lock().expect("background tasks lock poisoned"));
+        for task in &tasks {
+            task.abort();
+        }
+        for task in tasks {
+            let _ = task.await;
+        }
+    }
+
+    async fn notice(&self, chat_id: i64, text: &str, ttl_secs: u64) {
+        if let Some(message) = safe(
+            self.bot.send_message(chat_id, text, SendMessageOptions::default()),
+            "notice",
+        )
+        .await
+        {
+            self.delete_later(chat_id, vec![message.message_id], ttl_secs);
+        }
+    }
+
+    fn prompt_markup(&self, sid: &str, with_verify: bool) -> InlineKeyboardMarkup {
+        let mut rows = Vec::new();
+        if with_verify {
+            rows.push(vec![button(texts::BTN_VERIFY, ButtonAction::Url(self.deep_link(sid)))]);
+        }
+        rows.push(vec![
+            button(texts::BTN_ADMIN_PASS, ButtonAction::CallbackData(format!("g:p:{sid}"))),
+            button(texts::BTN_ADMIN_KICK, ButtonAction::CallbackData(format!("g:k:{sid}"))),
+        ]);
+        InlineKeyboardMarkup { inline_keyboard: rows }
+    }
+
+    fn app_markup(&self, sid: &str) -> InlineKeyboardMarkup {
+        InlineKeyboardMarkup {
+            inline_keyboard: vec![vec![button(
+                texts::BTN_OPEN_APP,
+                ButtonAction::WebApp { url: self.app_url(sid) },
+            )]],
+        }
+    }
+
+    /// Mute a direct join before sending the prompt. A failed prompt leaves the mute until timeout.
+    pub async fn start_direct(
+        &self,
+        chat: &Chat,
+        user: &User,
+        member: Option<&ChatMember>,
+    ) -> Result<(), VerifierError> {
+        let key = (chat.id, user.id);
+        self.joining.lock().expect("joining members lock poisoned").insert(key);
+        let _joining = Joining {
+            members: &self.joining,
+            key,
+        };
+        let now = self.clock.unix_seconds();
+        let moderation_mute = self
+            .db
+            .moderation_mute(chat.id, user.id)
+            .await?
+            .filter(|(until, _)| *until > now);
+        // The old verification's action must never release this new membership episode.
+        self.cancel_pending_permissions(chat.id, user.id, i64::MAX).await?;
+        let old = self.db.active_session(chat.id, user.id).await?;
+        let previous = if old.is_none() {
+            self.db.last_session(chat.id, user.id).await?
+        } else {
+            None
+        };
+        let unapplied = match previous.as_ref().filter(|session| {
+            session.kind == "direct" && session.status == "passed" && member.is_none_or(is_verification_mute)
+        }) {
+            Some(session) => {
+                self.db
+                    .verification_action_unapplied(chat.id, user.id, &session.sid)
+                    .await?
+            }
+            None => false,
+        };
+        let own = old.as_ref().or_else(|| previous.as_ref().filter(|_| unapplied));
+        let restore = match moderation_mute {
+            Some((_, restore)) => restore,
+            None => choose_restore(old.as_ref().or(previous.as_ref()), own, member),
+        };
+        if let Some(old) = old
+            && self
+                .db
+                .transition(&old.sid, transition_at("cancelled", now, "rejoined"))
+                .await?
+            && let Some(prompt) = old.prompt_message_id.filter(|id| *id != 0)
+        {
+            safe(self.bot.delete_message(chat.id, prompt), "delete old prompt").await;
+        }
+        if let Err(error) = self
+            .bot
+            .restrict_chat_member(chat.id, user.id, &NO_PERMISSIONS, None)
+            .await
+        {
+            tracing::error!(chat_id = chat.id, user_id = user.id, %error, "cannot restrict new member");
+            return Ok(());
+        }
+        let sid = random_token::<18>()?;
+        let name = user_name(user);
+        self.db
+            .create_session(NewSession {
+                sid: &sid,
+                kind: "direct",
+                chat_id: chat.id,
+                chat_title: chat.title.as_deref().unwrap_or_default(),
+                user_id: user.id,
+                user_name: &name,
+                now,
+                expires_at: now.saturating_add(self.settings.verify_timeout),
+                query_id: None,
+                user_chat_id: None,
+                restore_perms: restore.as_deref(),
+            })
+            .await?;
+        if let Some(prompt) = self.send_prompt(chat.id, user.id, &name, &sid).await {
+            self.db.set_prompt(&sid, prompt.message_id).await?;
+            tracing::info!(
+                chat_id = chat.id,
+                user_id = user.id,
+                sid = sid_prefix(&sid),
+                kind = "direct",
+                "verification started"
+            );
+        } else {
+            tracing::error!(
+                chat_id = chat.id,
+                user_id = user.id,
+                "verification prompt failed, member remains muted until timeout"
+            );
+        }
+        Ok(())
+    }
+
+    async fn send_prompt(&self, chat_id: i64, user_id: i64, name: &str, sid: &str) -> Option<Message> {
+        let text = texts::join_prompt(&texts::mention(user_id, name), self.settings.verify_timeout);
+        let markup = self.prompt_markup(sid, true);
+        for _ in 0..3 {
+            match self.bot.send_message(chat_id, &text, prompt_options(&markup)).await {
+                Ok(message) => return Some(message),
+                Err(error) => {
+                    if let Some(seconds) = error.retry_after {
+                        tokio::time::sleep(Duration::from_secs(seconds.min(30))).await;
+                    } else {
+                        tracing::warn!(%error, "verification prompt failed");
+                        return None;
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub async fn start_join_request(&self, req: &ChatJoinRequest) -> Result<(), VerifierError> {
+        let now = self.clock.unix_seconds();
+        let chat = &req.chat;
+        let user = &req.from;
+        let query_id = req.query_id.as_deref();
+        let kind = if query_id.is_some() { "guard" } else { "classic" };
+        let recent = self
+            .db
+            .failures_since(chat.id, user.id, now.saturating_sub(FAILURE_WINDOW))
+            .await?;
+        if recent != 0 {
+            let last_window = fail_ban_seconds(recent - 1);
+            if self
+                .db
+                .failures_since(chat.id, user.id, now.saturating_sub(last_window))
+                .await?
+                != 0
+            {
+                tracing::info!(
+                    chat_id = chat.id,
+                    user_id = user.id,
+                    "join request declined during cooldown"
+                );
+                self.decline_request(chat.id, user.id, query_id).await;
+                return Ok(());
+            }
+        }
+        if let Some(old) = self.db.active_session(chat.id, user.id).await? {
+            self.db
+                .transition(&old.sid, transition_at("cancelled", now, "new_request"))
+                .await?;
+        }
+        let sid = random_token::<18>()?;
+        let title = chat.title.as_deref().unwrap_or_default();
+        self.db
+            .create_session(NewSession {
+                sid: &sid,
+                kind,
+                chat_id: chat.id,
+                chat_title: title,
+                user_id: user.id,
+                user_name: &user_name(user),
+                now,
+                expires_at: now.saturating_add(self.settings.verify_timeout),
+                query_id,
+                user_chat_id: Some(req.user_chat_id),
+                restore_perms: None,
+            })
+            .await?;
+        if let Some(query_id) = query_id {
+            let shown = safe(
+                self.bot.send_chat_join_request_web_app(query_id, &self.app_url(&sid)),
+                "sendChatJoinRequestWebApp",
+            )
+            .await;
+            if shown.is_none() {
+                // The query still needs an answer when the Mini App cannot be shown.
+                if let Some(session) = self.db.get_session(&sid).await? {
+                    self.to_review(&session, "guard_webapp_failed", &[], false).await?;
+                }
+                return Ok(());
+            }
+        } else {
+            let text = texts::private_join_request(title, self.settings.verify_timeout);
+            safe(
+                self.bot
+                    .send_message(req.user_chat_id, &text, prompt_options(&self.app_markup(&sid))),
+                "join request DM",
+            )
+            .await;
+        }
+        tracing::info!(
+            chat_id = chat.id,
+            user_id = user.id,
+            sid = sid_prefix(&sid),
+            kind,
+            "verification started"
+        );
+        Ok(())
+    }
+
+    pub async fn close_request_sessions(&self, chat_id: i64, user_id: i64) -> Result<(), DbError> {
+        if let Some(session) = self.db.active_session(chat_id, user_id).await?
+            && session.kind != "direct"
+        {
+            self.db
+                .transition(
+                    &session.sid,
+                    transition_at("admitted", self.clock.unix_seconds(), "joined"),
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Called while the dispatcher holds the same member lock used by permission delivery.
+    pub(crate) async fn observe_permission_change(&self, event: &ChatMemberUpdated) -> Result<(), DbError> {
+        let new = &event.new_chat_member;
+        let left = matches!(new.status.as_str(), "left" | "kicked") || (new.status == "restricted" && !new.is_member);
+        let old = &event.old_chat_member;
+        let joined = (matches!(old.status.as_str(), "left" | "kicked")
+            || (old.status == "restricted" && !old.is_member))
+            && !left;
+        // For a change made by someone other than the member, Telegram has already
+        // enforced the actor's permission to change the affected member.
+        if event.date > 0
+            && event.from.id > 0
+            && event.from.id != self.bot.id
+            && (left || joined || event.from.id != new.user.id)
+            && permission_changed(old, new)
+        {
+            self.cancel_pending_permissions(event.chat.id, new.user.id, event.date)
+                .await?;
+            if !left && !joined {
+                self.db
+                    .forget_moderation_mute(event.chat.id, new.user.id, event.date)
+                    .await?;
+            }
+            // An admin's changed all-false restriction can look like our mute.
+            // Retain it while verification is active so a pass restores the admin's choice.
+            if !left
+                && !joined
+                && is_our_mute(new)
+                && let Some(session) = self.db.last_session(event.chat.id, new.user.id).await?
+                && session.kind == "direct"
+                && (session.active() || session.status == "passed")
+                && event.date >= session.created_at
+            {
+                self.db
+                    .set_restore(&session.sid, restriction_snapshot(new).as_deref())
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn on_member_changed(
+        &self,
+        chat_id: i64,
+        member: &ChatMember,
+        by_user_id: Option<i64>,
+    ) -> Result<(), DbError> {
+        if by_user_id == Some(self.bot.id) {
+            return Ok(());
+        }
+        let user_id = member.user.id;
+        let Some(session) = self
+            .db
+            .active_session(chat_id, user_id)
+            .await?
+            .filter(|session| session.kind == "direct")
+        else {
+            return Ok(());
+        };
+        match member.status.as_str() {
+            "member" | "administrator" | "creator" => {
+                let actor = by_user_id.map_or_else(|| "None".to_owned(), |id| id.to_string());
+                let reason = format!("admin_ui:{actor}");
+                if self
+                    .db
+                    .transition(
+                        &session.sid,
+                        transition_at("passed", self.clock.unix_seconds(), &reason),
+                    )
+                    .await?
+                {
+                    self.delete_prompt(&session).await;
+                    self.db.clear_failures(chat_id, user_id).await?;
+                    self.capture_gate(&session, self.clock.unix_seconds(), Event::Verified)
+                        .await;
+                    tracing::info!(
+                        chat_id,
+                        user_id,
+                        ?by_user_id,
+                        "pending verification released in Telegram"
+                    );
+                }
+            }
+            "restricted" if !is_our_mute(member) => {
+                self.db
+                    .set_restore(&session.sid, restriction_snapshot(member).as_deref())
+                    .await?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub async fn private_start(
+        &self,
+        sid: &str,
+        user: &User,
+        chat_id: i64,
+    ) -> Result<(String, Option<InlineKeyboardMarkup>), DbError> {
+        self.private_start_at(sid, user, chat_id, self.clock.unix_seconds())
+            .await
+    }
+
+    pub(crate) async fn private_start_at(
+        &self,
+        sid: &str,
+        user: &User,
+        chat_id: i64,
+        at: i64,
+    ) -> Result<(String, Option<InlineKeyboardMarkup>), DbError> {
+        let Some(session) = self.db.get_session(sid).await? else {
+            return Ok((texts::LINK_INVALID.to_owned(), None));
+        };
+        if session.user_id != user.id {
+            return Ok((texts::LINK_NOT_YOURS.to_owned(), None));
+        }
+        let _guard = self.user_lock(session.chat_id, session.user_id).await;
+        let Some(session) = self.db.get_session(sid).await? else {
+            return Ok((texts::LINK_INVALID.to_owned(), None));
+        };
+        if session.status == "passed" {
+            return Ok((texts::ALREADY_PASSED.to_owned(), None));
+        }
+        if !session.active() || session.expires_at <= self.clock.unix_seconds() {
+            return Ok((texts::LINK_INVALID.to_owned(), None));
+        }
+        let (flag, profile) = if self.settings.account_scan {
+            account_flag_with_profile(&self.bot, &self.db, session.chat_id, session.user_id).await
+        } else {
+            (None, None)
+        };
+        if session.expires_at <= self.clock.unix_seconds() {
+            return Ok((texts::LINK_INVALID.to_owned(), None));
+        }
+        if let Some(flag) = flag {
+            self.db.set_account_flag(sid, flag).await?;
+        }
+        self.db.set_user_chat(sid, chat_id).await?;
+        if at > 0 && !user.is_bot && user.raw.is_object() && learner_features::enabled(&self.settings, session.chat_id)
+        {
+            let profile = match profile.filter(|p| p.id == user.id) {
+                Some(profile) => {
+                    Some(learner_features::existing_profile(&self.db, session.chat_id, user.id, at, &profile).await)
+                }
+                None => None,
+            };
+            self.capture_gate(
+                &session,
+                at,
+                Event::Refresh {
+                    identity: user.into(),
+                    profile,
+                },
+            )
+            .await;
+        }
+        let remaining = session.expires_at.saturating_sub(self.clock.unix_seconds());
+        Ok((
+            texts::private_verify(&session.chat_title, remaining),
+            Some(self.app_markup(sid)),
+        ))
+    }
+
+    async fn capture_gate(&self, session: &Session, at: i64, event: Event) {
+        learner_features::capture(
+            &self.settings,
+            &self.db,
+            self.profile_queue.get().map(Arc::as_ref),
+            session.chat_id,
+            session.user_id,
+            at,
+            event,
+        )
+        .await;
+    }
+
+    fn live_session(&self, session: Option<Session>) -> Result<Session, VerifierError> {
+        let session = session
+            .filter(Session::active)
+            .ok_or_else(|| web_error(StatusCode::GONE, "gone", texts::WEB_GONE))?;
+        if session.expires_at <= self.clock.unix_seconds() {
+            return Err(web_error(StatusCode::GONE, "expired", texts::WEB_EXPIRED));
+        }
+        Ok(session)
+    }
+
+    async fn current_session(&self, sid: &str) -> Result<Session, VerifierError> {
+        let session = self.db.get_session(sid).await?;
+        if let Some(session) = session.as_ref().filter(|session| !session.active()) {
+            return Err(web_error(
+                StatusCode::GONE,
+                "gone",
+                texts::web_already_decided(&session.status),
+            ));
+        }
+        self.live_session(session)
+    }
+
+    pub async fn open_page(
+        &self,
+        sid: &str,
+        init_data: &str,
+        ip_bucket: &str,
+        ua: &str,
+        env: Option<ClientEnv>,
+    ) -> Result<Value, VerifierError> {
+        let session = self.live_session(self.db.get_session(sid).await?)?;
+        let data = validate_init_data(
+            &self.settings.bot_token,
+            init_data,
+            self.settings.initdata_max_age,
+            self.clock.now(),
+        )
+        .map_err(|error| {
+            tracing::info!(sid = sid_prefix(sid), %error, "initData rejected");
+            web_error(StatusCode::FORBIDDEN, "auth", texts::WEB_AUTH)
+        })?;
+        if data.user_id != session.user_id {
+            return Err(web_error(StatusCode::FORBIDDEN, "not_yours", texts::WEB_NOT_YOURS));
+        }
+        if data.auth_date < session.created_at.saturating_sub(60) {
+            return Err(web_error(StatusCode::FORBIDDEN, "stale", texts::WEB_STALE));
+        }
+        if session.kind == "guard" && data.chat_join_request_query_id != session.query_id {
+            return Err(web_error(StatusCode::FORBIDDEN, "query", texts::WEB_QUERY));
+        }
+        if data.chat_id.is_some_and(|chat_id| chat_id != session.chat_id) {
+            return Err(web_error(StatusCode::FORBIDDEN, "chat", texts::WEB_CHAT));
+        }
+        if !self.cap.ready().await {
+            return Err(web_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "cap_down",
+                texts::WEB_CAP_DOWN,
+            ));
+        }
+        let page_token = random_token::<24>()?;
+        let env = env
+            .filter(|_| self.settings.attest_mode == AttestMode::Log)
+            .and_then(encode_env);
+        if !self
+            .db
+            .open_page_with_env(
+                &session.sid,
+                &digest(&page_token),
+                ip_bucket,
+                ua,
+                env,
+                self.clock.unix_seconds(),
+            )
+            .await?
+        {
+            self.current_session(sid).await?;
+            return Err(web_error(StatusCode::GONE, "gone", texts::WEB_GONE));
+        }
+        let display = data.full_name();
+        let display = if display.is_empty() {
+            &session.user_name
+        } else {
+            &display
+        };
+        Ok(json!({
+            "pt":page_token, "chatTitle":session.chat_title, "userName":display,
+            "expiresIn":session.expires_at.saturating_sub(self.clock.unix_seconds()).max(0), "status":session.status,
+        }))
+    }
+
+    pub async fn session_for_page(&self, pt: &str) -> Result<Session, VerifierError> {
+        if pt.is_empty() || pt.chars().take(65).count() > 64 {
+            return Err(web_error(StatusCode::FORBIDDEN, "token", texts::WEB_PAGE_TOKEN));
+        }
+        self.live_session(self.db.session_by_page_token(&digest(pt)).await?)
+    }
+
+    pub async fn complete(&self, pt: &str, cap_token: &str, ip_bucket: &str) -> Result<Value, VerifierError> {
+        let session = self.session_for_page(pt).await?;
+        self.complete_session(&session, cap_token, ip_bucket).await
+    }
+
+    pub(crate) async fn complete_session(
+        &self,
+        session: &Session,
+        cap_token: &str,
+        ip_bucket: &str,
+    ) -> Result<Value, VerifierError> {
+        if session.status != "pending" {
+            return Ok(json!({"status":session.status,"message":texts::WEB_WAITING_REVIEW}));
+        }
+        if cap_token.is_empty() || cap_token.chars().take(201).count() > 200 {
+            return Err(web_error(
+                StatusCode::BAD_REQUEST,
+                "token",
+                texts::WEB_MISSING_CAP_TOKEN,
+            ));
+        }
+        let Some(attempts) = self
+            .db
+            .consume_completion(&session.sid, &digest(cap_token), ip_bucket, self.clock.unix_seconds())
+            .await?
+        else {
+            let current = self.current_session(&session.sid).await?;
+            if current.status != "pending" {
+                return Ok(json!({"status":current.status,"message":texts::WEB_WAITING_REVIEW}));
+            }
+            tracing::warn!(sid = sid_prefix(&session.sid), "unbound Cap result");
+            return Err(web_error(StatusCode::FORBIDDEN, "unbound", texts::WEB_RESULT_UNBOUND));
+        };
+        let (cap_status, result) = self.cap.siteverify_response(cap_token).await?;
+        let since = self.clock.unix_seconds().saturating_sub(3600);
+        let ip_users = self.db.max_recent_redeemers(&session.sid, since).await?;
+        let decision = decide(
+            &result,
+            CapPolicy {
+                fail_prefixes: &self.settings.risk_fail_prefixes,
+                review_prefixes: &self.settings.risk_review_prefixes,
+                attempts,
+                max_attempts: self.settings.max_cap_attempts,
+                ip_users,
+                ip_max_users: self.settings.ip_max_users_per_hour,
+            },
+        );
+        // Expiry, credential errors and unavailable services say nothing about the account.
+        if learner_features::enabled(&self.settings, session.chat_id)
+            && cap_status.is_success()
+            && result["success"] == false
+            && matches!(result["error"].as_str(), Some("Invalid solution" | "Invalid solutions"))
+            && let Err(error) = self
+                .db
+                .record_verification_rejection(
+                    &session.sid,
+                    &digest(cap_token),
+                    self.clock.unix_seconds(),
+                    crate::db::RejectionSource::ProviderSolution,
+                )
+                .await
+        {
+            tracing::warn!(%error, "could not record rejected verification proof");
+        }
+        let env = if self.settings.attest_mode == AttestMode::Log {
+            match self.db.session_env(&session.sid).await {
+                Ok(env) => env.unwrap_or_default(),
+                Err(error) => {
+                    tracing::warn!(%error, "could not read verification attestation");
+                    ClientEnv::default()
+                }
+            }
+        } else {
+            ClientEnv::default()
+        };
+        tracing::info!(sid = sid_prefix(&session.sid), user_id = session.user_id, chat_id = session.chat_id,
+            outcome = ?decision.outcome, reason = decision.reason, markers = ?decision.flags, ip_users,
+            platform = env.platform.as_deref(), bridge = ?env.bridge,
+            theme_rt_ms = env.theme_rt_ms, viewport_rt_ms = env.viewport_rt_ms, "cap verdict");
+        match decision.outcome {
+            Outcome::Pass => {
+                let _guard = self.user_lock(session.chat_id, session.user_id).await;
+                if self.db.account_flag(&session.sid).await?.is_some() {
+                    return self.review_page(session, "account_flag", &decision.flags, false).await;
+                }
+                if self.finalize_pass_locked(session, Some(&decision.flags), None).await? {
+                    return Ok(json!({"status":"passed"}));
+                }
+                Ok(json!({"status":self.current_session(&session.sid).await?.status}))
+            }
+            Outcome::Retry => Ok(json!({"status":"retry","message":texts::WEB_RETRY})),
+            Outcome::Review => {
+                self.review_page(session, &decision.reason, &decision.flags, false)
+                    .await
+            }
+            Outcome::Fail => {
+                let ban = self
+                    .finalize_fail(session, &decision.reason, Some(&decision.flags), false, None)
+                    .await?;
+                if ban == 0 {
+                    return Ok(json!({"status":self.current_session(&session.sid).await?.status}));
+                }
+                if learner_features::enabled(&self.settings, session.chat_id)
+                    && cap_status.is_success()
+                    && result["success"] == true
+                    && decision.reason.starts_with("risk:")
+                    && let Err(error) = self
+                        .db
+                        .record_verification_rejection(
+                            &session.sid,
+                            &digest(cap_token),
+                            self.clock.unix_seconds(),
+                            crate::db::RejectionSource::GatePolicy,
+                        )
+                        .await
+                {
+                    tracing::warn!(%error, "could not record terminal gate policy rejection");
+                }
+                Ok(json!({"status":"failed","message":texts::web_failed(ban)}))
+            }
+        }
+    }
+
+    pub async fn request_review(&self, pt: &str) -> Result<Value, VerifierError> {
+        let session = self.session_for_page(pt).await?;
+        if session.status != "pending" {
+            return Ok(json!({"status":session.status}));
+        }
+        self.review_page(&session, "user_request", &[], true).await
+    }
+
+    async fn review_page(
+        &self,
+        session: &Session,
+        reason: &str,
+        flags: &[String],
+        manual: bool,
+    ) -> Result<Value, VerifierError> {
+        match self.to_review(session, reason, flags, manual).await? {
+            ReviewClaim::Started => Ok(json!({"status":"review","message":texts::web_review_message(&session.kind)})),
+            ReviewClaim::Busy => Err(web_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "review_busy",
+                texts::WEB_REVIEW_BUSY,
+            )),
+            ReviewClaim::Inactive => Ok(json!({"status":self.current_session(&session.sid).await?.status})),
+        }
+    }
+
+    pub async fn finalize_pass(
+        &self,
+        session: &Session,
+        flags: Option<&[String]>,
+        admin: Option<&User>,
+    ) -> Result<bool, DbError> {
+        let _guard = self.user_lock(session.chat_id, session.user_id).await;
+        self.finalize_pass_locked(session, flags, admin).await
+    }
+
+    async fn finalize_pass_locked(
+        &self,
+        session: &Session,
+        flags: Option<&[String]>,
+        admin: Option<&User>,
+    ) -> Result<bool, DbError> {
+        let now = self.clock.unix_seconds();
+        let reason = admin.map_or_else(|| "cap_ok".to_owned(), |admin| format!("admin:{}", admin.id));
+        if session.kind == "direct" {
+            let Some(current) = self.db.get_session(&session.sid).await?.filter(Session::active) else {
+                return Ok(false);
+            };
+            let (mut kind, mut payload) = plan_permissions(
+                &current,
+                admin,
+                now,
+                self.settings.probation_seconds,
+                self.settings.probation_allow_photos,
+            );
+            if let Some((until, restore)) = self.db.moderation_mute(current.chat_id, current.user_id).await?
+                && until > now
+            {
+                kind = "moderation_hold";
+                (payload.permissions, payload.until_date) =
+                    restriction_after(restore.as_deref(), now).unwrap_or((ALL_PERMISSIONS, None));
+            }
+            let payload = serde_json::to_string(&payload).expect("permission payload consists of primitive types");
+            let Some(id) = self
+                .db
+                .pass_and_enqueue_permission(&current.sid, now, &reason, flags, kind, &payload)
+                .await?
+            else {
+                return Ok(false);
+            };
+            self.apply_pending_permission(id).await?;
+            self.capture_gate(session, now, Event::Verified).await;
+            return Ok(true);
+        }
+        let transition = Transition {
+            flags,
+            ..transition_at("passed", now, &reason)
+        };
+        if !self.db.transition(&session.sid, transition).await? {
+            return Ok(false);
+        }
+        if let Some(query_id) = guard_query(session) {
+            safe(
+                self.bot
+                    .answer_chat_join_request_query(query_id, JoinRequestResult::Approve),
+                "guard approve",
+            )
+            .await;
+        } else {
+            // The temporary private chat is only available before the request is processed.
+            if let Some(chat_id) = session.user_chat_id.filter(|id| *id != 0) {
+                let text = texts::private_request_passed(&session.chat_title);
+                safe(
+                    self.bot.send_message(chat_id, &text, SendMessageOptions::default()),
+                    "approve DM",
+                )
+                .await;
+            }
+            safe(
+                self.bot.approve_chat_join_request(session.chat_id, session.user_id),
+                "approve request",
+            )
+            .await;
+        }
+        self.db.clear_failures(session.chat_id, session.user_id).await?;
+        self.capture_gate(session, now, Event::Verified).await;
+        tracing::info!(chat_id = session.chat_id, user_id = session.user_id, sid = sid_prefix(&session.sid), %reason, "verification passed");
+        Ok(true)
+    }
+
+    /// Execute under the member lock. Keep the action pending during the Telegram
+    /// call so an interrupted process can retry the same permissions after restart.
+    async fn apply_pending_permission(&self, id: i64) -> Result<(), DbError> {
+        let now = self.clock.unix_seconds();
+        let Some(action) = self.db.pending_permission_action(id, now).await? else {
+            return Ok(());
+        };
+        if matches!(action.kind.as_str(), "moderation_restore" | "moderation_expiry_restore") {
+            let outcome = self.apply_moderation_restore(&action, now).await;
+            self.db.finish_permission_action(id, action.attempts, outcome).await?;
+            return Ok(());
+        }
+        let mut payload: PermissionPayload = match serde_json::from_str(&action.payload) {
+            Ok(payload) => payload,
+            Err(error) => {
+                tracing::error!(id, %error, "invalid stored permission action");
+                self.db
+                    .finish_permission_action(id, action.attempts, PermissionActionResult::Failed)
+                    .await?;
+                return Ok(());
+            }
+        };
+        let Some(session) = self
+            .db
+            .last_session(action.chat_id, action.user_id)
+            .await?
+            .filter(|session| session.sid == payload.sid && session.status == "passed")
+        else {
+            if self
+                .db
+                .finish_permission_action(id, action.attempts, PermissionActionResult::Cancelled)
+                .await?
+                && let Some(session) = self
+                    .db
+                    .get_session(&payload.sid)
+                    .await?
+                    .filter(|s| s.status == "passed")
+            {
+                self.delete_prompt(&session).await;
+            }
+            return Ok(());
+        };
+        let now = self.clock.unix_seconds();
+        let active_mute = self
+            .db
+            .moderation_mute(action.chat_id, action.user_id)
+            .await?
+            .map(|(until, _)| until)
+            .filter(|&until| until > now);
+        if let Some(until) = active_mute {
+            if action.kind != "moderation_hold" {
+                if self
+                    .db
+                    .finish_permission_action(id, action.attempts, PermissionActionResult::Cancelled)
+                    .await?
+                {
+                    self.delete_prompt(&session).await;
+                }
+                return Ok(());
+            }
+            payload.permissions = NO_PERMISSIONS;
+            payload.until_date = Some(until);
+        }
+        if let Some(due_at) = payload
+            .until_date
+            .filter(|until| (1..TELEGRAM_MIN_UNTIL_SECS).contains(&until.saturating_sub(now)))
+        {
+            // Telegram would make this short restriction permanent. Keep the
+            // existing mute until the intended finite restriction expires.
+            self.db
+                .finish_permission_action(id, action.attempts, PermissionActionResult::Deferred { due_at })
+                .await?;
+            return Ok(());
+        }
+        match apply_permission(&self.bot, action.chat_id, action.user_id, &payload, now).await {
+            Ok(true) => {
+                if self
+                    .db
+                    .finish_permission_action(id, action.attempts, PermissionActionResult::Succeeded)
+                    .await?
+                {
+                    self.announce_direct_pass(&session, &payload).await;
+                }
+                return Ok(());
+            }
+            Ok(false) => tracing::warn!(id, kind = action.kind, "Telegram declined a permission action"),
+            Err(error) => tracing::warn!(id, kind = action.kind, %error, "Telegram permission action failed"),
+        }
+        if let Some(delay) = retry_delay(action.attempts) {
+            let due_at = self.clock.unix_seconds().saturating_add(delay);
+            let due_at = active_mute.map_or(due_at, |until| due_at.min(until));
+            self.db
+                .finish_permission_action(id, action.attempts, PermissionActionResult::Retry { due_at })
+                .await?;
+        } else if let Some(due_at) = active_mute {
+            // A failed reapplication can leave the verification mute in place. The
+            // same action must still restore the baseline at the moderation deadline.
+            self.db
+                .finish_permission_action(id, action.attempts, PermissionActionResult::Deferred { due_at })
+                .await?;
+        } else if self
+            .db
+            .finish_permission_action(id, action.attempts, PermissionActionResult::Failed)
+            .await?
+        {
+            tracing::error!(
+                id,
+                chat_id = session.chat_id,
+                user_id = session.user_id,
+                "permission action exhausted retries"
+            );
+            self.delete_prompt(&session).await;
+            let user_link = texts::mention(session.user_id, &session.user_name);
+            self.notice(session.chat_id, &texts::lift_failed(&user_link), 3600)
+                .await;
+        }
+        Ok(())
+    }
+
+    // The dispatcher holds the same member lock for card actions and verification.
+    pub(crate) async fn mute_for_moderation(
+        &self,
+        case_id: i64,
+        chat_id: i64,
+        user_id: i64,
+        seconds: i64,
+    ) -> Result<bool, DbError> {
+        if self.db.active_session(chat_id, user_id).await?.is_some() {
+            return Ok(false);
+        }
+        let Some(member) = safe(self.bot.get_chat_member(chat_id, user_id), "read moderation member").await else {
+            return Ok(false);
+        };
+        if member.user.id != user_id || !matches!(member.status.as_str(), "member" | "restricted") {
+            return Ok(false);
+        }
+        let now = self.clock.unix_seconds();
+        let until = now.saturating_add(seconds);
+        let restore = match self.db.moderation_mute(chat_id, user_id).await? {
+            Some((muted_until, restore))
+                if muted_until > now && is_our_mute(&member) && member.until_date == Some(muted_until) =>
+            {
+                restore
+            }
+            _ => self.snapshot_before_moderation(chat_id, user_id, &member).await?,
+        };
+        let muted = safe(
+            self.bot
+                .restrict_chat_member(chat_id, user_id, &NO_PERMISSIONS, Some(until)),
+            "moderation mute",
+        )
+        .await
+        .unwrap_or(false);
+        if muted {
+            let cancelled = self
+                .db
+                .record_moderation_mute(chat_id, user_id, case_id, now, until, restore)
+                .await?;
+            self.delete_cancelled_prompts(cancelled).await?;
+        }
+        Ok(muted)
+    }
+
+    async fn snapshot_before_moderation(
+        &self,
+        chat_id: i64,
+        user_id: i64,
+        member: &ChatMember,
+    ) -> Result<Option<String>, DbError> {
+        if is_verification_mute(member)
+            && let Some(previous) = self.db.last_session(chat_id, user_id).await?
+            && previous.status == "passed"
+            && previous.kind == "direct"
+            && self
+                .db
+                .verification_action_unapplied(chat_id, user_id, &previous.sid)
+                .await?
+        {
+            return Ok(previous.restore_perms);
+        }
+        Ok(restriction_snapshot(member))
+    }
+
+    pub(crate) async fn restore_moderation_mute(
+        &self,
+        case_id: i64,
+        chat_id: i64,
+        user_id: i64,
+        after_unban: bool,
+    ) -> Result<(), DbError> {
+        if let Some(id) = self
+            .db
+            .enqueue_moderation_restore(
+                chat_id,
+                user_id,
+                (!after_unban).then_some(case_id),
+                self.clock.unix_seconds(),
+            )
+            .await?
+        {
+            self.apply_pending_permission(id).await?;
+        }
+        Ok(())
+    }
+
+    async fn apply_moderation_restore(&self, action: &PermissionAction, now: i64) -> PermissionActionResult {
+        use PermissionActionResult::{Cancelled, Deferred, Failed, Retry, Succeeded};
+        let Ok(payload) = serde_json::from_str::<ModerationRestore>(&action.payload) else {
+            tracing::error!(id = action.id, "invalid stored moderation restoration");
+            return Failed;
+        };
+        let retry = || match retry_delay(action.attempts) {
+            Some(delay) => Retry {
+                due_at: self.clock.unix_seconds().saturating_add(delay),
+            },
+            None => {
+                tracing::error!(id = action.id, "moderation restoration exhausted retries");
+                Failed
+            }
+        };
+        let Some(member) = safe(
+            self.bot.get_chat_member(action.chat_id, action.user_id),
+            "check moderation mute",
+        )
+        .await
+        else {
+            return retry();
+        };
+        let own_mute = is_our_mute(&member) && member.is_member && member.until_date == Some(payload.muted_until);
+        let released = (payload.after_unban || action.kind == "moderation_expiry_restore") && member.status == "member";
+        if member.user.id != action.user_id || !(own_mute || released) {
+            return Cancelled;
+        }
+        let previous = restriction_after(payload.restore.as_deref(), now);
+        if released && previous.is_none() {
+            return Succeeded;
+        }
+        let (permissions, until) = previous.unwrap_or((ALL_PERMISSIONS, None));
+        if let Some(due_at) = until.filter(|until| (1..TELEGRAM_MIN_UNTIL_SECS).contains(&until.saturating_sub(now))) {
+            return Deferred { due_at };
+        }
+        match safe(
+            self.bot
+                .restrict_chat_member(action.chat_id, action.user_id, &permissions, until),
+            "restore moderation permissions",
+        )
+        .await
+        {
+            Some(true) => Succeeded,
+            _ => retry(),
+        }
+    }
+
+    async fn announce_direct_pass(&self, session: &Session, payload: &PermissionPayload) {
+        self.delete_prompt(session).await;
+        let user_link = texts::mention(session.user_id, &session.user_name);
+        let text = if let Some(admin) = &payload.admin {
+            texts::admin_passed_notice(&texts::mention(admin.id, &admin.name), &user_link)
+        } else {
+            texts::passed_notice(&user_link)
+        };
+        self.notice(session.chat_id, &text, NOTICE_TTL).await;
+        if let Some(chat_id) = session.user_chat_id.filter(|id| *id != 0) {
+            let text = texts::private_passed(&session.chat_title);
+            safe(
+                self.bot.send_message(chat_id, &text, SendMessageOptions::default()),
+                "pass DM",
+            )
+            .await;
+        }
+        tracing::info!(
+            chat_id = session.chat_id,
+            user_id = session.user_id,
+            sid = sid_prefix(&session.sid),
+            "verification passed and permissions applied"
+        );
+    }
+
+    pub async fn finalize_fail(
+        &self,
+        session: &Session,
+        reason: &str,
+        flags: Option<&[String]>,
+        expired: bool,
+        admin: Option<&User>,
+    ) -> Result<i64, DbError> {
+        let _guard = self.user_lock(session.chat_id, session.user_id).await;
+        let now = self.clock.unix_seconds();
+        let status = if expired { "expired" } else { "failed" };
+        let transition = Transition {
+            flags,
+            ..transition_at(status, now, reason)
+        };
+        if !self.db.transition(&session.sid, transition).await? {
+            return Ok(0);
+        }
+        // Failure to deliver the prompt must not count against the member.
+        let no_prompt = session.kind == "direct" && session.prompt_message_id.unwrap_or(0) == 0;
+        let previous = self
+            .db
+            .failures_since(session.chat_id, session.user_id, now.saturating_sub(FAILURE_WINDOW))
+            .await?;
+        let ban = fail_ban_seconds(if no_prompt { 0 } else { previous });
+        if !no_prompt {
+            self.db.add_failure(session.chat_id, session.user_id, now).await?;
+        }
+        if session.kind == "direct" {
+            let admin_kick = !expired
+                && learner_features::enabled(&self.settings, session.chat_id)
+                && admin.is_some_and(|actor| {
+                    !actor.is_bot && actor.id > 0 && actor.id != self.bot.id && actor.id != session.user_id
+                })
+                && self.is_current_human_member(session.chat_id, session.user_id).await;
+            let banned = safe(
+                self.bot
+                    .ban_chat_member(session.chat_id, session.user_id, Some(now.saturating_add(ban))),
+                "temporary ban",
+            )
+            .await;
+            if banned == Some(true) {
+                let event = if admin_kick {
+                    Event::Outcome("admin_kick")
+                } else {
+                    Event::Action { freeze: true }
+                };
+                self.capture_gate(session, now, event).await;
+            }
+            let posted = self
+                .db
+                .user_messages(
+                    session.chat_id,
+                    session.user_id,
+                    session.created_at.saturating_sub(120),
+                    100,
+                )
+                .await?;
+            if !posted.is_empty() {
+                safe(
+                    self.bot.delete_messages(session.chat_id, &posted),
+                    "purge pending posts",
+                )
+                .await;
+                self.db.forget_messages(session.chat_id, &posted).await?;
+            }
+            self.delete_prompt(session).await;
+            let user_link = texts::mention(session.user_id, &session.user_name);
+            let text = if let Some(admin) = admin {
+                texts::admin_kicked_notice(&texts::mention(admin.id, &user_name(admin)), &user_link)
+            } else if expired {
+                texts::expired_notice(&user_link, ban)
+            } else {
+                texts::failed_notice(&user_link, ban)
+            };
+            self.notice(session.chat_id, &text, NOTICE_TTL).await;
+        }
+        if admin.is_none()
+            && let Some(chat_id) = session.user_chat_id.filter(|id| *id != 0)
+        {
+            let text = texts::private_failed(&session.chat_title, ban);
+            safe(
+                self.bot.send_message(chat_id, &text, SendMessageOptions::default()),
+                "fail DM",
+            )
+            .await;
+        }
+        if session.kind != "direct" {
+            self.decline_request(session.chat_id, session.user_id, guard_query(session))
+                .await;
+        }
+        tracing::info!(
+            chat_id = session.chat_id,
+            user_id = session.user_id,
+            sid = sid_prefix(&session.sid),
+            status,
+            reason,
+            ban,
+            "verification ended"
+        );
+        Ok(ban)
+    }
+
+    async fn decline_request(&self, chat_id: i64, user_id: i64, query_id: Option<&str>) {
+        if let Some(query_id) = query_id.filter(|id| !id.is_empty()) {
+            safe(
+                self.bot
+                    .answer_chat_join_request_query(query_id, JoinRequestResult::Decline),
+                "guard decline",
+            )
+            .await;
+        } else {
+            safe(self.bot.decline_chat_join_request(chat_id, user_id), "decline request").await;
+        }
+    }
+
+    async fn delete_prompt(&self, session: &Session) {
+        if let Some(prompt) = session.prompt_message_id.filter(|id| *id != 0) {
+            safe(self.bot.delete_message(session.chat_id, prompt), "delete prompt").await;
+        }
+    }
+
+    async fn cancel_pending_permissions(&self, chat_id: i64, user_id: i64, through: i64) -> Result<(), DbError> {
+        let cancelled = self.db.cancel_pending_permissions(chat_id, user_id, through).await?;
+        self.delete_cancelled_prompts(cancelled).await
+    }
+
+    async fn delete_cancelled_prompts(&self, cancelled: Vec<String>) -> Result<(), DbError> {
+        for sid in cancelled {
+            if let Some(session) = self.db.get_session(&sid).await?.filter(|s| s.status == "passed") {
+                self.delete_prompt(&session).await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn to_review(
+        &self,
+        session: &Session,
+        reason: &str,
+        flags: &[String],
+        manual: bool,
+    ) -> Result<ReviewClaim, DbError> {
+        let claim = self
+            .db
+            .begin_review(
+                &session.sid,
+                ReviewRequest {
+                    reason,
+                    flags,
+                    now: self.clock.unix_seconds(),
+                    manual,
+                    limit: self.settings.review_cards_per_chat_per_10min,
+                    timeout: self.settings.review_timeout,
+                },
+            )
+            .await?;
+        if claim != ReviewClaim::Started {
+            return Ok(claim);
+        }
+        if session.kind == "direct" {
+            let text = texts::join_prompt_review(&texts::mention(session.user_id, &session.user_name));
+            let markup = self.prompt_markup(&session.sid, false);
+            if let Some(prompt) = session.prompt_message_id.filter(|id| *id != 0)
+                && safe(
+                    self.bot
+                        .edit_message_text(session.chat_id, prompt, &text, Some(&markup)),
+                    "edit prompt",
+                )
+                .await
+                .is_some()
+            {
+                return Ok(claim);
+            }
+            if let Some(message) = safe(
+                self.bot.send_message(session.chat_id, &text, prompt_options(&markup)),
+                "review prompt",
+            )
+            .await
+            {
+                self.db.set_prompt(&session.sid, message.message_id).await?;
+            }
+        } else {
+            if let Some(query_id) = guard_query(session) {
+                safe(
+                    self.bot
+                        .answer_chat_join_request_query(query_id, JoinRequestResult::Queue),
+                    "guard queue",
+                )
+                .await;
+            }
+            tracing::info!(
+                chat_id = session.chat_id,
+                user_id = session.user_id,
+                reason,
+                "join request handed to admins"
+            );
+        }
+        Ok(claim)
+    }
+
+    pub async fn admin_action(&self, sid: &str, admin: &User, approve: bool) -> Result<&'static str, DbError> {
+        let Some(session) = self.db.get_session(sid).await?.filter(Session::active) else {
+            return Ok(texts::SESSION_GONE);
+        };
+        if admin.id <= 0
+            || admin.is_bot
+            || admin.id == self.bot.id
+            || !self
+                .bot
+                .get_chat_member(session.chat_id, admin.id)
+                .await
+                .is_ok_and(|member| {
+                    member.user.id == admin.id
+                        && !member.user.is_bot
+                        && (member.status == "creator"
+                            || (member.status == "administrator" && member.can_restrict_members))
+                })
+        {
+            return Ok(texts::ADMIN_ONLY);
+        }
+        if approve {
+            self.finalize_pass(&session, None, Some(admin)).await?;
+        } else {
+            self.finalize_fail(&session, &format!("admin:{}", admin.id), None, false, Some(admin))
+                .await?;
+        }
+        Ok(texts::DONE)
+    }
+
+    pub async fn cancel_for_departure(&self, chat_id: i64, user_id: i64) -> Result<(), DbError> {
+        if let Some(session) = self
+            .db
+            .active_session(chat_id, user_id)
+            .await?
+            .filter(|session| session.kind == "direct")
+        {
+            let now = self.clock.unix_seconds();
+            if self
+                .db
+                .transition(&session.sid, transition_at("cancelled", now, "left"))
+                .await?
+            {
+                self.db.add_failure(chat_id, user_id, now).await?;
+                self.delete_prompt(&session).await;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn sweep_once(&self) -> Result<usize, DbError> {
+        let due = self.db.due_sessions(self.clock.unix_seconds()).await?;
+        for session in &due {
+            if let Err(error) = self.finalize_fail(session, "timeout", None, true, None).await {
+                tracing::error!(sid = sid_prefix(&session.sid), %error, "verification timeout handling failed");
+            }
+        }
+        for action in self.db.due_permission_actions(self.clock.unix_seconds()).await? {
+            let _guard = self.user_lock(action.chat_id, action.user_id).await;
+            if let Err(error) = self.apply_pending_permission(action.id).await {
+                tracing::error!(id = action.id, %error, "permission retry could not be recorded");
+            }
+        }
+        Ok(due.len())
+    }
+
+    pub async fn run_sweeper(&self, interval: Duration) {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            tokio::join!(
+                self.sweep_loop(interval),
+                self.learner_card_loop(interval),
+                trim_memory_loop()
+            );
+        }
+        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        {
+            tokio::join!(self.sweep_loop(interval), self.learner_card_loop(interval));
+        }
+    }
+
+    async fn learner_card_loop(&self, interval: Duration) {
+        loop {
+            crate::bot::flush_learner_reviews(self, &self.bot, &self.db, &self.settings, self.clock.as_ref(), None)
+                .await;
+            tokio::time::sleep(interval).await;
+        }
+    }
+
+    async fn sweep_loop(&self, interval: Duration) {
+        let mut last_prune: Option<Instant> = None;
+        loop {
+            match self.sweep_once().await {
+                Ok(_) if last_prune.is_none_or(|last| last.elapsed() > PRUNE_INTERVAL) => {
+                    match self.db.prune(self.clock.unix_seconds()).await {
+                        Ok(()) => last_prune = Some(Instant::now()),
+                        Err(error) => tracing::error!(%error, "verification prune failed"),
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => tracing::error!(%error, "verification sweeper failed"),
+            }
+            tokio::time::sleep(interval).await;
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+async fn trim_memory_loop() {
+    unsafe extern "C" {
+        fn malloc_trim(pad: usize) -> std::ffi::c_int;
+    }
+
+    let period = Duration::from_secs(300);
+    let mut ticks = tokio::time::interval_at(Instant::now() + period, period);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        ticks.tick().await;
+        // SAFETY: glibc provides this thread-safe function. The argument is a
+        // size in bytes, and zero requests a trim with no padding.
+        unsafe { malloc_trim(0) };
+    }
+}
+
+fn guard_query(session: &Session) -> Option<&str> {
+    session
+        .query_id
+        .as_deref()
+        .filter(|id| session.kind == "guard" && !id.is_empty())
+}
+
+fn encode_env(mut env: ClientEnv) -> Option<String> {
+    for value in [&mut env.platform, &mut env.version, &mut env.ua, &mut env.ancestor]
+        .into_iter()
+        .flatten()
+    {
+        if let Some((index, _)) = value.char_indices().nth(200) {
+            value.truncate(index);
+        }
+    }
+    serde_json::to_string(&env).ok()
+}
+
+async fn safe<T>(operation: impl Future<Output = Result<T, TgError>>, what: &'static str) -> Option<T> {
+    match operation.await {
+        Ok(result) => Some(result),
+        Err(error) => {
+            tracing::warn!(what, %error, "Telegram operation failed");
+            None
+        }
+    }
+}
+
+fn button(text: &str, action: ButtonAction) -> InlineKeyboardButton {
+    InlineKeyboardButton {
+        text: text.to_owned(),
+        action,
+    }
+}
+
+fn sid_prefix(sid: &str) -> &str {
+    &sid[..sid.char_indices().nth(6).map_or(sid.len(), |(index, _)| index)]
+}
+
+fn prompt_options(markup: &InlineKeyboardMarkup) -> SendMessageOptions<'_> {
+    SendMessageOptions {
+        reply_markup: Some(markup),
+        ..SendMessageOptions::default()
+    }
+}
+
+fn transition_at<'a>(status: &'a str, now: i64, reason: &'a str) -> Transition<'a> {
+    Transition {
+        now: Some(now),
+        reason: Some(reason),
+        ..Transition::to(status)
+    }
+}

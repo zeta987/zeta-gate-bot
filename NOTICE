@@ -1,0 +1,26 @@
+zeta-gate-bot
+Copyright (c) 2026 zeta987
+Licensed under the MIT License; see LICENSE.
+
+This repository and the zeta-gate binary contain the following third-party
+data, each under its own license.
+
+OpenCC TSCharacters.txt
+  File:    data/TSCharacters.txt (build.rs turns it into the
+           Traditional-to-Simplified table compiled into the binary)
+  Source:  OpenCC, https://github.com/BYVoid/OpenCC
+           commit 73c59b131d602223e91a02d6d094f787488160a9
+  License: Apache License 2.0; see data/OPENCC-NOTICE and data/OPENCC-LICENSE.
+
+Public Suffix List
+  File:    src/spam/public_suffix_list.dat (embedded in the binary)
+  Source:  https://publicsuffix.org, version 2026-12-03_12-11-11_UTC
+  License: Mozilla Public License 2.0, https://mozilla.org/MPL/2.0/
+           The file above is the Source Code Form of this component.
+
+Cap (https://github.com/tiagozip/cap, Docker image tiago2/cap, Apache-2.0)
+runs as a separate service (capd) and is not part of this repository or the
+binary. Its widget files are served from capd at runtime.
+
+Rust crates compiled into the binary keep their own licenses; Cargo.lock lists
+them with their exact versions.

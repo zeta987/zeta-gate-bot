@@ -1,0 +1,120 @@
+# Configuration
+
+English · [正體中文](zh-TW/configuration.md) · [README](../README.md)
+
+All 62 settings are environment variables. Parsing rules:
+
+- Required variables must be non-empty.
+- **Strict booleans** (`RISK_FAIL_DEFAULTS`, `CAP_DETECT_AUTOMATED_INTERACTIONS`, `ACCOUNT_SCAN`, `PROBATION_ALLOW_PHOTOS`) accept `1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off` in any case. Anything else, an empty value included, stops startup.
+- Other booleans read `1`/`true`/`yes`/`on` as true and any other text as false; an empty value means the default.
+- An empty integer means the default.
+- Text settings with a default (`CAP_INTERNAL_URL`, `CAP_SITE_KEY_NAME`, `CAP_BLOCK_AGENTS`, `CAP_BEHAVIOR`, `DB_PATH`, `WEB_HOST`, `LOG_LEVEL`) keep an empty value as empty; the default applies only when the variable is unset. Delete the line instead of writing `KEY=`.
+- Mode values are exact lowercase labels; `LOG_LEVEL` is uppercase.
+
+## Required
+
+| Name | Default | Meaning |
+|---|---|---|
+| `BOT_TOKEN` | | Bot API token from BotFather. |
+| `PUBLIC_BASE_URL` | | Public HTTPS origin of the bot, e.g. `https://gate.example.com`. Used for the Mini App URL and as capd's CORS origin. A trailing `/` is removed. |
+| `CAP_ADMIN_KEY` | | capd's admin key (also the dashboard password). The bot uses it to manage its site key. Use a long random value. |
+
+## Groups and verification
+
+| Name | Default | Meaning |
+|---|---|---|
+| `ALLOWED_CHAT_IDS` | empty | Comma-separated chat ids to serve, e.g. `-1001234567890`. Empty serves every group the bot is added to. In a group that is not on a non-empty list, the bot posts a notice and leaves. |
+| `VERIFY_TIMEOUT` | `300` | Seconds a newcomer has to finish verification. |
+| `REVIEW_TIMEOUT` | `1800` | Seconds admins get when a direct join is sent to review automatically. A review the member asked for keeps the original deadline. |
+| `INITDATA_MAX_AGE` | `600` | Maximum age in seconds of the Mini App `initData` signature. |
+| `PROBATION_SECONDS` | `86400` | After passing, the member can send only text (and photos, see below) for this long. `0` gives full rights at once; otherwise 30 to 31622400 (366 days), because Telegram treats restrictions outside that window as permanent. |
+| `PROBATION_ALLOW_PHOTOS` | `true` | Strict boolean. Allow photos during probation. |
+| `DELETE_SERVICE_MESSAGES` | `true` | Delete join and leave service messages. |
+| `ACCOUNT_SCAN` | `true` | Strict boolean. For direct joins, when verification starts, check the joiner's bio, personal channel title and username, and up to 5 personal-channel posts against destinations confirmed as spam in this group. A hit sends a passing verification to review and adds 2 points to that member's later messages. |
+| `ATTEST_MODE` | `log` | `off` or `log`. `log` stores the Mini App's client-environment report with the session and adds it to the verdict log line. It never changes a verdict. |
+
+## Cap
+
+| Name | Default | Meaning |
+|---|---|---|
+| `CAP_INTERNAL_URL` | `http://cap:3000` | capd base URL on the private network (http or https, no query or fragment). |
+| `CAP_SITE_KEY_NAME` | `zeta-gate` | Name of the capd site key the bot creates or reuses. |
+| `CAP_HASHWX_DIFFICULTY` | `1000000` | HashWX difficulty set on the site key. |
+| `CAP_BLOCK_AGENTS` | `identified` | capd `blockAgents` value. |
+| `CAP_BEHAVIOR` | `report` | capd `behavior` value. `report` analyses and reports without blocking in capd; the bot decides from the reported markers. |
+| `CAP_DETECT_AUTOMATED_INTERACTIONS` | `true` | Strict boolean. capd `detectAutomatedInteractions`. |
+
+At startup the bot logs in to capd and sets the client-IP header and self-hosted widget files (widget 0.1.65, WASM 0.0.8, tested with capd 4.0.23), keeps capd analytics for 30 days and anonymises them after 7, and applies the site-key settings above, plus instrumentation, automated-browser blocking and a CORS origin of `PUBLIC_BASE_URL`. If the stored site secret was sealed with a different admin key, the bot rotates the secret and logs a warning.
+
+## Verdict rules and limits
+
+| Name | Default | Meaning |
+|---|---|---|
+| `MAX_CAP_ATTEMPTS` | `3` | Failed Cap verifications per session before it fails; earlier ones ask the member to retry. |
+| `MAX_CHALLENGES_PER_SESSION` | `12` | Cap challenges one session may request. |
+| `MAX_REDEEMS_PER_SESSION` | `6` | Cap redeems one session may submit. |
+| `IP_MAX_USERS_PER_HOUR` | `4` | Distinct accounts that may verify from one IP (IPv4 address or IPv6 /64) within an hour; the next one goes to review. `0` or less disables the rule. |
+| `RISK_FAIL_DEFAULTS` | `true` | Strict boolean. Include the built-in list of fail prefixes. With `false`, only `RISK_FAIL_PREFIXES` apply. |
+| `RISK_FAIL_PREFIXES` | empty | Extra comma-separated marker prefixes that fail verification. They extend the built-in list and cannot remove an entry from it. |
+| `RISK_REVIEW_PREFIXES` | empty | Comma-separated marker prefixes that send the session to admin review. Fail prefixes are checked first. |
+| `REVIEW_CARDS_PER_CHAT_PER_10MIN` | `5` | New review prompts per group per 10 minutes for direct joins. Beyond that, the page answers `429 review_busy`. |
+| `RATE_LIMIT_MAX_KEYS` | `200000` | Capacity of the per-IP and per-session rate-limit map; must be positive. When full, untracked keys fall under the route-wide ceilings only. |
+
+Built-in fail prefixes: `cdp_`, `stealth_descriptors`, `attach_shadow_patched`, `document_intercepted`, `html_automation_attr`, `agent:`, `bh_untrusted_activation`, `behavior:no_interaction`, `behavior:automated`, `bh_hidden_activation`, `bh_replayed`, `bh_malformed`. The markers `injected_globals`, `bh_touch_geometry` and `behavior:suspicious` never fail or review, whatever the lists say. Checks run in this order: fail prefixes, review prefixes, the per-IP farm rule, then pass.
+
+Every verdict logs one `cap verdict` line with the outcome, the reason and every marker capd reported. If real members fail on a built-in prefix, set `RISK_FAIL_DEFAULTS=false` and list the prefixes you still want in `RISK_FAIL_PREFIXES`; to send that marker to review instead, also add it to `RISK_REVIEW_PREFIXES`.
+
+## Network and server
+
+| Name | Default | Meaning |
+|---|---|---|
+| `TRUST_CLOUDFLARE` | `true` | Use `CF-Connecting-IP` when the proxy-resolved peer is a Cloudflare edge. |
+| `REQUIRE_CLOUDFLARE` | `false` | Answer `403` to every request that did not come through Cloudflare, except `/healthz`. |
+| `TRUSTED_PROXY_CIDRS` | empty | Comma-separated networks whose `X-Forwarded-For` is trusted, e.g. `10.0.1.0/24`. Bare IPs become /32 or /128; an invalid entry stops startup. Empty trusts any private peer. |
+| `WEB_HOST` | `0.0.0.0` | Listen address. |
+| `WEB_PORT` | `8080` | Listen port, also used by `zeta-gate healthcheck`. |
+
+## Community `/kick`
+
+| Name | Default | Meaning |
+|---|---|---|
+| `KICK_MIN_DAYS` | `30` | Days in the group, as observed by the bot, before a member may use `/kick`. |
+| `KICK_TARGET_MAX_DAYS` | `30` | Members may only target accounts that joined less than this many days ago. |
+| `LEGACY_INITIATOR_ALLOWED` | `true` | Members whose join the bot never saw (they were in the group before the bot) may start a `/kick` with the slowest cooldown. |
+
+The Bot API does not report join dates, so the bot can only count tenure from joins it has seen. The help texts state "30 days" literally and do not follow these two variables.
+
+## Moderation
+
+| Name | Default | Meaning |
+|---|---|---|
+| `MODERATION_MODE` | `confirmed` | Default mode for groups without an override. See [Moderation](moderation.md) for `off`, `shadow`, `confirmed` and `enforce`. |
+| `MODERATION_MODE_OVERRIDES` | unset | Comma-separated `chat_id:mode` pairs, e.g. `-1001234567890:shadow,-1009876543210:enforce`. Surrounding whitespace is allowed. An empty value uses the default mode for every group. Duplicate IDs and malformed pairs are startup errors. |
+| `SHARED_CONFIRMATION_GROUPS` | unset | Semicolon-separated pools of comma-separated chat IDs, e.g. `-100111,-100222;-100333,-100444`. Leave empty to disable sharing. Each pool needs at least two distinct nonzero IDs from an explicit `ALLOWED_CHAT_IDS`. No ID can occur twice or be `ADMIN_CHAT_ID`. Malformed pools are startup errors. |
+| `ADMIN_CHAT_ID` | unset | Chat that receives moderation cards, e.g. a private admin group `-1001234567890`. Unset: no cards, except in `enforce` mode, where cards go to the group itself. |
+
+## Decision AI
+
+| Name | Default | Meaning |
+|---|---|---|
+| `LLM_MODE` | `off` | `off`, `shadow` or `assist`; see [Decision AI](decision-ai.md). |
+| `LLM_PROVIDER` | `openai` | Primary provider: `openai` or `gemini`. |
+| `LLM_FALLBACK_PROVIDER` | none | `openai` or `gemini`; must differ from `LLM_PROVIDER`. |
+| `LLM_DELETE_THRESHOLD` | `0.72` (openai), `0.92` (gemini) | Delete cut from 0 to 1 for the primary provider. |
+| `LLM_REVIEW_THRESHOLD` | `0.60` | Review cut for the primary provider; must not exceed the delete cut. The fallback always uses its own defaults. |
+| `OPENAI_API_KEY` | unset | Needed when OpenAI is the primary or the fallback, or when the pattern learner is enabled. |
+| `GEMINI_API_KEY` | unset | Needed when Gemini is the primary or the fallback. Sent in a header, never in the URL. |
+| `LLM_DAILY_CALLS` | `300` | Outbound calls per UTC day, all providers together. Cache hits are free. `0` or less makes no calls. |
+| `LLM_TIMEOUT_MS` | `1500` | Per-call deadline in milliseconds, clamped to 1 to 60000. The moderation layer waits at most 1.5 s in total for the AI, so values above 1500 gain nothing. |
+| `LLM_COMBINE` | `single` | Accepts `single`, `and`, `or` and `mean`, but only `single` is implemented; any other value logs a warning and runs one provider (plus the fallback). |
+
+If `LLM_MODE` is not `off` but the primary key is missing, the AI stays off and a warning is logged. A fallback without a usable key is dropped with a warning.
+
+## Storage and logging
+
+| Name | Default | Meaning |
+|---|---|---|
+| `DB_PATH` | `/data/gate.db` | SQLite file. The parent directory is created if missing. |
+| `LOG_LEVEL` | `INFO` | One of `NOTSET`, `DEBUG`, `INFO`, `WARN`, `WARNING`, `ERROR`, `FATAL`, `CRITICAL`. |
+
+Logs go to stdout and include only this crate's own events; transport logs from third-party libraries, which could contain request URLs, are not emitted. Secrets are redacted from the settings dump.

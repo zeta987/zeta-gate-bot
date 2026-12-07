@@ -1,0 +1,296 @@
+use super::*;
+
+const APPROVED_TARGET: i64 = 50;
+const BANNED_TARGET: i64 = 51;
+const UNCERTAIN_TARGET: i64 = 52;
+const UNRECORDED_TARGET: i64 = 53;
+
+fn queue_admin_chat(fixture: &Fixture, public: bool) {
+    let mut chat = group(CARD_CHAT);
+    if public {
+        chat["username"] = json!("public_fixture_admins");
+    }
+    fixture.api.wire.push_result("getChat", Ok(chat));
+}
+
+async fn sweep_command(fixture: &Fixture, actor: i64) {
+    let mut update = message(201, actor, &format!("/sweep {CHAT}"));
+    update["chat"] = group(CARD_CHAT);
+    fixture.dispatch("message", update).await;
+}
+
+async fn wait_for_call(fixture: &Fixture, method: &str, matches: impl Fn(&Value) -> bool) -> Value {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(call) = fixture.calls(method).into_iter().rev().find(&matches) {
+                return call;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("missing {method} call with expected sweep state"))
+}
+
+#[tokio::test]
+async fn sweep_requires_a_private_admin_chat_and_source_chat_moderation_rights() {
+    let fixture = Fixture::open("enforce", true).await;
+    queue_admin_chat(&fixture, true);
+    sweep_command(&fixture, ADMIN).await;
+    queue_admin_chat(&fixture, false);
+    sweep_command(&fixture, CENTER_ADMIN).await;
+
+    let notices = fixture.calls("sendMessage");
+    assert_eq!(notices.len(), 2);
+    assert_eq!(notices[0]["text"], "目前無法確認這是私密管理聊天室。");
+    assert_eq!(notices[1]["text"], "巡查需要來源群組的群主，或有封鎖成員權限的管理員。");
+    assert!(
+        notices
+            .iter()
+            .all(|notice| { notice["chat_id"] == CARD_CHAT && notice["reply_markup"].is_null() })
+    );
+    assert!(fixture.calls("getUserProfilePhotos").is_empty());
+    assert!(fixture.calls("banChatMember").is_empty());
+}
+
+#[tokio::test]
+async fn sweep_reports_an_out_of_scope_source_before_checking_moderator_permissions() {
+    let fixture = Fixture::open_with("enforce", true, &[("ALLOWED_CHAT_IDS", "-100124")]).await;
+    queue_admin_chat(&fixture, false);
+    sweep_command(&fixture, ADMIN).await;
+
+    let notices = fixture.calls("sendMessage");
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0]["chat_id"], CARD_CHAT);
+    assert_eq!(notices[0]["text"], "這個來源群組目前未開放巡查。");
+    assert!(fixture.calls("getChatMember").is_empty());
+    assert!(fixture.calls("getUserProfilePhotos").is_empty());
+    assert!(fixture.calls("banChatMember").is_empty());
+}
+
+async fn ready_sweep(fixture: &Fixture, database: &Path, targets: &[i64]) -> (Value, i64) {
+    fixture.seed_confirmed().await;
+    fixture.api.admins.lock().unwrap().insert(BOT);
+    queue_admin_chat(fixture, false);
+    for &target in targets {
+        fixture.db.record_seen(CHAT, target, None, "Test", NOW).await.unwrap();
+        fixture.api.wire.push_result(
+            "getChat",
+            Ok(json!({"id": target, "type": "private", "bio": "https://t.me/fixture_deals_bot"})),
+        );
+    }
+    queue_admin_chat(fixture, false);
+    sweep_command(fixture, ADMIN).await;
+    let card = wait_for_call(fixture, "sendMessage", |call| call["reply_markup"].is_object()).await;
+    let all = Fixture::callback_data(&card, ":all");
+    let batch_id: i64 = all.split(':').nth(1).unwrap().parse().unwrap();
+    let db = rusqlite::Connection::open(database).unwrap();
+    let card_id = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let card_id: Option<i64> = db
+                .query_row(
+                    "SELECT card_message_id FROM member_sweeps WHERE id=?",
+                    [batch_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            if let Some(id) = card_id {
+                break id;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("sweep card was never bound");
+    (card, card_id)
+}
+
+#[tokio::test]
+async fn sweep_accepts_a_member_lookup_that_exceeds_the_old_deadline() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("sweep.db");
+    let fixture = Fixture::open_at("enforce", true, &[], &database).await;
+    fixture
+        .api
+        .member_lookup_delays
+        .lock()
+        .unwrap()
+        .insert(BANNED_TARGET, Duration::from_millis(900));
+
+    let (card, _) = ready_sweep(&fixture, &database, &[BANNED_TARGET]).await;
+    assert!(card["text"].as_str().unwrap().contains("已確認的目的地"));
+    assert!(fixture.calls("banChatMember").is_empty());
+}
+
+#[tokio::test]
+async fn sweep_reports_incomplete_lookup_after_its_deadline() {
+    let fixture = Fixture::open("enforce", true).await;
+    fixture
+        .db
+        .record_seen(CHAT, BANNED_TARGET, None, "Test", NOW)
+        .await
+        .unwrap();
+    fixture
+        .api
+        .member_lookup_delays
+        .lock()
+        .unwrap()
+        .insert(BANNED_TARGET, Duration::from_secs(3));
+    queue_admin_chat(&fixture, false);
+    queue_admin_chat(&fixture, false);
+
+    sweep_command(&fixture, ADMIN).await;
+    let notice = wait_for_call(&fixture, "sendMessage", |call| call["chat_id"] == CARD_CHAT).await;
+    assert_eq!(
+        notice["text"],
+        "這一頁沒有已確認的巡查候選，有 1 位成員的即時資料未能查完。"
+    );
+    assert!(notice["reply_markup"].is_null());
+    assert!(fixture.calls("banChatMember").is_empty());
+}
+
+#[tokio::test]
+async fn sweep_binds_the_card_rechecks_trust_and_records_each_target_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("sweep.db");
+    let fixture = Fixture::open_at("enforce", true, &[], &database).await;
+    let (card, card_id) = ready_sweep(
+        &fixture,
+        &database,
+        &[APPROVED_TARGET, BANNED_TARGET, UNCERTAIN_TARGET, UNRECORDED_TARGET],
+    )
+    .await;
+    let all = Fixture::callback_data(&card, ":all");
+    fixture.api.admins.lock().unwrap().insert(CENTER_ADMIN);
+
+    assert_eq!(card["chat_id"], CARD_CHAT);
+    assert!(!card["text"].as_str().unwrap().contains("fixture_deals_bot"));
+    assert!(fixture.calls("banChatMember").is_empty());
+    for (actor, chat, message_id) in [
+        (CENTER_ADMIN, CARD_CHAT, card_id),
+        (ADMIN, CARD_CHAT, card_id + 1),
+        (ADMIN, CHAT, card_id),
+    ] {
+        fixture
+            .dispatch("callback_query", callback(&all, actor, chat, message_id))
+            .await;
+    }
+    assert!(fixture.calls("editMessageText").is_empty());
+
+    queue_admin_chat(&fixture, false);
+    fixture
+        .dispatch("callback_query", callback(&all, ADMIN, CARD_CHAT, card_id))
+        .await;
+    let data = Fixture::callback_data(fixture.calls("editMessageText").last().unwrap(), ":ban");
+    let apply = callback(&data, ADMIN, CARD_CHAT, card_id);
+    fixture.api.restrict_revoked.lock().unwrap().insert(ADMIN);
+    fixture.dispatch("callback_query", apply.clone()).await;
+    assert!(fixture.calls("banChatMember").is_empty());
+    fixture.api.restrict_revoked.lock().unwrap().remove(&ADMIN);
+
+    fixture.db.approve_member(CHAT, APPROVED_TARGET).await.unwrap();
+    rusqlite::Connection::open(&database)
+        .unwrap()
+        .execute_batch(&format!(
+            "CREATE TRIGGER test_refuse_ban_record BEFORE INSERT ON bans WHEN NEW.user_id={UNRECORDED_TARGET}
+         BEGIN SELECT RAISE(ABORT,'test write failure'); END;"
+        ))
+        .unwrap();
+    queue_admin_chat(&fixture, false);
+    queue_admin_chat(&fixture, false);
+    fixture.api.wire.push_result("banChatMember", Ok(json!(true)));
+    fixture
+        .api
+        .wire
+        .push_result("banChatMember", Err(TgError::new(503, "unconfirmed result")));
+    fixture.api.wire.push_result("banChatMember", Ok(json!(true)));
+    fixture.dispatch("callback_query", apply.clone()).await;
+    assert_eq!(
+        fixture.calls("answerCallbackQuery").last().unwrap()["text"],
+        "開始處理已勾選的對象。"
+    );
+    let finished = wait_for_call(&fixture, "editMessageText", |call| {
+        call["text"].as_str().is_some_and(|text| {
+            ["已略過", "已處置", "結果待人工確認", "封鎖紀錄未寫入"]
+                .into_iter()
+                .all(|label| text.contains(label))
+        })
+    })
+    .await;
+    assert_eq!(finished["message_id"], card_id);
+
+    queue_admin_chat(&fixture, false);
+    fixture.dispatch("callback_query", apply).await;
+    assert_eq!(
+        fixture.calls("answerCallbackQuery").last().unwrap()["text"],
+        "這個巡查操作已失效。"
+    );
+    let mut attempted = Vec::new();
+    for ban in fixture.calls("banChatMember") {
+        assert_eq!(ban["chat_id"], CHAT);
+        assert!(ban["until_date"].is_null());
+        attempted.push(ban["user_id"].as_i64().unwrap());
+    }
+    assert_eq!(attempted, vec![BANNED_TARGET, UNCERTAIN_TARGET, UNRECORDED_TARGET]);
+    assert!(fixture.db.ban_record(CHAT, BANNED_TARGET).await.unwrap().is_some());
+    assert!(fixture.db.ban_record(CHAT, UNCERTAIN_TARGET).await.unwrap().is_none());
+    assert!(fixture.db.ban_record(CHAT, APPROVED_TARGET).await.unwrap().is_none());
+    assert!(fixture.db.ban_record(CHAT, UNRECORDED_TARGET).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn sweep_kick_needs_a_trusted_date_and_applies_only_a_sixty_second_ban() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("sweep.db");
+    let fixture = Fixture::open_at("enforce", true, &[], &database).await;
+    let dated_target = 51;
+    let undated_target = 52;
+    let (card, card_id) = ready_sweep(&fixture, &database, &[dated_target, undated_target]).await;
+    let all = Fixture::callback_data(&card, ":all");
+    queue_admin_chat(&fixture, false);
+    fixture
+        .dispatch("callback_query", callback(&all, ADMIN, CARD_CHAT, card_id))
+        .await;
+
+    let kick = Fixture::callback_data(fixture.calls("editMessageText").last().unwrap(), ":kick");
+    queue_admin_chat(&fixture, false);
+    let mut basic_group = group(CHAT);
+    basic_group["type"] = json!("group");
+    fixture.api.wire.push_result("getChat", Ok(basic_group));
+    fixture
+        .dispatch("callback_query", callback(&kick, ADMIN, CARD_CHAT, card_id))
+        .await;
+    assert!(fixture.calls("banChatMember").is_empty());
+    assert_eq!(
+        fixture.calls("answerCallbackQuery").last().unwrap()["text"],
+        "只有已確認的超級群組支援限時移出。"
+    );
+
+    fixture
+        .api
+        .dated_member_lookups
+        .lock()
+        .unwrap()
+        .insert(dated_target, UNIX_EPOCH + Duration::from_secs(NOW as u64));
+    queue_admin_chat(&fixture, false);
+    fixture.api.wire.push_result("getChat", Ok(group(CHAT)));
+    queue_admin_chat(&fixture, false);
+    fixture
+        .dispatch("callback_query", callback(&kick, ADMIN, CARD_CHAT, card_id))
+        .await;
+    let finished = wait_for_call(&fixture, "editMessageText", |call| {
+        call["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("已處置") && text.contains("已略過"))
+    })
+    .await;
+    assert_eq!(finished["message_id"], card_id);
+    assert_eq!(
+        fixture.calls("banChatMember"),
+        vec![json!({"chat_id": CHAT, "user_id": dated_target, "until_date": NOW + 60})]
+    );
+    assert!(fixture.calls("unbanChatMember").is_empty());
+    for target in [dated_target, undated_target] {
+        assert!(fixture.db.ban_record(CHAT, target).await.unwrap().is_none());
+    }
+}

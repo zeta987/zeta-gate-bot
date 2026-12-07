@@ -1,0 +1,19 @@
+# Rust
+/target/
+
+# Local secrets and data
+.env
+.env.*
+!.env.example
+*.db
+*.db-*
+!tests/fixtures/*.db
+
+# Editor and tool caches (may contain absolute local paths)
+.impeccable/
+.idea/
+.vscode/
+
+# Lab artefacts
+/lab/runs/
+/lab/profiles/

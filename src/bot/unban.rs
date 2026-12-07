@@ -1,0 +1,235 @@
+use crate::config::ModerationMode;
+use crate::db::{BanRecord, DbError};
+use crate::learner_features::Event;
+use crate::tg::types::{ButtonAction, CallbackQuery, Chat, InlineKeyboardButton, InlineKeyboardMarkup, Message};
+
+use super::commands::{REPLY_TTL, accessible_callback_message, callback_button};
+use super::dispatch::{Dispatcher, HandlerResult};
+use super::join::membership;
+use super::targets::{Mention, actor_link, first_mention, full_name, is_anonymous_admin, lookup_handle, numeric_id};
+use super::texts;
+
+const BAN_PICKER_LIMIT: i64 = 10;
+
+impl Dispatcher {
+    pub(super) async fn cmd_unban(&self, message: &Message, args: &str) -> HandlerResult {
+        if !self.command_allowed(message) {
+            return Ok(());
+        }
+        let chat_id = message.chat.id;
+        if is_anonymous_admin(message) {
+            if !self.require_anonymous_moderation_rights(message).await {
+                return Ok(());
+            }
+        } else {
+            let mut allowed = false;
+            if let Some(user) = message.from.as_ref().filter(|user| user.id > 0) {
+                allowed = self.verifier.can_moderate(chat_id, user.id).await;
+            }
+            if !allowed {
+                self.reply_temp(message, texts::PERMISSION_DENIED, REPLY_TTL).await;
+                return Ok(());
+            }
+        }
+
+        let query = args.trim();
+        let (user_id, unknown) = match first_mention(message) {
+            Some(Mention::User(user)) => (Some(user.id), query),
+            Some(Mention::Handle(handle)) => (lookup_handle(&self.bot, &self.db, chat_id, handle).await?, handle),
+            None if query.is_empty() => {
+                let rows = self.db.recent_bans(chat_id, BAN_PICKER_LIMIT).await?;
+                if rows.is_empty() {
+                    self.reply_temp(message, texts::UNBAN_LIST_EMPTY, REPLY_TTL).await;
+                } else {
+                    self.unban_picker(message, &rows, texts::UNBAN_LIST_TITLE).await;
+                }
+                return Ok(());
+            }
+            None => {
+                if let Some(id) = query.split_whitespace().next().and_then(numeric_id) {
+                    (Some(id), query)
+                } else {
+                    let rows = self.db.find_bans(chat_id, query, BAN_PICKER_LIMIT).await?;
+                    if rows.len() > 1 {
+                        self.unban_picker(message, &rows, texts::UNBAN_PICK).await;
+                        return Ok(());
+                    }
+                    (rows.first().map(|row| row.user_id), query)
+                }
+            }
+        };
+        let Some(user_id) = user_id.filter(|&id| id != 0) else {
+            self.reply_temp(message, &texts::unban_unknown(unknown), REPLY_TTL)
+                .await;
+            return Ok(());
+        };
+        let result = self.unban(&message.chat, user_id, &actor_link(message)).await?;
+        self.reply_temp(message, &result, 15).await;
+        Ok(())
+    }
+
+    pub(super) async fn on_unban_button(&self, query: &CallbackQuery, data: &str) -> HandlerResult {
+        let target = data
+            .strip_prefix("ub:")
+            .and_then(|id| id.trim().parse::<i64>().ok())
+            .filter(|&id| id != 0);
+        let (Some(target), Some(message)) = (target, accessible_callback_message(query)) else {
+            self.bot.answer_callback_query(&query.id, None, false).await?;
+            return Ok(());
+        };
+        if query.from.id <= 0 || !self.verifier.can_moderate(message.chat.id, query.from.id).await {
+            self.bot
+                .answer_callback_query(&query.id, Some(texts::ADMIN_ONLY_COMMAND), true)
+                .await?;
+            return Ok(());
+        }
+        self.bot.answer_callback_query(&query.id, None, false).await?;
+        let actor = texts::mention(query.from.id, &full_name(&query.from));
+        let result = self.unban(&message.chat, target, &actor).await?;
+        let _ = self
+            .bot
+            .edit_message_text(message.chat.id, message.message_id, &result, None)
+            .await;
+        self.verifier
+            .delete_later(message.chat.id, vec![message.message_id], 15);
+        Ok(())
+    }
+
+    async fn unban_picker(&self, message: &Message, rows: &[BanRecord], title: &str) {
+        let rows = rows
+            .iter()
+            .map(|row| {
+                let id = row.user_id.to_string();
+                let name = row.name.as_deref().filter(|name| !name.is_empty()).unwrap_or(&id);
+                let label = texts::unban_picker_label(name, row.username.as_deref());
+                vec![callback_button(label, format!("ub:{}", row.user_id))]
+            })
+            .collect();
+        let markup = InlineKeyboardMarkup { inline_keyboard: rows };
+        match self.send_to_message(message, title, Some(&markup), true).await {
+            Ok(sent) => self
+                .verifier
+                .delete_later(message.chat.id, vec![message.message_id, sent.message_id], 300),
+            Err(error) => tracing::warn!(
+                chat_id = message.chat.id,
+                code = error.code,
+                "could not send unban picker"
+            ),
+        }
+    }
+
+    async fn unban(&self, chat: &Chat, user_id: i64, actor: &str) -> Result<String, DbError> {
+        let chat_id = chat.id;
+        let guard = self.verifier.user_lock(chat_id, user_id).await;
+        let ban = self.db.ban_record(chat_id, user_id).await?;
+        let label = ban
+            .as_ref()
+            .and_then(|ban| ban.name.as_deref())
+            .filter(|name| !name.is_empty())
+            .map_or_else(
+                || format!("<code>{user_id}</code>"),
+                |name| texts::mention(user_id, name),
+            );
+        let banned = if user_id > 0 {
+            match self.bot.get_chat_member(chat_id, user_id).await {
+                Ok(member) if member.user.id == user_id && membership(&member).is_some() => member.status == "kicked",
+                Ok(_) => return Ok(texts::unban_failed(&label)),
+                Err(error) => {
+                    tracing::warn!(chat_id, user_id, code = error.code, "could not verify ban status");
+                    return Ok(texts::unban_failed(&label));
+                }
+            }
+        } else {
+            true
+        };
+        let track_moderation = banned && self.settings.moderation_mode_for(chat_id) != ModerationMode::Off;
+        let reversed_case = if track_moderation {
+            self.db.latest_ban_case(chat_id, user_id).await?
+        } else {
+            None
+        };
+        if banned && !self.unban_target(chat_id, user_id).await? {
+            return Ok(texts::unban_failed(&label));
+        }
+        self.db
+            .undo_user_registry_evidence(chat_id, user_id, self.clock.unix_seconds())
+            .await?;
+        if !banned {
+            self.db.remove_ban(chat_id, user_id).await?;
+            if ban.is_some() {
+                self.relabel_unbanned_kicks(chat_id, user_id).await;
+            }
+            self.capture_feature(
+                chat_id,
+                user_id,
+                self.clock.unix_seconds(),
+                Event::Reverse { min_age: 0 },
+            )
+            .await;
+            return Ok(texts::unban_not_banned(&label));
+        }
+        if track_moderation
+            && let Err(error) = self
+                .moderation
+                .unban_learn(chat_id, user_id, reversed_case.as_ref(), self.clock.unix_seconds())
+                .await
+        {
+            tracing::warn!(chat_id, user_id, %error, "could not retract moderation learning from unban");
+        }
+        drop(guard);
+        tracing::info!(chat_id, user_id, "unban completed");
+        if user_id > 0 {
+            let markup = self.chat_link(chat_id).await.map(|url| InlineKeyboardMarkup {
+                inline_keyboard: vec![vec![InlineKeyboardButton {
+                    text: texts::BTN_REJOIN.to_owned(),
+                    action: ButtonAction::Url(url),
+                }]],
+            });
+            let title = chat.title.as_deref().unwrap_or_default();
+            self.notify_dm(user_id, &texts::unban_dm(actor, title), markup.as_ref())
+                .await;
+        }
+        Ok(texts::unban_done(&label))
+    }
+
+    pub(super) async fn unban_target(&self, chat_id: i64, user_id: i64) -> Result<bool, DbError> {
+        let result = if user_id < 0 {
+            self.bot.unban_chat_sender_chat(chat_id, user_id).await
+        } else {
+            self.bot.unban_chat_member(chat_id, user_id, true).await
+        };
+        match result {
+            Ok(true) => {}
+            Ok(false) => return Ok(false),
+            Err(error) => {
+                tracing::warn!(chat_id, user_id, code = error.code, "unban failed");
+                return Ok(false);
+            }
+        }
+        self.db.remove_ban(chat_id, user_id).await?;
+        self.relabel_unbanned_kicks(chat_id, user_id).await;
+        self.capture_feature(
+            chat_id,
+            user_id,
+            self.clock.unix_seconds(),
+            Event::Reverse { min_age: 0 },
+        )
+        .await;
+        self.db.clear_failures(chat_id, user_id).await?;
+        Ok(true)
+    }
+
+    async fn relabel_unbanned_kicks(&self, chat_id: i64, user_id: i64) {
+        let now = self.clock.unix_seconds();
+        if let Err(error) = self.db.learner_relabel_kicks(chat_id, user_id, now).await {
+            tracing::warn!(chat_id, user_id, %error, "could not retract learner kick examples from unban");
+        }
+    }
+
+    async fn chat_link(&self, chat_id: i64) -> Option<String> {
+        let chat = self.bot.get_chat(chat_id).await.ok()?;
+        chat.username
+            .filter(|name| !name.is_empty())
+            .map_or(chat.invite_link, |name| Some(format!("https://t.me/{name}")))
+    }
+}

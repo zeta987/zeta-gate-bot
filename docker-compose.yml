@@ -1,0 +1,98 @@
+# zeta-gate on one Docker host without Dokploy: the bot (built from this
+# repository), capd and Valkey.
+#
+#   cp .env.example .env    # fill in the Required block
+#   docker compose up -d --build
+#
+# The bot listens on 127.0.0.1:8080 only. Put a reverse proxy or tunnel that
+# serves PUBLIC_BASE_URL over HTTPS in front of it. capd and Valkey are not
+# published; the capd dashboard is on 127.0.0.1:13000
+# (from another machine: ssh -L 13000:127.0.0.1:13000 <host>).
+# Dokploy deployments use cap-compose.yml plus a Dockerfile application instead.
+# Needs Docker Compose 2.24 or newer (optional env_file entries).
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: 10m
+    max-file: "3"
+
+services:
+  bot:
+    build: .
+    image: zeta-gate:local
+    restart: unless-stopped
+    # All other settings come from .env; settings left out use the built-in defaults.
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      BOT_TOKEN: ${BOT_TOKEN:?BOT_TOKEN is required, see .env.example}
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:?PUBLIC_BASE_URL is required, see .env.example}
+      CAP_ADMIN_KEY: ${CAP_ADMIN_KEY:?CAP_ADMIN_KEY is required, see .env.example}
+      # Wiring fixed by this file; these override the same keys in .env.
+      CAP_INTERNAL_URL: http://cap:3000
+      DB_PATH: /data/gate.db
+      WEB_HOST: 0.0.0.0
+      WEB_PORT: "8080"
+    volumes:
+      - bot-data:/data
+    ports:
+      - "127.0.0.1:8080:8080"
+    # The healthcheck comes from the image (zeta-gate healthcheck -> /healthz).
+    depends_on:
+      cap:
+        condition: service_healthy
+    # Longer than the bot's own 30 s shutdown drain.
+    stop_grace_period: 35s
+    logging: *logging
+
+  cap:
+    image: tiago2/cap:4.0.23
+    restart: unless-stopped
+    environment:
+      ADMIN_KEY: ${CAP_ADMIN_KEY:?CAP_ADMIN_KEY is required, see .env.example}
+      VALKEY_URL: redis://valkey:6379
+      ANALYTICS: duckdb
+      CAP_UPDATE_CHECK: "0"
+    volumes:
+      - cap-data:/usr/src/app/data
+    # Dashboard only on the host loopback.
+    ports:
+      - "127.0.0.1:13000:3000"
+    # Same probe as the image's own HEALTHCHECK, stated here for depends_on.
+    healthcheck:
+      test: ["CMD", "bun", "-e", "fetch('http://127.0.0.1:3000/health').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+    depends_on:
+      valkey:
+        condition: service_healthy
+    stop_grace_period: 15s
+    logging: *logging
+
+  valkey:
+    image: valkey/valkey:9-alpine
+    restart: unless-stopped
+    command: >
+      valkey-server
+      --appendonly yes
+      --appendfsync everysec
+      --save 60 1
+      --maxmemory-policy noeviction
+      --loglevel warning
+    volumes:
+      - valkey-data:/data
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    logging: *logging
+
+volumes:
+  bot-data:
+  cap-data:
+  valkey-data:

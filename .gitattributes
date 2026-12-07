@@ -1,0 +1,5 @@
+# Keep line endings stable across Windows and Linux contributors.
+* text=auto eol=lf
+*.db binary
+*.png binary
+*.wasm binary

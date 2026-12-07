@@ -1,0 +1,62 @@
+# capd + Valkey only (prebuilt images), for Dokploy hosts where Compose may not build.
+# Instance settings (client-IP header, self-hosted widget files) are applied by the bot.
+# The bot runs as a separate Dokploy Application on the same dokploy-network and
+# reaches capd at http://zeta-gate-cap:3000.
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: 10m
+    max-file: "3"
+
+services:
+  cap:
+    image: tiago2/cap:4.0.23
+    restart: unless-stopped
+    environment:
+      ADMIN_KEY: ${CAP_ADMIN_KEY:?CAP_ADMIN_KEY is required}
+      VALKEY_URL: redis://valkey:6379
+      ANALYTICS: duckdb
+      CAP_UPDATE_CHECK: "0"
+    volumes:
+      - cap-data:/usr/src/app/data
+    # Dashboard only on the host loopback: ssh -L 13000:127.0.0.1:13000 <host>
+    ports:
+      - "127.0.0.1:13000:3000"
+    depends_on:
+      valkey:
+        condition: service_healthy
+    networks:
+      default: {}
+      dokploy-network:
+        aliases:
+          - zeta-gate-cap
+    stop_grace_period: 15s
+    logging: *logging
+
+  valkey:
+    image: valkey/valkey:9-alpine
+    restart: unless-stopped
+    command: >
+      valkey-server
+      --appendonly yes
+      --appendfsync everysec
+      --save 60 1
+      --maxmemory-policy noeviction
+      --loglevel warning
+    volumes:
+      - valkey-data:/data
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    logging: *logging
+
+volumes:
+  cap-data:
+  valkey-data:
+
+networks:
+  dokploy-network:
+    external: true

@@ -1,0 +1,512 @@
+//! A single background proposer. Only an administrator can add its literal suggestions to shadow.
+
+mod responses;
+#[cfg(test)]
+mod tests;
+
+use std::collections::HashSet;
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+
+use crate::bot::texts;
+use crate::clock::Clock;
+use crate::config::Settings;
+use crate::db::learner::{Example, Proposal};
+use crate::db::{Db, DbError};
+use crate::feature_rules;
+use crate::learner_features::{self, ProfileQueue};
+use crate::spam::learned::{Matcher, Pattern, PatternError, ad_categories, canonical, lexicon_terms};
+use crate::tg::Bot;
+use crate::tg::types::{ReplyParameters, SendMessageOptions};
+
+use responses::{Output, Responses};
+
+const DAY: i64 = 86_400;
+const PROPOSALS: usize = 5;
+const REQUEST_EXAMPLES: usize = 60;
+
+static LEXICON: LazyLock<std::collections::BTreeMap<&str, Vec<String>>> = LazyLock::new(lexicon_terms);
+static HARD_NEGATIVES: LazyLock<Vec<String>> = LazyLock::new(|| {
+    include_str!("../../data/learner_hard_negatives.txt")
+        .lines()
+        .map(|line| serde_json::from_str::<String>(line).expect("embedded hard-negative JSON line"))
+        .collect()
+});
+static HARD_VIEWS: LazyLock<Vec<String>> =
+    LazyLock::new(|| HARD_NEGATIVES.iter().map(|text| canonical(text)).collect());
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Reply {
+    pub message_id: i64,
+    pub thread_id: Option<i64>,
+}
+
+impl Reply {
+    pub(crate) fn options(self) -> SendMessageOptions<'static> {
+        SendMessageOptions {
+            message_thread_id: self.thread_id,
+            reply_parameters: Some(ReplyParameters {
+                message_id: self.message_id,
+                allow_sending_without_reply: Some(true),
+            }),
+            reply_markup: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Trigger {
+    Scheduled,
+    Manual(Reply),
+}
+
+struct Service {
+    settings: Arc<Settings>,
+    db: Db,
+    clock: Arc<dyn Clock>,
+    bot: Bot,
+    api: Responses,
+    chat: i64,
+    profile_queue: Option<Arc<ProfileQueue>>,
+}
+
+pub(crate) fn launch(
+    settings: Arc<Settings>,
+    db: Db,
+    clock: Arc<dyn Clock>,
+    bot: Bot,
+    base_url: &str,
+    profile_queue: Option<Arc<ProfileQueue>>,
+) -> Option<(mpsc::Sender<Trigger>, tokio::task::JoinHandle<()>)> {
+    let Some((chat, key)) = settings.learner_credentials() else {
+        if settings.learner_on {
+            tracing::warn!(
+                "LEARNER_MODE is on but ADMIN_CHAT_ID or OPENAI_API_KEY is missing or invalid; learner disabled"
+            );
+        }
+        return None;
+    };
+    let api = Responses::connect(base_url, key)?;
+    let service = Service {
+        settings,
+        db,
+        clock,
+        bot,
+        api,
+        chat,
+        profile_queue,
+    };
+    let (send, recv) = mpsc::channel(1);
+    Some((send.clone(), tokio::spawn(service.run(send, recv))))
+}
+
+pub(crate) const OPENAI_BASE_URL: &str = responses::BASE_URL;
+
+#[derive(Default)]
+pub(crate) struct Diagnostics {
+    pub positives: usize,
+    pub senders: usize,
+    pub received: usize,
+    pub validity: usize,
+    pub stoplist: usize,
+    pub duplicate: usize,
+    pub support: usize,
+    pub negative: usize,
+    pub hard_negative: usize,
+    pub offered: usize,
+    pub profile_queue_dropped: u64,
+    pub api: String,
+    pub features: Option<feature_rules::Diagnostics>,
+}
+
+pub(crate) fn since(settings: &Settings, now: i64) -> i64 {
+    now.saturating_sub(settings.learner_lookback_days * DAY)
+}
+
+fn counts(examples: &[Example]) -> (usize, usize) {
+    let positives = examples.iter().filter(|example| example.positive);
+    (
+        positives.clone().count(),
+        positives.map(|example| example.user_id).collect::<HashSet<_>>().len(),
+    )
+}
+
+impl Service {
+    async fn run(self, sender: mpsc::Sender<Trigger>, mut receive: mpsc::Receiver<Trigger>) {
+        if let Err(error) = self.db.learner_recover().await {
+            tracing::warn!(%error,"could not recover learner runs");
+        }
+        let mut tick = tokio::time::interval(Duration::from_secs(60));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    if let Some(queue) = &self.profile_queue
+                        && queue.sample(&self.db, self.settings.clone(), self.clock.unix_seconds()).await.is_err()
+                    {
+                        tracing::warn!(code = "db", "could not select trusted learner profile sample");
+                    }
+                    let _ = sender.try_send(Trigger::Scheduled);
+                }
+                Some(trigger) = receive.recv() => {
+                    let reply = match trigger {
+                        Trigger::Scheduled => None,
+                        Trigger::Manual(reply) => Some(reply),
+                    };
+                    let mut diagnostics = Diagnostics::default();
+                    if let Err(error) = self.propose(reply.is_some(),&mut diagnostics).await {
+                        diagnostics.api = "error（學習作業失敗）".into();
+                        tracing::warn!(%error,"learner run failed");
+                    }
+                    if let Some(reply) = reply {
+                        diagnostics.profile_queue_dropped = self.profile_queue.as_ref().map_or(0, |queue| queue.dropped());
+                        let mut text = texts::learner_diagnostics(self.settings.learner_min_senders, &diagnostics);
+                        learner_features::append_lookup_counts(&self.db, self.clock.unix_seconds(), &mut text).await;
+                        if let Some(features) = &diagnostics.features {
+                            features.append(&mut text);
+                        }
+                        if diagnostics.offered == 0 {
+                            learner_features::append_stats(&self.db, &self.settings, self.clock.unix_seconds(), &mut text, 4096).await;
+                        }
+                        send_diagnostics(&self.bot, self.chat, reply, &text).await;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn propose(&self, manual: bool, diagnostics: &mut Diagnostics) -> Result<(), DbError> {
+        let now = self.clock.unix_seconds();
+        let interval = (!manual).then_some(self.settings.learner_interval_hours * 3600);
+        let Some((run, last_positive)) = self.db.learner_begin_run(self.chat, now, interval).await? else {
+            if manual {
+                diagnostics.api = "skipped（已有學習作業在執行）".into();
+                let (_, examples) = self.db.learner_examples(since(&self.settings, now)).await?;
+                (diagnostics.positives, diagnostics.senders) = counts(&examples);
+            }
+            return Ok(());
+        };
+        let outcome = self.generate(now, manual, last_positive, diagnostics).await;
+        let (watermark, summary, proposals) = match outcome {
+            Ok(value) => value,
+            Err(error) => {
+                self.db
+                    .learner_finish_run(run, None, String::new(), Vec::new(), Vec::new(), now)
+                    .await?;
+                return Err(error);
+            }
+        };
+        let features = match self.generate_features(now, diagnostics).await {
+            Ok(features) => features,
+            Err(error) => {
+                tracing::warn!(%error, "could not mine learner feature rules");
+                diagnostics.features.get_or_insert_default().api = Some("error（無法統計特徵規則）".into());
+                Vec::new()
+            }
+        };
+        let watermark = if features.is_empty() {
+            watermark
+        } else {
+            watermark.or(Some(last_positive))
+        };
+        let rendered = if proposals.is_empty() && features.is_empty() {
+            String::new()
+        } else {
+            let metrics = self.db.learner_metrics(now).await?;
+            let mut text = texts::learner_digest(&summary, &proposals, &features, &metrics);
+            // An edited digest can append status for up to eight candidates.
+            learner_features::append_stats(&self.db, &self.settings, now, &mut text, 4096 - 192).await;
+            text
+        };
+        if let Some(digest) = self
+            .db
+            .learner_finish_run(run, watermark, rendered, proposals, features, now)
+            .await?
+            && !digest.candidates.is_empty()
+            && let Some(watermark) = watermark
+        {
+            let markup = crate::bot::learner_digest_markup(&digest);
+            let sent = match self
+                .bot
+                .send_plain_message(
+                    self.chat,
+                    &digest.rendered,
+                    SendMessageOptions {
+                        reply_markup: Some(&markup),
+                        ..Default::default()
+                    },
+                )
+                .await
+            {
+                Ok(message) if message.message_id != 0 => Some((message.message_id, watermark)),
+                Ok(_) => {
+                    tracing::warn!("learner digest response had no message id");
+                    None
+                }
+                Err(error) => {
+                    tracing::warn!(error = %error.code, "could not send learner digest");
+                    None
+                }
+            };
+            if self.db.learner_finish_delivery(run, self.chat, sent).await? {
+                diagnostics.offered = digest.candidates.len();
+            }
+        }
+        Ok(())
+    }
+
+    async fn generate(
+        &self,
+        now: i64,
+        manual: bool,
+        last_positive: i64,
+        diagnostics: &mut Diagnostics,
+    ) -> Result<(Option<i64>, String, Vec<Proposal>), DbError> {
+        let (_, examples) = self.db.learner_examples(since(&self.settings, now)).await?;
+        (diagnostics.positives, diagnostics.senders) = counts(&examples);
+        let watermark = examples
+            .iter()
+            .filter(|example| example.positive)
+            .map(|example| example.id)
+            .max()
+            .unwrap_or(last_positive);
+        if diagnostics.positives == 0 || !manual && watermark <= last_positive {
+            diagnostics.api = "skipped（沒有新的正樣本）".into();
+            return Ok((Some(last_positive), String::new(), Vec::new()));
+        }
+        let rules = self.db.learner_patterns(now).await?;
+        let timeout = Duration::from_millis(self.settings.learner_timeout_ms as u64);
+        let result = self
+            .api
+            .ask(
+                &self.db,
+                self.clock.as_ref(),
+                self.settings.learner_daily_calls,
+                timeout,
+                &examples,
+                &rules,
+            )
+            .await;
+        let output = match result {
+            Ok(output) => output,
+            Err(error) => {
+                diagnostics.api = error.diagnostic();
+                return Ok((None, String::new(), Vec::new()));
+            }
+        };
+        diagnostics.api = "ok".into();
+        let minimum = self.settings.learner_min_senders;
+        let (_, examples) = self.db.learner_examples(since(&self.settings, now)).await?;
+        match tokio::task::spawn_blocking(move || validate(output, &examples, &rules, minimum)).await {
+            Ok((summary, proposals, drops)) => {
+                *diagnostics = Diagnostics {
+                    positives: diagnostics.positives,
+                    senders: diagnostics.senders,
+                    api: "ok".into(),
+                    ..drops
+                };
+                Ok((Some(watermark), summary, proposals))
+            }
+            Err(error) => {
+                tracing::warn!(%error,"learner proposal validation failed");
+                diagnostics.api = "error（無法驗證提案）".into();
+                Ok((None, String::new(), Vec::new()))
+            }
+        }
+    }
+
+    async fn generate_features(
+        &self,
+        now: i64,
+        diagnostics: &mut Diagnostics,
+    ) -> Result<Vec<feature_rules::Proposal>, DbError> {
+        let episodes = self.db.feature_episodes(since(&self.settings, now), now).await?;
+        let existing = self.db.existing_features().await?;
+        let settings = self.settings.clone();
+        let (candidates, mut info) = tokio::task::spawn_blocking(move || {
+            let episodes = episodes
+                .into_iter()
+                .filter(|row| learner_features::enabled(&settings, row.chat))
+                .collect();
+            feature_rules::mine(episodes, existing)
+        })
+        .await?;
+        let proposals = if candidates.is_empty() {
+            Vec::new()
+        } else {
+            match self
+                .api
+                .ask_features(
+                    &self.db,
+                    self.clock.as_ref(),
+                    self.settings.learner_daily_calls,
+                    Duration::from_millis(self.settings.learner_timeout_ms as u64),
+                    candidates,
+                )
+                .await
+            {
+                Ok(proposals) => {
+                    info.api = Some(format!("ok（選出 {} 項）", proposals.len()));
+                    proposals
+                }
+                Err(error) => {
+                    info.api = Some(error.diagnostic());
+                    Vec::new()
+                }
+            }
+        };
+        diagnostics.features = Some(info);
+        Ok(proposals)
+    }
+}
+
+fn payload(examples: &[&Example], rules: &[(Pattern, String)]) -> Value {
+    let positives: Vec<_> = examples.iter().enumerate()
+        .map(|(index, example)| json!({"ref":format!("ex{:02}",index+1),"text":example.text.chars().take(400).collect::<String>()}))
+        .collect();
+    let counterexamples: Vec<_> = (0..40.min(HARD_NEGATIVES.len()))
+        .map(|index| &HARD_NEGATIVES[index * HARD_NEGATIVES.len() / 40])
+        .collect();
+    let rules: Vec<_> = rules
+        .iter()
+        .filter(|(_, state)| state != "older_rejected")
+        .map(|(pattern, state)| json!({"pattern":pattern,"state":state}))
+        .collect();
+    json!({"positives":positives,"corpus_counterexamples":counterexamples,"lexicon":*LEXICON,"learned_rules":rules})
+}
+
+fn validate(
+    output: Output,
+    examples: &[Example],
+    rules: &[(Pattern, String)],
+    minimum: usize,
+) -> (String, Vec<Proposal>, Diagnostics) {
+    let known: HashSet<_> = rules.iter().map(|(pattern, _)| pattern.clone()).collect();
+    let lexicon: HashSet<&str> = LEXICON.values().flatten().map(String::as_str).collect();
+    let mut seen = HashSet::new();
+    let mut diagnostics = Diagnostics {
+        received: output.proposals.len(),
+        ..Default::default()
+    };
+    let mut offers = Vec::new();
+    for (index, mut raw) in output.proposals.into_iter().enumerate() {
+        if index >= PROPOSALS || raw.supporting_refs.len() > 10 || !ad_categories().any(|name| name == raw.category) {
+            diagnostics.validity += 1;
+            continue;
+        }
+        let pattern = match raw.literal().ok_or(PatternError::Validity).and_then(Pattern::validate) {
+            Ok(pattern) => pattern,
+            Err(PatternError::Stoplist) => {
+                diagnostics.stoplist += 1;
+                continue;
+            }
+            Err(PatternError::Validity) => {
+                diagnostics.validity += 1;
+                continue;
+            }
+        };
+        if matches!(&pattern, Pattern::Term { term } if lexicon.contains(term.as_str()))
+            || known.contains(&pattern)
+            || !seen.insert(pattern.clone())
+        {
+            diagnostics.duplicate += 1;
+            continue;
+        }
+        let matcher = Matcher::new([(0, pattern.clone())]);
+        let mut positives = 0;
+        let mut senders = HashSet::new();
+        let mut chats = HashSet::new();
+        for example in examples.iter().filter(|example| example.positive) {
+            if !matcher.hits(&example.text).is_empty() {
+                positives += 1;
+                senders.insert(example.user_id);
+                chats.insert(example.chat_id);
+            }
+        }
+        if senders.len() < minimum {
+            diagnostics.support += 1;
+            continue;
+        }
+        if let Some(veto) = veto(&matcher, examples) {
+            match veto {
+                Veto::Negative => diagnostics.negative += 1,
+                Veto::HardNegative => diagnostics.hard_negative += 1,
+            }
+            continue;
+        }
+        offers.push(Proposal {
+            pattern,
+            category: raw.category,
+            rationale: raw.rationale_zh_tw.chars().take(120).collect(),
+            positives,
+            senders: senders.len() as i64,
+            chats: chats.len() as i64,
+        });
+    }
+    (output.summary_zh_tw.chars().take(160).collect(), offers, diagnostics)
+}
+
+enum Veto {
+    Negative,
+    HardNegative,
+}
+
+fn veto(matcher: &Matcher, examples: &[Example]) -> Option<Veto> {
+    if examples
+        .iter()
+        .any(|example| !example.positive && !matcher.hits(&example.text).is_empty())
+    {
+        Some(Veto::Negative)
+    } else if HARD_VIEWS.iter().any(|text| !matcher.hits(text).is_empty()) {
+        Some(Veto::HardNegative)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn recheck(pattern: Pattern, examples: &[Example]) -> bool {
+    veto(&Matcher::new([(0, pattern)]), examples).is_none()
+}
+
+pub(crate) fn excerpts(pattern: Pattern, examples: Vec<Example>) -> Vec<String> {
+    let matcher = Matcher::new([(0, pattern)]);
+    examples
+        .into_iter()
+        .filter(|example| example.positive && !matcher.hits(&example.text).is_empty())
+        .take(3)
+        .map(|example| example.text)
+        .collect()
+}
+
+pub(crate) async fn busy(
+    bot: &Bot,
+    db: &Db,
+    settings: &Settings,
+    chat: i64,
+    reply: Reply,
+    now: i64,
+    profile_queue_dropped: u64,
+) {
+    let mut diagnostics = Diagnostics {
+        api: "skipped（已有學習請求在排隊）".into(),
+        profile_queue_dropped,
+        ..Default::default()
+    };
+    match db.learner_examples(since(settings, now)).await {
+        Ok((_, examples)) => (diagnostics.positives, diagnostics.senders) = counts(&examples),
+        Err(error) => tracing::warn!(%error, "could not count learner examples for diagnostics"),
+    }
+    let mut text = texts::learner_diagnostics(settings.learner_min_senders, &diagnostics);
+    learner_features::append_lookup_counts(db, now, &mut text).await;
+    learner_features::append_stats(db, settings, now, &mut text, 4096).await;
+    send_diagnostics(bot, chat, reply, &text).await;
+}
+
+async fn send_diagnostics(bot: &Bot, chat: i64, reply: Reply, text: &str) {
+    if let Err(error) = bot.send_plain_message(chat, text, reply.options()).await {
+        tracing::warn!(error = %error.code, "could not send learner diagnostics");
+    }
+}

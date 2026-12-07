@@ -1,0 +1,448 @@
+//! Cache, daily budget, breaker and fallback around the decision providers.
+
+use std::sync::Arc;
+use std::time::{Duration, UNIX_EPOCH};
+
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use wiremock::matchers::path;
+use wiremock::{Mock, MockServer, ResponseTemplate};
+use zeta_gate::clock::TestClock;
+use zeta_gate::db::Db;
+use zeta_gate::judge::combine::{Fallback, Single};
+use zeta_gate::judge::gemini::Gemini;
+use zeta_gate::judge::guard::{Guard, Limits};
+use zeta_gate::judge::openai::OpenAi;
+use zeta_gate::judge::{Cuts, Judge, JudgeInput, JudgeOutcome};
+
+const DAY: u64 = 86_400;
+/// 2026-12-04T10:00:00Z.
+const NOW: u64 = 1_796_378_400;
+const BODY: &str = "全新官方 API key 現貨供應，額度充足價格便宜，穩定長期合作";
+
+struct Harness {
+    db: Db,
+    clock: TestClock,
+    limits: Limits,
+}
+
+impl Harness {
+    async fn new(daily_calls: i64, timeout_ms: u64) -> Self {
+        Self {
+            db: Db::open(":memory:").await.unwrap(),
+            clock: TestClock::new(UNIX_EPOCH + Duration::from_secs(NOW)),
+            limits: Limits {
+                timeout: Duration::from_millis(timeout_ms),
+                daily_calls,
+            },
+        }
+    }
+
+    fn openai(&self, base: &str) -> Guard {
+        let provider = OpenAi::new(reqwest::Client::new(), &format!("{base}/v1"), "sk-example-openai").unwrap();
+        let cuts = Cuts {
+            delete: 0.72,
+            review: 0.60,
+        };
+        Guard::new(
+            Arc::new(provider),
+            cuts,
+            self.db.clone(),
+            Arc::new(self.clock.clone()),
+            self.limits,
+        )
+    }
+
+    fn gemini(&self, base: &str) -> Guard {
+        let provider = Gemini::new(reqwest::Client::new(), &format!("{base}/v1beta"), "example-gemini").unwrap();
+        let cuts = Cuts {
+            delete: 0.92,
+            review: 0.60,
+        };
+        Guard::new(
+            Arc::new(provider),
+            cuts,
+            self.db.clone(),
+            Arc::new(self.clock.clone()),
+            self.limits,
+        )
+    }
+
+    fn advance(&self, seconds: u64) {
+        self.clock.advance(Duration::from_secs(seconds));
+    }
+
+    async fn usage(&self) -> Vec<(String, i64)> {
+        self.db.judge_usage(self.clock_now()).await.unwrap()
+    }
+
+    fn clock_now(&self) -> i64 {
+        use zeta_gate::clock::Clock;
+        self.clock.unix_seconds()
+    }
+}
+
+fn input(text: &str) -> JudgeInput {
+    JudgeInput {
+        text: text.into(),
+        hours_since_join: Some(2.0),
+        group_messages: 1,
+        ..JudgeInput::default()
+    }
+}
+
+fn openai_body(p: f64) -> Value {
+    json!({"answers": [
+        {"type": "predicate", "name": "commercial_offer", "probability": p},
+        {"type": "predicate", "name": "contact_redirect", "probability": p},
+        {"type": "choice", "name": "intent", "choice": "ad_or_resale", "confidence": p,
+         "probabilities": [{"value": "ad_or_resale", "probability": p}, {"value": "off_topic", "probability": 1.0 - p}]},
+        {"type": "score", "name": "spam_level", "score": 1.0, "confidence": 0.5, "probabilities": []}
+    ]})
+}
+
+fn gemini_body(p: f64) -> Value {
+    json!({"answers": {
+        "commercial_offer": {"type": "noul", "noul": p},
+        "contact_redirect": {"type": "noul", "noul": p},
+        "intent": {"type": "choice", "choice": "ad_or_resale", "probabilities": {"ad_or_resale": p}},
+        "spam_level": {"type": "score", "score": 1.0, "probabilities": {}}
+    }})
+}
+
+async fn openai_server(response: ResponseTemplate) -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(path("/v1/decisions"))
+        .respond_with(response)
+        .mount(&server)
+        .await;
+    server
+}
+
+async fn gemini_server(response: ResponseTemplate) -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(path("/v1beta/decisions"))
+        .respond_with(response)
+        .mount(&server)
+        .await;
+    server
+}
+
+async fn hits(server: &MockServer) -> usize {
+    server.received_requests().await.unwrap().len()
+}
+
+fn p_of(outcome: &JudgeOutcome) -> f32 {
+    match outcome {
+        JudgeOutcome::Verdict { p_spam, .. } => *p_spam,
+        other => panic!("expected a verdict, got {other:?}"),
+    }
+}
+
+fn no_opinion(outcome: JudgeOutcome) -> String {
+    match outcome {
+        JudgeOutcome::NoOpinion { reason } => reason,
+        other => panic!("expected no opinion, got {other:?}"),
+    }
+}
+
+/// A server that accepts connections and closes them at once (a transport error, not a timeout).
+async fn closing_server() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            drop(socket);
+        }
+    });
+    format!("http://{address}")
+}
+
+#[tokio::test]
+async fn a_repeated_message_is_answered_from_the_cache() {
+    let h = Harness::new(100, 2_000).await;
+    let server = openai_server(ResponseTemplate::new(200).set_body_json(openai_body(0.95))).await;
+    let judge = Single::new(h.openai(&server.uri()));
+    let text = format!("{BODY}\n私聊 @example_seller");
+    let first = judge.assess(&input(&text)).await;
+    let second = judge.assess(&input(&text)).await;
+    assert_eq!(first, second);
+    assert!((p_of(&first) - 0.95).abs() < 1e-6);
+    assert_eq!(hits(&server).await, 1);
+    assert_eq!(h.usage().await, [("openai".to_owned(), 1)]);
+}
+
+#[tokio::test]
+async fn different_one_line_messages_never_share_a_verdict() {
+    let h = Harness::new(100, 2_000).await;
+    let server = openai_server(ResponseTemplate::new(200).set_body_json(openai_body(0.01))).await;
+    let judge = Single::new(h.openai(&server.uri()));
+    judge.assess(&input("今天天氣很好")).await;
+    judge.assess(&input("出售官key 私聊")).await;
+    assert_eq!(hits(&server).await, 2);
+}
+
+#[tokio::test]
+async fn spam_verdicts_cover_last_line_variants_for_seven_days() {
+    let h = Harness::new(100, 2_000).await;
+    let server = openai_server(ResponseTemplate::new(200).set_body_json(openai_body(0.95))).await;
+    let judge = Single::new(h.openai(&server.uri()));
+    judge.assess(&input(&format!("{BODY}\n私聊 @example_seller_a"))).await;
+    let variant = judge.assess(&input(&format!("{BODY}\n👉 @example_seller_b 👈"))).await;
+    // A body-key hit reuses another message's verdict: it stays at the review tier
+    // (OpenAI cuts 0.72 / 0.60), never at the delete cut.
+    let p = p_of(&variant);
+    assert!(
+        (0.60..0.72).contains(&p),
+        "body-key hit must stay below the delete cut, got {p}"
+    );
+    assert_eq!(hits(&server).await, 1);
+    // The exact same message still gets the full verdict.
+    let exact = judge.assess(&input(&format!("{BODY}\n私聊 @example_seller_a"))).await;
+    assert!((p_of(&exact) - 0.95).abs() < 1e-6);
+    assert_eq!(hits(&server).await, 1);
+    h.advance(7 * DAY - 1);
+    judge.assess(&input(&format!("{BODY}\n@example_seller_c"))).await;
+    assert_eq!(hits(&server).await, 1);
+    h.advance(1);
+    judge.assess(&input(&format!("{BODY}\n@example_seller_d"))).await;
+    assert_eq!(hits(&server).await, 2);
+}
+
+#[tokio::test]
+async fn clean_verdicts_need_the_exact_message_and_expire_after_a_day() {
+    let h = Harness::new(100, 2_000).await;
+    let server = openai_server(ResponseTemplate::new(200).set_body_json(openai_body(0.02))).await;
+    let judge = Single::new(h.openai(&server.uri()));
+    let clean = format!("{BODY}\n謝謝大家");
+    judge.assess(&input(&clean)).await;
+    // The same body with a new last line (for example a seller handle) is asked again.
+    judge.assess(&input(&format!("{BODY}\n私聊 @example_seller"))).await;
+    assert_eq!(hits(&server).await, 2);
+    judge.assess(&input(&clean)).await;
+    assert_eq!(hits(&server).await, 2);
+    // Destinations and edits are part of the exact key.
+    let with_link = JudgeInput {
+        destinations: vec!["example.org/landing".into()],
+        ..input(&clean)
+    };
+    judge.assess(&with_link).await;
+    assert_eq!(hits(&server).await, 3);
+    h.advance(DAY);
+    judge.assess(&input(&clean)).await;
+    assert_eq!(hits(&server).await, 4);
+}
+
+#[tokio::test]
+async fn the_daily_cap_counts_all_providers_and_resets_on_the_next_utc_day() {
+    let h = Harness::new(3, 2_000).await;
+    let primary = openai_server(ResponseTemplate::new(503)).await;
+    let secondary = gemini_server(ResponseTemplate::new(200).set_body_json(gemini_body(0.97))).await;
+    let judge = Fallback::new(h.openai(&primary.uri()), h.gemini(&secondary.uri()));
+    let first = judge.assess(&input("第一則訊息")).await;
+    assert!(matches!(&first, JudgeOutcome::Verdict { provider, .. } if provider == "gemini"));
+    assert_eq!(h.usage().await, [("gemini".to_owned(), 1), ("openai".to_owned(), 1)]);
+    let second = no_opinion(judge.assess(&input("第二則訊息")).await);
+    assert_eq!(second, "openai: http 503; gemini: daily call cap reached");
+    assert_eq!((hits(&primary).await, hits(&secondary).await), (2, 1));
+    // The budget is spent: no request at all, and no fallback.
+    let third = no_opinion(judge.assess(&input("第三則訊息")).await);
+    assert_eq!(third, "openai: daily call cap reached");
+    assert_eq!((hits(&primary).await, hits(&secondary).await), (2, 1));
+    // 2026-12-05T00:00:00Z starts a new budget.
+    h.advance(14 * 3600);
+    assert!(matches!(
+        judge.assess(&input("第四則訊息")).await,
+        JudgeOutcome::Verdict { .. }
+    ));
+    assert_eq!(hits(&secondary).await, 2);
+}
+
+#[tokio::test]
+async fn five_consecutive_failures_open_the_breaker_for_ten_minutes() {
+    let h = Harness::new(100, 2_000).await;
+    let server = openai_server(ResponseTemplate::new(500)).await;
+    let judge = Single::new(h.openai(&server.uri()));
+    for n in 0..5 {
+        let reason = no_opinion(judge.assess(&input(&format!("訊息 {n}"))).await);
+        assert_eq!(reason, "openai: http 500");
+    }
+    assert_eq!(no_opinion(judge.assess(&input("訊息 5")).await), "openai: breaker open");
+    assert_eq!(hits(&server).await, 5);
+    h.advance(10 * 60 - 1);
+    assert_eq!(no_opinion(judge.assess(&input("訊息 6")).await), "openai: breaker open");
+    h.advance(1);
+    // One trial call after the open period; failing again reopens the breaker at once.
+    assert_eq!(no_opinion(judge.assess(&input("訊息 7")).await), "openai: http 500");
+    assert_eq!(no_opinion(judge.assess(&input("訊息 8")).await), "openai: breaker open");
+    assert_eq!(hits(&server).await, 6);
+    assert_eq!(h.usage().await, [("openai".to_owned(), 6)]);
+}
+
+#[tokio::test]
+async fn a_success_resets_the_failure_count() {
+    let h = Harness::new(100, 2_000).await;
+    let server = MockServer::start().await;
+    Mock::given(path("/v1/decisions"))
+        .respond_with(ResponseTemplate::new(502))
+        .up_to_n_times(4)
+        .mount(&server)
+        .await;
+    Mock::given(path("/v1/decisions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(openai_body(0.1)))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(path("/v1/decisions"))
+        .respond_with(ResponseTemplate::new(502))
+        .mount(&server)
+        .await;
+    let judge = Single::new(h.openai(&server.uri()));
+    for n in 0..9 {
+        judge.assess(&input(&format!("訊息 {n}"))).await;
+    }
+    assert_eq!(
+        hits(&server).await,
+        9,
+        "4 failures, 1 success, 4 failures: still closed"
+    );
+    assert_eq!(no_opinion(judge.assess(&input("訊息 9")).await), "openai: http 502");
+    assert_eq!(
+        no_opinion(judge.assess(&input("訊息 10")).await),
+        "openai: breaker open"
+    );
+}
+
+#[tokio::test]
+async fn calls_cancelled_by_the_caller_count_as_failures() {
+    let h = Harness::new(100, 5_000).await;
+    let server = openai_server(
+        ResponseTemplate::new(200)
+            .set_body_json(openai_body(0.9))
+            .set_delay(Duration::from_secs(3)),
+    )
+    .await;
+    let judge = Single::new(h.openai(&server.uri()));
+    for n in 0..5 {
+        let message = input(&format!("訊息 {n}"));
+        let cancelled = tokio::time::timeout(Duration::from_millis(500), judge.assess(&message)).await;
+        assert!(cancelled.is_err());
+    }
+    assert_eq!(no_opinion(judge.assess(&input("訊息 5")).await), "openai: breaker open");
+}
+
+#[tokio::test]
+async fn the_fallback_answers_after_timeouts_transport_errors_5xx_and_429() {
+    let closed = closing_server().await;
+    let cases = [
+        (
+            "timeout",
+            ResponseTemplate::new(200)
+                .set_body_json(openai_body(0.9))
+                .set_delay(Duration::from_secs(5)),
+        ),
+        ("http 429", ResponseTemplate::new(429)),
+        ("http 500", ResponseTemplate::new(500)),
+        ("http 503", ResponseTemplate::new(503)),
+        ("transport error", ResponseTemplate::new(200)),
+    ];
+    for (reason, response) in cases {
+        let h = Harness::new(100, if reason == "timeout" { 1_000 } else { 5_000 }).await;
+        let primary = openai_server(response).await;
+        let base = if reason == "transport error" {
+            closed.clone()
+        } else {
+            primary.uri()
+        };
+        let secondary = gemini_server(ResponseTemplate::new(200).set_body_json(gemini_body(0.97))).await;
+        let judge = Fallback::new(h.openai(&base), h.gemini(&secondary.uri()));
+        let outcome = judge.assess(&input("出售官key")).await;
+        match outcome {
+            JudgeOutcome::Verdict { provider, p_spam } => {
+                assert_eq!(provider, "gemini", "{reason}");
+                assert!((p_spam - 0.97).abs() < 1e-6);
+            }
+            other => panic!("{reason}: {other:?}"),
+        }
+        assert_eq!(hits(&secondary).await, 1, "{reason}");
+    }
+}
+
+#[tokio::test]
+async fn refusals_malformed_answers_and_other_4xx_do_not_fall_back() {
+    let refusal = json!({"answers": [{"type": "refusal", "name": null}]});
+    let cases = [
+        (
+            ResponseTemplate::new(200).set_body_json(refusal),
+            JudgeOutcome::Refused {
+                provider: "openai".into(),
+            },
+        ),
+        (
+            ResponseTemplate::new(401),
+            JudgeOutcome::NoOpinion {
+                reason: "openai: http 401".into(),
+            },
+        ),
+        (
+            ResponseTemplate::new(200).set_body_json(json!({"answers": "?"})),
+            JudgeOutcome::NoOpinion {
+                reason: "openai: malformed response".into(),
+            },
+        ),
+    ];
+    for (response, expected) in cases {
+        let h = Harness::new(100, 2_000).await;
+        let primary = openai_server(response).await;
+        let secondary = gemini_server(ResponseTemplate::new(200).set_body_json(gemini_body(0.97))).await;
+        let judge = Fallback::new(h.openai(&primary.uri()), h.gemini(&secondary.uri()));
+        assert_eq!(judge.assess(&input("出售官key")).await, expected);
+        assert_eq!(hits(&secondary).await, 0);
+    }
+}
+
+#[tokio::test]
+async fn an_open_primary_breaker_sends_calls_straight_to_the_fallback() {
+    let h = Harness::new(100, 2_000).await;
+    let primary = openai_server(ResponseTemplate::new(503)).await;
+    let secondary = gemini_server(ResponseTemplate::new(200).set_body_json(gemini_body(0.2))).await;
+    let judge = Fallback::new(h.openai(&primary.uri()), h.gemini(&secondary.uri()));
+    for n in 0..7 {
+        let outcome = judge.assess(&input(&format!("訊息 {n}"))).await;
+        assert!(matches!(outcome, JudgeOutcome::Verdict { ref provider, .. } if provider == "gemini"));
+    }
+    assert_eq!((hits(&primary).await, hits(&secondary).await), (5, 7));
+}
+
+#[tokio::test]
+async fn both_providers_failing_report_both_reasons() {
+    let h = Harness::new(100, 2_000).await;
+    let primary = openai_server(ResponseTemplate::new(429)).await;
+    let secondary = gemini_server(ResponseTemplate::new(500)).await;
+    let judge = Fallback::new(h.openai(&primary.uri()), h.gemini(&secondary.uri()));
+    assert_eq!(
+        no_opinion(judge.assess(&input("出售官key")).await),
+        "openai: http 429; gemini: http 500"
+    );
+}
+
+#[tokio::test]
+async fn expired_cache_rows_are_pruned() {
+    let h = Harness::new(100, 2_000).await;
+    let server = openai_server(ResponseTemplate::new(200).set_body_json(openai_body(0.02))).await;
+    let judge = Single::new(h.openai(&server.uri()));
+    judge.assess(&input("今天天氣很好")).await;
+    h.db.prune(h.clock_now() + DAY as i64).await.unwrap();
+    judge.assess(&input("今天天氣很好")).await;
+    assert_eq!(hits(&server).await, 2);
+}
+
+#[tokio::test]
+async fn a_dropped_connection_is_a_transport_error() {
+    let h = Harness::new(100, 2_000).await;
+    let judge = Single::new(h.openai(&closing_server().await));
+    assert_eq!(
+        no_opinion(judge.assess(&input("出售官key")).await),
+        "openai: transport error"
+    );
+}

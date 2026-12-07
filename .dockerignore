@@ -1,0 +1,24 @@
+# The build context is an allowlist: only what `cargo build --bin zeta-gate`
+# reads gets in. Everything else stays out, including target/, .git,
+# lab/, tests/, notes and docs, local databases, .env files, .impeccable/ and
+# editor directories. rust-toolchain.toml is left out on purpose (see the
+# Dockerfile header).
+*
+!Cargo.toml
+!Cargo.lock
+!build.rs
+!src
+!static
+!data
+
+# Inside the allowed directories, still keep out local data, secrets and
+# editor files. Later patterns win, so these must stay below the ! lines.
+**/*.db
+**/*.db-*
+**/.env*
+**/.idea
+**/.vscode
+**/.impeccable
+**/*.swp
+**/*~
+**/.DS_Store

@@ -1,0 +1,19 @@
+//! Telegram update dispatch, join flow, /kick /unban /help, admin cards and zh-TW texts.
+
+mod cards;
+mod commands;
+mod dispatch;
+mod join;
+mod learner;
+mod learner_review;
+mod probe;
+mod profile_attribution_test;
+mod sweep;
+pub(crate) mod targets;
+pub mod texts;
+mod unban;
+
+pub use dispatch::Dispatcher;
+pub use join::missing_rights;
+pub(crate) use learner::learner_digest_markup;
+pub(crate) use learner_review::flush_learner_reviews;

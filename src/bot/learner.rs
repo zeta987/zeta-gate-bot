@@ -1,0 +1,437 @@
+use std::fmt::Write;
+
+use crate::db::learner::{Digest, RulePage};
+use crate::learner::{self, Reply, Trigger};
+use crate::spam::learned::Pattern;
+use crate::tg::types::{CallbackQuery, InlineKeyboardMarkup, Message, SendMessageOptions};
+
+use super::commands::{accessible_callback_message, callback_button};
+use super::dispatch::{Dispatcher, HandlerResult};
+use super::{targets, texts};
+
+pub(crate) fn learner_digest_markup(digest: &Digest) -> InlineKeyboardMarkup {
+    let mut rows = Vec::new();
+    for (index, candidate) in digest.candidates.iter().enumerate() {
+        if candidate.state != "pending" {
+            continue;
+        }
+        let check = if candidate.selected { "☑" } else { "☐" };
+        let mut row = vec![callback_button(
+            format!("{check} 提案 {}", index + 1),
+            format!("ls:{}", candidate.id),
+        )];
+        if candidate.pattern.is_some() {
+            row.push(callback_button(
+                "查看樣本",
+                format!("la:{}:v{}.0", digest.id, candidate.id),
+            ));
+        }
+        rows.push(row);
+    }
+    if !rows.is_empty() {
+        rows.push(vec![
+            callback_button("套用所選", format!("la:{}:a", digest.id)),
+            callback_button("拒絕所選", format!("la:{}:r", digest.id)),
+            callback_button("全選", format!("la:{}:s", digest.id)),
+        ]);
+    }
+    InlineKeyboardMarkup { inline_keyboard: rows }
+}
+
+fn digest_text(digest: &Digest, closed: bool) -> String {
+    let mut text = digest.rendered.clone();
+    if digest.candidates.iter().any(|candidate| candidate.state != "pending") {
+        text.push_str(if closed {
+            "\n\n提案已全數處理"
+        } else {
+            "\n\n處理進度"
+        });
+        for (index, candidate) in digest.candidates.iter().enumerate() {
+            let _ = write!(text, "\n{}. {}", index + 1, texts::learner_rule_state(&candidate.state));
+        }
+    }
+    texts::utf16_prefix(&text, 4096).to_owned()
+}
+
+fn rule_markup(page: &RulePage) -> InlineKeyboardMarkup {
+    let mut rows: Vec<_> = page
+        .rules
+        .iter()
+        .filter(|rule| matches!(rule.state.as_str(), "shadow" | "active" | "suspended"))
+        .map(|rule| {
+            vec![callback_button(
+                format!("⏸ 停用 #{}", rule.id),
+                format!("lw:d:{}:{}", rule.id, page.page),
+            )]
+        })
+        .collect();
+    rows.extend(
+        page.features
+            .iter()
+            .filter(|rule| matches!(rule.state.as_str(), "shadow" | "suspended"))
+            .map(|rule| {
+                vec![callback_button(
+                    format!("⏸ 停用特徵 #{}", rule.id),
+                    format!("lw:d:-{}:{}", rule.id, page.page),
+                )]
+            }),
+    );
+    let mut navigation = Vec::new();
+    if page.page > 0 {
+        navigation.push(callback_button("上一頁", format!("lw:p:{}", page.page - 1)));
+    }
+    if page.page + 1 < page.pages {
+        navigation.push(callback_button("下一頁", format!("lw:p:{}", page.page + 1)));
+    }
+    if !navigation.is_empty() {
+        rows.push(navigation);
+    }
+    let (label, action) = if page.paused {
+        ("▶️ 恢復影子比對與送審", "r")
+    } else {
+        ("🛑 暫停影子比對與送審", "s")
+    };
+    rows.push(vec![callback_button(label, format!("lw:{action}:{}", page.page))]);
+    InlineKeyboardMarkup { inline_keyboard: rows }
+}
+
+impl Dispatcher {
+    async fn learner_admin(&self, chat: i64, user: i64) -> bool {
+        match self.bot.get_chat_member(chat, user).await {
+            Ok(member) => matches!(member.status.as_str(), "creator" | "administrator"),
+            Err(error) => {
+                tracing::warn!(chat, user, error = %error.code, "could not check learner administrator");
+                false
+            }
+        }
+    }
+
+    pub(super) async fn cmd_learner(&self, message: &Message, name: &str) {
+        let Some(sender) = self.learner.as_ref() else { return };
+        let allowed = self
+            .learner_throttle
+            .lock()
+            .expect("learner command throttle poisoned")
+            .allow(message);
+        if allowed && let Err(error) = self.handle_learner_command(message, name, sender).await {
+            log_handler_error(&error, "learner command failed");
+        }
+    }
+
+    async fn handle_learner_command(
+        &self,
+        message: &Message,
+        name: &str,
+        sender: &tokio::sync::mpsc::Sender<Trigger>,
+    ) -> HandlerResult {
+        let chat = message.chat.id;
+        let reply = Reply {
+            message_id: message.message_id,
+            thread_id: if message.raw["is_topic_message"] == true {
+                message.raw["message_thread_id"].as_i64()
+            } else {
+                None
+            },
+        };
+        let problem = if targets::is_anonymous_admin(message) {
+            Some(texts::LEARNER_ANONYMOUS)
+        } else if let Some(user) = message.from.as_ref().filter(|user| user.id > 0 && !user.is_bot)
+            && message.sender_chat.is_none()
+            && self.learner_admin(chat, user.id).await
+        {
+            None
+        } else {
+            Some(texts::ADMIN_ONLY_COMMAND)
+        };
+        if let Some(problem) = problem {
+            self.bot.send_plain_message(chat, problem, reply.options()).await?;
+        } else if name == "digest" {
+            if sender.try_send(Trigger::Manual(reply)).is_err() {
+                learner::busy(
+                    &self.bot,
+                    &self.db,
+                    &self.settings,
+                    chat,
+                    reply,
+                    self.clock.unix_seconds(),
+                    self.moderation
+                        .profile_queue
+                        .as_ref()
+                        .map_or(0, |queue| queue.dropped()),
+                )
+                .await;
+            }
+        } else {
+            let _edit = self.learner_edits.lock().await;
+            let page = self.db.learner_rule_page(0).await?;
+            let markup = rule_markup(&page);
+            let text = self.learner_list_text(&page).await;
+            let sent = self
+                .bot
+                .send_plain_message(
+                    chat,
+                    &text,
+                    SendMessageOptions {
+                        reply_markup: Some(&markup),
+                        ..reply.options()
+                    },
+                )
+                .await?;
+            if sent.message_id > 0 {
+                self.db.learner_record_list(chat, sent.message_id).await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn on_learner_button(&self, query: &CallbackQuery, data: &str) {
+        let notice = match self.handle_learner_button(query, data).await {
+            Ok(notice) => notice,
+            Err(error) => {
+                log_handler_error(&error, "learner button failed");
+                Some(texts::MOD_ACTION_FAILED)
+            }
+        };
+        if let Err(error) = self
+            .bot
+            .answer_callback_query(&query.id, notice, notice.is_some())
+            .await
+        {
+            tracing::warn!(error = %error.code, "could not answer learner button");
+        }
+    }
+
+    async fn handle_learner_button(
+        &self,
+        query: &CallbackQuery,
+        data: &str,
+    ) -> Result<Option<&'static str>, super::dispatch::HandlerError> {
+        let Some((admin_chat, _)) = self.settings.learner_credentials().filter(|_| self.learner.is_some()) else {
+            return Ok(Some(texts::LEARNER_OFF));
+        };
+        if query.from.id <= 0 || query.from.is_bot || !self.learner_admin(admin_chat, query.from.id).await {
+            return Ok(Some(texts::ADMIN_ONLY_COMMAND));
+        }
+        let Some(message) = accessible_callback_message(query).filter(|message| message.chat.id == admin_chat) else {
+            return Ok(Some(texts::LEARNER_STALE));
+        };
+        let parts: Vec<_> = data.split(':').collect();
+        let (run, toggle, action) = match parts.as_slice() {
+            ["ls", id] if signed_id(id).is_some() => (None, signed_id(id), ""),
+            ["la", id, action] if positive_id(id).is_some() => (positive_id(id), None, *action),
+            ["lw", ..] => return self.learner_list_button(message, &parts[1..]).await,
+            _ => return Ok(Some(texts::LEARNER_STALE)),
+        };
+        let _edit = self.learner_edits.lock().await;
+        let chat = message.chat.id;
+        let id = message.message_id;
+        let Some(mut digest) = self.db.learner_digest(chat, id, run, toggle, action == "s").await? else {
+            return Ok(Some(texts::LEARNER_STALE));
+        };
+        if digest.candidates.iter().all(|candidate| candidate.state != "pending") {
+            if !matches!(action, "" | "a" | "r" | "s") {
+                return Ok(Some(texts::LEARNER_STALE));
+            }
+            self.bot
+                .edit_plain_message(chat, id, &digest_text(&digest, true), &InlineKeyboardMarkup::default())
+                .await?;
+            return Ok(None);
+        }
+        match action {
+            "a" | "r" => {
+                let now = self.clock.unix_seconds();
+                let selected: Vec<_> = digest
+                    .candidates
+                    .iter()
+                    .filter(|c| c.state == "pending" && c.selected)
+                    .map(|c| (c.id, c.pattern.clone()))
+                    .collect();
+                if selected.is_empty() {
+                    return Ok(Some("請先勾選提案。"));
+                }
+                let (generation, choices) = if action == "a" {
+                    let (generation, examples) = self.db.learner_examples(learner::since(&self.settings, now)).await?;
+                    let choices = tokio::task::spawn_blocking(move || {
+                        selected
+                            .into_iter()
+                            .map(|(id, pattern)| {
+                                (id, pattern.is_none_or(|pattern| learner::recheck(pattern, &examples)))
+                            })
+                            .collect()
+                    })
+                    .await
+                    .map_err(crate::db::DbError::from)?;
+                    (Some(generation), choices)
+                } else {
+                    (None, selected.into_iter().map(|(id, _)| (id, true)).collect())
+                };
+                if !self
+                    .db
+                    .learner_decide(
+                        digest.id,
+                        choices,
+                        generation,
+                        self.settings.clone(),
+                        self.clock.clone(),
+                    )
+                    .await?
+                {
+                    return Ok(Some(texts::LEARNER_RETRY));
+                }
+                let Some(updated) = self.db.learner_digest(chat, id, run, None, false).await? else {
+                    return Ok(Some(texts::LEARNER_STALE));
+                };
+                digest = updated;
+            }
+            "" | "s" | "b" => {}
+            action => return self.learner_sample_button(message, &digest, action).await,
+        }
+        let markup = learner_digest_markup(&digest);
+        let text = digest_text(&digest, markup.inline_keyboard.is_empty());
+        self.bot.edit_plain_message(chat, id, &text, &markup).await?;
+        Ok(None)
+    }
+
+    async fn learner_sample_button(
+        &self,
+        message: &Message,
+        digest: &Digest,
+        action: &str,
+    ) -> Result<Option<&'static str>, super::dispatch::HandlerError> {
+        let (candidate_id, page) = if let Some(id) = action.strip_prefix('e') {
+            (id, "0")
+        } else if let Some(parts) = action.strip_prefix('v').and_then(|value| value.split_once('.')) {
+            parts
+        } else {
+            return Ok(Some(texts::LEARNER_STALE));
+        };
+        let Some(candidate_id) = positive_id(candidate_id) else {
+            return Ok(Some(texts::LEARNER_STALE));
+        };
+        if page.is_empty() || !page.bytes().all(|digit| digit.is_ascii_digit()) {
+            return Ok(Some(texts::LEARNER_STALE));
+        }
+        let requested_page = page.parse::<usize>().unwrap_or(usize::MAX);
+        let Some((index, candidate)) = digest
+            .candidates
+            .iter()
+            .enumerate()
+            .find(|(_, candidate)| candidate.id == candidate_id && candidate.state == "pending")
+        else {
+            return Ok(Some(texts::LEARNER_STALE));
+        };
+
+        let since = learner::since(&self.settings, self.clock.unix_seconds());
+        let (_, examples) = self.db.learner_examples(since).await?;
+        let Some(pattern) = &candidate.pattern else {
+            return Ok(Some(texts::LEARNER_STALE));
+        };
+        let match_pattern = pattern.clone();
+        let excerpts = tokio::task::spawn_blocking(move || learner::excerpts(match_pattern, examples))
+            .await
+            .map_err(crate::db::DbError::from)?;
+        let total = excerpts.len();
+        let page = requested_page.min(total.saturating_sub(1));
+        let mut text = format!("提案 {} 的命中樣本", index + 1);
+        let excerpt = if let Some(excerpt) = excerpts.get(page) {
+            let _ = write!(text, "（第 {}/{total} 則）", page + 1);
+            texts::learner_evidence(excerpt, 1000)
+        } else {
+            "目前沒有可顯示的樣本。".into()
+        };
+        let kind = match pattern {
+            Pattern::Term { .. } => "字詞",
+            Pattern::Template { .. } => "樣板",
+        };
+        let _ = write!(
+            text,
+            "\n{kind} {}\n\n{excerpt}",
+            texts::learner_evidence(&pattern.display(), 140)
+        );
+
+        let sample_prefix = format!("la:{}:v{candidate_id}", digest.id);
+        let mut navigation = Vec::new();
+        if page > 0 {
+            navigation.push(callback_button("◀ 上一則", format!("{sample_prefix}.{}", page - 1)));
+        }
+        if page + 1 < total {
+            navigation.push(callback_button("下一則 ▶", format!("{sample_prefix}.{}", page + 1)));
+        }
+        let mut rows = Vec::new();
+        if !navigation.is_empty() {
+            rows.push(navigation);
+        }
+        rows.push(vec![callback_button("↩️ 返回摘要", format!("la:{}:b", digest.id))]);
+        let markup = InlineKeyboardMarkup { inline_keyboard: rows };
+        self.bot
+            .edit_plain_message(message.chat.id, message.message_id, &text, &markup)
+            .await?;
+        Ok(None)
+    }
+
+    async fn learner_list_button(
+        &self,
+        message: &Message,
+        parts: &[&str],
+    ) -> Result<Option<&'static str>, super::dispatch::HandlerError> {
+        let (disable, pause, page) = match parts {
+            ["d", id, page] if signed_id(id).is_some() => (signed_id(id), None, *page),
+            ["s", page] => (None, Some(true), *page),
+            ["r", page] => (None, Some(false), *page),
+            ["p", page] => (None, None, *page),
+            _ => return Ok(Some(texts::LEARNER_STALE)),
+        };
+        let Ok(page) = page.parse() else {
+            return Ok(Some(texts::LEARNER_STALE));
+        };
+        let _edit = self.learner_edits.lock().await;
+        if !self.db.learner_is_list(message.chat.id, message.message_id).await? {
+            return Ok(Some(texts::LEARNER_STALE));
+        }
+        if disable.is_some() || pause.is_some() {
+            self.db.learner_controls(disable, pause).await?;
+        }
+        let page = self.db.learner_rule_page(page).await?;
+        self.bot
+            .edit_plain_message(
+                message.chat.id,
+                message.message_id,
+                &self.learner_list_text(&page).await,
+                &rule_markup(&page),
+            )
+            .await?;
+        Ok(None)
+    }
+
+    async fn learner_list_text(&self, page: &RulePage) -> String {
+        let mut text = texts::learner_rule_list(page);
+        match self.db.profile_signal_counts().await {
+            Ok((confirmed, avatar)) => {
+                let _ = write!(
+                    text,
+                    "\n\n個人檔案強訊號：已確認宣傳連結或帳號 {confirmed} 筆、共用大頭貼 {avatar} 筆"
+                );
+                if !self.settings.learner_profile_signals {
+                    text.push_str("（已停止記錄）");
+                }
+            }
+            Err(error) => tracing::warn!(%error, "could not read learner profile signal totals"),
+        }
+        text
+    }
+}
+
+fn log_handler_error(error: &super::dispatch::HandlerError, operation: &'static str) {
+    match error {
+        super::dispatch::HandlerError::Telegram(error) => tracing::warn!(error = %error.code, "{operation}"),
+        error => tracing::warn!(%error, "{operation}"),
+    }
+}
+
+fn positive_id(id: &str) -> Option<i64> {
+    id.parse().ok().filter(|&id| id > 0)
+}
+
+fn signed_id(id: &str) -> Option<i64> {
+    id.parse().ok().filter(|&id| id != 0 && id != i64::MIN)
+}

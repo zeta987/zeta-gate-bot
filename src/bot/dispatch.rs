@@ -1,0 +1,427 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::time::Instant;
+
+use crate::clock::Clock;
+use crate::config::Settings;
+use crate::db::{Db, DbError};
+use crate::gate::verifier::{Verifier, VerifierError};
+use crate::learner_features::{self, Event, ProfileQueue};
+use crate::model::Authored;
+use crate::moderation::Moderation;
+use crate::tg::extract::{self, utf16_slice};
+use crate::tg::types::{Chat, InlineKeyboardMarkup, Message, ReplyParameters, SendMessageOptions};
+use crate::tg::update::{Update, UpdateKind};
+use crate::tg::{Bot, TgError};
+
+use super::commands::CommandThrottle;
+use super::profile_attribution_test::TestAttribution;
+use super::{targets, texts};
+
+#[derive(Debug, thiserror::Error)]
+pub(super) enum HandlerError {
+    #[error(transparent)]
+    Db(#[from] DbError),
+    #[error(transparent)]
+    Telegram(#[from] TgError),
+    #[error(transparent)]
+    Verifier(#[from] VerifierError),
+    #[error("could not generate a kick prompt id")]
+    Random,
+}
+
+pub(super) type HandlerResult = Result<(), HandlerError>;
+
+#[derive(Clone)]
+pub struct Dispatcher {
+    pub(super) verifier: Arc<Verifier>,
+    pub(super) bot: Bot,
+    pub(super) db: Db,
+    pub(super) settings: Arc<Settings>,
+    pub(super) clock: Arc<dyn Clock>,
+    pub(super) moderation: Arc<Moderation>,
+    seen: Arc<Mutex<HashMap<(i64, i64), Instant>>>,
+    pub(super) throttle: Arc<Mutex<CommandThrottle>>,
+    pub(super) learner_throttle: Arc<Mutex<CommandThrottle>>,
+    pub(super) learner: Option<tokio::sync::mpsc::Sender<crate::learner::Trigger>>,
+    pub(super) learner_edits: Arc<tokio::sync::Mutex<()>>,
+    pub(super) sweep_slot: Arc<tokio::sync::Semaphore>,
+    pub(super) profile_attribution_test: Arc<Mutex<Option<TestAttribution>>>,
+}
+
+impl Dispatcher {
+    pub fn new(verifier: Arc<Verifier>, bot: Bot, db: Db, settings: Arc<Settings>, clock: Arc<dyn Clock>) -> Self {
+        let moderation = Arc::new(
+            Moderation::new(db.clone(), Arc::clone(&settings))
+                .with_bot_id(bot.id)
+                .with_profile_lookup(bot.clone()),
+        );
+        Self {
+            verifier,
+            bot,
+            db,
+            settings,
+            clock,
+            moderation,
+            seen: Arc::default(),
+            throttle: Arc::default(),
+            learner_throttle: Arc::default(),
+            learner: None,
+            learner_edits: Arc::default(),
+            sweep_slot: Arc::new(tokio::sync::Semaphore::new(1)),
+            profile_attribution_test: Arc::default(),
+        }
+    }
+
+    /// Give post-join moderation the optional decision judge.
+    pub fn with_judge(mut self, judge: Arc<dyn crate::judge::Judge>) -> Self {
+        self.moderation = Arc::new(Moderation::clone(&self.moderation).with_judge(judge));
+        self
+    }
+
+    pub(crate) fn with_learner(mut self, learner: tokio::sync::mpsc::Sender<crate::learner::Trigger>) -> Self {
+        self.learner = Some(learner);
+        self
+    }
+
+    pub(crate) fn with_profile_queue(mut self, queue: Arc<ProfileQueue>) -> Self {
+        Arc::make_mut(&mut self.moderation).profile_queue = Some(queue);
+        self
+    }
+
+    pub(super) async fn capture_feature(&self, chat: i64, user: i64, at: i64, event: Event) {
+        learner_features::capture(
+            &self.settings,
+            &self.db,
+            self.moderation.profile_queue.as_deref(),
+            chat,
+            user,
+            at,
+            event,
+        )
+        .await;
+    }
+
+    #[cfg(feature = "lab")]
+    pub fn launch_learner_for_lab(self, base_url: &str) -> (Self, Option<tokio::task::JoinHandle<()>>) {
+        match crate::learner::launch(
+            self.settings.clone(),
+            self.db.clone(),
+            self.clock.clone(),
+            self.bot.clone(),
+            base_url,
+            None,
+        ) {
+            Some((sender, task)) => (self.with_learner(sender), Some(task)),
+            None => (self, None),
+        }
+    }
+
+    pub async fn dispatch(&self, update: Update) {
+        let result = match update.kind {
+            UpdateKind::Message(message) => self.on_message(&message, false).await,
+            UpdateKind::EditedMessage(message) => self.on_message(&message, true).await,
+            UpdateKind::CallbackQuery(query) => match query.data.as_deref().unwrap_or_default() {
+                data if data.starts_with("g:") => self.on_prompt_button(&query, data).await,
+                data if data.starts_with("k:") => self.on_kick_button(&query, data).await,
+                data if data.starts_with("ub:") => self.on_unban_button(&query, data).await,
+                data if data.starts_with("mc:") => self.on_moderation_button(&query, data).await,
+                data if data.starts_with("pd:") => self.on_probe_button(&query, data).await,
+                data if data.starts_with("pt:") => self.on_profile_attribution_test_button(&query, data).await,
+                data if data.starts_with("sw:") => self.on_sweep_button(&query, data).await,
+                data if data.starts_with("lv:") => {
+                    self.on_learner_review(&query, data).await;
+                    Ok(())
+                }
+                data if data.starts_with("ls:") || data.starts_with("la:") || data.starts_with("lw:") => {
+                    self.on_learner_button(&query, data).await;
+                    Ok(())
+                }
+                _ => Ok(()),
+            },
+            UpdateKind::ChatMember(event) => self.on_chat_member(&event).await,
+            UpdateKind::MyChatMember(event) => self.on_my_chat_member(&event).await,
+            UpdateKind::ChatJoinRequest(event) => self.on_join_request(&event).await,
+            UpdateKind::Other => Ok(()),
+        };
+        if let Err(error) = result {
+            tracing::warn!(update_id = ?update.update_id, %error, "Telegram update handler failed");
+        }
+    }
+
+    async fn on_message(&self, message: &Message, edited: bool) -> HandlerResult {
+        if message.chat.id == 0 || message.message_id == 0 {
+            return Ok(());
+        }
+        if !edited
+            && self.settings.admin_chat_id == Some(message.chat.id)
+            && let Some((name @ ("sweep" | "sweepstatus"), args)) = targets::command(message, &self.bot.username)
+        {
+            return if name == "sweep" {
+                self.cmd_sweep(message, args).await
+            } else {
+                self.cmd_sweep_status(message, args).await
+            };
+        }
+        let group = is_group(&message.chat);
+        if group {
+            let probing = self.settings.probe_delete_enabled_for(message.chat.id);
+            let sweeps = self.settings.admin_chat_id.is_some()
+                && self.settings.chat_allowed(message.chat.id)
+                && self.settings.moderation_mode_for(message.chat.id) != crate::config::ModerationMode::Off;
+            if probing || sweeps {
+                for user in message.new_chat_members.iter().chain(message.left_chat_member.iter()) {
+                    let _guard = self.verifier.user_lock(message.chat.id, user.id).await;
+                    if probing {
+                        self.db.retire_member_probes(message.chat.id, user.id).await?;
+                    }
+                    if sweeps && user.id > 0 {
+                        self.db
+                            .observe_sweep_member_transition(message.chat.id, user.id)
+                            .await?;
+                    }
+                }
+            }
+            // Order the first durable observation of a later post/edit against a pending kick.
+            let _guard = if probing
+                && message.sender_chat.is_none()
+                && let Some(user) = message.from.as_ref().filter(|user| !user.is_bot)
+            {
+                let guard = self.verifier.user_lock(message.chat.id, user.id).await;
+                if edited {
+                    self.db.retire_member_probes(message.chat.id, user.id).await?;
+                }
+                Some(guard)
+            } else {
+                None
+            };
+            if !self.group_message(message).await? {
+                return Ok(());
+            }
+        }
+        let command = if edited {
+            None
+        } else {
+            targets::command(message, &self.bot.username)
+        };
+        if message.chat.kind == "supergroup"
+            && let Some(authored) = moderation_authored(message, command)
+        {
+            match self.observe_moderation(message, &authored, edited).await {
+                Ok(Some(id)) => self.sync_learner_review(id).await,
+                Ok(None) => {}
+                Err(error) => tracing::warn!(chat_id = message.chat.id, message_id = message.message_id, %error,
+                    "could not process moderation observation"),
+            }
+        }
+        // Edits are indexed and can be removed while verification is pending.
+        // Only freshly delivered messages execute commands.
+        if edited {
+            return Ok(());
+        }
+        match (group, message.chat.kind.as_str(), command) {
+            (_, _, Some((name @ ("digest" | "learned"), _)))
+                if self.learner.is_some() && self.settings.admin_chat_id == Some(message.chat.id) =>
+            {
+                self.cmd_learner(message, name).await;
+                Ok(())
+            }
+            (true, _, Some(("kick", args))) => self.cmd_kick(message, args).await,
+            (true, _, Some(("unban", args))) => self.cmd_unban(message, args).await,
+            (true, _, Some(("help", _))) => {
+                if self.command_allowed(message) {
+                    self.reply_temp(message, texts::HELP_GROUP, 60).await;
+                }
+                Ok(())
+            }
+            (false, "private", Some(("start", args))) => self.on_private_start(message, args).await,
+            (false, "private", Some(("help", _))) => {
+                self.send_to_message(message, texts::HELP_PRIVATE, None, false).await?;
+                Ok(())
+            }
+            _ => {
+                if group && (!message.new_chat_members.is_empty() || message.left_chat_member.is_some()) {
+                    self.on_service_message(message).await;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    async fn group_message(&self, message: &Message) -> Result<bool, DbError> {
+        let chat_id = message.chat.id;
+        if !self.settings.chat_allowed(chat_id) {
+            return Ok(false);
+        }
+        let service = message.left_chat_member.is_some() || !message.new_chat_members.is_empty();
+        if let Some(channel) = &message.sender_chat {
+            if channel.id != chat_id && channel.id != 0 {
+                self.db
+                    .index_message(chat_id, message.message_id, channel.id, message.date, service)
+                    .await?;
+            }
+            return Ok(true);
+        }
+        let Some(user) = message.from.as_ref().filter(|user| !user.is_bot && user.id > 0) else {
+            return Ok(true);
+        };
+        let now = Instant::now();
+        let record_seen = {
+            let mut cache = self.seen.lock().expect("group seen cache poisoned");
+            let key = (chat_id, user.id);
+            if cache.get(&key).is_some_and(|expiry| *expiry >= now) {
+                false
+            } else {
+                cache.insert(key, now + Duration::from_secs(600));
+                if cache.len() > 50_000 {
+                    cache.clear();
+                }
+                true
+            }
+        };
+        if record_seen {
+            let observed_at = self.clock.unix_seconds();
+            self.db
+                .record_seen(
+                    chat_id,
+                    user.id,
+                    user.username.as_deref(),
+                    &targets::full_name(user),
+                    observed_at,
+                )
+                .await?;
+            self.record_first_seen(&message.chat, user.id, observed_at).await;
+        }
+        self.db
+            .index_message(chat_id, message.message_id, user.id, message.date, service)
+            .await?;
+        if self.verifier.is_joining(chat_id, user.id) || self.db.active_session(chat_id, user.id).await?.is_some() {
+            if let Err(error) = self.bot.delete_message(chat_id, message.message_id).await {
+                tracing::warn!(
+                    chat_id,
+                    user_id = user.id,
+                    code = error.code,
+                    "cannot delete pending member message"
+                );
+            }
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    pub(super) async fn record_first_seen(&self, chat: &Chat, user_id: i64, observed_at: i64) {
+        if chat.kind == "supergroup"
+            && let Err(error) = self.db.observe_member(chat.id, user_id, observed_at).await
+        {
+            tracing::warn!(chat_id = chat.id, user_id, %error, "could not record initial member observation");
+        }
+    }
+
+    pub(super) fn command_allowed(&self, message: &Message) -> bool {
+        self.throttle.lock().expect("command throttle poisoned").allow(message)
+    }
+
+    pub(super) async fn send_to_message(
+        &self,
+        message: &Message,
+        text: &str,
+        markup: Option<&InlineKeyboardMarkup>,
+        reply: bool,
+    ) -> Result<Message, TgError> {
+        let message_thread_id = if message.raw["is_topic_message"].as_bool() == Some(true) {
+            message.raw["message_thread_id"].as_i64()
+        } else {
+            None
+        };
+        self.bot
+            .send_message(
+                message.chat.id,
+                text,
+                SendMessageOptions {
+                    reply_markup: markup,
+                    reply_parameters: reply.then_some(ReplyParameters {
+                        message_id: message.message_id,
+                        allow_sending_without_reply: None,
+                    }),
+                    message_thread_id,
+                },
+            )
+            .await
+    }
+
+    pub(super) async fn reply_temp(&self, message: &Message, text: &str, ttl: u64) {
+        match self.send_to_message(message, text, None, true).await {
+            Ok(sent) => self
+                .verifier
+                .delete_later(message.chat.id, vec![message.message_id, sent.message_id], ttl),
+            Err(error) => tracing::warn!(chat_id = message.chat.id, code = error.code, "Telegram reply failed"),
+        }
+    }
+}
+
+pub(super) fn is_group(chat: &Chat) -> bool {
+    matches!(chat.kind.as_str(), "group" | "supergroup")
+}
+
+fn moderation_authored(message: &Message, command: Option<(&str, &str)>) -> Option<Authored> {
+    let mut authored = extract::authored(&message.raw);
+    let Some((name @ ("kick" | "unban" | "help" | "start"), args)) = command else {
+        return Some(authored);
+    };
+    let Some(prefix) = authored.text.strip_suffix(args) else {
+        return Some(authored);
+    };
+    let remaining = if matches!(name, "kick" | "unban") {
+        let offset = prefix.encode_utf16().count();
+        args[target_bytes(&authored, args, offset)..].trim_start()
+    } else {
+        args
+    };
+    if remaining.is_empty() {
+        return None;
+    }
+    let removed_bytes = authored.text.len() - remaining.len();
+    let removed_units = authored.text[..removed_bytes].encode_utf16().count();
+    authored.text.drain(..removed_bytes);
+    authored.entities.retain_mut(|entity| {
+        entity.length = entity
+            .length
+            .saturating_sub(removed_units.saturating_sub(entity.offset));
+        entity.offset = entity.offset.saturating_sub(removed_units);
+        entity.length != 0
+    });
+    Some(authored)
+}
+
+fn target_bytes(authored: &Authored, args: &str, offset: usize) -> usize {
+    if let Some(target) = authored
+        .entities
+        .iter()
+        .filter(|entity| entity.offset == offset && entity.length > 0)
+        .find_map(|entity| {
+            let label = utf16_slice(args, 0, entity.length)?;
+            match entity.kind.as_str() {
+                "mention" if is_username(label) => Some(label),
+                "text_mention" if entity.user_id.is_some_and(|id| id > 0) => Some(label),
+                _ => None,
+            }
+        })
+    {
+        return target.len();
+    }
+    let token = args.split_whitespace().next().unwrap_or_default();
+    if targets::numeric_id(token).is_some_and(|id| id != 0) || is_username(token) {
+        return token.len();
+    }
+    0
+}
+
+fn is_username(token: &str) -> bool {
+    token.strip_prefix('@').is_some_and(|handle| {
+        (4..=32).contains(&handle.len())
+            && handle.starts_with(|ch: char| ch.is_ascii_alphabetic())
+            && handle.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    })
+}

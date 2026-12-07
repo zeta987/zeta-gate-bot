@@ -1,0 +1,120 @@
+# 設定說明
+
+[English](../configuration.md) · 正體中文 · [README](../../README.zh-TW.md)
+
+全部 62 項設定皆透過環境變數傳入。解析規則如下：
+
+- 必填變數不可為空。
+- **嚴格布林值**（`RISK_FAIL_DEFAULTS`、`CAP_DETECT_AUTOMATED_INTERACTIONS`、`ACCOUNT_SCAN`、`PROBATION_ALLOW_PHOTOS`）僅接受不分大小寫的 `1`/`true`/`yes`/`on` 或 `0`/`false`/`no`/`off`。任何其他值（包含空值）都會導致啟動中止。
+- 其他布林值會將 `1`/`true`/`yes`/`on` 視為 true，其餘文字視為 false；空值則採用預設值。
+- 整數型別留空時採用預設值。
+- 帶有預設值的文字設定（`CAP_INTERNAL_URL`、`CAP_SITE_KEY_NAME`、`CAP_BLOCK_AGENTS`、`CAP_BEHAVIOR`、`DB_PATH`、`WEB_HOST`、`LOG_LEVEL`）若設為空值會保留為空；僅在未設定該變數時才會套用預設值。若要使用預設值，請直接刪除該行，而非寫成 `KEY=`。
+- 模式值必須為精確的小寫標籤；`LOG_LEVEL` 則為大寫。
+
+## 必填設定
+
+| 名稱 | 預設值 | 說明 |
+|---|---|---|
+| `BOT_TOKEN` | | 從 BotFather 取得的 Bot API 權杖。 |
+| `PUBLIC_BASE_URL` | | 機器人的公開 HTTPS 來源，例如 `https://gate.example.com`。用於 Mini App 網址與 capd 的 CORS 來源。結尾的 `/` 會自動移除。 |
+| `CAP_ADMIN_KEY` | | capd 的管理金鑰（亦為管理面板密碼）。機器人用以管理自身的 site key。請使用夠長的隨機值。 |
+
+## 群組與驗證
+
+| 名稱 | 預設值 | 說明 |
+|---|---|---|
+| `ALLOWED_CHAT_IDS` | 空 | 以逗號分隔的服務聊天室 ID，例如 `-1001234567890`。留空表示服務機器人加入的所有群組。若清單非空而機器人被加入未列其中的群組，會傳送通知並自動退出。 |
+| `VERIFY_TIMEOUT` | `300` | 新成員完成驗證的時限（秒）。 |
+| `REVIEW_TIMEOUT` | `1800` | 直接入群遭系統自動送審時，管理員可處理的時限（秒）。由成員自行請求的審核則維持原有時限。 |
+| `INITDATA_MAX_AGE` | `600` | Mini App `initData` 簽章的最大有效時間（秒）。 |
+| `PROBATION_SECONDS` | `86400` | 通過驗證後，成員僅能傳送文字（以及圖片，見下方）的觀察期秒數。設為 `0` 立即給予完整權限；否則須介於 30 至 31622400（366 天）之間，因為 Telegram 會將超出此範圍的限制視為永久限制。 |
+| `PROBATION_ALLOW_PHOTOS` | `true` | 嚴格布林值。是否允許在觀察期間傳送圖片。 |
+| `DELETE_SERVICE_MESSAGES` | `true` | 是否刪除入群與退群系統訊息。 |
+| `ACCOUNT_SCAN` | `true` | 嚴格布林值。直接入群的驗證開始時，檢查入群者的個人簡介、個人頻道標題與使用者名稱，以及最多 5 則個人頻道貼文，比對是否包含本群已確認為垃圾訊息的宣傳目標。命中時，即使通過驗證也會送交審核，並對該成員日後的訊息加計 2 分。 |
+| `ATTEST_MODE` | `log` | `off` 或 `log`。`log` 會將 Mini App 的用戶端環境回報存入工作階段，並附加於判定記錄中，絕不會改變判定結果。 |
+
+## Cap
+
+| 名稱 | 預設值 | 說明 |
+|---|---|---|
+| `CAP_INTERNAL_URL` | `http://cap:3000` | 內部網路上的 capd 基底網址（HTTP 或 HTTPS，不可含查詢字串或片段）。 |
+| `CAP_SITE_KEY_NAME` | `zeta-gate` | 機器人建立或沿用的 capd site key 名稱。 |
+| `CAP_HASHWX_DIFFICULTY` | `1000000` | 套用於 site key 的 HashWX 難度。 |
+| `CAP_BLOCK_AGENTS` | `identified` | capd 的 `blockAgents` 設定值。 |
+| `CAP_BEHAVIOR` | `report` | capd 的 `behavior` 設定值。`report` 僅分析並回報而不在 capd 端阻擋，由機器人依回報的標記決定處置。 |
+| `CAP_DETECT_AUTOMATED_INTERACTIONS` | `true` | 嚴格布林值。capd 的 `detectAutomatedInteractions` 設定值。 |
+
+機器人啟動時會登入 capd，設定用戶端 IP 標頭與自架小工具檔案（widget 0.1.65、WASM 0.0.8，於 capd 4.0.23 測試通過），將 capd 分析資料保留 30 天並在 7 天後匿名化，同時套用上述 site key 設定，並啟用瀏覽器探測、自動化瀏覽器阻擋與 `PUBLIC_BASE_URL` 的 CORS 來源。若儲存的 site secret 是以不同的管理金鑰加密封存，機器人會輪替金鑰並記錄警告。
+
+## 判定規則與限制
+
+| 名稱 | 預設值 | 說明 |
+|---|---|---|
+| `MAX_CAP_ATTEMPTS` | `3` | 單一工作階段在判定失敗前允許的 Cap 驗證失敗次數；在此之前會請成員重試。 |
+| `MAX_CHALLENGES_PER_SESSION` | `12` | 單一工作階段最多可請求的 Cap 挑戰次數。 |
+| `MAX_REDEEMS_PER_SESSION` | `6` | 單一工作階段最多可提交的 Cap 兌換次數。 |
+| `IP_MAX_USERS_PER_HOUR` | `4` | 單一 IP（IPv4 位址或 IPv6 /64）一小時內可通過驗證的不同帳號數上限；超過的下一個帳號會送交審核。設為 `0` 以下停用此規則。 |
+| `RISK_FAIL_DEFAULTS` | `true` | 嚴格布林值。是否納入內建的失敗字首清單。設為 `false` 時僅套用 `RISK_FAIL_PREFIXES`。 |
+| `RISK_FAIL_PREFIXES` | 空 | 以逗號分隔的額外失敗標記字首。只會擴充內建清單，無法移除內建條目。 |
+| `RISK_REVIEW_PREFIXES` | 空 | 以逗號分隔的送審標記字首，命中時將工作階段送交管理員審核。系統會先檢查失敗字首。 |
+| `REVIEW_CARDS_PER_CHAT_PER_10MIN` | `5` | 每個群組每 10 分鐘針對直接入群發出的新審核提示上限。超過時頁面會回應 `429 review_busy`。 |
+| `RATE_LIMIT_MAX_KEYS` | `200000` | 依 IP 與依工作階段速率限制對應表的容量上限，必須為正整數。滿載時未追蹤的鍵值僅受全路由上限約束。 |
+
+內建失敗字首：`cdp_`、`stealth_descriptors`、`attach_shadow_patched`、`document_intercepted`、`html_automation_attr`、`agent:`、`bh_untrusted_activation`、`behavior:no_interaction`、`behavior:automated`、`bh_hidden_activation`、`bh_replayed`、`bh_malformed`。無論清單如何設定，`injected_globals`、`bh_touch_geometry` 與 `behavior:suspicious` 三個標記絕不會導致失敗或送審。檢查順序為：失敗字首、送審字首、單一 IP 農場規則，最後才是通過。
+
+每次判定都會記錄一行 `cap verdict` 記錄，包含結果、原因與 capd 回報的所有標記。若有真實成員因某個內建字首失敗，請設為 `RISK_FAIL_DEFAULTS=false` 並在 `RISK_FAIL_PREFIXES` 中列出仍要保留的字首；若想改為將該標記送交審核，請再將它加入 `RISK_REVIEW_PREFIXES`。
+
+## 網路與伺服器
+
+| 名稱 | 預設值 | 說明 |
+|---|---|---|
+| `TRUST_CLOUDFLARE` | `true` | 當代理層解析出的對端為 Cloudflare 邊緣節點時，改用 `CF-Connecting-IP`。 |
+| `REQUIRE_CLOUDFLARE` | `false` | 除 `/healthz` 外，對所有未經 Cloudflare 的請求一律回應 `403`。 |
+| `TRUSTED_PROXY_CIDRS` | 空 | 以逗號分隔、允許信任其 `X-Forwarded-For` 的網段，例如 `10.0.1.0/24`。單一 IP 會視為 /32 或 /128；無效條目會導致啟動中止。留空時信任所有私有網段對端。 |
+| `WEB_HOST` | `0.0.0.0` | 監聽位址。 |
+| `WEB_PORT` | `8080` | 監聽連接埠，`zeta-gate healthcheck` 亦使用此連接埠。 |
+
+## 社群 `/kick`
+
+| 名稱 | 預設值 | 說明 |
+|---|---|---|
+| `KICK_MIN_DAYS` | `30` | 成員須在群組待滿此天數（依機器人觀測計）才可使用 `/kick`。 |
+| `KICK_TARGET_MAX_DAYS` | `30` | 成員只能鎖定入群未滿此天數的帳號。 |
+| `LEGACY_INITIATOR_ALLOWED` | `true` | 機器人未曾目擊入群紀錄的成員（在機器人進群前即已存在的成員）是否能以最長冷卻時間發起 `/kick`。 |
+
+Bot API 不會提供成員入群日期，因此機器人只能從自身觀測到的入群紀錄起算資歷。說明文字中的「30 天」為固定寫死，不會隨這兩個變數變動。
+
+## 內容審核
+
+| 名稱 | 預設值 | 說明 |
+|---|---|---|
+| `MODERATION_MODE` | `confirmed` | 未個別指定模式的群組所使用的預設值。`off`、`shadow`、`confirmed` 與 `enforce` 詳見[內容審核](moderation.md)。 |
+| `MODERATION_MODE_OVERRIDES` | 未設定 | 以逗號分隔的 `chat_id:mode` 配對，例如 `-1001234567890:shadow,-1009876543210:enforce`。允許前後空白。留空時各群組皆使用預設模式。群組 ID 重複或配對格式錯誤時，程式會在啟動時發生錯誤。 |
+| `SHARED_CONFIRMATION_GROUPS` | 未設定 | 共用池以分號分隔，池內的群組 ID 以逗號分隔，例如 `-100111,-100222;-100333,-100444`。留空即停用。每池至少要有兩個不同且非零的 ID，且都須列在已明確設定的 `ALLOWED_CHAT_IDS` 中。任何 ID 皆不得重複出現，也不得為 `ADMIN_CHAT_ID`。共用池格式錯誤會導致啟動中止。 |
+| `ADMIN_CHAT_ID` | 未設定 | 接收審核卡片的聊天室，例如私密管理員群組 `-1001234567890`。未設定時不發卡片，但 `enforce` 模式下卡片會直接發到群組內。 |
+
+## 決策 AI
+
+| 名稱 | 預設值 | 說明 |
+|---|---|---|
+| `LLM_MODE` | `off` | `off`、`shadow` 或 `assist`；詳見 [決策 AI](decision-ai.md)。 |
+| `LLM_PROVIDER` | `openai` | 主要供應商：`openai` 或 `gemini`。 |
+| `LLM_FALLBACK_PROVIDER` | 無 | `openai` 或 `gemini`；必須與 `LLM_PROVIDER` 不同。 |
+| `LLM_DELETE_THRESHOLD` | `0.72`（openai）、`0.92`（gemini） | 主要供應商的刪除門檻，範圍為 0 至 1。 |
+| `LLM_REVIEW_THRESHOLD` | `0.60` | 主要供應商的審核門檻；不得高於刪除門檻。備援供應商一律使用各自預設值。 |
+| `OPENAI_API_KEY` | 未設定 | 使用 OpenAI 作為主要或備援供應商，或啟用廣告模式學習時必填。 |
+| `GEMINI_API_KEY` | 未設定 | 當 Gemini 為主要或備援供應商時必填。透過標頭傳送，絕不出現在網址中。 |
+| `LLM_DAILY_CALLS` | `300` | 每個 UTC 日的對外呼叫上限（所有供應商合計）。快取命中不計入額度。設為 `0` 以下則不發出任何呼叫。 |
+| `LLM_TIMEOUT_MS` | `1500` | 單次呼叫的毫秒時限，限制在 1 至 60000 之間。審核層對 AI 的總等待時間最多為 1.5 s，因此設超過 1500 不會有額外效果。 |
+| `LLM_COMBINE` | `single` | 可接受 `single`、`and`、`or` 與 `mean`，但目前僅實作 `single`；其他值會記錄警告並改為執行單一供應商（搭配備援供應商）。 |
+
+若 `LLM_MODE` 非 `off` 但缺少主要供應商金鑰，AI 會維持關閉並記錄警告。沒有可用金鑰的備援供應商則會在記錄警告後略過。
+
+## 儲存與記錄
+
+| 名稱 | 預設值 | 說明 |
+|---|---|---|
+| `DB_PATH` | `/data/gate.db` | SQLite 檔案路徑。若上層目錄不存在會自動建立。 |
+| `LOG_LEVEL` | `INFO` | 可選 `NOTSET`、`DEBUG`、`INFO`、`WARN`、`WARNING`、`ERROR`、`FATAL`、`CRITICAL`。 |
+
+記錄會輸出至標準輸出（stdout），且僅包含此 crate 自身的事件；第三方函式庫可能洩漏請求網址的傳輸層記錄不會輸出。設定傾印中的機密資訊亦會遮蔽處理。

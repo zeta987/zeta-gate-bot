@@ -1,0 +1,19 @@
+//! zeta-gate: a Telegram join gate backed by a self-hosted Cap instance, with a
+//! post-join spam analysis layer.
+
+pub mod app;
+pub mod bot;
+pub mod clock;
+pub mod config;
+pub mod db;
+pub mod error;
+mod feature_rules;
+pub mod gate;
+pub mod judge;
+mod learner;
+mod learner_features;
+pub mod model;
+pub mod moderation;
+pub mod spam;
+pub mod tg;
+pub mod web;

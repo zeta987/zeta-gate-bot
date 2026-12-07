@@ -1,0 +1,31 @@
+# Data and privacy
+
+English · [正體中文](zh-TW/privacy.md) · [README](../README.md)
+
+Everything is stored in the SQLite file at `DB_PATH`. Pruning runs at most every 10 minutes.
+
+| Data | Kept |
+|---|---|
+| Verification sessions: chat id and title, user id and name, status, reason, risk markers, IP bucket of the page open, User-Agent (up to 300 characters), the environment report (with `ATTEST_MODE=log`), the account-scan flag | 30 days after creation |
+| IP bucket per verification step | 24 h |
+| Digests binding Cap challenges and tokens to sessions | 6 h |
+| Verification failure times | 30 days |
+| Queued permission changes | 30 days after creation |
+| Message index (chat, message id, sender id, date) used to delete a user's recent messages | 48 h |
+| Join and voluntary departure evidence used for the 10-second first-message rule | 48 h |
+| `/kick` confirmations / cooldowns | 24 h / until expiry |
+| Active moderation mutes and the permissions to restore | Until expiry |
+| Scored message revisions: digest, destinations, score. Flagged revisions (score 4 or more, or any registry or campaign hit) also keep the reasons and the message text | 48 h |
+| Moderation cases, labels, and the flagged revision behind each case **including its message text** | 30 days |
+| Spam registry: destinations and fingerprints | 7 days (provisional), 30 days after the last hit (confirmed) |
+| Decision-AI verdict cache / daily call counts | 1 to 7 days / 31 days |
+| Pattern learner examples (including normalised text), hits (without text), runs, proposals and call counts | 30 days |
+| Learner review excerpts and revision snapshots | 48 hours after the last hit |
+| Learned patterns, rule states and global pause flag | Kept across restarts |
+| Members: observed join time, username, display name, first seen, clean-message count, approved flag | **Not pruned** (needed for tenure and `@username` lookup) |
+| Bans made through the bot (name, username, time, actor) | Until unbanned |
+| Chat ids and titles | **Not pruned** |
+
+Unflagged revisions keep only a digest, destinations, the score and a category list, never their text. capd keeps its own analytics for 30 days and anonymises them after 7 days (set by the bot). The decision AI receives message text only when it is enabled.
+
+The verification page footer tells members: 「由 Cap 工作量證明驗證，不使用 Cookie、不追蹤。為防止濫用，會暫時記錄你的 Telegram ID、IP 與瀏覽器資訊，最多保留 30 天。」 It describes the verification data. The member, username and chat records above are kept without a time limit, and flagged message text stays with a moderation case for 30 days. Make sure what you tell your members matches this.

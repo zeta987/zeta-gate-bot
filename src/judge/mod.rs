@@ -1,0 +1,273 @@
+//! Optional decision-AI second opinion (OpenAI Decisions, Gemini Decisions).
+//!
+//! The trait and data types connect moderation to the provider adapters.
+
+use std::future::Future;
+use std::pin::Pin;
+
+use serde::{Deserialize, Serialize};
+
+/// What the judge may see: untrusted message data only, never ids, names or chat titles.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct JudgeInput {
+    /// Authored text as sent, at most 1,000 characters.
+    pub text: String,
+    /// Previous revision for edits.
+    pub previous_text: Option<String>,
+    /// Canonical destination values found in the text.
+    pub destinations: Vec<String>,
+    pub hours_since_join: Option<f32>,
+    pub group_messages: u32,
+}
+
+/// The judge's answer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum JudgeOutcome {
+    /// A calibrated spam probability in [0, 1].
+    Verdict { provider: String, p_spam: f32 },
+    /// The provider refused or a safety filter blocked the input: route to admin review.
+    Refused { provider: String },
+    /// Timeout, transport error, rate limit, budget exhausted or breaker open: rules decide.
+    NoOpinion { reason: String },
+}
+
+/// A decision-AI provider or a combination of providers.
+pub trait Judge: Send + Sync + 'static {
+    fn assess<'a>(&'a self, input: &'a JudgeInput) -> Pin<Box<dyn Future<Output = JudgeOutcome> + Send + 'a>>;
+
+    /// The full carrier view may use a judge that keeps its state independent of authored messages.
+    fn assess_carrier<'a>(&'a self, _input: &'a JudgeInput) -> Pin<Box<dyn Future<Output = JudgeOutcome> + Send + 'a>> {
+        Box::pin(std::future::ready(JudgeOutcome::NoOpinion {
+            reason: "carrier view has no independent judge".into(),
+        }))
+    }
+}
+
+// ---- Adapters and wiring (judge slice). The seam items above are unchanged.
+
+pub mod combine;
+pub mod gemini;
+pub mod guard;
+pub mod openai;
+pub mod prompt;
+pub mod provider;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::clock::Clock;
+use crate::config::{LlmCombine, LlmMode, LlmProvider, Settings};
+use crate::db::Db;
+
+use self::combine::{Fallback, Single};
+use self::guard::{Guard, Limits};
+use self::provider::Provider;
+
+/// Operating cuts on a verdict's `p_spam`: delete at or above `delete`, clean below `review`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Cuts {
+    pub delete: f32,
+    pub review: f32,
+}
+
+impl Cuts {
+    /// The v2 eval cuts for a vendor (OpenAI 0.72 / 0.60, Gemini 0.92 / 0.60).
+    pub fn vendor_default(provider: LlmProvider) -> Self {
+        let (delete, review) = provider.default_cuts();
+        Self { delete, review }
+    }
+}
+
+/// The cuts for the provider named in a [`JudgeOutcome::Verdict`]: the configured
+/// `LLM_DELETE_THRESHOLD` / `LLM_REVIEW_THRESHOLD` for the primary, the vendor's v2 cuts for the
+/// fallback, `None` for any other name.
+pub fn cuts_for(settings: &Settings, provider: &str) -> Option<Cuts> {
+    if provider == settings.llm_provider.name() {
+        return Some(Cuts {
+            delete: settings.llm_delete_threshold,
+            review: settings.llm_review_threshold,
+        });
+    }
+    settings
+        .llm_fallback_provider
+        .filter(|fallback| fallback.name() == provider)
+        .map(Cuts::vendor_default)
+}
+
+/// Per-call deadline from `LLM_TIMEOUT_MS`, kept within 1 ms to 60 s.
+pub fn call_timeout(settings: &Settings) -> Duration {
+    Duration::from_millis(settings.llm_timeout_ms.clamp(1, 60_000) as u64)
+}
+
+/// Upper bound for one `assess` call, for callers that add their own timeout: one call per
+/// provider (primary, then fallback) plus a small margin for the cache and usage queries.
+pub fn assess_deadline(settings: &Settings) -> Duration {
+    let calls = 1 + u32::from(settings.llm_fallback_provider.is_some());
+    call_timeout(settings) * calls + Duration::from_millis(250)
+}
+
+fn adapter(settings: &Settings, provider: LlmProvider, http: &reqwest::Client) -> Option<Arc<dyn Provider>> {
+    match provider {
+        LlmProvider::OpenAi => {
+            let key = settings.openai_api_key.as_deref()?;
+            openai::OpenAi::new(http.clone(), openai::BASE_URL, key).map(|p| Arc::new(p) as Arc<dyn Provider>)
+        }
+        LlmProvider::Gemini => {
+            let key = settings.gemini_api_key.as_deref()?;
+            gemini::Gemini::new(http.clone(), gemini::BASE_URL, key).map(|p| Arc::new(p) as Arc<dyn Provider>)
+        }
+    }
+}
+
+/// Build the configured judge. `None` (logged) when `LLM_MODE=off` or the primary provider's
+/// key is missing or unusable; a fallback without a usable key is dropped with a warning.
+pub fn build(settings: &Settings, db: Db, clock: Arc<dyn Clock>, http: reqwest::Client) -> Option<Arc<dyn Judge>> {
+    if settings.llm_mode == LlmMode::Off {
+        return None;
+    }
+    let primary = settings.llm_provider;
+    let Some(primary_adapter) = adapter(settings, primary, &http) else {
+        tracing::warn!(
+            provider = primary.name(),
+            "LLM_MODE is on but the provider API key is missing or invalid; the decision judge stays off"
+        );
+        return None;
+    };
+    if settings.llm_combine != LlmCombine::Single {
+        tracing::warn!(
+            combine = ?settings.llm_combine,
+            "LLM_COMBINE ensembles are not implemented; running a single provider (plus LLM_FALLBACK_PROVIDER)"
+        );
+    }
+    let limits = Limits {
+        timeout: call_timeout(settings),
+        daily_calls: settings.llm_daily_calls,
+    };
+    let guard = |adapter: Arc<dyn Provider>| {
+        let cuts = cuts_for(settings, adapter.name()).expect("configured providers have cuts");
+        Guard::new(adapter, cuts, db.clone(), clock.clone(), limits)
+    };
+    let primary_guard = guard(primary_adapter);
+    let fallback = settings.llm_fallback_provider.and_then(|fallback| {
+        let adapter = adapter(settings, fallback, &http);
+        if adapter.is_none() {
+            tracing::warn!(
+                provider = fallback.name(),
+                "LLM_FALLBACK_PROVIDER key is missing or invalid; running without a fallback"
+            );
+        }
+        adapter
+    });
+    tracing::info!(
+        mode = ?settings.llm_mode,
+        provider = primary.name(),
+        fallback = fallback.as_ref().map(|adapter| adapter.name()),
+        delete = settings.llm_delete_threshold,
+        review = settings.llm_review_threshold,
+        daily_calls = settings.llm_daily_calls,
+        timeout_ms = limits.timeout.as_millis() as u64,
+        "decision judge enabled"
+    );
+    Some(match fallback {
+        Some(secondary) => Arc::new(Fallback::new(primary_guard, guard(secondary))),
+        None => Arc::new(Single::new(primary_guard)),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::UNIX_EPOCH;
+
+    use super::*;
+    use crate::clock::TestClock;
+
+    fn settings(pairs: &[(&'static str, &'static str)]) -> Settings {
+        let base = [
+            ("BOT_TOKEN", "test-token"),
+            ("PUBLIC_BASE_URL", "https://example.test"),
+            ("CAP_ADMIN_KEY", "test-key"),
+        ];
+        Settings::from_pairs(base.iter().chain(pairs).copied()).unwrap()
+    }
+
+    async fn built(pairs: &[(&'static str, &'static str)]) -> Option<Arc<dyn Judge>> {
+        let db = Db::open(":memory:").await.unwrap();
+        build(
+            &settings(pairs),
+            db,
+            Arc::new(TestClock::new(UNIX_EPOCH)),
+            reqwest::Client::new(),
+        )
+    }
+
+    #[tokio::test]
+    async fn the_judge_is_built_only_when_enabled_with_the_primary_key() {
+        assert!(built(&[("OPENAI_API_KEY", "sk-example")]).await.is_none());
+        assert!(built(&[("LLM_MODE", "assist")]).await.is_none());
+        assert!(
+            built(&[("LLM_MODE", "assist"), ("GEMINI_API_KEY", "g-example")])
+                .await
+                .is_none()
+        );
+        assert!(
+            built(&[("LLM_MODE", "assist"), ("OPENAI_API_KEY", "bad\nkey")])
+                .await
+                .is_none()
+        );
+        assert!(
+            built(&[("LLM_MODE", "shadow"), ("OPENAI_API_KEY", "sk-example")])
+                .await
+                .is_some()
+        );
+        let fallback_without_key = [
+            ("LLM_MODE", "assist"),
+            ("LLM_FALLBACK_PROVIDER", "gemini"),
+            ("OPENAI_API_KEY", "sk-example"),
+            ("LLM_COMBINE", "mean"),
+        ];
+        assert!(built(&fallback_without_key).await.is_some());
+        let gemini_primary = [
+            ("LLM_MODE", "assist"),
+            ("LLM_PROVIDER", "gemini"),
+            ("LLM_FALLBACK_PROVIDER", "openai"),
+            ("OPENAI_API_KEY", "sk-example"),
+            ("GEMINI_API_KEY", "g-example"),
+        ];
+        assert!(built(&gemini_primary).await.is_some());
+    }
+
+    #[test]
+    fn verdict_cuts_follow_the_provider_that_answered() {
+        let single = settings(&[]);
+        assert_eq!(
+            cuts_for(&single, "openai"),
+            Some(Cuts {
+                delete: 0.72,
+                review: 0.60
+            })
+        );
+        assert_eq!(cuts_for(&single, "gemini"), None);
+        assert_eq!(cuts_for(&single, "fake"), None);
+        let fallback = settings(&[("LLM_FALLBACK_PROVIDER", "gemini"), ("LLM_DELETE_THRESHOLD", "0.8")]);
+        assert_eq!(
+            cuts_for(&fallback, "openai"),
+            Some(Cuts {
+                delete: 0.8,
+                review: 0.60
+            })
+        );
+        assert_eq!(
+            cuts_for(&fallback, "gemini"),
+            Some(Cuts {
+                delete: 0.92,
+                review: 0.60
+            })
+        );
+        assert_eq!(assess_deadline(&single), Duration::from_millis(1_750));
+        assert_eq!(assess_deadline(&fallback), Duration::from_millis(3_250));
+        assert_eq!(
+            call_timeout(&settings(&[("LLM_TIMEOUT_MS", "0")])),
+            Duration::from_millis(1)
+        );
+    }
+}

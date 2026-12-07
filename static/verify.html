@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-Hant-TW">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="referrer" content="no-referrer">
+  <title>入群驗證</title>
+  <link rel="stylesheet" href="/static/verify.css">
+  <script src="https://telegram.org/js/telegram-web-app.js?59"></script>
+  <script>
+    window.CAP_CUSTOM_WASM_URL = "/cap-assets/cap_wasm_bg.wasm";
+    window.CAP_CUSTOM_HASHWX_URL = "/cap-assets/hashwx.wasm";
+    // The widget's credit link would otherwise send location.href to a third party.
+    window.CAP_DISABLE_WIDGET_REF = true;
+    // Telegram.WebApp has already read initData (and keeps it in sessionStorage);
+    // take the signed data out of the address bar so nothing can copy it from there.
+    try {
+      if (location.hash) history.replaceState(null, "", location.pathname + location.search);
+    } catch (_) {}
+  </script>
+  <script src="/cap-assets/widget.js"></script>
+</head>
+<body>
+  <main class="card" id="app">
+    <div class="shield" aria-hidden="true">🛡️</div>
+    <h1>真人驗證</h1>
+    <p class="sub" id="subtitle">正在準備驗證…</p>
+    <div id="widget-slot" class="widget-slot"></div>
+    <p class="status" id="status" role="status" aria-live="polite"></p>
+    <p class="timer" id="timer"></p>
+    <div class="actions" id="actions" hidden>
+      <button type="button" id="retry" class="btn">重新驗證</button>
+      <button type="button" id="review" class="btn ghost">驗證不了？請管理員協助</button>
+    </div>
+    <p class="foot">由 Cap 工作量證明驗證，不使用 Cookie、不追蹤。為防止濫用，會暫時記錄你的 IP 與瀏覽器資訊，最多保留 30 天；機器人另會保存你的 Telegram ID 與入群時間，供群組管理功能使用。</p>
+  </main>
+  <script src="/static/verify.js"></script>
+</body>
+</html>

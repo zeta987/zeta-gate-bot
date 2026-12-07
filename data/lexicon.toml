@@ -1,0 +1,61 @@
+[sell]
+weight = 3
+gating = true
+terms = ["出售", "收售", "批发", "代充", "代开", "代付", "供应", "有货", "现货", "低价出", "量大从优", "出号", "卖号", "出u", "收u", "便宜卖"]
+
+[cta]
+weight = 2
+gating = true
+terms = ["有量来谈", "有量私聊", "欢迎咨询", "咨询合作", "欢迎合作", "主页进群", "机器人主页", "私信我", "需要的私", "要的私", "有需要的", "有人需要", "下单请找", "进频道"]
+
+[guarantee]
+weight = 2
+gating = true
+terms = ["质保", "售后", "包换", "秒发", "秒到", "自动发货", "担保", "刷完", "不封"]
+
+[ai_resale]
+weight = 2
+gating = true
+terms = ["官key", "大额key", "跑付", "可跑付", "大额可", "独享号", "成品号", "官方号出"]
+
+[paysvc]
+weight = 3
+gating = true
+terms = ["跑分", "承兑", "接码", "收码", "代收", "卡商", "洗白", "u商"]
+
+[gamble]
+weight = 3
+gating = true
+terms = ["博彩", "菠菜", "首充", "包赢", "百家乐", "彩金", "棋牌"]
+
+[porn]
+weight = 3
+gating = true
+terms = ["约炮", "日批", "色粉", "看我名字", "看我网名", "同城约"]
+
+[job]
+weight = 2
+gating = true
+terms = ["日结", "日入", "躺赚", "网赚", "拉人头", "招代理", "预付开工", "秒结算", "帮发消息", "代发频道"]
+
+[crypto]
+weight = 2
+gating = true
+terms = ["带单", "跟单", "喊单"]
+
+[vpn]
+weight = 1
+gating = true
+terms = ["机场订阅", "独享ip出", "家宽出", "原生ip出"]
+
+[ai_noun]
+weight = 0.5
+gating = false
+cap = 1.5
+terms = ["key", "api", "claude", "gpt", "oai", "openai", "awsb", "aws", "azure", "vertex", "plus", "pro", "账号", "帐号", "额度", "大额"]
+
+[contact]
+weight = 0.5
+gating = false
+cap = 1.0
+terms = ["私聊", "私讯", "私信", "进群", "来谈", "找我", "联系我", "合作", "稳定"]

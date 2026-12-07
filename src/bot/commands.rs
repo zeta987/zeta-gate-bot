@@ -1,0 +1,716 @@
+use std::collections::{BTreeSet, HashMap};
+use std::time::Duration;
+
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use tokio::time::Instant;
+
+use crate::config::ModerationMode;
+use crate::db::registry::RegistrySignal;
+use crate::db::{DbError, KickPrompt};
+use crate::gate::policy::{InitiatorCheck, TargetVerdict, check_initiator, check_target};
+use crate::learner_features::Event;
+use crate::tg::types::{
+    ButtonAction, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, SendMessageOptions, User,
+};
+
+use super::dispatch::{Dispatcher, HandlerError, HandlerResult};
+use super::join::membership;
+use super::targets::{self, KickTarget, full_name, is_anonymous_admin, member_user};
+use super::texts;
+
+pub(super) const REPLY_TTL: u64 = 30;
+const KICK_PROMPT_TTL: i64 = 180;
+
+pub(super) struct CommandThrottle {
+    limit: usize,
+    window: Duration,
+    hits: HashMap<(i64, i64), Vec<Instant>>,
+}
+
+impl Default for CommandThrottle {
+    fn default() -> Self {
+        Self {
+            limit: 5,
+            window: Duration::from_secs(60),
+            hits: HashMap::new(),
+        }
+    }
+}
+
+impl CommandThrottle {
+    pub(super) fn allow(&mut self, message: &Message) -> bool {
+        let sender = message
+            .sender_chat
+            .as_ref()
+            .map(|chat| chat.id)
+            .or_else(|| message.from.as_ref().map(|user| user.id))
+            .unwrap_or_default();
+        let now = Instant::now();
+        let window = self.window;
+        let recent = |hit: Instant| now.saturating_duration_since(hit) < window;
+        let hits = self.hits.entry((message.chat.id, sender)).or_default();
+        hits.retain(|&hit| recent(hit));
+        if hits.len() >= self.limit {
+            return false;
+        }
+        hits.push(now);
+        if self.hits.len() > 20_000 {
+            self.hits.retain(|_, hits| hits.last().is_some_and(|&hit| recent(hit)));
+        }
+        true
+    }
+}
+
+pub(super) fn accessible_callback_message(query: &CallbackQuery) -> Option<&Message> {
+    query
+        .message
+        .as_deref()
+        .filter(|message| message.date != 0 && message.chat.id != 0 && message.message_id != 0)
+}
+
+impl Dispatcher {
+    pub(super) async fn require_anonymous_moderation_rights(&self, message: &Message) -> bool {
+        if self.verifier.can_moderate_anonymously(message.chat.id).await {
+            return true;
+        }
+        self.reply_temp(message, texts::ANONYMOUS_MODERATION_DENIED, REPLY_TTL)
+            .await;
+        false
+    }
+
+    pub(super) async fn has_current_moderation_rights(&self, chat_id: i64, actor_id: i64) -> bool {
+        self.bot.get_chat_member(chat_id, actor_id).await.is_ok_and(|member| {
+            member.user.id == actor_id
+                && (member.status == "creator" || (member.status == "administrator" && member.can_restrict_members))
+        })
+    }
+
+    pub(super) async fn cmd_kick(&self, message: &Message, args: &str) -> HandlerResult {
+        if !self.command_allowed(message) {
+            return Ok(());
+        }
+        let chat_id = message.chat.id;
+        let anonymous = is_anonymous_admin(message);
+        if anonymous && !self.require_anonymous_moderation_rights(message).await {
+            return Ok(());
+        }
+        let actor = if anonymous {
+            None
+        } else {
+            message.from.as_ref().filter(|user| user.id > 0)
+        };
+        if actor.is_none() && !anonymous {
+            return Ok(());
+        }
+        let target = match targets::resolve_kick_target(message, args, &self.bot, &self.db).await? {
+            KickTarget::Unresolved(text) => {
+                self.reply_temp(message, &text, REPLY_TTL).await;
+                return Ok(());
+            }
+            target => target,
+        };
+
+        let actor_admin = anonymous
+            || if let Some(actor) = actor {
+                self.has_current_moderation_rights(chat_id, actor.id).await
+            } else {
+                false
+            };
+        // The authenticated group sender exposes no named moderator's restriction rights.
+        let (learning_actor, learning_signal) = actor.map_or((0, RegistrySignal::Member), |actor| {
+            (actor.id, RegistrySignal::AdminConfirmation)
+        });
+        let (target, anchor) = match target {
+            KickTarget::User { user, anchor } => (user, anchor),
+            KickTarget::Channel { id, title, anchor } => {
+                if actor_admin {
+                    self.ban_channel(message, id, title.as_deref(), anchor, learning_actor, learning_signal)
+                        .await?;
+                } else {
+                    self.reply_temp(message, texts::KICK_CHANNEL_ADMIN_ONLY, REPLY_TTL)
+                        .await;
+                }
+                return Ok(());
+            }
+            KickTarget::AnonymousPost => {
+                self.reply_temp(message, texts::KICK_TARGET_ADMIN, REPLY_TTL).await;
+                return Ok(());
+            }
+            KickTarget::Unresolved(_) => unreachable!("unresolved targets are handled above"),
+        };
+
+        let problem = if actor.is_some_and(|actor| actor.id == target.id) {
+            Some(texts::KICK_SELF)
+        } else if target.id == self.bot.id {
+            Some(texts::KICK_BOT_SELF)
+        } else {
+            None
+        };
+        if let Some(problem) = problem {
+            self.reply_temp(message, problem, REPLY_TTL).await;
+            return Ok(());
+        }
+        let guard = if actor_admin {
+            Some(self.verifier.user_lock(chat_id, target.id).await)
+        } else {
+            None
+        };
+        let member = if actor_admin {
+            match self.bot.get_chat_member(chat_id, target.id).await {
+                Ok(member) if member.user.id == target.id && membership(&member).is_some() => Some(member),
+                _ => {
+                    drop(guard);
+                    self.reply_temp(message, texts::KICK_FAILED, REPLY_TTL).await;
+                    return Ok(());
+                }
+            }
+        } else {
+            None
+        };
+        let protected = if actor_admin {
+            member
+                .as_ref()
+                .is_some_and(|member| matches!(member.status.as_str(), "creator" | "administrator"))
+        } else {
+            self.verifier.is_admin(chat_id, target.id).await
+        };
+        if protected {
+            drop(guard);
+            self.reply_temp(message, texts::KICK_TARGET_ADMIN, REPLY_TTL).await;
+            return Ok(());
+        }
+        let target_link = texts::mention(target.id, &full_name(&target));
+        if actor_admin {
+            let human_moderator = anonymous || actor.is_some_and(|actor| !actor.is_bot && actor.id != self.bot.id);
+            let present = member.as_ref().filter(|member| membership(member) == Some(true));
+            let admin_kick = human_moderator && present.is_some_and(|member| !member.user.is_bot);
+            // An explicit reply identifies what the moderator judged even if the sender left.
+            let epoch = if human_moderator && (anchor.is_some() || present.is_some()) {
+                self.kick_epoch(chat_id, target.id).await
+            } else {
+                None
+            };
+            if !self
+                .ban_member_and_freeze(chat_id, &target, actor.map(|actor| actor.id), admin_kick)
+                .await?
+            {
+                drop(guard);
+                self.reply_temp(message, texts::KICK_FAILED, REPLY_TTL).await;
+                return Ok(());
+            }
+            let purge = self.messages_to_purge(chat_id, target.id, anchor).await?;
+            self.db.clear_failures(chat_id, target.id).await?;
+            // A moderator can reverse the ban while Telegram is deleting old messages.
+            drop(guard);
+            let deleted = self.delete_purge_messages(chat_id, &purge).await?;
+            if let Some(epoch) = epoch {
+                let _guard = self.verifier.user_lock(chat_id, target.id).await;
+                if self.kick_epoch(chat_id, target.id).await == Some(epoch)
+                    && self.db.ban_record(chat_id, target.id).await?.is_some()
+                {
+                    self.learn_admin_kick(message, target.id, anchor, learning_actor, learning_signal, Some(epoch))
+                        .await;
+                }
+            }
+            self.reply_temp(message, &texts::admin_ban_done(&target_link, deleted), 10)
+                .await;
+            tracing::info!(chat_id, user_id = target.id, deleted, "administrator kick");
+        } else if let Some(actor) = actor {
+            self.create_kick_prompt(message, actor.id, target.id, anchor, &target_link)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn create_kick_prompt(
+        &self,
+        message: &Message,
+        actor_id: i64,
+        target_id: i64,
+        anchor: Option<i64>,
+        target_link: &str,
+    ) -> HandlerResult {
+        let chat_id = message.chat.id;
+        let now = self.clock.unix_seconds();
+        let initiator = match self
+            .kick_eligibility(chat_id, actor_id, target_id, now, target_link)
+            .await?
+        {
+            Ok(initiator) => initiator,
+            Err(problem) => {
+                self.reply_temp(message, &problem, REPLY_TTL).await;
+                return Ok(());
+            }
+        };
+        let mut random = [0_u8; 9];
+        getrandom::fill(&mut random).map_err(|_| HandlerError::Random)?;
+        let id = URL_SAFE_NO_PAD.encode(random);
+        let remaining = self
+            .db
+            .reserve_cooldown(chat_id, actor_id, initiator.cooldown, now)
+            .await?;
+        if remaining != 0 {
+            self.reply_temp(message, &texts::kick_cooldown(remaining), REPLY_TTL)
+                .await;
+            return Ok(());
+        }
+        let prompt = KickPrompt {
+            id,
+            chat_id,
+            actor_id,
+            target_id,
+            target_message_id: anchor.unwrap_or_default(),
+            cooldown_until: now.saturating_add(initiator.cooldown),
+            created_at: now,
+            state: "pending".to_owned(),
+        };
+        let markup = InlineKeyboardMarkup {
+            inline_keyboard: vec![vec![
+                callback_button(texts::BTN_KICK_CONFIRM, format!("k:c:{}", prompt.id)),
+                callback_button(texts::BTN_KICK_CANCEL, format!("k:x:{}", prompt.id)),
+            ]],
+        };
+        if let Err(error) = self.db.create_kick_prompt(&prompt).await {
+            self.clear_prompt_cooldown(&prompt).await?;
+            return Err(error.into());
+        }
+        if let Err(error) = self
+            .send_to_message(message, &texts::kick_confirm(target_link), Some(&markup), true)
+            .await
+        {
+            tracing::warn!(chat_id, code = error.code, "kick confirmation could not be sent");
+            self.db.take_kick_prompt(&prompt.id, chat_id, actor_id).await?;
+            self.clear_prompt_cooldown(&prompt).await?;
+        }
+        Ok(())
+    }
+
+    async fn kick_eligibility(
+        &self,
+        chat_id: i64,
+        actor_id: i64,
+        target_id: i64,
+        now: i64,
+        target_link: &str,
+    ) -> Result<Result<InitiatorCheck, String>, DbError> {
+        let actor_member = self.bot.get_chat_member(chat_id, actor_id).await;
+        let present = actor_member.is_ok_and(|member| membership(&member) == Some(true));
+        if !present {
+            return Ok(Err(texts::KICK_NOT_MEMBER.to_owned()));
+        }
+        let actor_join = self
+            .db
+            .get_member(chat_id, actor_id)
+            .await?
+            .and_then(|member| member.joined_at);
+        let initiator = check_initiator(
+            actor_join,
+            now,
+            self.settings.kick_min_days,
+            self.settings.legacy_initiator_allowed,
+        );
+        if !initiator.allowed {
+            return Ok(Err(texts::kick_need_days(
+                self.settings.kick_min_days,
+                initiator.days.unwrap_or_default(),
+            )));
+        }
+        let target_join = self
+            .db
+            .get_member(chat_id, target_id)
+            .await?
+            .and_then(|member| member.joined_at);
+        let target = check_target(target_join, now, self.settings.kick_target_max_days);
+        Ok(match target.verdict {
+            TargetVerdict::Ok => Ok(initiator),
+            TargetVerdict::Unknown => Err(texts::KICK_TARGET_UNKNOWN_TENURE.to_owned()),
+            TargetVerdict::TooOld => Err(texts::kick_target_too_old(
+                target_link,
+                target.days.unwrap_or_default(),
+                self.settings.kick_target_max_days,
+            )),
+        })
+    }
+
+    pub(super) async fn on_kick_button(&self, query: &CallbackQuery, data: &str) -> HandlerResult {
+        let parts = data.strip_prefix("k:").and_then(|rest| rest.split_once(':'));
+        let (Some((action @ ("c" | "x"), prompt_id)), Some(message)) = (parts, accessible_callback_message(query))
+        else {
+            self.bot.answer_callback_query(&query.id, None, false).await?;
+            return Ok(());
+        };
+        if prompt_id.contains(':') || query.from.id <= 0 {
+            self.bot.answer_callback_query(&query.id, None, false).await?;
+            return Ok(());
+        }
+        let chat_id = message.chat.id;
+        let Some(prompt) = self.db.take_kick_prompt(prompt_id, chat_id, query.from.id).await? else {
+            let owner = self.db.kick_prompt_owner(prompt_id).await?;
+            let text = if owner.is_some_and(|owner| owner != query.from.id) {
+                texts::KICK_NOT_YOURS
+            } else {
+                texts::KICK_STALE
+            };
+            self.bot.answer_callback_query(&query.id, Some(text), true).await?;
+            return Ok(());
+        };
+        self.bot.answer_callback_query(&query.id, None, false).await?;
+        let command_id = message
+            .reply_to_message
+            .as_ref()
+            .map(|reply| reply.message_id)
+            .filter(|&id| id != 0);
+        if action == "x" {
+            self.clear_prompt_cooldown(&prompt).await?;
+            self.edit_and_expire_prompt(message, texts::KICK_CANCELLED, command_id, 5)
+                .await;
+            return Ok(());
+        }
+
+        let now = self.clock.unix_seconds();
+        if now.saturating_sub(prompt.created_at) > KICK_PROMPT_TTL {
+            self.edit_and_expire_prompt(message, texts::KICK_EXPIRED, command_id, 10)
+                .await;
+            return Ok(());
+        }
+        let target = member_user(&self.bot, chat_id, prompt.target_id).await;
+        let target_link = texts::mention(target.id, &full_name(&target));
+        let problem = if self.verifier.is_admin(chat_id, prompt.target_id).await {
+            Some(texts::KICK_TARGET_ADMIN.to_owned())
+        } else {
+            self.kick_eligibility(chat_id, prompt.actor_id, prompt.target_id, now, &target_link)
+                .await?
+                .err()
+        };
+        if let Some(problem) = problem {
+            self.clear_prompt_cooldown(&prompt).await?;
+            let _ = self
+                .bot
+                .edit_message_text(chat_id, message.message_id, &problem, None)
+                .await;
+            return Ok(());
+        }
+        let anchor = (prompt.target_message_id != 0).then_some(prompt.target_message_id);
+        let deleted = self.ban_and_purge(chat_id, &target, anchor, None, false).await?;
+        let actor = texts::mention(query.from.id, &full_name(&query.from));
+        if let Some(command_id) = command_id {
+            self.verifier.delete_later(chat_id, vec![command_id], 0);
+        }
+        if let Some(deleted) = deleted {
+            self.learn_moderation_kick(chat_id, target.id, anchor, prompt.actor_id, RegistrySignal::Member)
+                .await;
+            self.bot
+                .edit_message_text(
+                    chat_id,
+                    message.message_id,
+                    &texts::kick_done(&actor, &target_link, deleted),
+                    None,
+                )
+                .await?;
+            let title = message.chat.title.as_deref().unwrap_or_default();
+            self.notify_dm(prompt.target_id, &texts::kicked_dm(&actor, title), None)
+                .await;
+            tracing::info!(
+                chat_id,
+                actor_id = prompt.actor_id,
+                user_id = prompt.target_id,
+                deleted,
+                "member kick completed"
+            );
+        } else {
+            self.clear_prompt_cooldown(&prompt).await?;
+            self.bot
+                .edit_message_text(
+                    chat_id,
+                    message.message_id,
+                    &texts::kick_partial(&actor, &target_link),
+                    None,
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn clear_prompt_cooldown(&self, prompt: &KickPrompt) -> Result<(), DbError> {
+        self.db
+            .clear_cooldown(prompt.chat_id, prompt.actor_id, Some(prompt.cooldown_until))
+            .await
+    }
+
+    async fn edit_and_expire_prompt(&self, message: &Message, text: &str, command_id: Option<i64>, delay: u64) {
+        let _ = self
+            .bot
+            .edit_message_text(message.chat.id, message.message_id, text, None)
+            .await;
+        let mut ids = vec![message.message_id];
+        ids.extend(command_id);
+        self.verifier.delete_later(message.chat.id, ids, delay);
+    }
+
+    pub(super) async fn ban_and_purge(
+        &self,
+        chat_id: i64,
+        target: &User,
+        anchor: Option<i64>,
+        actor_id: Option<i64>,
+        admin_kick: bool,
+    ) -> Result<Option<usize>, DbError> {
+        if !self
+            .ban_member_and_freeze(chat_id, target, actor_id, admin_kick)
+            .await?
+        {
+            return Ok(None);
+        }
+        Ok(Some(self.purge_banned_member(chat_id, target.id, anchor).await?))
+    }
+
+    async fn ban_member_and_freeze(
+        &self,
+        chat_id: i64,
+        target: &User,
+        actor_id: Option<i64>,
+        admin_kick: bool,
+    ) -> Result<bool, DbError> {
+        if !self.ban_member(chat_id, target, actor_id).await? {
+            return Ok(false);
+        }
+        if !target.is_bot {
+            let event = if admin_kick {
+                Event::Outcome("admin_kick")
+            } else {
+                Event::Action { freeze: true }
+            };
+            self.capture_feature(chat_id, target.id, self.clock.unix_seconds(), event)
+                .await;
+        }
+        Ok(true)
+    }
+
+    pub(super) async fn ban_member(&self, chat_id: i64, target: &User, actor_id: Option<i64>) -> Result<bool, DbError> {
+        match self.bot.ban_chat_member(chat_id, target.id, None).await {
+            Ok(true) => {}
+            Ok(false) => return Ok(false),
+            Err(error) => {
+                tracing::warn!(chat_id, user_id = target.id, code = error.code, "member ban failed");
+                return Ok(false);
+            }
+        }
+        self.record_member_ban(chat_id, target, actor_id).await?;
+        Ok(true)
+    }
+
+    pub(super) async fn record_member_ban(
+        &self,
+        chat_id: i64,
+        target: &User,
+        actor_id: Option<i64>,
+    ) -> Result<(), DbError> {
+        self.db
+            .record_ban(
+                chat_id,
+                target.id,
+                &full_name(target),
+                target.username.as_deref(),
+                self.clock.unix_seconds(),
+                actor_id,
+            )
+            .await
+    }
+
+    pub(super) async fn purge_banned_member(
+        &self,
+        chat_id: i64,
+        user_id: i64,
+        anchor: Option<i64>,
+    ) -> Result<usize, DbError> {
+        let deleted = self.purge_messages(chat_id, user_id, anchor).await?;
+        self.db.clear_failures(chat_id, user_id).await?;
+        Ok(deleted)
+    }
+
+    async fn ban_channel(
+        &self,
+        message: &Message,
+        channel_id: i64,
+        title: Option<&str>,
+        anchor: Option<i64>,
+        actor_id: i64,
+        signal: RegistrySignal,
+    ) -> HandlerResult {
+        let chat_id = message.chat.id;
+        let epoch = if signal == RegistrySignal::AdminConfirmation
+            && targets::explicit_reply(message).is_some_and(|reply| Some(reply.message_id) == anchor)
+        {
+            Some(self.kick_epoch(chat_id, channel_id).await.unwrap_or(-1))
+        } else {
+            None
+        };
+        if self
+            .ban_sender_and_purge(chat_id, channel_id, title, anchor, None)
+            .await?
+            .is_none()
+        {
+            self.reply_temp(message, texts::KICK_FAILED, REPLY_TTL).await;
+            return Ok(());
+        }
+        self.learn_admin_kick(message, channel_id, anchor, actor_id, signal, epoch)
+            .await;
+        let id_text = channel_id.to_string();
+        let label = title.filter(|title| !title.is_empty()).unwrap_or(&id_text);
+        self.reply_temp(message, &texts::channel_banned(label), REPLY_TTL).await;
+        Ok(())
+    }
+
+    pub(super) async fn ban_sender_and_purge(
+        &self,
+        chat_id: i64,
+        channel_id: i64,
+        title: Option<&str>,
+        anchor: Option<i64>,
+        actor_id: Option<i64>,
+    ) -> Result<Option<usize>, DbError> {
+        match self.bot.ban_chat_sender_chat(chat_id, channel_id).await {
+            Ok(true) => {}
+            Ok(false) => return Ok(None),
+            Err(error) => {
+                tracing::warn!(chat_id, channel_id, code = error.code, "sender chat ban failed");
+                return Ok(None);
+            }
+        }
+        let id_text = channel_id.to_string();
+        let label = title.filter(|title| !title.is_empty()).unwrap_or(&id_text);
+        self.db
+            .record_ban(chat_id, channel_id, label, None, self.clock.unix_seconds(), actor_id)
+            .await?;
+        Ok(Some(self.purge_messages(chat_id, channel_id, anchor).await?))
+    }
+
+    pub(super) async fn learn_moderation_kick(
+        &self,
+        chat_id: i64,
+        user_id: i64,
+        anchor: Option<i64>,
+        actor_id: i64,
+        signal: RegistrySignal,
+    ) {
+        if self.settings.moderation_mode_for(chat_id) != ModerationMode::Off
+            && let Err(error) = self
+                .moderation
+                .learn_kick(chat_id, user_id, anchor, actor_id, signal, self.clock.unix_seconds())
+                .await
+        {
+            tracing::warn!(chat_id, user_id, %error, "could not record moderation learning from kick");
+        }
+    }
+
+    async fn kick_epoch(&self, chat_id: i64, user_id: i64) -> Option<i64> {
+        match self.db.learner_unban_epoch(chat_id, user_id).await {
+            Ok(epoch) => Some(epoch),
+            Err(error) => {
+                tracing::warn!(chat_id, user_id, %error, "could not read unban epoch for admin kick");
+                None
+            }
+        }
+    }
+
+    async fn learn_admin_kick(
+        &self,
+        message: &Message,
+        target: i64,
+        anchor: Option<i64>,
+        actor: i64,
+        signal: RegistrySignal,
+        unban_epoch: Option<i64>,
+    ) {
+        let chat_id = message.chat.id;
+        let anchor = anchor.map(|id| crate::moderation::KickReply {
+            id,
+            message: targets::explicit_reply(message).filter(|reply| reply.message_id == id),
+            unban_epoch,
+        });
+        if let Err(error) = self
+            .moderation
+            .learn_kick_with_reply(chat_id, target, anchor, actor, signal, self.clock.unix_seconds())
+            .await
+        {
+            tracing::warn!(chat_id,user_id=target,%error,"could not record moderation learning from kick");
+        }
+    }
+
+    async fn purge_messages(&self, chat_id: i64, user_id: i64, anchor: Option<i64>) -> Result<usize, DbError> {
+        let ids = self.messages_to_purge(chat_id, user_id, anchor).await?;
+        self.delete_purge_messages(chat_id, &ids).await
+    }
+
+    async fn messages_to_purge(&self, chat_id: i64, user_id: i64, anchor: Option<i64>) -> Result<Vec<i64>, DbError> {
+        let since = self.clock.unix_seconds().saturating_sub(48 * 3_600);
+        let mut ids = self
+            .db
+            .user_messages(chat_id, user_id, since, 200)
+            .await?
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        ids.extend(anchor);
+        Ok(ids.into_iter().collect())
+    }
+
+    async fn delete_purge_messages(&self, chat_id: i64, ids: &[i64]) -> Result<usize, DbError> {
+        let mut deleted = 0;
+        for chunk in ids.chunks(100) {
+            match self.bot.delete_messages(chat_id, chunk).await {
+                Ok(_) => deleted += chunk.len(),
+                Err(error) => {
+                    tracing::warn!(
+                        chat_id,
+                        code = error.code,
+                        "bulk delete failed, trying messages individually"
+                    );
+                    for &message_id in chunk {
+                        if self.bot.delete_message(chat_id, message_id).await.is_ok() {
+                            deleted += 1;
+                        }
+                    }
+                }
+            }
+        }
+        self.db.forget_messages(chat_id, ids).await?;
+        Ok(deleted)
+    }
+
+    pub(super) async fn notify_dm(&self, user_id: i64, text: &str, markup: Option<&InlineKeyboardMarkup>) {
+        let options = SendMessageOptions {
+            reply_markup: markup,
+            ..SendMessageOptions::default()
+        };
+        if let Err(error) = self.bot.send_message(user_id, text, options).await {
+            tracing::info!(user_id, code = error.code, "could not deliver Telegram direct message");
+        }
+    }
+}
+
+pub(super) fn callback_button(text: impl Into<String>, callback_data: String) -> InlineKeyboardButton {
+    InlineKeyboardButton {
+        text: text.into(),
+        action: ButtonAction::CallbackData(callback_data),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn command_throttle_limits_one_member() {
+        let mut throttle = CommandThrottle {
+            limit: 2,
+            ..CommandThrottle::default()
+        };
+        let message = Message::from_raw(json!({"chat":{"id":-10},"from":{"id":42}}));
+        assert!(throttle.allow(&message));
+        assert!(throttle.allow(&message));
+        assert!(!throttle.allow(&message));
+        assert!(throttle.allow(&Message::from_raw(json!({"chat":{"id":-10},"from":{"id":43}}))));
+    }
+}

@@ -1,0 +1,90 @@
+# Overview
+
+English · [正體中文](zh-TW/overview.md) · [README](../README.md)
+
+## Features
+
+**Join gate**
+
+- New members of a supergroup are muted on arrival. The group gets a prompt with a button that opens the bot in a private chat, and the bot replies with the verification Mini App.
+- Self-hosted Cap: HashWX proof of work, browser instrumentation, automated-browser blocking and behaviour analysis. The bot configures capd and its own site key at startup, so the Cap dashboard needs no manual steps.
+- Join requests work too: in the classic flow the bot messages the requester; in the guard-bot flow the Mini App opens inside the join request itself.
+- After passing, the member is on probation for 24 hours by default (text and photos only), then gets full rights. A failure or timeout gives a temporary ban that grows with repeated failures within 24 hours (1 minute, 10 minutes, 1 hour, 1 day), and anything they posted meanwhile is deleted.
+- Admin review instead of a hard fail for configurable risk markers, for the per-IP farm rule, for accounts whose profile shows a destination already confirmed as spam, and when a real person cannot get through and asks for help.
+- Admins with the right to ban users can release or remove any pending member with buttons on the prompt. Join and leave service messages are deleted (configurable).
+
+**Post-join spam analysis**
+
+- Every message and edit in a served supergroup is scored: ad lexicon, promoted destinations (handles, `t.me` links, URLs, text links, inline buttons, forward origins), the group's campaign registry, message fingerprints, edits that add content, and sender tenure.
+- Text is normalised before matching (NFKC, invisible characters removed, Cyrillic and Greek look-alikes mapped to Latin, Traditional Chinese folded to Simplified), which defeats common evasion tricks.
+- Four modes, from `off` through observe-only `shadow` to fully automatic `enforce`.
+- Review cards in an admin chat with one-tap confirm, release, delete or mute, and an undo button on automatic bans.
+- Learns per group, and only admins can confirm. Warnings about ads and quoted ad reports are treated differently from ads.
+
+**Community `/kick` and admin `/unban`**
+
+- `/kick`: an admin with the right to ban users bans at once. Members with 30 days in the group can shoot down accounts that joined less than 30 days ago, after a confirmation and with a cooldown based on their own tenure (1 minute at 90 days or more, 30 minutes at 60 or more, 1 hour at 30 or more or when unknown). The target is banned permanently and their last 48 hours of messages are deleted.
+- `/unban` (admins with the right to ban users): a picker of recent bans, or a target by `@username`, id or name. The user gets a private message with a button to rejoin.
+
+**Optional decision AI**
+
+- OpenAI Decisions or Gemini Decisions as a second opinion on borderline newcomer messages, with a fallback provider, a verdict cache, a circuit breaker and a daily call budget. Off by default; it never causes a ban.
+
+**Attack lab**
+
+- A local-only binary, `zeta-gate-lab`, runs the real gate against a fake Telegram, so you can aim browsers and automation tools at the verification page and read the verdict.
+
+## How it works
+
+```mermaid
+flowchart LR
+    TG["Telegram Bot API"]
+    BOT["zeta-gate: poller, web server, SQLite"]
+    BR["Member browser: Telegram Mini App"]
+    CAP["capd: Cap server"]
+    VK[("Valkey")]
+    BOT -->|"long polling over HTTPS"| TG
+    BR -->|"HTTPS via reverse proxy or Cloudflare"| BOT
+    BOT -->|"private network"| CAP
+    CAP --> VK
+```
+
+One process long-polls Telegram, serves the Mini App and the verification API, and keeps its state in one SQLite file. The browser only ever talks to the bot: Cap's widget files, challenges and redeems go through the bot's same-origin proxy, which forwards them to capd on the private network together with the client IP. capd and Valkey are never exposed to the internet.
+
+A direct join goes like this:
+
+1. A member joins. The bot mutes them, opens a verification session and posts the prompt in the group. Anything they post before passing is deleted.
+2. The member taps the button. In the private chat the bot checks that the link belongs to them, runs the account scan, and replies with the Mini App button.
+3. The page sends Telegram's signed `initData` to the bot, which verifies it and returns a short-lived page token.
+4. The Cap widget solves its challenge through the proxy. The bot has capd verify the token and reads the risk markers.
+5. The bot passes, fails or sends the case to admin review. Permission changes that Telegram refuses are queued in SQLite and retried after 30 s, 2 min, 10 min and 30 min; if all of them fail, admins are asked to lift the mute by hand.
+
+## Development
+
+The toolchain is pinned to Rust 1.99.1 in `rust-toolchain.toml` (edition 2024), with `rustfmt`, `clippy` and `llvm-tools-preview`.
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets --features lab
+cargo test --features lab                                     # full suite
+cargo test --test spam_gate --test moderation_gate -- --nocapture   # corpus gates with tier tables
+cargo llvm-cov --features lab                                 # coverage, needs cargo-llvm-cov
+```
+
+The suite has 29 integration test files under `tests/` plus unit tests. Eight of those files (`bot_handlers`, `gate_account`, `gate_p2`, `lab_smoke`, `moderation_bot`, `moderation_observer`, `tg_poll`, `web_flow`) compile only with the `lab` feature, so plain `cargo test` skips them.
+
+| Path | Contents |
+|---|---|
+| `src/gate/` | Verification: capd client, `initData` checks, verdict policy, permissions, account scan |
+| `src/web/` | axum server, Mini App, API, Cap proxy, rate limits |
+| `src/bot/` | Telegram handlers, commands, cards; all zh-TW texts are in `src/bot/texts.rs` |
+| `src/spam/` | Normalisation, lexicon, destinations, fingerprints, scoring |
+| `src/moderation/` | Tiers, modes and actions |
+| `src/judge/` | Decision AI providers, guards, prompt |
+| `src/tg/` | Bot API client and update parsing |
+| `src/db/` | SQLite schema, migrations and queries |
+| `src/bin/zeta-gate-lab.rs`, `lab/` | Attack lab and the control-experiment kit |
+
+## Resource use
+
+A prototype of this design (glibc, single-threaded Tokio runtime) measured about 7 MiB resident idle and roughly 20 MiB (17 to 21 MiB) under load. The release binary has not been measured again yet. The runtime uses Tokio's `current_thread` scheduler with at most 4 blocking threads and, on glibc Linux, returns freed memory to the system with `malloc_trim` every 5 minutes. The image sets `MALLOC_ARENA_MAX=2`, which measured better than mimalloc for this workload. capd and Valkey run as separate services and are not included in these figures.

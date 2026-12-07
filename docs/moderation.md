@@ -1,0 +1,165 @@
+# Moderation
+
+English · [正體中文](zh-TW/moderation.md) · [README](../README.md)
+
+## Modes
+
+`MODERATION_MODE` supplies the default for each group. `MODERATION_MODE_OVERRIDES` takes precedence for the originating group, including when cards go to `ADMIN_CHAT_ID`.
+
+| Mode | Records cases | Automatic actions | Cards |
+|---|---|---|---|
+| `off` | No | None | None |
+| `shadow` | Yes | None | To `ADMIN_CHAT_ID`, if set |
+| `confirmed` (default) | Yes | Ban tier only | To `ADMIN_CHAT_ID`, if set |
+| `enforce` | Yes | Ban tier and delete-and-mute tiers | To `ADMIN_CHAT_ID`, or to the group itself when unset |
+
+An automatic ban audit card is headed `🔨 廣告來源已封鎖` and contains an Undo button. A case the bot did not act on produces a review card, headed `🛡️ 廣告審核（影子模式）` in `shadow` and `confirmed` mode and `🛡️ 廣告審核` in `enforce` mode. With the defaults (`confirmed`, no `ADMIN_CHAT_ID`), review cases are stored without a card and automatic bans post a short group notice that is deleted after 60 s. A post-and-leave ban also posts its Undo audit card in the group.
+
+In `confirmed` and `enforce` modes, a qualifying first-message post-and-leave can trigger a ban at any score. The other ban tiers require evidence an admin has confirmed. See [Learning](#learning).
+
+## What is scored
+
+Every new message and edit in a served supergroup is scored; an edit that changes nothing or arrives out of order is skipped. Admins, the bot, anonymous admin posts, automatic channel forwards and members still in verification are not scored. A post made as a channel is scored with the channel as the sender. Only the sender's own words count: quoted text and external-reply previews are kept apart, and command text such as `/kick @someone` is removed first.
+
+## Sender tenure
+
+| Tenure | Meaning |
+|---|---|
+| Veteran | Join observed 30 or more days ago, or approved by an admin (release, undo or `/unban`) |
+| Established | Join observed 7 to 30 days ago |
+| Recent | Join observed less than 7 days ago, and graduated: at least 1 day of history and 3 clean messages |
+| New | Everything else younger, including accounts with no join record first seen less than 7 days ago |
+| Unknown | No join record, first seen 7 or more days ago (members from before the bot) |
+
+A clean message is an original (not edited) message with at least 20 letters or digits, a score below 2 and no links or handles; at most one counts per 10 minutes, and repeats within 48 hours do not count. Only **young** senders (New or Recent) face automatic actions or the decision AI. For the score itself, any sender who has not graduated counts as new (+1), whatever their age; older senders who have not graduated can still only reach the Review tier.
+
+## Scoring
+
+When a message has no text, caption or rich text of its own, the bot detects and scores a contact card's name and selected vCard fields, a poll's question and options, or a venue's title and address. These fields can trigger a review and an admin decision can teach the bot their destinations, including a contact's Telegram user ID as `contact:<user_id>`. The fields alone never trigger automatic action, and the surrounding message context is judged by the usual rules. A message with its own text is judged exactly as if the attachment were absent. Contact-card text is normalized and stripped of all numeric characters before it is stored or sent to the AI. Text from these three sources is excluded from fingerprint creation and matching.
+
+Points from the reasons below are added up. Card labels are shown in zh-TW.
+
+| Reason | Card label | Points |
+|---|---|---|
+| Ad lexicon (selling, calls to action, guarantees, resale, payment services, gambling, porn, jobs, crypto, VPN, plus weak signals) | 廣告用詞 | +2 at lexicon score 4, +3 at 6 |
+| Promoted handle or link that is not a known member or allowlisted | 宣傳連結或帳號 | +1 |
+| Shared contact card used as the message text (`contact_card`) | 聯絡人名片 | +2 |
+| Bot handle or `t.me` invite, with lexicon 4 or more | 機器人連結 | +1 |
+| Link framed by pointer emoji, with lexicon 4 or more | 以符號強調連結 | +1 |
+| Provisional destination or fingerprint match; or a campaign: 2 or more young accounts promoting the same destination with lexicon 4 or more within 24 h | 符合待確認的宣傳目標 / 符合待確認的訊息指紋 / 多個帳號宣傳相同目標 | +3 |
+| Confirmed destination or fingerprint match | 符合已確認的宣傳目標 / 符合已確認的訊息指紋 | +5 |
+| An edit within 10 minutes adds a new destination or lifts the lexicon score to 4 | 編輯後新增內容 | +2 |
+| Qualifying first-message post-and-leave | 發文後 10 秒內自行退群 | 0 |
+| Sender has not graduated / graduated Veteran or approved | 新成員 / 資深或已核准 | +1 / −2 |
+| The account scan found a confirmed destination | 個人資料曾出現已確認的宣傳目標 | +2 |
+
+Fingerprints are hashes of character 3-grams. A match needs at least 80% containment. The bot keeps body fingerprints in a separate registry from scoring fingerprints. For the edit-only ban rule, the sender's own text must still match after removing visible destinations and quoted passages, and the confirmed body fingerprint must contain at least 30 distinct grams. Destinations are keyed by exact value and by registrable domain (using the Public Suffix List). `@botfather`, `@stickers`, `@gif`, `@vote`, the group's own username and the bot itself are always allowlisted. The lexicon lives in `data/lexicon.toml` and is embedded at build time.
+
+With `SHARED_CONFIRMATION_GROUPS`, each group can read confirmed destinations (including host aliases), scoring fingerprints and body fingerprints from its pool peers. Each source row needs a live, explicit admin confirmation. Provisional, automatic, member and admin quorum labels cannot supply shared confirmation, and a source group's suspension hides its body fingerprint. The reading group's member handles and contacts, admin contacts and allowlist take precedence. Profile scans, campaign account counts and new labels stay in their own group. Learner rules keep their existing scope. A shared match refreshes the matched source row in place.
+
+Shared confirmations carry full weight in the normal tiers. A case records shared destinations and scoring fingerprints only when no local confirmed destination or scoring fingerprint supports the tier. For a first-message body-edit ban, the local body fingerprint wins when containment and length tie. Such a case records shared evidence only if the selected body fingerprint came from a peer. Cards mark recorded shared evidence with `其他群組已確認` (confirmed in another group).
+
+Legit, Undo and `/unban` revoke recorded shared evidence across the pool by retracting the source labels. Reversing a shared body-edit ban applies the two-hop suspension rule below to the matched template in the source group and to matching families in the reading group. `/unban` processes shared evidence from all of that user's cases in the group, even if Telegram has already lifted the ban or moderation is Off. Shared body-edit ban records can still suspend both families after the case expires, while the source fingerprint is retained.
+
+## Tiers
+
+A lexicon hit, a qualifying edit (`edit_introduced`) or a fingerprint reason (`fp_confirmed`, `fp_provisional`) counts as promotional content. Scoring records one confirmed and one provisional reason per message, so when a destination reason takes that place, the matched fingerprint counts only if it still matches the sender's own text after visible destinations and quoted passages are removed. A destination mention alone can enter Review.
+
+| Sender | Condition | Tier |
+|---|---|---|
+| Not young | 7 or more | Review |
+| Not young | below 7 | None |
+| Young | 4 or more, warning context | Review |
+| Young | At any score, a qualifying edit of the sender's first observed message within 60 s matches a confirmed ad body | **Ban** and delete the last 48 h of messages |
+| Young | Any score, first observed message followed by a qualifying voluntary departure within 10 s | **Ban** and delete the last 48 h of messages |
+| Young | below 4, otherwise | None |
+| Young | 4 or more, no promotional content | Review |
+| Young | 7 or more, promotional content and confirmed campaign evidence | **Ban** and delete the last 48 h of messages |
+| Young | 7 or more, promotional content and no confirmed campaign | **Delete and mute for 1 day** |
+| Young | 4 to below 7, promotional content and another actionable case from the same sender within the last hour | **Delete and mute for 10 minutes** |
+| Young | 4 to below 7, otherwise | Review |
+
+A qualifying edit must meet all of these conditions.
+
+- **Sender and timing.** A young member edits from their own user account within 60 seconds of posting. The bot must have first seen the sender within the 48 hours ending at the check, and no earlier than 120 seconds before the post. Leaving and rejoining preserves the first-seen time. The sender may have at most one clean-message credit, no other indexed non-service message, and no moderation case in the group, including for the same message. Join and departure notices are excluded from the indexed-message check.
+- **Original post and edit.** The previous stored revision must be the original, unedited post and the first stored revision, with a clean snapshot and a score below 4. After normalization and keeping letters, digits, `@` and `_`, the edit must add at least 20 characters and at least 80% of the matched template's estimated length (its distinct 3-gram count plus two, rounded up after applying the percentage).
+- **Exclusions.** Warning context, carrier text (contact card, poll or venue), any `rich_message` content even alongside text or a caption, forwards, inline bots, and `blockquote`, `expandable_blockquote`, `code` or `pre` entities are excluded. Any line whose first non-whitespace character is `>` or `＞` also excludes the edit.
+
+The 16-gram and marker checks narrow this rule on a best-effort basis. A character belongs to the template if at least one matching 3-gram covers it. A warning or report marker in any run of uncovered characters sends the edit through the normal tiers, as does exceeding 16 distinct 3-grams outside the template. `scam` and `phishing` match anywhere in such a run, regardless of case. Short comments without a marker, such as `笑死`, can still trigger the ban. Undoing a local body-edit ban from its card or with `/unban` suspends the matched template and any body fingerprint in the same group whose shared distinct 3-grams cover at least 80% of either fingerprint. The matched template and confirmed first-hop fingerprints can also suspend siblings when they cover at least 80% of the sibling's grams. The overlap check still applies after case labels expire.
+
+An automatic mute never shortens a longer restriction that already exists, and the member's earlier restrictions are restored when the mute ends or is undone.
+
+### First-message post-and-leave ban
+
+Posting a first observed message and voluntarily leaving within 10 seconds counts as advertising at any content score. The rule works with the optional learner off.
+
+- The sender must be young by age-based tenure and post from a user account without `sender_chat`. At the time of the check, the bot must have first seen the sender within the past 48 hours and no earlier than 120 seconds before the post. The sender can have at most one clean-message credit, no other indexed non-service message in the chat, and no case on another message in that chat.
+- A Telegram `chat_member` update must identify the departing user as the actor. The previous status must be `member` or `restricted` with `is_member=true`, and the new status must be `left`. The event time must be 0–10 seconds after the original post. An observed join after the post and at or before the departure blocks the rule. A join in the same second as the post is allowed.
+
+Either update can arrive first. The bot can promote an open or automatically muted case whose revision is still current and that has no human decision, or create a Ban case from the latest stored revision if the message had no case. It checks `getChatMember` first and proceeds only for `left` or `kicked`. Any other status or an API error preserves the existing outcome. `shadow` records the decision without enforcing it or updating an existing card.
+
+In `confirmed` and `enforce`, a successful ban purges the sender's recent messages and produces an Undo audit card with the post-to-leave interval in seconds. Later edits of that message produce no new action or case. Provisional registry learning runs only when the banned revision scored at least 4 under the existing tiers.
+
+### Guards against automatic actions
+
+After the rules and optional decision AI run, these guards reduce a proposed action to Review only when the group's moderation mode would enforce it. Both guards are bypassed for channel senders, for any edit regardless of age, and when the analysis includes `edit_introduced`. Each account gets one pass per group. An existing moderation case on any other message in the group disables both guards for that sender. Cases marked `carrier_only` are excluded from both the prior-case guard check and repeat-offense escalation in every state.
+
+- **Discussion replies.** The sender needs at least one clean message credit in the chat and must reply to a message by a different user or channel in the same chat. The target qualifies if it has a moderation case without `reply_discussion` or `active_member` in its reasons. A target with no case qualifies if a stored revision scored at least 4.
+- **Active members.** The sender needs at least three clean message credits in the chat. The bot must either have no record of the sender joining or have first seen them at least 24 hours ago.
+
+A message can earn a clean credit only from its first revision, when it arrives unedited. That revision must score below 2, contain no destinations, and have at least 20 characters after normalization and filtering to letters, numbers, `@` and `_`. Later edits do not remove an earned credit. A member can earn at most one credit per 10 minutes. Cases marked with either guard are excluded from repeat-offense escalation. Revisions whose action was capped are excluded from campaign-account counts.
+
+## Admin cards
+
+A card shows the message (defanged so it cannot be clicked: `@` becomes `＠`, `.` becomes `[.]`), any quote or reply preview, the sender's tenure, the score and up to 10 reasons. Buttons:
+
+- `🔨 確認廣告`: ban, delete 48 h of messages, learn as admin-confirmed spam.
+- `✅ 誤判放行`: restore permissions, withdraw what was learned, approve the member.
+- `🗑 只刪除`: delete the message.
+- `🔇 禁言 1 天`: mute for 1 day.
+- On an automatic-ban card, `🔓 誤判解封`: unban, restore, withdraw what was learned, approve.
+
+Only the group's creator or an admin with the right to ban users can press them.
+
+## Learning
+
+Spam that has been labelled teaches two registries per group: destinations and message fingerprints.
+
+| Event | Label |
+|---|---|
+| `🔨 確認廣告` on a card; `/kick` by a named admin | Confirmed |
+| An admin bans the user in Telegram's own interface (moderation on) | Provisional admin vote |
+| `/kick` by a member or an anonymous admin, or an automatic ban eligible for learning | Provisional |
+
+An entry becomes confirmed after one explicit admin confirmation, or after votes from two different admins. Members and automatic bans can only add provisional entries, which raise the score but never unlock the ban tier. Release, undo and `/unban` withdraw the labels of that case, and entries that lose their support are dropped or downgraded. Handles of known group members are never learned as spam destinations. Provisional entries expire 7 days after creation; confirmed entries expire 30 days after their last hit.
+
+## Warnings and quoted reports
+
+Groups that fight spam talk about spam. A message that warns about ads without its own call to action, or that quotes a campaign to report it, is capped at a score of 6.9 (`訊息包含警示語境`). For a young sender such a message goes to Review at most, it never reaches an automatic tier, and the decision AI cannot change its tier. Quoted text is never scored as the sender's own words.
+
+## Measured on the test corpus
+
+`tests/fixtures/spam_corpus.jsonl` holds 281 items: 113 ads (campaign variants, other ads, prompt-injection ads, edit bait and 3 real samples), 148 hard negatives (warnings about ads, quoted reports, on-topic talk about prices, keys and quotas, recommendations of official bots, chit-chat) and 20 unlabelled gray items. Every item is scored as a message from a New sender.
+
+| Registry | Ads: none / review / delete / ban | Hard negatives: none / review / delete / ban |
+|---|---|---|
+| Empty (first sight) | 17 / 43 / 53 / 0 | not asserted |
+| Confirmed, seeded from the corpus ads | 1 / 4 / 0 / 108 | 137 / 11 / 0 / 0 |
+
+Of the 148 hard negatives, 11 reach Review and zero reach an automatic tier. The confirmed row uses a registry seeded from the same ads it scores. The empty-registry row measures first-sight behaviour. Run the corpus tests with `cargo test --test spam_gate --test moderation_gate -- --nocapture`.
+
+## Profile invitations
+
+When a young member posts a standalone profile invitation marked with repeated left arrows, the bot requests their Telegram profile. The bot sends the invitation for review if a separate admin chat is configured. The profile request has a 750 ms deadline, with at most two concurrent requests and eight starts per minute.
+
+Only the admin card shows an unambiguous Telegram handle from the bio or linked personal channel. The revision stores Premium status, whether the bio has a destination when known, and a digest of the displayed handle. To learn that handle, choose the action that names it on the card. The destination label belongs to the case and can be retracted through the usual reversal path.
+
+## First-message product questions
+
+If both Telegram checks report an invalid message ID for a previously observed source, the private card reports loss of access and requires a moderator's decision. This result cannot trigger an automatic kick, even when automatic removal is enabled. An empty-reaction error alone provides no deletion evidence.
+
+The rule uses the bot's observations in this group. A member without a recorded join can qualify when first seen around the time of the post, even if they actually joined long ago. A missing message does not identify who removed it. Only configure an admin destination whose membership you trust with protected copies.
+
+Set `PROBE_DELETE_CHAT_IDS` to the supergroups participating in this rule and configure a private admin destination. The default empty list disables it. In confirmed or enforce mode, a qualifying new member's first product question with a trailing emoji cluster is checked after 90 seconds. An edit, another post, a departure or a rejoin cancels the check.
+
+Start with `PROBE_DELETE_ACTION=review` and `PROBE_DELETE_METHOD=verify` in the test group. Verification compares an empty reaction request with a silent protected copy to the admin chat, then deletes the copy. A surviving message gets a low-priority Kick/Allow card. A missing source gets a Kick review card. Ambiguous results authorize no action. After live verification, select `reaction` or `copy`. Enable `kick` only after assessing false positives. A kick uses a 60-second Telegram ban. Telegram removes the member's message history in a supergroup. The rule does not learn an advertising label or change the normal rejoin gate.

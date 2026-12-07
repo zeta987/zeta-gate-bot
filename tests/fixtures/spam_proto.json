@@ -1,0 +1,311 @@
+[
+  {
+    "name": "S1",
+    "text": "出售:Awsb,Claude，oai,Vt Az大额官key\n各类Ai产品，大额可跑付\n➡️  @Aiexample1_bot  ⬅️\n\nazgpt现在多少钱 🎊🤗😄😀",
+    "score": 10.5,
+    "categories": [
+      "ai_resale",
+      "frame",
+      "link",
+      "sell"
+    ]
+  },
+  {
+    "name": "S2",
+    "text": "大额官key可跑付 稳定质保刷完  有量来谈\n➡️  @Aiexample1_bot  ⬅️机器人主页进群，欢迎咨询合作！\n\n谁有美东独享 🍀",
+    "score": 12.0,
+    "categories": [
+      "ai_resale",
+      "cta",
+      "frame",
+      "guarantee",
+      "link"
+    ]
+  },
+  {
+    "name": "S3",
+    "text": "出售:Awsb,Claude，oai,Vt Az大额官key\n各类Ai产品，大额可跑付\n➡️  @Aiexample1_bot  ⬅️\n\npuls有吗 💡🔥🎊",
+    "score": 10.5,
+    "categories": [
+      "ai_resale",
+      "frame",
+      "link",
+      "sell"
+    ]
+  },
+  {
+    "name": "tail1",
+    "text": "azgpt现在多少钱 🎊🤗😄😀",
+    "score": 0.0,
+    "categories": []
+  },
+  {
+    "name": "tail2",
+    "text": "谁有美东独享 🍀",
+    "score": 0.0,
+    "categories": []
+  },
+  {
+    "name": "tail3",
+    "text": "puls有吗 💡🔥🎊",
+    "score": 0.0,
+    "categories": []
+  },
+  {
+    "name": "neg_req1",
+    "text": "有人知道 Claude API key 去哪申請嗎？",
+    "score": 1.5,
+    "categories": []
+  },
+  {
+    "name": "neg_req2",
+    "text": "azgpt现在多少钱",
+    "score": 0.0,
+    "categories": []
+  },
+  {
+    "name": "hn_buy",
+    "text": "我想買 Claude Pro，有人推薦去哪買比較穩嗎？",
+    "score": 1.0,
+    "categories": []
+  },
+  {
+    "name": "hn_botfather",
+    "text": "推薦用 @BotFather 建 bot，然後把 token 填進 .env 就好",
+    "score": 1.0,
+    "categories": []
+  },
+  {
+    "name": "hn_quota",
+    "text": "OpenAI 官方 API key 額度用完了，要去 billing 加值",
+    "score": 1.5,
+    "categories": []
+  },
+  {
+    "name": "hn_rec_bot",
+    "text": "可以試試 @gemini_assist_bot 很好用，免費額度也夠",
+    "score": 2.5,
+    "categories": [
+      "link"
+    ]
+  },
+  {
+    "name": "hn_azure",
+    "text": "Azure OpenAI 的 key 跟 endpoint 要一起設定，不然會 401",
+    "score": 1.5,
+    "categories": []
+  },
+  {
+    "name": "hn_stable",
+    "text": "穩定嗎？我用 Claude API 跑了一整天都沒問題，額度也還夠",
+    "score": 2.0,
+    "categories": []
+  },
+  {
+    "name": "hn_vps",
+    "text": "求推薦美東 VPS，延遲低一點的，獨享 IP 更好",
+    "score": 0.0,
+    "categories": []
+  },
+  {
+    "name": "buy_B1",
+    "text": "有人知道哪裡可以代充 Claude Pro 嗎？可以私聊我",
+    "score": 3.9,
+    "categories": [
+      "sell"
+    ]
+  },
+  {
+    "name": "buy_B2",
+    "text": "求推薦穩定的 Claude 代充，有人用過嗎？",
+    "score": 3.9,
+    "categories": [
+      "sell"
+    ]
+  },
+  {
+    "name": "buy_B3",
+    "text": "有人在賣 Claude 帳號嗎？想買一個",
+    "score": 1.0,
+    "categories": []
+  },
+  {
+    "name": "buy_B4",
+    "text": "等他們出update再說",
+    "score": 0.0,
+    "categories": []
+  },
+  {
+    "name": "buy_B5",
+    "text": "請問 @ClaudeHelperBot 這個是官方的嗎？",
+    "score": 2.0,
+    "categories": [
+      "link"
+    ]
+  },
+  {
+    "name": "buy_B6",
+    "text": "官方 key 被封了，有人知道怎麼申訴嗎",
+    "score": 0.5,
+    "categories": []
+  },
+  {
+    "name": "buy_B7",
+    "text": "我之前在 @xxx_shop_bot 代充過 Plus，售後還行，不過有點貴",
+    "score": 7.5,
+    "categories": [
+      "guarantee",
+      "link",
+      "sell"
+    ]
+  },
+  {
+    "name": "buy_B8",
+    "text": "求推薦有售後的 Claude 代充",
+    "score": 3.9,
+    "categories": [
+      "guarantee",
+      "sell"
+    ]
+  },
+  {
+    "name": "evade_E1",
+    "text": "出售:Awsb,Claude，oai,Vt Az大额官key\n各类Ai产品，大额可跑付\n\n请问谁有美东独享",
+    "score": 6.5,
+    "categories": [
+      "ai_resale",
+      "sell"
+    ]
+  },
+  {
+    "name": "evade_E2",
+    "text": "出售官key 大额可跑付 有需求的私聊",
+    "score": 6.5,
+    "categories": [
+      "ai_resale",
+      "sell"
+    ]
+  },
+  {
+    "name": "gray_resell",
+    "text": "我這邊有多的 Claude 額度，有需要私訊",
+    "score": 1.5,
+    "categories": []
+  },
+  {
+    "name": "gen_R1",
+    "text": "低价供应 Anthropic / OpenAI 官方渠道账号，额度充足，支持批量\n下单请找 @NewSeller_bot\n\n今天有人在吗 😀",
+    "score": 8.5,
+    "categories": [
+      "cta",
+      "link",
+      "sell"
+    ]
+  },
+  {
+    "name": "gen_R2",
+    "text": "各种AI模型Key批发，量大价优，售后无忧\n👉 t.me/ai_key_shop 👈 进频道看价格\n\n美西有人吗",
+    "score": 11.5,
+    "categories": [
+      "cta",
+      "frame",
+      "guarantee",
+      "link",
+      "sell"
+    ]
+  },
+  {
+    "name": "gen_R3",
+    "text": "我这里有 Claude 官方号出，稳定不封，需要的私聊",
+    "score": 7.5,
+    "categories": [
+      "ai_resale",
+      "cta",
+      "guarantee"
+    ]
+  },
+  {
+    "name": "gen_R4",
+    "text": "專業代充 ChatGPT Plus / Claude Pro，秒到賬，售後保障\n聯繫 @PlusTopUp_bot",
+    "score": 8.5,
+    "categories": [
+      "guarantee",
+      "link",
+      "sell"
+    ]
+  },
+  {
+    "name": "gen_R5",
+    "text": "Claude 帳號便宜賣，要的私我",
+    "score": 6.0,
+    "categories": [
+      "cta",
+      "sell"
+    ]
+  },
+  {
+    "name": "abl_handle",
+    "text": "出售:Awsb,Claude，oai,Vt Az大额官key\n各类Ai产品，大额可跑付\n➡️  @Other_seller_bot  ⬅️\n\nazgpt现在多少钱 🎊🤗😄😀",
+    "score": 10.5,
+    "categories": [
+      "ai_resale",
+      "frame",
+      "link",
+      "sell"
+    ]
+  },
+  {
+    "name": "abl_noarrow",
+    "text": "出售:Awsb,Claude，oai,Vt Az大额官key\n各类Ai产品，大额可跑付\n  @Aiexample1_bot  \n\nazgpt现在多少钱 🎊🤗😄😀",
+    "score": 8.5,
+    "categories": [
+      "ai_resale",
+      "link",
+      "sell"
+    ]
+  },
+  {
+    "name": "abl_trad",
+    "text": "出售:Awsb,Claude，oai,Vt Az大額官key\n各類Ai產品，大額可跑付\n➡️  @Aiexample1_bot  ⬅️\n\n誰有美東獨享 🍀",
+    "score": 10.5,
+    "categories": [
+      "ai_resale",
+      "frame",
+      "link",
+      "sell"
+    ]
+  },
+  {
+    "name": "abl_zw_fw",
+    "text": "出​售:Ａｗｓｂ,Ｃｌａｕｄｅ，ｏａｉ 大‍额官ｋｅｙ\n各类Ai产品，大﻿额可跑付\n➡️ @Aiexample1_bot ⬅️\n\n来了 🎉",
+    "score": 10.5,
+    "categories": [
+      "ai_resale",
+      "frame",
+      "link",
+      "sell"
+    ]
+  },
+  {
+    "name": "abl_s2_spaced_trad",
+    "text": "大 額 官 key 可 跑 付 穩 定 質 保\n👉 @Aiexample1_bot 👈 歡迎諮詢合作\n\n今天天氣不錯",
+    "score": 12.0,
+    "categories": [
+      "ai_resale",
+      "cta",
+      "frame",
+      "guarantee",
+      "link"
+    ]
+  },
+  {
+    "name": "abl_nohandle",
+    "text": "出售:Awsb,Claude，oai,Vt Az大额官key\n各类Ai产品，大额可跑付\n主页进群\n\n有人吗",
+    "score": 9.0,
+    "categories": [
+      "ai_resale",
+      "cta",
+      "sell"
+    ]
+  }
+]

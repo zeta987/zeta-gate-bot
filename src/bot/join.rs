@@ -1,0 +1,346 @@
+use crate::config::ModerationMode;
+use crate::db::registry::RegistrySignal;
+use crate::learner_features::{self, Event};
+use crate::tg::types::{CallbackQuery, ChatJoinRequest, ChatMember, ChatMemberUpdated, Message, SendMessageOptions};
+
+use super::dispatch::{Dispatcher, HandlerResult, is_group};
+use super::{targets, texts};
+
+pub(super) fn membership(member: &ChatMember) -> Option<bool> {
+    match member.status.as_str() {
+        "member" | "administrator" | "creator" => Some(true),
+        "restricted" => Some(member.is_member),
+        "left" | "kicked" => Some(false),
+        _ => None,
+    }
+}
+
+pub fn missing_rights(member: &ChatMember) -> Vec<&'static str> {
+    texts::RIGHT_NAMES
+        .iter()
+        .filter_map(|&(right, label)| {
+            let has_right = match right {
+                "can_restrict_members" => member.can_restrict_members,
+                "can_delete_messages" => member.can_delete_messages,
+                "can_invite_users" => member.can_invite_users,
+                _ => false,
+            };
+            (!has_right).then_some(label)
+        })
+        .collect()
+}
+
+impl Dispatcher {
+    pub(super) async fn on_chat_member(&self, event: &ChatMemberUpdated) -> HandlerResult {
+        let chat = &event.chat;
+        let new = &event.new_chat_member;
+        let user = &new.user;
+        if !is_group(chat) || !self.settings.chat_allowed(chat.id) || chat.id == 0 || user.id <= 0 {
+            return Ok(());
+        }
+        let was_admin = matches!(event.old_chat_member.status.as_str(), "creator" | "administrator");
+        let (Some(was_in), Some(now_in)) = (membership(&event.old_chat_member), membership(new)) else {
+            return Ok(());
+        };
+        let _guard = self.verifier.user_lock(chat.id, user.id).await;
+        if self.settings.probe_delete_enabled_for(chat.id)
+            && (was_in != now_in || crate::gate::permissions::permission_changed(&event.old_chat_member, new))
+        {
+            self.db.retire_member_probes(chat.id, user.id).await?;
+        }
+        self.verifier.observe_permission_change(event).await?;
+        if !user.is_bot {
+            let old = &event.old_chat_member;
+            let probe_kick = was_in
+                && !now_in
+                && new.status == "kicked"
+                && event.from.id == self.bot.id
+                && new.until_date.is_some_and(|expiry| expiry > 0)
+                && self
+                    .db
+                    .is_probe_kick(chat.id, user.id, new.until_date.unwrap_or_default())
+                    .await?;
+            if was_in && !now_in && !probe_kick {
+                let (kind, detail) = match new.status.as_str() {
+                    "kicked" if event.from.id == self.bot.id && new.until_date.unwrap_or_default() > 0 => {
+                        ("kicked", "gate_temp_ban")
+                    }
+                    "kicked" if event.from.id == self.bot.id || event.from.is_bot => ("kicked", "bot_ban"),
+                    "kicked" if event.from.id > 0 && event.from.id != user.id => ("kicked", "admin_ban"),
+                    "kicked" => ("kicked", "unknown"),
+                    _ if event.from.id == user.id => ("left", "voluntary"),
+                    _ if event.from.id > 0 => ("left", "removed"),
+                    _ => ("unknown", "unknown"),
+                };
+                self.capture_feature(
+                    chat.id,
+                    user.id,
+                    event.date,
+                    Event::Leave {
+                        kind,
+                        detail,
+                        admin: was_admin,
+                    },
+                )
+                .await;
+            }
+            if old.status == "kicked"
+                && new.status != "kicked"
+                && !event.from.is_bot
+                && event.from.id > 0
+                && event.from.id != self.bot.id
+                && event.from.id != user.id
+            {
+                // Telegram clients can implement a kick as a ban followed immediately by an unban.
+                self.capture_feature(chat.id, user.id, event.date, Event::Reverse { min_age: 5 })
+                    .await;
+            }
+        }
+        if chat.kind == "supergroup"
+            && event.date > 0
+            && event.from.id != self.bot.id
+            && event.old_chat_member.status == "kicked"
+            && new.status != "kicked"
+        {
+            self.moderation
+                .record_native_learner_unban(chat.id, user.id, event.date)
+                .await;
+        }
+        let by_user = (event.from.id > 0).then_some(event.from.id);
+        let removed_member = was_in && event.old_chat_member.user.id == user.id && event.date > 0;
+        let native_ban = removed_member
+            && chat.kind == "supergroup"
+            && self.settings.moderation_mode_for(chat.id) != ModerationMode::Off
+            && new.status == "kicked";
+        let human_removal = removed_member
+            && matches!(new.status.as_str(), "left" | "kicked")
+            && !user.is_bot
+            && !event.from.is_bot
+            && learner_features::enabled(&self.settings, chat.id);
+        if (native_ban || human_removal)
+            && let Some(actor) = by_user.filter(|&actor| actor != self.bot.id && actor != user.id)
+            && self.has_current_moderation_rights(chat.id, actor).await
+        {
+            if human_removal {
+                let outcome = if new.status == "kicked" {
+                    "admin_ban"
+                } else {
+                    "admin_kick"
+                };
+                self.capture_feature(chat.id, user.id, event.date, Event::Outcome(outcome))
+                    .await;
+            } else if native_ban && !user.is_bot && event.from.is_bot {
+                self.capture_feature(chat.id, user.id, event.date, Event::NativeBotBan)
+                    .await;
+            }
+            if native_ban && !event.from.is_bot && !was_admin {
+                self.learn_moderation_kick(chat.id, user.id, None, actor, RegistrySignal::AdminVote)
+                    .await;
+            }
+        }
+        if was_in {
+            if now_in {
+                self.verifier.on_member_changed(chat.id, new, by_user).await?;
+                if !user.is_bot {
+                    self.capture_feature(
+                        chat.id,
+                        user.id,
+                        event.date,
+                        Event::Role(matches!(new.status.as_str(), "administrator" | "creator")),
+                    )
+                    .await;
+                }
+            } else {
+                self.db.record_leave(chat.id, user.id).await?;
+                self.verifier.cancel_for_departure(chat.id, user.id).await?;
+                let voluntary = event.from.id == user.id
+                    && matches!(event.old_chat_member.status.as_str(), "member" | "restricted")
+                    && new.status == "left";
+                if voluntary && chat.kind == "supergroup" && !user.is_bot {
+                    self.db.record_voluntary_departure(chat.id, user.id, event.date).await?;
+                    self.moderate_departure(chat.id, user.id, event.date).await?;
+                }
+            }
+            return Ok(());
+        }
+        if !now_in {
+            return Ok(());
+        }
+        self.db
+            .record_join(
+                chat.id,
+                user.id,
+                event.date,
+                "join",
+                user.username.as_deref(),
+                &targets::full_name(user),
+            )
+            .await?;
+        self.record_first_seen(chat, user.id, self.clock.unix_seconds()).await;
+        self.verifier.close_request_sessions(chat.id, user.id).await?;
+        if !user.is_bot && user.raw.is_object() && learner_features::enabled(&self.settings, chat.id) {
+            self.capture_feature(
+                chat.id,
+                user.id,
+                event.date,
+                Event::Join {
+                    identity: user.into(),
+                    admin: matches!(new.status.as_str(), "administrator" | "creator"),
+                },
+            )
+            .await;
+            if event.date > 0
+                && event.old_chat_member.user.id == user.id
+                && !event.from.is_bot
+                && let Some(actor) = by_user.filter(|&actor| actor != self.bot.id && actor != user.id)
+                && self.bot.get_chat_member(chat.id, actor).await.is_ok_and(|member| {
+                    member.user.id == actor
+                        && !member.user.is_bot
+                        && (member.status == "creator" || (member.status == "administrator" && member.can_invite_users))
+                })
+            {
+                self.capture_feature(chat.id, user.id, event.date, Event::Verified)
+                    .await;
+            }
+        }
+
+        if user.is_bot || matches!(new.status.as_str(), "administrator" | "creator") || event.via_join_request {
+            tracing::debug!(
+                chat_id = chat.id,
+                user_id = user.id,
+                "join does not require direct verification"
+            );
+            return Ok(());
+        }
+        if let Some(actor) = by_user
+            && actor != user.id
+            && self.verifier.is_admin(chat.id, actor).await
+        {
+            tracing::debug!(
+                chat_id = chat.id,
+                user_id = user.id,
+                "member was added by an administrator"
+            );
+            return Ok(());
+        }
+        if chat.kind != "supergroup" {
+            tracing::warn!(chat_id = chat.id, "members cannot be restricted in a basic group");
+            return Ok(());
+        }
+        self.verifier.start_direct(chat, user, Some(new)).await?;
+        Ok(())
+    }
+
+    pub(super) async fn on_join_request(&self, event: &ChatJoinRequest) -> HandlerResult {
+        if event.chat.id != 0 && event.from.id > 0 && self.settings.chat_allowed(event.chat.id) {
+            if event.date > 0
+                && !event.from.is_bot
+                && event.from.raw.is_object()
+                && learner_features::enabled(&self.settings, event.chat.id)
+            {
+                let bio = match &event.bio {
+                    Some(bio) => {
+                        learner_features::request_bio(&self.db, event.chat.id, &event.from, event.date, bio).await
+                    }
+                    None => None,
+                };
+                self.capture_feature(
+                    event.chat.id,
+                    event.from.id,
+                    event.date,
+                    Event::Request {
+                        identity: (&event.from).into(),
+                        bio,
+                    },
+                )
+                .await;
+            }
+            self.verifier.start_join_request(event).await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn on_private_start(&self, message: &Message, args: &str) -> HandlerResult {
+        if let (Some(sid), Some(user)) = (args.strip_prefix("v_"), &message.from) {
+            let (text, markup) = self
+                .verifier
+                .private_start_at(sid, user, message.chat.id, message.date)
+                .await?;
+            self.send_to_message(message, &text, markup.as_ref(), false).await?;
+        } else {
+            self.send_to_message(message, texts::HELP_PRIVATE, None, false).await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn on_prompt_button(&self, query: &CallbackQuery, data: &str) -> HandlerResult {
+        let mut parts = data.splitn(3, ':').skip(1);
+        let action = parts.next();
+        let sid = parts.next();
+        if let (Some("p" | "k"), Some(sid)) = (action, sid) {
+            let text = self
+                .verifier
+                .admin_action(sid, &query.from, action == Some("p"))
+                .await?;
+            self.bot
+                .answer_callback_query(&query.id, Some(text), text != texts::DONE)
+                .await?;
+        } else {
+            self.bot.answer_callback_query(&query.id, None, false).await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn on_service_message(&self, message: &Message) {
+        if self.settings.delete_service_messages
+            && let Err(error) = self.bot.delete_message(message.chat.id, message.message_id).await
+        {
+            tracing::debug!(
+                chat_id = message.chat.id,
+                code = error.code,
+                "cannot delete service message"
+            );
+        }
+    }
+
+    pub(super) async fn on_my_chat_member(&self, event: &ChatMemberUpdated) -> HandlerResult {
+        let chat = &event.chat;
+        if !is_group(chat) || chat.id == 0 {
+            return Ok(());
+        }
+        if !self.settings.chat_allowed(chat.id) {
+            if membership(&event.new_chat_member) == Some(true) {
+                tracing::warn!(chat_id = chat.id, "leaving non-allowed chat");
+                let _ = self
+                    .bot
+                    .send_message(chat.id, texts::NOT_ALLOWED_CHAT, SendMessageOptions::default())
+                    .await;
+                self.bot.leave_chat(chat.id).await?;
+            }
+            return Ok(());
+        }
+        self.db
+            .note_chat(
+                chat.id,
+                chat.title.as_deref().unwrap_or_default(),
+                self.clock.unix_seconds(),
+            )
+            .await?;
+        if event.new_chat_member.status == "administrator" && event.old_chat_member.status != "administrator" {
+            let missing = missing_rights(&event.new_chat_member);
+            let mut text = texts::ENABLED.to_owned();
+            if !missing.is_empty() {
+                text.push_str("\n\n");
+                text.push_str(&texts::missing_rights(&missing));
+            }
+            if chat.kind != "supergroup" {
+                text.push_str("\n\n");
+                text.push_str(texts::BASIC_GROUP);
+            }
+            self.bot
+                .send_message(chat.id, &text, SendMessageOptions::default())
+                .await?;
+        }
+        Ok(())
+    }
+}

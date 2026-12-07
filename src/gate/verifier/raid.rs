@@ -257,7 +257,11 @@ impl Verifier {
         };
         let (message, retry_at) = match self
             .bot
-            .send_message(raid.chat_id, &texts::raid_notice(), SendMessageOptions::default())
+            .send_message(
+                raid.chat_id,
+                &texts::raid_notice_in(self.settings.group_language_for(raid.chat_id)),
+                SendMessageOptions::default(),
+            )
             .await
         {
             Ok(message) => (Some(message.message_id), None),

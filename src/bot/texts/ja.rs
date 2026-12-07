@@ -58,6 +58,8 @@ pub(super) const CATALOG: GroupCatalog = GroupCatalog {
     admin_passed_notice: "✅ {admin} が {user} さんの参加を許可しました。",
     admin_kicked_notice: "❎ {admin} が {user} さんをグループから削除し、永久BANしました。",
     lift_failed: "⚠️ {user} さんの認証は完了しましたが、ミュートを解除できませんでした。管理者が手動で解除してください。",
+    second_strike_notice: "⌛ {user} さんは認証を始めないまま再びタイムアウトしたため、グループから削除され、永久BANされました。",
+    raid_notice: "🚨 多数のアカウントが一斉に参加しているため、参加認証を一時停止しています。新しく参加した方はいったんグループから削除されますので、数分後にもう一度参加してください。",
     private_verify: "「{chat_title}」に参加しようとしています。\n<b>{timeout}</b>以内に下のボタンから認証を完了してください。数秒で終わります。",
     private_passed: "✅ 認証が完了しました！「{chat_title}」で発言できるようになりました。",
     private_failed: "🚫 「{chat_title}」の認証に失敗したため、{ban_duration}は再参加できません。人間の方はグループ管理者へご連絡ください。",

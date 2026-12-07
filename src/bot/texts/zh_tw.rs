@@ -58,6 +58,8 @@ pub(super) const CATALOG: GroupCatalog = GroupCatalog {
     admin_passed_notice: "✅ {admin} 已放行 {user}。",
     admin_kicked_notice: "❎ {admin} 已將 {user} 移出群組並永久封鎖。",
     lift_failed: "⚠️ {user} 已通過驗證，但我無法解除禁言，請管理員手動解除。",
+    second_strike_notice: "⌛ {user} 再次逾時未開始驗證，已移出群組並永久封鎖。",
+    raid_notice: "🚨 偵測到大量帳號同時加入，入群驗證暫停中。新加入的成員會先被移出，請過幾分鐘再重新加入。",
     private_verify: "你正在加入「{chat_title}」。\n請在 <b>{timeout}</b>內點下方按鈕完成真人驗證，整個過程只需要幾秒鐘。",
     private_passed: "✅ 驗證成功！你現在可以在「{chat_title}」發言了。",
     private_failed: "🚫 你沒有通過「{chat_title}」的驗證，{ban_duration}後才能重新加入。如果你是真人，請聯絡群組管理員。",

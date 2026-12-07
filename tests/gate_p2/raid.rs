@@ -60,7 +60,7 @@ fn notices(fx: &Fixture) -> Vec<Value> {
         .filter(|body| {
             body["text"]
                 .as_str()
-                .is_some_and(|text| text.contains("A flood of new accounts is joining"))
+                .is_some_and(|text| text.contains("A large number of accounts are joining at once"))
         })
         .collect()
 }
@@ -520,7 +520,7 @@ async fn raid_notice_has_one_deferred_attempt_and_is_deleted_on_end() {
                 .lines()
                 .nth(1)
                 .unwrap()
-                .contains("A flood of new accounts is joining")
+                .contains("A large number of accounts are joining at once")
         );
 
         tokio::task::yield_now().await;

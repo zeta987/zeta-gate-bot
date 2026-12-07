@@ -51,6 +51,8 @@ pub struct GroupCatalog {
     pub admin_passed_notice: &'static str,
     pub admin_kicked_notice: &'static str,
     pub lift_failed: &'static str,
+    pub second_strike_notice: &'static str,
+    pub raid_notice: &'static str,
     pub private_verify: &'static str,
     pub private_passed: &'static str,
     pub private_failed: &'static str,
@@ -119,7 +121,7 @@ impl GroupCatalog {
     }
 
     #[cfg(test)]
-    pub(super) fn entries(&self) -> [(&'static str, &'static str); 80] {
+    pub(super) fn entries(&self) -> [(&'static str, &'static str); 82] {
         let Self {
             btn_verify,
             admin_only,
@@ -157,6 +159,8 @@ impl GroupCatalog {
             admin_passed_notice,
             admin_kicked_notice,
             lift_failed,
+            second_strike_notice,
+            raid_notice,
             private_verify,
             private_passed,
             private_failed,
@@ -239,6 +243,8 @@ impl GroupCatalog {
             ("admin_passed_notice", admin_passed_notice),
             ("admin_kicked_notice", admin_kicked_notice),
             ("lift_failed", lift_failed),
+            ("second_strike_notice", second_strike_notice),
+            ("raid_notice", raid_notice),
             ("private_verify", private_verify),
             ("private_passed", private_passed),
             ("private_failed", private_failed),

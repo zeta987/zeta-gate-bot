@@ -58,6 +58,8 @@ pub(super) const CATALOG: GroupCatalog = GroupCatalog {
     admin_passed_notice: "✅ {admin} approved {user}.",
     admin_kicked_notice: "❎ {admin} removed {user} from the group and banned them permanently.",
     lift_failed: "⚠️ {user} passed verification, but I couldn't unmute them. Please have an admin unmute them manually.",
+    second_strike_notice: "⌛ {user} timed out again without starting verification. They have been removed from the group and permanently banned.",
+    raid_notice: "🚨 A large number of accounts are joining at once, so join verification is paused. New members will be removed for now; please try joining again in a few minutes.",
     private_verify: "You are joining \"{chat_title}\".\nPlease tap the button below within <b>{timeout}</b> to complete human verification — it only takes a few seconds.",
     private_passed: "✅ Verification passed! You can now chat in \"{chat_title}\".",
     private_failed: "🚫 You didn't pass verification for \"{chat_title}\" and can rejoin after {ban_duration}. If you're a real person, please contact the group admins.",

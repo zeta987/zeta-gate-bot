@@ -843,7 +843,7 @@ impl Verifier {
             let raid_chat = self.raid_chat(session.chat_id);
             let _joins = raid_chat.joins.lock().await;
             if self.waits_for_raid_removal(&session).await? {
-                return Ok((texts::LINK_INVALID.to_owned(), None));
+                return Ok((texts::group(session_locale).link_invalid.to_owned(), None));
             }
             self.db.set_user_chat(sid, chat_id).await?;
         }
@@ -1866,7 +1866,7 @@ impl Verifier {
                 let text = if let Some(admin) = permanent_admin {
                     texts::admin_kicked_notice_in(locale, &texts::mention(admin.id, &user_name(admin)), &user_link)
                 } else if second_strike {
-                    texts::second_strike_notice(&user_link)
+                    texts::second_strike_notice_in(locale, &user_link)
                 } else if expired {
                     texts::expired_notice_in(locale, &user_link, ban)
                 } else {

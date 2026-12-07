@@ -55,9 +55,22 @@ pub fn duration(seconds: i64) -> String {
     duration_in(Locale::ZhTw, seconds)
 }
 
+/// The raid notice in the group's language, followed by English unless the group already uses English.
+pub fn raid_notice_in(locale: Locale) -> String {
+    let notice = group(locale).raid_notice;
+    if locale == Locale::En {
+        notice.to_owned()
+    } else {
+        format!(
+            "{notice}
+{}",
+            group(Locale::En).raid_notice
+        )
+    }
+}
+
 pub fn raid_notice() -> String {
-    "🚨 偵測到大量帳號同時加入，入群驗證暫停中。新加入的成員會先被移出，請過幾分鐘再重新加入。\n🚨 A flood of new accounts is joining, so verification is paused. New members are removed for now; please try joining again in a few minutes."
-        .to_owned()
+    raid_notice_in(Locale::ZhTw)
 }
 
 pub fn raid_start_card(chat_id: i64, trigger: &str, threshold: Option<usize>) -> String {
@@ -195,8 +208,12 @@ pub fn admin_passed_notice_in(locale: Locale, admin_mention: &str, user_mention:
     )
 }
 
+pub fn second_strike_notice_in(locale: Locale, user_mention: &str) -> String {
+    render(group(locale).second_strike_notice, &[("user", user_mention)])
+}
+
 pub fn second_strike_notice(user_mention: &str) -> String {
-    format!("⌛ {user_mention} 再次逾時未開始驗證，已移出群組並永久封鎖。")
+    second_strike_notice_in(Locale::ZhTw, user_mention)
 }
 
 pub fn admin_passed_notice(admin_mention: &str, user_mention: &str) -> String {
@@ -1495,6 +1512,37 @@ mod tests {
                 assert_balanced_bold_tags(val, &format!("{locale}.{name}"));
             }
         }
+    }
+
+    #[test]
+    fn raid_and_second_strike_notices_follow_the_group_language() {
+        let user = mention(1000001, "alice");
+        let en = group(Locale::En).raid_notice;
+        assert_eq!(raid_notice_in(Locale::En), en);
+        for locale in [Locale::ZhTw, Locale::ZhCn, Locale::Ja, Locale::Ru] {
+            assert_eq!(
+                raid_notice_in(locale),
+                format!(
+                    "{}
+{en}",
+                    group(locale).raid_notice
+                ),
+                "{locale}"
+            );
+            assert!(second_strike_notice_in(locale, &user).contains(&user), "{locale}");
+        }
+        assert_eq!(
+            raid_notice(),
+            format!(
+                "🚨 偵測到大量帳號同時加入，入群驗證暫停中。新加入的成員會先被移出，請過幾分鐘再重新加入。
+{en}"
+            )
+        );
+        assert_eq!(
+            second_strike_notice(&user),
+            format!("⌛ {user} 再次逾時未開始驗證，已移出群組並永久封鎖。")
+        );
+        assert!(second_strike_notice_in(Locale::Ja, &user).contains("永久BAN"));
     }
 
     #[test]

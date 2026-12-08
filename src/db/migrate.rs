@@ -488,6 +488,9 @@ pub(super) fn apply(conn: &mut Connection) -> rusqlite::Result<()> {
         seed_member_history(&tx)?;
     }
     retain_join_rule_exemptions(&tx)?;
+    if !has_column(&tx, "bans", "join_rule_id")? {
+        tx.execute_batch("ALTER TABLE bans ADD COLUMN join_rule_id INTEGER")?;
+    }
     adopt_early_v3_labels(&tx)?;
     super::registry::adopt_confirmation_provenance(&tx)?;
     super::moderation::adopt_case_revisions(&tx)?;

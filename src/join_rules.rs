@@ -14,6 +14,17 @@ const MODIFIER_ACCOUNTS: usize = 10;
 const MODIFIER_DAYS: usize = 3;
 const MODIFIER_LIFT: f64 = 5.0;
 
+/// FNV-1a-64 over exactly 16 bytes: signed rule ID, then signed Telegram user ID,
+/// each encoded as eight little-endian two's-complement bytes. Chat is omitted so
+/// a member's assignment is the same in every group, including after a restart.
+pub(crate) fn is_holdout(rule: i64, user: i64) -> bool {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in rule.to_le_bytes().into_iter().chain(user.to_le_bytes()) {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+    }
+    hash.is_multiple_of(10)
+}
+
 #[derive(Clone, Copy)]
 enum Trait {
     BioAd,

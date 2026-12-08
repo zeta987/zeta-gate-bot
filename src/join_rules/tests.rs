@@ -1,5 +1,16 @@
 use super::*;
 
+#[test]
+fn holdout_is_stable_and_selects_about_one_tenth_per_rule() {
+    let user = 8_000_000_002;
+    assert!(!is_holdout(1, user));
+    assert!(is_holdout(2, user));
+    for rule in [1, 2, 42] {
+        let count = (1..=10_000).filter(|&user| is_holdout(rule, user)).count();
+        assert!((900..=1_100).contains(&count), "rule {rule} sampled {count}");
+    }
+}
+
 const CUTOFF: i64 = 8_000_000_000;
 const CHAT: i64 = -1001234567890;
 const OTHER_CHAT: i64 = -1001234567891;

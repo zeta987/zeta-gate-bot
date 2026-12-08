@@ -1,6 +1,9 @@
+use super::lifecycle::legacy_shadow_hourly_rate;
+use super::recovery::has_join_rule_exemption;
 use super::{Db, DbError, MINING_INTERVAL, decode_rule};
+use crate::bot::texts;
 use crate::db::members::{JOIN_RULE_VETERAN_AGE, store_ban};
-use crate::join_rules::JoinRule;
+use crate::join_rules::{JoinRule, is_holdout};
 use crate::tg::types::User;
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -27,21 +30,99 @@ pub(super) fn join_rule_exempt(conn: &Connection, chat: i64, user: i64, at: i64)
     )
 }
 
+fn active_for_member(conn: &Connection, rule: i64, chat: i64, user: i64, at: i64) -> rusqlite::Result<bool> {
+    if has_join_rule_exemption(conn, rule, chat, user, at)? {
+        return Ok(false);
+    }
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM join_rules WHERE id=?1 AND state='active' AND state_changed_at<=?2)",
+        params![rule, at],
+        |row| row.get(0),
+    )
+}
+
+fn suspend_on_spike(conn: &Connection, rule: i64, at: i64) -> rusqlite::Result<Option<String>> {
+    let bans: i64 = conn
+        .prepare_cached(
+            "SELECT count(DISTINCT user_id) FROM join_rule_hits WHERE rule_id=?1 AND action='ban'
+         AND last_at>?2 AND last_at<=?3",
+        )?
+        .query_row(params![rule, at.saturating_sub(MINING_INTERVAL), at], |row| row.get(0))?;
+    if bans <= 10 {
+        return Ok(None);
+    }
+    let Some((shadow_since, activated, saved_rate)) = conn
+        .query_row(
+            "SELECT shadow_since,state_changed_at,shadow_hourly_rate FROM join_rules WHERE id=?1 AND state='active'",
+            [rule],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Option<f64>>(2)?,
+                ))
+            },
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let rate = match saved_rate {
+        Some(rate) => rate,
+        None => legacy_shadow_hourly_rate(conn, rule, shadow_since, activated)?,
+    };
+    if bans as f64 <= 3.0 * rate {
+        return Ok(None);
+    }
+    let reason = texts::join_rule_spike_reason(bans, rate);
+    conn.execute(
+        "UPDATE join_rules SET state='suspended',state_changed_at=?2,suspension_reason=?3 WHERE id=?1",
+        params![rule, at, reason],
+    )?;
+    Ok(Some(reason))
+}
+
 impl Db {
     pub(crate) async fn join_rule_exempt(&self, chat: i64, user: i64, at: i64) -> Result<bool, DbError> {
         self.call(move |conn| join_rule_exempt(conn, chat, user, at)).await
     }
 
-    pub(crate) async fn join_rule_active(&self, rule_id: i64, chat: i64, user: i64, at: i64) -> Result<bool, DbError> {
+    pub(crate) async fn select_join_rule_ban(
+        &self,
+        matching: &[i64],
+        sid: &str,
+        chat: i64,
+        user: i64,
+        at: i64,
+    ) -> Result<Option<i64>, DbError> {
+        let matching = matching.to_vec();
+        let sid = sid.to_owned();
         self.call(move |conn| {
-            if join_rule_exempt(conn, chat, user, at)? {
-                return Ok(false);
+            let tx = conn.transaction()?;
+            if join_rule_exempt(&tx, chat, user, at)? {
+                return Ok(None);
             }
-            conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM join_rules WHERE id=?1 AND state='active')",
-                [rule_id],
-                |row| row.get(0),
-            )
+            let mut ban = None;
+            let mut holdout = false;
+            for rule in matching {
+                if !active_for_member(&tx, rule, chat, user, at)? {
+                    continue;
+                }
+                if is_holdout(rule, user) {
+                    tx.execute(
+                        "INSERT INTO join_rule_hits(rule_id,chat_id,user_id,action,first_at,last_at,holdout_sid)
+                         VALUES(?1,?2,?3,'holdout',?4,?4,?5) ON CONFLICT(rule_id,chat_id,user_id,action)
+                         DO UPDATE SET last_at=excluded.last_at,holdout_sid=excluded.holdout_sid
+                         WHERE excluded.last_at>=last_at",
+                        params![rule, chat, user, at, sid],
+                    )?;
+                    holdout = true;
+                } else if ban.is_none() {
+                    ban = Some(rule);
+                }
+            }
+            tx.commit()?;
+            Ok(if holdout { None } else { ban })
         })
         .await
     }
@@ -54,7 +135,7 @@ impl Db {
         at: i64,
         raid: Option<i64>,
         has_notice: bool,
-    ) -> Result<(), DbError> {
+    ) -> Result<Option<String>, DbError> {
         let user_id = user.id;
         let name = match user.last_name.as_deref().filter(|last| !last.is_empty()) {
             Some(last) if user.first_name.is_empty() => last.to_owned(),
@@ -62,7 +143,7 @@ impl Db {
             None => user.first_name.clone(),
         };
         let username = user.username.clone();
-        self.call(move |conn| {
+        self.change_join_rules(move |conn| {
             let tx = conn.transaction()?;
             let changed = tx.execute(
                 "INSERT INTO join_rule_hits(rule_id,chat_id,user_id,action,first_at,last_at) VALUES(?1,?2,?3,'ban',?4,?4)
@@ -70,8 +151,12 @@ impl Db {
                  WHERE excluded.last_at>last_at",
                 params![rule_id, chat, user_id, at],
             )?;
-            if changed > 0 {
+            let suspension = if changed > 0 {
                 store_ban(&tx, chat, user_id, &name, username.as_deref(), at, None)?;
+                tx.execute(
+                    "UPDATE bans SET join_rule_id=?3 WHERE (chat_id,user_id)=(?1,?2)",
+                    params![chat, user_id, rule_id],
+                )?;
                 if let Some(raid) = raid {
                     tx.execute(
                         "UPDATE gate_raids SET rule_bans=rule_bans+1 WHERE id=?1 AND chat_id=?2",
@@ -86,35 +171,13 @@ impl Db {
                         params![rule_id, chat, user_id, at],
                     )?;
                 }
-            }
-            tx.commit()
+                suspend_on_spike(&tx, rule_id, at)?
+            } else {
+                None
+            };
+            tx.commit()?;
+            Ok(suspension)
         }).await
-    }
-
-    pub(crate) async fn has_join_rule_ban_hit(&self, rule_id: i64, chat: i64, user: i64) -> Result<bool, DbError> {
-        self.call(move |conn| {
-            conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM join_rule_hits h JOIN bans b USING(chat_id,user_id)
-                 WHERE h.rule_id=?1 AND h.chat_id=?2 AND h.user_id=?3 AND h.action='ban'
-                     AND b.banned_at=h.last_at AND b.by_id IS NULL)",
-                params![rule_id, chat, user],
-                |row| row.get(0),
-            )
-        })
-        .await
-    }
-
-    pub(crate) async fn invalidate_native_join_rule_ban(&self, chat: i64, user: i64, at: i64) -> Result<(), DbError> {
-        self.call(move |conn| {
-            conn.execute(
-                "DELETE FROM bans AS b WHERE b.chat_id=?1 AND b.user_id=?2 AND b.by_id IS NULL AND b.banned_at<=?3
-                 AND EXISTS (SELECT 1 FROM join_rule_hits h WHERE h.chat_id=b.chat_id AND h.user_id=b.user_id
-                     AND h.action='ban' AND h.last_at=b.banned_at)",
-                params![chat, user, at],
-            )?;
-            Ok(())
-        })
-        .await
     }
 
     pub(crate) async fn due_join_rule_notices(&self, now: i64) -> Result<Vec<(i64, i64, i64)>, DbError> {
@@ -147,7 +210,8 @@ impl Db {
             tx.execute(
                 "DELETE FROM join_rule_ban_notices AS n WHERE rule_id=?1 AND chat_id=?2 AND user_id=?3
                      AND NOT EXISTS (SELECT 1 FROM bans b WHERE (b.chat_id,b.user_id,b.banned_at) =
-                         (n.chat_id,n.user_id,n.banned_at) AND b.by_id IS NULL)",
+                         (n.chat_id,n.user_id,n.banned_at) AND b.by_id IS NULL
+                         AND (b.join_rule_id IS NULL OR b.join_rule_id=n.rule_id))",
                 params![rule_id, chat, user],
             )?;
             let claim = tx.query_row(

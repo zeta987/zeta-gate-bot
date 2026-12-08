@@ -34,12 +34,17 @@ pub struct GroupCatalog {
     pub help_group: &'static str,
     pub mod_auto_ban_notice: &'static str,
 
-    // Private reply constants (5)
+    // Private reply constants (7)
     pub btn_open_app: &'static str,
     pub link_invalid: &'static str,
     pub link_not_yours: &'static str,
     pub already_passed: &'static str,
     pub help_private: &'static str,
+    pub appeal_received: &'static str,
+    pub appeal_repeat: &'static str,
+
+    // Telegram bot profile
+    pub bot_description: &'static str,
 
     // Group & private templates (21)
     pub join_prompt: &'static str,
@@ -121,7 +126,7 @@ impl GroupCatalog {
     }
 
     #[cfg(test)]
-    pub(super) fn entries(&self) -> [(&'static str, &'static str); 82] {
+    pub(super) fn entries(&self) -> [(&'static str, &'static str); 85] {
         let Self {
             btn_verify,
             admin_only,
@@ -150,6 +155,9 @@ impl GroupCatalog {
             link_not_yours,
             already_passed,
             help_private,
+            appeal_received,
+            appeal_repeat,
+            bot_description,
             join_prompt,
             join_prompt_extra,
             join_prompt_review,
@@ -234,6 +242,9 @@ impl GroupCatalog {
             ("link_not_yours", link_not_yours),
             ("already_passed", already_passed),
             ("help_private", help_private),
+            ("appeal_received", appeal_received),
+            ("appeal_repeat", appeal_repeat),
+            ("bot_description", bot_description),
             ("join_prompt", join_prompt),
             ("join_prompt_extra", join_prompt_extra),
             ("join_prompt_review", join_prompt_review),

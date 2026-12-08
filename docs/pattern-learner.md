@@ -174,16 +174,29 @@ can approve a shadow rule early if no current control matches, or disable a rule
 `JOIN_RULES=shadow`, all hits are observational and activation is refused. Local join-rule mining and activation
 run independently of the phrase learner's pause switch, proposal interval, LLM credentials and LLM call budget.
 
-In Enforce or Confirmed mode, a successful match against an active rule permanently bans the joiner before any
-verification prompt and sends an admin-chat notice with an unban button. Shadow and Off source groups only record
-would-be hits. Profile-dependent enforcement uses the join lookup budget and respects the Telegram rate-limit pause.
-An unavailable profile falls back to the ordinary gate. A late result can record a shadow hit. Profile capture
-requires the learner and a mode other than Off in the source chat.
+In Enforce or Confirmed mode, an active rule can permanently ban a matching joiner before any verification prompt.
+A deterministic 10% holdout follows the ordinary gate and records a holdout hit. The selection uses FNV-1a over
+the rule and account IDs, so reconnecting or joining a different group does not change the selection for that rule.
+A holdout verification pass, including an admin release, immediately suspends the active rule across groups.
+Shadow and Off source groups only record would-be hits. Profile-dependent enforcement uses the join lookup budget
+and respects the Telegram rate-limit pause. An unavailable profile falls back to the ordinary gate. A late result
+can record a shadow hit. Profile capture requires the learner and a mode other than Off in the source chat.
+
+Each successful rule ban checks the number of distinct accounts the rule banned across groups in the last 60 minutes.
+The rule is suspended when the count exceeds both 10 and three times its average hourly rate of distinct matches
+during its preceding shadow period. The shadow rate uses a minimum period of one hour. A rule approved early
+without shadow matches starts with a shadow rate of zero.
+
+The hourly lifecycle pass returns an active rule to shadow after 14 days without a ban, shadow or holdout hit.
+For a rule with no hits since activation, the 14 days start at activation. The bot notifies the admin chat and
+starts a fresh shadow period. Reactivation requires another 72 hours, fresh shadow hits and the usual activation
+checks. Early approval remains available for new proposals. Idle checks also run when existing rules can enforce
+with local mining turned off.
 
 A human decision that an account hit by a shadow or active rule is legitimate suspends the rule across all groups.
 An admin release, a legitimate or undo decision, and a successful unban qualify. A verification pass contributes
 to the passer controls. Suspended rules stay suspended until disabled. See [Moderation](moderation.md#learned-join-rules)
-for enforcement order and the companion release requirements.
+for the ban notice, bulk unban, rejoin exemption and appeal controls.
 
 ## Member sweep
 

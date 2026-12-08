@@ -173,7 +173,7 @@ async fn slow_active_profile_completes_after_the_gate_and_only_records_shadow() 
         (!rows.is_empty()).then_some(rows)
     })
     .await;
-    assert_eq!(shadow_hits, [(rule, ACCOUNT, "shadow".into(), NOW + 2, NOW + 2)]);
+    assert_eq!(shadow_hits, [(rule, ACCOUNT, "shadow".into(), NOW, NOW)]);
     assert!(fixture.calls("banChatMember").is_empty());
     assert!(fixture.db.active_session(CHAT, ACCOUNT).await.unwrap().is_some());
     worker.unwrap().abort();
@@ -249,6 +249,8 @@ async fn join_rule_notice_retries_once_at_retry_after_without_retrying_the_ban()
         assert_eq!(notices[1]["chat_id"], CARD_CHAT);
         let payload = format!("ju:{rule}:{CHAT}:{ACCOUNT}");
         assert_eq!(Fixture::callback_data(&notices[1], &payload), payload);
+        let bulk_payload = format!("jb:{rule}");
+        assert_eq!(Fixture::callback_data(&notices[1], &bulk_payload), bulk_payload);
         fixture.clock.advance(Duration::from_secs(3601));
         fixture.verifier.sweep_once().await.unwrap();
         assert_eq!(fixture.calls("sendMessage").len(), 2);

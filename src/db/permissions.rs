@@ -1,5 +1,6 @@
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
+use super::join_rules::suspend_holdout_rules_for_session;
 use super::sessions::{encode_flags, remember_direct_pass};
 use super::{Db, DbError};
 
@@ -185,12 +186,27 @@ impl Db {
         kind: &str,
         payload: &str,
     ) -> Result<Option<i64>, DbError> {
+        Ok(self
+            .pass_and_enqueue_permission_with_holdouts(sid, now, reason, flags, kind, payload)
+            .await?
+            .0)
+    }
+
+    pub(crate) async fn pass_and_enqueue_permission_with_holdouts(
+        &self,
+        sid: &str,
+        now: i64,
+        reason: &str,
+        flags: Option<&[String]>,
+        kind: &str,
+        payload: &str,
+    ) -> Result<(Option<i64>, Vec<i64>), DbError> {
         let sid = sid.to_owned();
         let reason = reason.to_owned();
         let flags = flags.map(encode_flags).transpose()?;
         let kind = kind.to_owned();
         let payload = payload.to_owned();
-        self.call(move |conn| {
+        self.change_join_rules(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let member = tx
                 .query_one(
@@ -201,9 +217,10 @@ impl Db {
                 )
                 .optional()?;
             let Some((chat_id, user_id)) = member else {
-                return Ok(None);
+                return Ok((None, Vec::new()));
             };
             remember_direct_pass(&tx, &sid)?;
+            let suspended = suspend_holdout_rules_for_session(&tx, &sid, Some(now))?;
             let action_id = tx.query_one(
                 "INSERT INTO permission_actions (chat_id, user_id, kind, payload, due_at, created_at) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?5) RETURNING id",
@@ -216,7 +233,7 @@ impl Db {
             tx.execute("DELETE FROM failures WHERE chat_id=? AND user_id=?", [chat_id, user_id])?;
             super::gate::clear_gate_strikes(&tx, chat_id, user_id)?;
             tx.commit()?;
-            Ok(Some(action_id))
+            Ok((Some(action_id), suspended))
         })
         .await
     }

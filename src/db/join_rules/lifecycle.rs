@@ -1,4 +1,5 @@
 use super::{CONTROL_WINDOW, Db, DbError, EpisodeSnapshot, MINING_INTERVAL, decode_rule, episode_snapshots};
+use crate::bot::texts;
 use crate::config::{JoinRulesMode, Settings};
 use crate::join_rules::{Episode, JoinRule, activation_support};
 use crate::learner_features::DAY;
@@ -10,6 +11,7 @@ const SHADOW_AGE: i64 = 3 * DAY;
 const SHADOW_ACCOUNTS: i64 = 10;
 const REMOVED_ACCOUNTS: i64 = 5;
 const KNOWN_CONTROLS: i64 = 30;
+const IDLE_AGE: i64 = 14 * DAY;
 
 #[derive(Clone, Debug)]
 pub(crate) struct ActivationEvidence {
@@ -42,6 +44,38 @@ pub(crate) enum ActivationResult {
     NotShadow,
     ModeDisabled,
     ControlMatched,
+    Reobserve,
+}
+
+#[derive(Default)]
+pub(crate) struct LifecycleChanges {
+    pub activated: Vec<ActivationEvidence>,
+    pub idle: Vec<i64>,
+}
+
+pub(in crate::db) fn suspend_holdout_rules_for_session(
+    conn: &Connection,
+    sid: &str,
+    at: Option<i64>,
+) -> rusqlite::Result<Vec<i64>> {
+    // Learner migrations are optional for the core gate. Without this column,
+    // this version cannot have recorded an enforcing holdout.
+    if !crate::db::migrate::has_column(conn, "join_rules", "suspension_reason")? {
+        return Ok(Vec::new());
+    }
+    let mut ids = conn
+        .prepare_cached(
+            "UPDATE join_rules SET state='suspended',state_changed_at=coalesce(?2,state_changed_at),suspension_reason=?3
+             WHERE state='active' AND id IN (
+                 SELECT h.rule_id FROM sessions s JOIN join_rule_hits h USING(chat_id,user_id)
+                 WHERE s.sid=?1 AND h.action='holdout' AND h.holdout_sid=s.sid
+                     AND h.last_at BETWEEN state_changed_at AND coalesce(?2,h.last_at)
+             ) RETURNING id",
+        )?
+        .query_map(params![sid, at, texts::JOIN_RULE_HOLDOUT_REASON], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<i64>>>()?;
+    ids.sort_unstable();
+    Ok(ids)
 }
 
 fn shadow_candidates(conn: &Connection, only: Option<i64>) -> rusqlite::Result<Vec<(i64, JoinRule, i64)>> {
@@ -65,12 +99,7 @@ fn assess(
     (id, rule, shadow_since): (i64, JoinRule, i64),
     now: i64,
 ) -> rusqlite::Result<ActivationEvidence> {
-    let hits = conn
-        .prepare_cached(
-            "SELECT count(DISTINCT user_id) FROM join_rule_hits WHERE rule_id=?1 AND action='shadow'
-             AND first_at BETWEEN ?2 AND ?3",
-        )?
-        .query_row(params![id, shadow_since, now], |row| row.get(0))?;
+    let hits = shadow_hits(conn, id, shadow_since, now)?;
     let (removed, controls, matching_controls) = activation_support(rule, episodes);
     let evidence = ActivationEvidence {
         id,
@@ -90,10 +119,34 @@ fn assess(
     Ok(evidence)
 }
 
-fn activate(conn: &Connection, id: i64, now: i64) -> rusqlite::Result<()> {
+fn shadow_hits(conn: &Connection, id: i64, shadow_since: i64, end: i64) -> rusqlite::Result<i64> {
+    conn.prepare_cached(
+        "SELECT count(DISTINCT user_id) FROM join_rule_hits WHERE rule_id=?1 AND action='shadow'
+         AND first_at BETWEEN ?2 AND ?3",
+    )?
+    .query_row(params![id, shadow_since, end], |row| row.get(0))
+}
+
+pub(super) fn shadow_hourly_rate(hits: i64, duration: i64) -> f64 {
+    hits as f64 / (duration as f64 / MINING_INTERVAL as f64).max(1.0)
+}
+
+pub(super) fn legacy_shadow_hourly_rate(
+    conn: &Connection,
+    id: i64,
+    shadow_since: i64,
+    activated: i64,
+) -> rusqlite::Result<f64> {
+    let hits = shadow_hits(conn, id, shadow_since, activated)?;
+    Ok(shadow_hourly_rate(hits, activated.saturating_sub(shadow_since)))
+}
+
+fn activate(conn: &Connection, evidence: &ActivationEvidence, now: i64) -> rusqlite::Result<()> {
+    let rate = shadow_hourly_rate(evidence.hits, evidence.shadow_age);
     conn.execute(
-        "UPDATE join_rules SET state='active',state_changed_at=?2 WHERE id=?1 AND state='shadow'",
-        params![id, now],
+        "UPDATE join_rules SET state='active',state_changed_at=?2,shadow_hourly_rate=?3,suspension_reason=NULL
+         WHERE id=?1 AND state='shadow'",
+        params![evidence.id, now, rate],
     )?;
     Ok(())
 }
@@ -104,9 +157,9 @@ impl Db {
         settings: Arc<Settings>,
         now: i64,
         force: bool,
-    ) -> Result<Vec<ActivationEvidence>, DbError> {
-        if !settings.join_rule_learning() {
-            return Ok(Vec::new());
+    ) -> Result<LifecycleChanges, DbError> {
+        if settings.join_rules == JoinRulesMode::Off {
+            return Ok(LifecycleChanges::default());
         }
         let cutoff = now.saturating_sub(MINING_INTERVAL);
         if !force
@@ -120,7 +173,7 @@ impl Db {
                 })
                 .await?
         {
-            return Ok(Vec::new());
+            return Ok(LifecycleChanges::default());
         }
         self.change_join_rules(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -130,9 +183,24 @@ impl Db {
                 params![now, force, cutoff],
             )?;
             if claimed == 0 {
-                return Ok(Vec::new());
+                return Ok(LifecycleChanges::default());
             }
-            let candidates = shadow_candidates(&tx, None)?;
+            let mut idle = tx
+                .prepare_cached(
+                    "UPDATE join_rules AS r SET state='shadow',shadow_since=?1,state_changed_at=?1,
+                     shadow_hourly_rate=NULL,suspension_reason=NULL
+                 WHERE r.state='active' AND r.state_changed_at<=?2 AND NOT EXISTS (
+                     SELECT 1 FROM join_rule_hits h WHERE h.rule_id=r.id AND h.last_at>?2
+                 ) RETURNING id",
+                )?
+                .query_map(params![now, now.saturating_sub(IDLE_AGE)], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<i64>>>()?;
+            idle.sort_unstable();
+            let candidates = if settings.learner_on {
+                shadow_candidates(&tx, None)?
+            } else {
+                Vec::new()
+            };
             let mut activated = Vec::new();
             if !candidates.is_empty() {
                 let snapshots = episode_snapshots(&tx, &settings, now.saturating_sub(CONTROL_WINDOW), now, true)?;
@@ -143,13 +211,13 @@ impl Db {
                         .or_insert_with(|| derive_episodes(&snapshots, candidate.1.cutoff));
                     let evidence = assess(&tx, episodes, candidate, now)?;
                     if settings.join_rules == JoinRulesMode::Auto && evidence.blocking_reasons().next().is_none() {
-                        activate(&tx, evidence.id, now)?;
+                        activate(&tx, &evidence, now)?;
                         activated.push(evidence);
                     }
                 }
             }
             tx.commit()?;
-            Ok(activated)
+            Ok(LifecycleChanges { activated, idle })
         })
         .await
     }
@@ -171,11 +239,18 @@ impl Db {
             let snapshots = episode_snapshots(&tx, &settings, now.saturating_sub(CONTROL_WINDOW), now, true)?;
             let episodes = derive_episodes(&snapshots, candidate.1.cutoff);
             let evidence = assess(&tx, &episodes, candidate, now)?;
-            let result = if evidence.matching_controls == 0 {
-                activate(&tx, id, now)?;
-                ActivationResult::Activated(evidence)
-            } else {
+            let recycled: bool = tx.query_row(
+                "SELECT shadow_since>created_at FROM join_rules WHERE id=?1",
+                [id],
+                |row| row.get(0),
+            )?;
+            let result = if evidence.matching_controls != 0 {
                 ActivationResult::ControlMatched
+            } else if recycled && evidence.blocking_reasons().next().is_some() {
+                ActivationResult::Reobserve
+            } else {
+                activate(&tx, &evidence, now)?;
+                ActivationResult::Activated(evidence)
             };
             tx.commit()?;
             Ok(result)
@@ -226,24 +301,13 @@ impl Db {
         chat: i64,
         user: i64,
         at: i64,
+        reason: &'static str,
     ) -> Result<Vec<i64>, DbError> {
-        self.change_join_rules(move |conn| {
-            let mut stmt = conn.prepare_cached(
-                "UPDATE join_rules SET state='suspended',state_changed_at=max(state_changed_at,?3)
-                 WHERE state IN ('shadow','active') AND id IN (
-                     SELECT h.rule_id FROM join_rule_hits h WHERE h.chat_id=?1 AND h.user_id=?2 AND h.first_at<=?3
-                 ) RETURNING id",
-            )?;
-            let mut ids = stmt
-                .query_map(params![chat, user, at], |row| row.get(0))?
-                .collect::<rusqlite::Result<Vec<i64>>>()?;
-            ids.sort_unstable();
-            Ok(ids)
-        })
-        .await
+        self.change_join_rules(move |conn| super::recovery::suspend_rules_for_member(conn, chat, user, at, reason))
+            .await
     }
 
-    pub(super) async fn change_join_rules<T, F>(&self, change: F) -> Result<T, DbError>
+    pub(in crate::db) async fn change_join_rules<T, F>(&self, change: F) -> Result<T, DbError>
     where
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> rusqlite::Result<T> + Send + 'static,

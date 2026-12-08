@@ -117,12 +117,17 @@ fn migration_is_additive_and_idempotent() {
         [],
     )
     .unwrap();
-    super::super::learner::migrate(&mut conn).unwrap();
+    // Seed the pre-safety-net join-rule schema before running the upgrade twice.
+    conn.execute_batch(TABLES).unwrap();
     conn.execute(
-        "INSERT INTO join_rules VALUES(1,'bio_destination+premium',?,'moderator_removal','active',1,1,1,'{}')",
+        "INSERT INTO join_rules(id,traits,cutoff,evidence_group,state,created_at,shadow_since,state_changed_at,proposal)
+         VALUES(1,'bio_destination+premium',?,'moderator_removal','active',1,1,1,'{}')",
         [CUTOFF],
     )
     .unwrap();
+    conn.execute("INSERT INTO join_rule_hits VALUES(1,?1,42,'ban',1,1)", [CHAT])
+        .unwrap();
+    super::super::learner::migrate(&mut conn).unwrap();
     super::super::learner::migrate(&mut conn).unwrap();
     assert_eq!(feature_schema(&conn), original);
     let shared_avatar: Option<bool> = conn
@@ -139,10 +144,57 @@ fn migration_is_additive_and_idempotent() {
     };
     assert_eq!(state("learner_feature_rules"), "shadow");
     assert_eq!(state("join_rules"), "active");
+    let prior_hit: String = conn
+        .query_row("SELECT action FROM join_rule_hits", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(prior_hit, "ban");
+    let safety_state: (Option<String>, Option<f64>) = conn
+        .query_row(
+            "SELECT suspension_reason,shadow_hourly_rate FROM join_rules WHERE id=1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(safety_state, (None, None));
     assert!(
         conn.execute("UPDATE learner_feature_rules SET state='active' WHERE id=1", [])
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn new_shadow_period_counts_repeat_accounts_only_after_a_fresh_hit() {
+    let db = Db::open(":memory:").await.unwrap();
+    let created = db
+        .finish_join_rule_mining(vec![proposal()], NOW - 20 * DAY, 1, Diagnostics::default())
+        .await
+        .unwrap();
+    let id = created[0].id;
+    db.record_join_rule_hits(vec![id], CHAT, 42, NOW - 19 * DAY)
+        .await
+        .unwrap();
+    db.call(move |conn| {
+        conn.execute(
+            "UPDATE join_rules SET shadow_since=?2,state_changed_at=?2 WHERE id=?1",
+            params![id, NOW],
+        )
+    })
+    .await
+    .unwrap();
+    for at in [NOW - 1, NOW + 2, NOW + 1, NOW - 1] {
+        db.record_join_rule_hits(vec![id], CHAT, 42, at).await.unwrap();
+    }
+    let dates = db
+        .call(move |conn| {
+            conn.query_row(
+                "SELECT first_at,last_at FROM join_rule_hits WHERE rule_id=?1 AND chat_id=?2 AND user_id=42",
+                params![id, CHAT],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(dates, (NOW + 1, NOW + 2));
 }
 
 #[tokio::test]
@@ -208,7 +260,7 @@ async fn invalid_stored_join_rules_do_not_break_matching_mining_or_pagination() 
     let db = Db::open(":memory:").await.unwrap();
     db.call(|conn| {
         conn.execute_batch(
-            "INSERT INTO join_rules VALUES
+            "INSERT INTO join_rules(id,traits,cutoff,evidence_group,state,created_at,shadow_since,state_changed_at,proposal) VALUES
              (-1,'bio_confirmed+latin_name',8000000000,'moderator_removal','shadow',1,1,1,'{}'),
              (2,'premium+bio_destination',8000000000,'moderator_removal','shadow',1,1,1,'{}'),
              (3,'bio_ad+premium',8000000000,'moderator_removal','disabled',1,1,1,'{}'),
@@ -358,7 +410,7 @@ async fn capture_snapshots_keep_posting_passers_and_exclude_join_bans_globally()
         .id;
     db.call(move |conn| {
         conn.execute(
-            "INSERT INTO join_rule_hits VALUES(?1,?2,?3,'ban',?4,?4)",
+            "INSERT INTO join_rule_hits(rule_id,chat_id,user_id,action,first_at,last_at) VALUES(?1,?2,?3,'ban',?4,?4)",
             params![id, OTHER_CHAT, removed, NOW],
         )
     })
@@ -379,7 +431,7 @@ async fn shared_avatar_freezes_two_distinct_prior_same_chat_removals_and_observa
         db.join_rule_profile(CHAT, user, 1, checked_at)
             .await
             .unwrap()
-            .and_then(|facts| rule.matches(&facts.traits(user, CUTOFF)))
+            .and_then(|(facts, _)| rule.matches(&facts.traits(user, CUTOFF)))
     };
     join(&db, CHAT, 42, at - 200, Some(avatar_profile("first"))).await;
     db.call(|conn| {
@@ -574,7 +626,7 @@ async fn join_profile_age_uses_direct_gate_time_for_runtime_and_mining() {
         let snapshot = db.join_rule_profile(CHAT, user, 1, NOW).await.unwrap();
         let mined = inputs.episodes.iter().find(|row| row.user == user).unwrap();
         assert_eq!(
-            snapshot.and_then(|facts| rule.matches(&facts.traits(user, CUTOFF))),
+            snapshot.and_then(|(facts, _)| rule.matches(&facts.traits(user, CUTOFF))),
             expected,
             "{user}"
         );

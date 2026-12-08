@@ -1011,10 +1011,29 @@ pub(crate) fn join_rule_list_entry(text: &mut String, rule: &crate::db::join_rul
 }
 
 pub(crate) const JOIN_RULE_UNBAN_BUTTON: &str = "🔓 誤判解封";
+pub(crate) const JOIN_RULE_BULK_UNBAN_BUTTON: &str = "🔓 解封近 24 小時的封鎖";
+pub(crate) const JOIN_RULE_APPEAL_UNBAN_BUTTON: &str = "🔓 解除封鎖";
 pub(crate) const JOIN_RULE_APPROVE_BUTTON: &str = "✅ 提前啟用";
 pub(crate) const JOIN_RULE_DISABLE_BUTTON: &str = "⛔ 停用";
 pub(crate) const JOIN_RULE_UNBAN_REASON: &str = "管理員解除了它的封鎖";
 pub(crate) const JOIN_RULE_LEGIT_REASON: &str = "它命中的帳號後來被判定為正常";
+pub(crate) const JOIN_RULE_HOLDOUT_REASON: &str = "保留對照的成員通過了驗證";
+
+pub(crate) fn join_rule_spike_reason(bans: i64, shadow_rate: f64) -> String {
+    format!("封鎖速度異常（每小時 {bans} 個，影子期間平均 {shadow_rate:.1} 個）")
+}
+
+pub(crate) fn join_rule_idle(id: i64) -> String {
+    format!("💤 入群規則 #{id} 已 14 天沒有命中，回到影子模式。")
+}
+
+pub(crate) fn join_rule_bulk_unban(id: i64, n: usize, kept: usize) -> String {
+    format!("🔓 已解除入群規則 #{id} 近 24 小時的 {n} 筆封鎖（{kept} 筆另有管理員封鎖，維持不變）。")
+}
+
+pub(crate) fn join_rule_appeal(id: i64, user: &str, chat_id: i64, labels: &str) -> String {
+    format!("📨 入群規則 #{id} 封鎖的帳號提出申訴\n對象 {user}｜群組 <code>{chat_id}</code>\n條件：{labels}")
+}
 
 pub(crate) fn join_rule_ban_notice(id: i64, user: &str, chat_id: i64, labels: &str) -> String {
     format!(

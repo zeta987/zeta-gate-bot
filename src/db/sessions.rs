@@ -1,5 +1,6 @@
 use rusqlite::{Connection, OptionalExtension, Row, ToSql, params, params_from_iter};
 
+use super::join_rules::suspend_holdout_rules_for_session;
 use super::{Db, DbError};
 
 pub const ACTIVE: [&str; 2] = ["pending", "review"];
@@ -330,8 +331,16 @@ impl Db {
 
     /// Move a session only if its current state is allowed. Returns whether a row was updated.
     pub async fn transition(&self, sid: &str, transition: Transition<'_>) -> Result<bool, DbError> {
+        Ok(self.transition_with_holdouts(sid, transition).await?.0)
+    }
+
+    pub(crate) async fn transition_with_holdouts(
+        &self,
+        sid: &str,
+        transition: Transition<'_>,
+    ) -> Result<(bool, Vec<i64>), DbError> {
         if transition.allowed_from.is_empty() {
-            return Ok(false);
+            return Ok((false, Vec::new()));
         }
 
         let sid = sid.to_owned();
@@ -345,7 +354,8 @@ impl Db {
             .map(|status| (*status).to_owned())
             .collect();
 
-        self.call(move |conn| {
+        let passed = status == "passed";
+        let transition = move |conn: &mut Connection| {
             let sql = format!(
                 "UPDATE sessions SET status=?, decided_at=coalesce(?, decided_at), reason=coalesce(?, reason), \
                  flags=coalesce(?, flags), expires_at=coalesce(?, expires_at) WHERE sid=? AND status IN ({}?)",
@@ -356,19 +366,28 @@ impl Db {
                 .iter()
                 .copied()
                 .chain(allowed.iter().map(|status| status as &dyn ToSql));
-            let update = |conn: &Connection| Ok(conn.execute(&sql, params_from_iter(params))? == 1);
-            if status != "passed" {
-                return update(conn);
+            let update = |conn: &Connection| -> rusqlite::Result<bool> {
+                Ok(conn.execute(&sql, params_from_iter(params))? == 1)
+            };
+            if !passed {
+                return Ok((update(conn)?, Vec::new()));
             }
             let tx = conn.transaction()?;
             let changed = update(&tx)?;
-            if changed {
+            let suspended = if changed {
                 remember_direct_pass(&tx, &sid)?;
-            }
+                suspend_holdout_rules_for_session(&tx, &sid, decided_at)?
+            } else {
+                Vec::new()
+            };
             tx.commit()?;
-            Ok(changed)
-        })
-        .await
+            Ok((changed, suspended))
+        };
+        if passed {
+            self.change_join_rules(transition).await
+        } else {
+            self.call(transition).await
+        }
     }
 
     pub async fn due_sessions(&self, now: i64) -> Result<Vec<Session>, DbError> {

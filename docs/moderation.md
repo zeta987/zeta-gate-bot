@@ -137,22 +137,32 @@ An entry becomes confirmed after one explicit admin confirmation, or after votes
 
 At a gated direct join, the bot counts the arrival in the raid windows and mutes the new member before applying
 active join rules. Admins, members added by admins, and approved members are exempt. With `JOIN_RULES=auto`,
-Enforce and Confirmed groups permanently ban matching joiners before creating a verification session or posting
-a prompt. The permanent ban also takes precedence over the temporary raid removal. Shadow and Off groups
-continue through the ordinary gate and record would-be hits. A refused ban also returns the joiner to the ordinary
-gate. Profile rules may wait up to 1.5 seconds through the learner's rate-limited join lookup.
+Enforce and Confirmed groups can permanently ban matching joiners before creating a verification session or posting
+a prompt. The permanent ban takes precedence over the temporary raid removal. The 10% holdout and accounts with a
+current exemption from the matching rule continue through the ordinary gate. Shadow and Off groups record would-be
+hits and continue through the ordinary gate. A refused ban also returns the joiner to the ordinary gate. Profile
+rules may wait up to 1.5 seconds through the learner's rate-limited join lookup.
 
-For a successful ban, the bot removes the join service message and sends the configured admin chat a notice with
-an unban button when that chat is separate from the source group. A rate-limited notice is retried once after
-Telegram's retry delay. The button requires current
-ban rights in the source group and a recorded ban by the specified rule. A successful unban, an admin release,
-or a human legitimate or undo moderation decision suspends matching shadow or active rules across all groups.
-See [Pattern learner](pattern-learner.md#join-rules) for activation thresholds and controls.
+For a successful ban, the bot removes the join service message and sends the configured admin chat a notice when
+that chat is separate from the source group. A rate-limited notice is retried once after Telegram's retry delay.
+The notice's individual unban button requires current ban rights in the source group and a current ban attributed
+to the specified rule. The notice and the rule's `/learned` entry also offer bulk unban to admin-chat administrators.
+Bulk unban suspends the rule and releases its current bans whose first hit was within the previous 24 hours.
+It keeps independent moderator bans in place and reports how many bans were released and kept.
 
-Ship enforcement together with the safeguards in ticket #11. The pre-ban decision in
-`src/gate/verifier/join_rules.rs` is the entry point for the 10% holdout, spike breaker and 24-hour rejoin exemption.
-The join-rule ban hits provide attribution for bulk unban and appeals. The hourly lifecycle pass is the entry point
-for idle-rule transitions.
+A member released from a rule ban gets a 24-hour exemption from that rule in that group. A successful unban,
+an admin release, or a human legitimate or undo moderation decision suspends matching shadow or active rules across
+groups. See [Pattern learner](pattern-learner.md#join-rules) for activation thresholds and automatic safeguards.
+
+An account with a current join-rule ban recorded in the previous 30 days can message the bot privately to appeal.
+The bot sends one card per account and rule to the admin chat, at most one card per account per 24 hours. The card
+shows the account, group and rule criteria. A moderator with current ban rights in the source group can release the
+ban from the card, which suspends the rule and starts the rejoin exemption. The bot replies in the account's
+Telegram language or the source group's default if Telegram did not supply a language.
+
+The bot's description explains the appeal route. Add the same line to your group description so someone who was
+blocked can find it: “If you were blocked from joining by mistake, send me a message explaining what happened and
+I'll pass it on to the group admins.” Link to the bot when placing the line in the group description.
 
 ## Warnings and quoted reports
 

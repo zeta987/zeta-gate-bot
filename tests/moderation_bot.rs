@@ -31,6 +31,10 @@ mod body_edits;
 mod carrier_differential;
 #[path = "moderation_bot/join_rule_actions.rs"]
 mod join_rule_actions;
+#[path = "moderation_bot/join_rule_recovery.rs"]
+mod join_rule_recovery;
+#[path = "moderation_bot/join_rule_safety.rs"]
+mod join_rule_safety;
 #[path = "moderation_bot/join_rules.rs"]
 mod join_rules;
 #[path = "moderation_bot/learner.rs"]

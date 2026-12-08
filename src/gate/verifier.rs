@@ -195,6 +195,7 @@ pub struct Verifier {
     admin_cache: Mutex<HashMap<(MemberKey, AdminCheck), (Instant, bool)>>,
     chat_administrators: Mutex<HashMap<i64, (Instant, Vec<ChatAdministrator>)>>,
     locks: Mutex<HashMap<MemberKey, Arc<AsyncMutex<()>>>>,
+    join_rule_ban_locks: Mutex<HashMap<i64, Arc<AsyncMutex<()>>>>,
     joining: Mutex<HashSet<MemberKey>>,
     raids: Mutex<HashMap<i64, Arc<RaidChat>>>,
     background: Mutex<Vec<JoinHandle<()>>>,
@@ -215,6 +216,7 @@ impl Verifier {
             admin_cache: Mutex::default(),
             chat_administrators: Mutex::default(),
             locks: Mutex::default(),
+            join_rule_ban_locks: Mutex::default(),
             joining: Mutex::default(),
             raids: Mutex::default(),
             background: Mutex::default(),
@@ -364,6 +366,14 @@ impl Verifier {
         self.user_mutex(chat_id, user_id).try_lock_owned().ok()
     }
 
+    pub(crate) async fn join_rule_ban_lock(&self, rule_id: i64) -> OwnedMutexGuard<()> {
+        let lock = {
+            let mut locks = self.join_rule_ban_locks.lock().expect("join rule ban locks poisoned");
+            Arc::clone(locks.entry(rule_id).or_default())
+        };
+        lock.lock_owned().await
+    }
+
     fn user_mutex(&self, chat_id: i64, user_id: i64) -> Arc<AsyncMutex<()>> {
         let mut locks = self.locks.lock().expect("user lock map poisoned");
         let key = (chat_id, user_id);
@@ -473,6 +483,7 @@ impl Verifier {
         member_language: Option<&str>,
         observation: Option<JoinObservation<'_>>,
     ) -> Result<DirectJoin, VerifierError> {
+        let sid = random_token::<18>()?;
         let member_language = normalize_language_code(member_language);
         let key = (chat.id, user.id);
         self.joining.lock().expect("joining members lock poisoned").insert(key);
@@ -533,7 +544,7 @@ impl Verifier {
         if matches!(restricted, Ok(true))
             && let Some(observation) = observation
             && let Some(rule) = self
-                .apply_join_rules(chat.id, user, observation, &raid_chat, &mut raid)
+                .apply_join_rules(chat.id, user, observation, &sid, &raid_chat, &mut raid)
                 .await
         {
             if let (Some(raid), Some(count)) = (&raid, threshold) {
@@ -548,7 +559,6 @@ impl Verifier {
         }
         let joins = raid_chat.joins.lock().await;
         self.attach_new_raid(&mut raid, chat.id, user.id).await?;
-        let sid = random_token::<18>()?;
         let name = user_name(user);
         let new_session = NewSession {
             sid: &sid,
@@ -815,13 +825,15 @@ impl Verifier {
                 let raid_chat = self.raid_chat(chat_id);
                 let mut activity = raid_chat.joins.lock().await;
                 let now = self.clock.unix_seconds();
-                if self
+                let (passed, suspended) = self
                     .db
-                    .transition(&session.sid, transition_at("passed", now, &reason))
-                    .await?
-                {
+                    .transition_with_holdouts(&session.sid, transition_at("passed", now, &reason))
+                    .await?;
+                if passed {
                     activity.record_outcome(&session, now, true);
                     drop(activity);
+                    self.announce_join_rule_suspensions(&suspended, texts::JOIN_RULE_HOLDOUT_REASON)
+                        .await;
                     self.delete_prompt(&session).await;
                     self.db.clear_failures(chat_id, user_id).await?;
                     self.db.clear_gate_strikes(chat_id, user_id).await?;
@@ -1327,17 +1339,19 @@ impl Verifier {
             let payload = serde_json::to_string(&payload).expect("permission payload consists of primitive types");
             let raid_chat = self.raid_chat(current.chat_id);
             let mut activity = raid_chat.joins.lock().await;
-            let Some(id) = self
+            let (permission, suspended) = self
                 .db
-                .pass_and_enqueue_permission(&current.sid, now, &reason, flags, kind, &payload)
-                .await?
-            else {
+                .pass_and_enqueue_permission_with_holdouts(&current.sid, now, &reason, flags, kind, &payload)
+                .await?;
+            let Some(id) = permission else {
                 return Ok(false);
             };
             if count_outcome {
                 activity.record_outcome(&current, now, true);
             }
             drop(activity);
+            self.announce_join_rule_suspensions(&suspended, texts::JOIN_RULE_HOLDOUT_REASON)
+                .await;
             self.apply_pending_permission(id).await?;
             self.capture_gate(session, now, Event::Verified).await;
             return Ok(true);
@@ -1346,9 +1360,12 @@ impl Verifier {
             flags,
             ..transition_at("passed", now, &reason)
         };
-        if !self.db.transition(&session.sid, transition).await? {
+        let (passed, suspended) = self.db.transition_with_holdouts(&session.sid, transition).await?;
+        if !passed {
             return Ok(false);
         }
+        self.announce_join_rule_suspensions(&suspended, texts::JOIN_RULE_HOLDOUT_REASON)
+            .await;
         if let Some(query_id) = guard_query(session) {
             safe(
                 self.bot
@@ -2164,9 +2181,15 @@ impl Verifier {
         loop {
             match self.sweep_once().await {
                 Ok(_) if last_prune.is_none_or(|last| last.elapsed() > PRUNE_INTERVAL) => {
-                    match self.db.prune(self.clock.unix_seconds()).await {
+                    let now = self.clock.unix_seconds();
+                    match self.db.prune(now).await {
                         Ok(()) => last_prune = Some(Instant::now()),
                         Err(error) => tracing::error!(%error, "verification prune failed"),
+                    }
+                    if !self.settings.learner_on && self.settings.join_rules != crate::config::JoinRulesMode::Off {
+                        // Existing active rules can still enforce when learning is disabled.
+                        crate::learner::check_join_rule_lifecycle(&self.settings, &self.db, &self.bot, now, false)
+                            .await;
                     }
                 }
                 Ok(_) => {}

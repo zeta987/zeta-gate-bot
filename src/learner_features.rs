@@ -1037,7 +1037,7 @@ impl Worker {
         } else if evaluate_join {
             if let Some(reply) = join_waiter
                 && !reply.is_closed()
-                && let Ok(Some(snapshot)) = self.db.join_rule_profile(chat, user, request.episode, at).await
+                && let Ok(Some((snapshot, _))) = self.db.join_rule_profile(chat, user, request.episode, at).await
                 && reply.send(snapshot).is_ok()
             {
                 return;
@@ -1052,7 +1052,7 @@ impl Worker {
     async fn record_join_profile_hits(&self, request: Request, at: i64) -> Result<(), crate::db::DbError> {
         let rules = self.db.live_join_rules().await?;
         if rules.iter().any(|rule| rule.rule.needs_profile())
-            && let Some(snapshot) = self
+            && let Some((snapshot, gate_at)) = self
                 .db
                 .join_rule_profile(request.chat, request.user, request.episode, at)
                 .await?
@@ -1066,7 +1066,7 @@ impl Worker {
                 .map(|rule| rule.id)
                 .collect();
             self.db
-                .record_join_rule_hits(hits, request.chat, request.user, at)
+                .record_join_rule_hits(hits, request.chat, request.user, gate_at)
                 .await?;
         }
         Ok(())

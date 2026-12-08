@@ -359,7 +359,7 @@ async fn a_profile_rule_waits_for_the_complete_join_time_lookup() {
         (!rows.is_empty()).then_some(rows)
     })
     .await;
-    assert_eq!(rows, [(rule, ACCOUNT, "shadow".into(), NOW + 180, NOW + 180)]);
+    assert_eq!(rows, [(rule, ACCOUNT, "shadow".into(), NOW, NOW)]);
     assert!(fixture.calls("banChatMember").is_empty());
     worker.abort();
     assert!(worker.await.unwrap_err().is_cancelled());

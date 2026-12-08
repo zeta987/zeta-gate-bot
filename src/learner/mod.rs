@@ -136,9 +136,15 @@ pub(crate) fn since(settings: &Settings, now: i64) -> i64 {
 
 pub(crate) async fn check_join_rule_lifecycle(settings: &Arc<Settings>, db: &Db, bot: &Bot, now: i64, force: bool) {
     match db.advance_join_rule_lifecycle(settings.clone(), now, force).await {
-        Ok(activated) => {
+        Ok(changes) => {
             if let Some(chat) = settings.admin_chat_id.filter(|&chat| chat != 0) {
-                for rule in activated {
+                for id in changes.idle {
+                    let text = texts::join_rule_idle(id);
+                    if let Err(error) = bot.send_plain_message(chat, &text, Default::default()).await {
+                        tracing::warn!(rule_id = id, code = error.code, "could not announce idle join rule");
+                    }
+                }
+                for rule in changes.activated {
                     let label = rule.rule.label();
                     let text = texts::join_rule_activated(rule.id, &label, rule.hits, rule.removed, rule.controls);
                     if let Err(error) = bot.send_plain_message(chat, &text, Default::default()).await {

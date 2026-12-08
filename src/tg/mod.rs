@@ -424,6 +424,14 @@ impl Bot {
         self.call("setMySettings", json!(settings)).await
     }
 
+    pub async fn set_my_description(&self, description: &str, language_code: Option<&str>) -> Result<bool, TgError> {
+        let mut body = json!({"description": description});
+        if let Some(language_code) = language_code {
+            body["language_code"] = json!(language_code);
+        }
+        self.call("setMyDescription", body).await
+    }
+
     pub async fn leave_chat(&self, chat_id: i64) -> Result<bool, TgError> {
         self.call("leaveChat", json!({"chat_id": chat_id})).await
     }

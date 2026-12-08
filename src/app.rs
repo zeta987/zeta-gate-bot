@@ -20,6 +20,7 @@ use crate::gate::{
     capd::{CapClient, CapConfig},
     verifier::Verifier,
 };
+use crate::locale::Locale;
 use crate::tg::{
     Bot,
     http::HttpTelegram,
@@ -359,6 +360,21 @@ async fn configure_bot(bot: &Bot, settings: &Settings) {
             Err(error) => tracing::warn!(chat_id, %error, "Telegram chat is not reachable"),
         }
     }
+    for (language_code, locale) in [
+        (None, settings.group_language),
+        (Some("en"), Locale::En),
+        (Some("ja"), Locale::Ja),
+        (Some("ru"), Locale::Ru),
+        (Some("zh"), Locale::from_telegram("zh", settings.group_language)),
+    ] {
+        let description = texts::group(locale).bot_description;
+        let language = language_code.unwrap_or("default");
+        match bot.set_my_description(description, language_code).await {
+            Ok(true) => {}
+            Ok(false) => tracing::warn!(language, "Telegram declined bot description registration"),
+            Err(error) => tracing::warn!(language, error = %error.code, "Telegram bot description registration failed"),
+        }
+    }
 }
 
 fn init_logging(level: &str) -> Result<(), Error> {
@@ -447,7 +463,7 @@ mod tests {
         .unwrap();
         configure_bot(&bot, &settings).await;
         let calls = api.calls();
-        assert_eq!(calls.len(), 4);
+        assert_eq!(calls.len(), 9);
         assert_eq!(calls[0].0, "setMyCommands");
         assert_eq!(calls[0].1["scope"]["type"], "all_group_chats");
         assert_eq!(calls[0].1["commands"][0]["command"], "kick");
@@ -464,6 +480,57 @@ mod tests {
             calls[3],
             ("getChatMember".to_owned(), json!({"chat_id":-100123,"user_id":5}))
         );
+    }
+
+    #[tokio::test]
+    async fn startup_registers_five_bot_descriptions_even_when_some_calls_fail() {
+        const EN: &str = "I'm a join verification bot 🛡️\n\
+            When someone joins a group, I ask them to complete a quick human check to keep spam bots out.\n\n\
+            If you were blocked from joining by mistake, send me a message explaining what happened and I'll pass it on to the group admins.";
+        const JA: &str = "参加認証ボットです 🛡️\n\
+            新しいメンバーがグループに参加すると、自動で参加する広告ボットを防ぐため、人間であることを確認する簡単な認証をお願いしています。\n\n\
+            誤判定でグループに参加できなくなった場合は、直接メッセージで状況を教えてください。グループの管理者に伝えて対応してもらいます。";
+        const RU: &str = "Я бот для проверки при вступлении 🛡️\n\
+            Когда в группу вступает новый участник, я прошу его пройти простую проверку, чтобы убедиться, что это реальный человек, и отсеять рекламных ботов, которые автоматически добавляются в группы.\n\n\
+            Если вас по ошибке не пускают в группу, напишите мне, что произошло, — я передам сообщение администраторам группы, чтобы они разобрались.";
+        const ZH_TW: &str = "我是入群驗證機器人 🛡️\n\
+            新成員加入群組時，我會請對方完成一次簡單的真人驗證，擋掉自動加群的廣告機器人。\n\n\
+            如果你被誤判而無法加入群組，可以直接傳訊息給我說明，我會轉交給群組管理員處理。";
+        const ZH_CN: &str = "我是入群验证机器人 🛡️\n\
+            新成员加入群组时，我会请对方完成一次简单的真人验证，挡掉自动加群的广告机器人。\n\n\
+            如果你被误判而无法加入群组，可以直接给我发消息说明，我会转交给群组管理员处理。";
+
+        for (group_language, default, chinese) in [("ja", JA, ZH_TW), ("zh-CN", ZH_CN, ZH_CN)] {
+            let api = Arc::new(FakeTelegram::default());
+            api.push_result("setMyDescription", Err(crate::tg::TgError::new(500, "unavailable")));
+            api.push_result("setMyDescription", Ok(json!(false)));
+            let bot = Bot::new(api.clone(), 5, "ExampleBot");
+            let settings = Settings::from_pairs([
+                ("BOT_TOKEN", "example"),
+                ("CAP_ADMIN_KEY", "example"),
+                ("PUBLIC_BASE_URL", "https://example.test"),
+                ("GROUP_LANGUAGE", group_language),
+            ])
+            .unwrap();
+
+            configure_bot(&bot, &settings).await;
+
+            let bodies: Vec<_> = api
+                .calls()
+                .into_iter()
+                .filter_map(|(method, body)| (method == "setMyDescription").then_some(body))
+                .collect();
+            assert_eq!(
+                bodies,
+                [
+                    json!({"description": default}),
+                    json!({"description": EN, "language_code": "en"}),
+                    json!({"description": JA, "language_code": "ja"}),
+                    json!({"description": RU, "language_code": "ru"}),
+                    json!({"description": chinese, "language_code": "zh"}),
+                ]
+            );
+        }
     }
 
     #[tokio::test]
@@ -534,7 +601,7 @@ mod tests {
         .unwrap();
         configure_bot(&bot, &settings).await;
         let calls = api.calls();
-        assert_eq!(calls.len(), 4);
+        assert_eq!(calls.len(), 9);
         assert_eq!(calls[3].0, "setMyCommands");
         let scoped = &calls[3].1;
         assert_eq!(scoped["scope"], json!({"type":"chat","chat_id":123}));
@@ -576,7 +643,12 @@ mod tests {
                 "setMyCommands",
                 "setMySettings",
                 "setMyCommands",
-                "getChatMember"
+                "getChatMember",
+                "setMyDescription",
+                "setMyDescription",
+                "setMyDescription",
+                "setMyDescription",
+                "setMyDescription",
             ]
         );
     }

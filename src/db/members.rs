@@ -42,7 +42,7 @@ pub(super) fn store_ban(
     conn.execute(
         "INSERT INTO bans (chat_id, user_id, name, username, banned_at, by_id) VALUES (?,?,?,?,?,?)
          ON CONFLICT(chat_id, user_id) DO UPDATE SET name=excluded.name, username=excluded.username,
-         banned_at=excluded.banned_at, by_id=excluded.by_id",
+         banned_at=excluded.banned_at, by_id=excluded.by_id, join_rule_id=NULL",
         params![chat_id, user_id, name, username, now, by_id],
     )?;
     Ok(())

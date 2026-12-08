@@ -145,7 +145,8 @@ impl Fixture {
 
     fn seed_shadow_rule(&self, shadow_since: i64) {
         self.sql.execute(
-            "INSERT INTO join_rules VALUES(1,'bio_destination+new_account',?1,'moderator_removal','shadow',?2,?2,?2,'{}')",
+            "INSERT INTO join_rules(id,traits,cutoff,evidence_group,state,created_at,shadow_since,state_changed_at,proposal)
+             VALUES(1,'bio_destination+new_account',?1,'moderator_removal','shadow',?2,?2,?2,'{}')",
             params![CUTOFF, shadow_since],
         ).unwrap();
     }
@@ -632,13 +633,14 @@ async fn persisted_gate_outcomes_propose_independently_and_a_join_rule_ban_remov
         }
         if banned {
             fixture.sql.execute(
-                "INSERT INTO join_rules VALUES(1,'latin_name+new_account+premium',?1,'moderator_removal','disabled',?2,?2,?2,'{}')",
+                "INSERT INTO join_rules(id,traits,cutoff,evidence_group,state,created_at,shadow_since,state_changed_at,proposal)
+                 VALUES(1,'latin_name+new_account+premium',?1,'moderator_removal','disabled',?2,?2,?2,'{}')",
                 params![CUTOFF, NOW - DAY],
             ).unwrap();
             fixture
                 .sql
                 .execute(
-                    "INSERT INTO join_rule_hits VALUES(1,?1,1,'ban',?2,?2)",
+                    "INSERT INTO join_rule_hits(rule_id,chat_id,user_id,action,first_at,last_at) VALUES(1,?1,1,'ban',?2,?2)",
                     params![ADMIN_CHAT, NOW - DAY],
                 )
                 .unwrap();
@@ -670,7 +672,7 @@ async fn join_rule_activation_uses_fixed_windows_frozen_traits_and_all_automatic
     fixture
         .sql
         .execute(
-            "INSERT INTO join_rule_hits VALUES(1,?1,?2,'ban',?3,?3)",
+            "INSERT INTO join_rule_hits(rule_id,chat_id,user_id,action,first_at,last_at) VALUES(1,?1,?2,'ban',?3,?3)",
             params![ADMIN_CHAT, CUTOFF + 5, NOW - DAY],
         )
         .unwrap();
@@ -723,7 +725,7 @@ async fn join_rule_activation_uses_fixed_windows_frozen_traits_and_all_automatic
     fixture
         .sql
         .execute(
-            "INSERT INTO join_rule_hits VALUES(1,?1,220,'shadow',?2,?2)",
+            "INSERT INTO join_rule_hits(rule_id,chat_id,user_id,action,first_at,last_at) VALUES(1,?1,220,'shadow',?2,?2)",
             params![CHAT, shadow - 1],
         )
         .unwrap();

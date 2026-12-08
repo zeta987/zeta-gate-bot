@@ -2,8 +2,11 @@
 
 mod enforcement;
 mod lifecycle;
+mod recovery;
 
 pub(crate) use lifecycle::ActivationResult;
+pub(super) use lifecycle::suspend_holdout_rules_for_session;
+pub(crate) use recovery::JoinRuleBanSource;
 
 use std::collections::{HashSet, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
@@ -74,7 +77,16 @@ pub(super) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     if !super::migrate::has_column(conn, "learner_state", "join_rule_lifecycle_at")? {
         conn.execute_batch("ALTER TABLE learner_state ADD COLUMN join_rule_lifecycle_at INTEGER;")?;
     }
-    Ok(())
+    if !super::migrate::has_column(conn, "join_rules", "suspension_reason")? {
+        conn.execute_batch("ALTER TABLE join_rules ADD COLUMN suspension_reason TEXT;")?;
+    }
+    if !super::migrate::has_column(conn, "join_rules", "shadow_hourly_rate")? {
+        conn.execute_batch("ALTER TABLE join_rules ADD COLUMN shadow_hourly_rate REAL;")?;
+    }
+    if !super::migrate::has_column(conn, "join_rule_hits", "holdout_sid")? {
+        conn.execute_batch("ALTER TABLE join_rule_hits ADD COLUMN holdout_sid TEXT;")?;
+    }
+    recovery::migrate(conn)
 }
 
 pub(super) fn prune(conn: &Connection, now: i64) -> rusqlite::Result<()> {
@@ -88,7 +100,7 @@ pub(super) fn prune(conn: &Connection, now: i64) -> rusqlite::Result<()> {
         "DELETE FROM join_rule_ban_notices WHERE banned_at<?1",
         [now.saturating_sub(CONTROL_WINDOW)],
     )?;
-    Ok(())
+    recovery::prune(conn, now)
 }
 
 #[cfg(test)]
@@ -122,6 +134,7 @@ pub(crate) struct ListedRule {
     pub rule: JoinRule,
     pub state: String,
     pub shadow_accounts: i64,
+    pub can_approve_early: bool,
 }
 
 pub(crate) struct Inputs {
@@ -527,17 +540,19 @@ impl Db {
         user: i64,
         episode: i64,
         at: i64,
-    ) -> Result<Option<JoinSnapshot>, DbError> {
+    ) -> Result<Option<(JoinSnapshot, i64)>, DbError> {
         self.call(move |conn| {
             let fields = snapshot_fields();
             conn.prepare_cached(&format!(
-                "SELECT {fields} FROM learner_member_features f WHERE f.chat_id=?1 AND f.user_id=?3 AND f.episode=?4
+                "SELECT f.direct_gate_at,{fields} FROM learner_member_features f WHERE f.chat_id=?1 AND f.user_id=?3 AND f.episode=?4
                    AND f.direct_gate_at IS NOT NULL AND f.join_profile_fetched_at<=?2
                    AND NOT coalesce(f.is_admin,0) AND f.expires_at>?2
                    AND f.episode=(SELECT episode FROM learner_member_features WHERE chat_id=?1 AND user_id=?3 {latest})",
                 latest = super::learner_features::LATEST,
             ))?
-            .query_row(params![chat, at, user, episode], |row| JoinSnapshot::from_row(row, 0))
+            .query_row(params![chat, at, user, episode], |row| {
+                Ok((JoinSnapshot::from_row(row, 1)?, row.get(0)?))
+            })
             .optional()
         }).await
     }
@@ -561,12 +576,16 @@ impl Db {
                 let mut insert = tx.prepare_cached(
                     "INSERT INTO join_rule_hits(rule_id,chat_id,user_id,action,first_at,last_at)
                      SELECT id,?2,?3,'shadow',?4,?4 FROM join_rules
-                     WHERE id=?1 AND state IN ('shadow','active') AND created_at<=?4
+                     WHERE id=?1 AND state IN ('shadow','active') AND shadow_since<=?4
                      ON CONFLICT(rule_id,chat_id,user_id,action)
-                     DO UPDATE SET first_at=min(first_at,excluded.first_at),last_at=max(last_at,excluded.last_at)",
+                     DO UPDATE SET first_at=CASE WHEN first_at < (SELECT shadow_since FROM join_rules
+                         WHERE id=?1 AND shadow_since>created_at) THEN excluded.first_at
+                         ELSE min(first_at,excluded.first_at) END,last_at=max(last_at,excluded.last_at)",
                 )?;
                 for id in rule_ids {
-                    insert.execute(params![id, chat, user, at])?;
+                    if !recovery::has_join_rule_exemption(&tx, id, chat, user, at)? {
+                        insert.execute(params![id, chat, user, at])?;
+                    }
                 }
             }
             tx.commit()
@@ -601,7 +620,7 @@ impl Db {
             let mut stmt = conn.prepare_cached(
                 "SELECT id,traits,cutoff,state,(
                     SELECT count(DISTINCT user_id) FROM join_rule_hits h WHERE h.rule_id=join_rules.id AND h.action='shadow'
-                 ) FROM join_rules ORDER BY id DESC",
+                 ), state='shadow' AND shadow_since=created_at FROM join_rules ORDER BY id DESC",
             )?;
             let mut rows = stmt.query([])?;
             let mut page = Vec::new();
@@ -617,6 +636,7 @@ impl Db {
                     rule,
                     state: state.to_owned(),
                     shadow_accounts: row.get(4)?,
+                    can_approve_early: row.get(5)?,
                 });
             }
             Ok(page)

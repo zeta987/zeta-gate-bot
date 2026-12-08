@@ -270,8 +270,9 @@ impl Dispatcher {
             } else {
                 None
             };
+            // Zero attributes an anonymous moderator's ban without a user identity.
             if !self
-                .ban_member_and_freeze(chat_id, &target, actor.map(|actor| actor.id), admin_kick)
+                .ban_member_and_freeze(chat_id, &target, Some(learning_actor), admin_kick)
                 .await?
             {
                 drop(guard);
@@ -465,6 +466,7 @@ impl Dispatcher {
                 .await;
             return Ok(());
         }
+        let guard = self.verifier.user_lock(chat_id, prompt.target_id).await;
         let target = member_user(&self.bot, chat_id, prompt.target_id).await;
         let target_link = texts::mention(target.id, &full_name(&target));
         let problem = if self.verifier.is_admin(chat_id, prompt.target_id).await {
@@ -483,7 +485,10 @@ impl Dispatcher {
             return Ok(());
         }
         let anchor = (prompt.target_message_id != 0).then_some(prompt.target_message_id);
-        let deleted = self.ban_and_purge(chat_id, &target, anchor, None, false).await?;
+        let deleted = self
+            .ban_and_purge(chat_id, &target, anchor, Some(prompt.actor_id), false)
+            .await?;
+        drop(guard);
         let actor = texts::mention(query.from.id, &full_name(&query.from));
         if let Some(command_id) = command_id {
             self.verifier.delete_later(chat_id, vec![command_id], 0);

@@ -144,6 +144,8 @@ impl Dispatcher {
                 data if data.starts_with("k:") => self.on_kick_button(&query, data).await,
                 data if data.starts_with("ub:") => self.on_unban_button(&query, data).await,
                 data if data.starts_with("ju:") => self.on_join_rule_unban(&query, data).await,
+                data if data.starts_with("jb:") => self.on_join_rule_bulk_unban(&query, data).await,
+                data if data.starts_with("jp:") => self.on_join_rule_appeal_unban(&query, data).await,
                 data if data.starts_with("jr:") => self.on_join_rule_button(&query, data).await,
                 data if data.starts_with("mc:") => self.on_moderation_button(&query, data).await,
                 data if data.starts_with("pd:") => self.on_probe_button(&query, data).await,
@@ -268,6 +270,16 @@ impl Dispatcher {
                 self.send_to_message(message, texts::group(locale).help_private, None, false)
                     .await?;
                 Ok(())
+            }
+            (false, "private", None)
+                if message
+                    .text
+                    .as_deref()
+                    .filter(|text| !text.is_empty())
+                    .or(message.caption.as_deref())
+                    .is_none_or(|text| !text.trim_start().starts_with('/')) =>
+            {
+                self.on_join_rule_appeal(message).await
             }
             _ => {
                 if group && (!message.new_chat_members.is_empty() || message.left_chat_member.is_some()) {

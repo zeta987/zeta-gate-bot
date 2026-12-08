@@ -110,14 +110,31 @@ impl Dispatcher {
         if chat.kind == "supergroup"
             && event.date > 0
             && event.old_chat_member.user.id == user.id
+            && event.from.id > 0
             && event.from.id != self.bot.id
-            && ((event.old_chat_member.status == "kicked") != (new.status == "kicked"))
-            && let Err(error) = self
-                .db
-                .invalidate_native_join_rule_ban(chat.id, user.id, event.date)
-                .await
+            && event.from.id != user.id
         {
-            tracing::warn!(chat_id = chat.id, user_id = user.id, %error, "could not reconcile join rule ban provenance");
+            let old = &event.old_chat_member;
+            let result = if new.status == "kicked" && (old.status != "kicked" || old.until_date != new.until_date) {
+                self.db
+                    .attribute_native_join_rule_reban(chat.id, user.id, event.date, event.from.id)
+                    .await
+            } else if old.status == "kicked" && new.status != "kicked" {
+                self.db
+                    .reconcile_native_join_rule_unban(chat.id, user.id, event.date)
+                    .await
+            } else {
+                Ok(())
+            };
+            if let Err(error) = result {
+                tracing::warn!(chat_id = chat.id, user_id = user.id, %error, "could not reconcile join rule ban provenance");
+            }
+        }
+        let by_user = (event.from.id > 0).then_some(event.from.id);
+        if was_in && now_in {
+            // Settle a pending gate before generic human-outcome suspension so
+            // a holdout pass keeps its own suspension reason.
+            self.verifier.on_member_changed(chat.id, new, by_user).await?;
         }
         if chat.kind == "supergroup"
             && event.date > 0
@@ -144,7 +161,6 @@ impl Dispatcher {
                     .await;
             }
         }
-        let by_user = (event.from.id > 0).then_some(event.from.id);
         let removed_member = was_in && event.old_chat_member.user.id == user.id && event.date > 0;
         let native_ban = removed_member
             && chat.kind == "supergroup"
@@ -178,7 +194,6 @@ impl Dispatcher {
         }
         if was_in {
             if now_in {
-                self.verifier.on_member_changed(chat.id, new, by_user).await?;
                 if !user.is_bot {
                     self.capture_feature(
                         chat.id,

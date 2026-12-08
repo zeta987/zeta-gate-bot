@@ -3,7 +3,7 @@ use rusqlite::{Connection, params};
 use super::learner::{admin_command, wait_for};
 use super::*;
 
-async fn fixture(mode: &str, join_mode: &str) -> (tempfile::TempDir, Fixture, Connection) {
+pub(super) async fn fixture(mode: &str, join_mode: &str) -> (tempfile::TempDir, Fixture, Connection) {
     let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
     let path = dir.path().join("join-rule-actions.db");
     let fixture = Fixture::open_at(
@@ -20,7 +20,7 @@ async fn fixture(mode: &str, join_mode: &str) -> (tempfile::TempDir, Fixture, Co
     (dir, fixture, Connection::open(path).unwrap())
 }
 
-fn seed_rule(conn: &Connection, state: &str, cutoff: i64) -> i64 {
+pub(super) fn seed_rule(conn: &Connection, state: &str, cutoff: i64) -> i64 {
     let count: i64 = conn
         .query_row("SELECT count(*) FROM join_rules", [], |row| row.get(0))
         .unwrap();
@@ -47,12 +47,12 @@ fn seed_hit(conn: &Connection, rule: i64, user: i64, action: &str) {
     .unwrap();
 }
 
-fn state(conn: &Connection, rule: i64) -> String {
+pub(super) fn state(conn: &Connection, rule: i64) -> String {
     conn.query_row("SELECT state FROM join_rules WHERE id=?", [rule], |row| row.get(0))
         .unwrap()
 }
 
-async fn native_change(fixture: &Fixture, actor: i64, account: i64, before: &str, after: &str) {
+pub(super) async fn native_change(fixture: &Fixture, actor: i64, account: i64, before: &str, after: &str) {
     fixture
         .dispatch(
             "chat_member",
@@ -83,6 +83,7 @@ async fn join_rule_actions_render_in_learned_and_digest_and_follow_learner_admin
     let row = json!([
         {"callback_data":approve,"text":"✅ 提前啟用"},
         {"callback_data":disable,"text":"⛔ 停用"},
+        {"callback_data":format!("jb:{rule}"),"text":"🔓 解封近 24 小時的封鎖"},
     ]);
     assert_eq!(list["reply_markup"]["inline_keyboard"][0], row);
 
@@ -196,6 +197,15 @@ async fn join_rule_actions_notice_requires_exact_hit_and_fresh_source_rights() {
     assert_eq!(state(&conn, rule), "suspended");
     assert_eq!(state(&conn, shadow), "suspended");
     assert_eq!(state(&conn, disabled), "disabled");
+    assert_eq!(
+        conn.query_row(
+            "SELECT until FROM join_rule_exemptions WHERE (rule_id,chat_id,user_id)=(?,?,?)",
+            params![rule, CHAT, SENDER],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap(),
+        NOW + 86_400
+    );
     let edit = fixture.calls("editMessageText").pop().unwrap();
     assert_eq!(edit["chat_id"], CARD_CHAT);
     assert_eq!(edit["message_id"], 501);

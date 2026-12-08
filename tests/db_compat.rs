@@ -120,7 +120,7 @@ async fn raid_migration_adds_tables_and_preserves_their_data_on_reopen() {
 }
 
 #[tokio::test]
-async fn adopts_python_fixture_in_place_without_changing_legacy_schema_or_rows() {
+async fn adopts_python_fixture_in_place_with_additive_columns_and_preserves_legacy_rows() {
     let (_dir, path) = fixture_copy();
     let before = Connection::open(&path).unwrap();
     let legacy_tables: Vec<String> = before
@@ -154,14 +154,15 @@ async fn adopts_python_fixture_in_place_without_changing_legacy_schema_or_rows()
     let migrated_fixture = Connection::open(expected_path).unwrap();
     migrated_fixture
         .execute_batch(
-            "ALTER TABLE sessions ADD COLUMN prompt_at INTEGER;
+            "ALTER TABLE bans ADD COLUMN join_rule_id INTEGER;
+         ALTER TABLE sessions ADD COLUMN prompt_at INTEGER;
          ALTER TABLE sessions ADD COLUMN unstarted_timeout_at INTEGER;
          CREATE INDEX IF NOT EXISTS sessions_unstarted_timeout ON sessions(unstarted_timeout_at)
             WHERE unstarted_timeout_at IS NOT NULL;",
         )
         .unwrap();
     let mut expected = expected;
-    expected.extend(legacy_snapshot(&migrated_fixture, &["sessions".into()]));
+    expected.extend(legacy_snapshot(&migrated_fixture, &["bans".into(), "sessions".into()]));
 
     for _ in 0..2 {
         let db = Db::open(&path).await.unwrap();

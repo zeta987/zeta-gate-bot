@@ -48,6 +48,14 @@ pub(super) const CATALOG: GroupCatalog = GroupCatalog {
         "/unban — Admins only, unban a user. Run without arguments to list recent bans and tap a button; or use /unban @user or /unban name.\n",
         "/help — Show this help message",
     ),
+    appeal_received: "📨 I've received your appeal and will pass it on to the group admins to check. If they confirm it was a mistake, you'll be able to rejoin the group once they lift the ban.",
+    appeal_repeat: "Your appeal has already been sent. Please wait for the admins to review it.",
+
+    bot_description: concat!(
+        "I'm a join verification bot 🛡️\n",
+        "When someone joins a group, I ask them to complete a quick human check to keep spam bots out.\n\n",
+        "If you were blocked from joining by mistake, send me a message explaining what happened and I'll pass it on to the group admins.",
+    ),
 
     join_prompt: "👋 Welcome, {user}!\nPlease tap the button below within <b>{timeout}</b> to complete human verification. You're muted until verified.\nIf time runs out, you'll be removed from the group; timing out a second time within 7 days without starting verification results in a permanent ban.",
     join_prompt_extra: "Please tap the button below within <b>{timeout}</b> to complete human verification. You're muted until verified.\nIf time runs out, you'll be removed from the group; timing out a second time within 7 days without starting verification results in a permanent ban.",

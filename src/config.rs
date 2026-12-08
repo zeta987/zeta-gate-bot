@@ -140,6 +140,9 @@ pub struct Settings {
     pub account_scan: bool,
     pub raid_joins_per_minute: usize,
     pub raid_joins_per_5_minutes: usize,
+    pub raid_min_resolved_outcomes: usize,
+    pub raid_max_pass_percent: u8,
+    pub raid_rate_limit_min_joins_per_minute: usize,
     pub raid_min_seconds: i64,
     pub raid_end_below_joins_per_5_minutes: usize,
     pub probation_seconds: i64,
@@ -191,6 +194,12 @@ impl fmt::Debug for Settings {
             .field("attest_mode", &self.attest_mode)
             .field("raid_joins_per_minute", &self.raid_joins_per_minute)
             .field("raid_joins_per_5_minutes", &self.raid_joins_per_5_minutes)
+            .field("raid_min_resolved_outcomes", &self.raid_min_resolved_outcomes)
+            .field("raid_max_pass_percent", &self.raid_max_pass_percent)
+            .field(
+                "raid_rate_limit_min_joins_per_minute",
+                &self.raid_rate_limit_min_joins_per_minute,
+            )
             .field("raid_min_seconds", &self.raid_min_seconds)
             .field(
                 "raid_end_below_joins_per_5_minutes",
@@ -328,8 +337,18 @@ impl Settings {
         let raid_count = |name, default| {
             usize::try_from(raid_positive(name, default)?).map_err(|_| SettingsError::Invalid {
                 name,
-                expected: "a positive join count",
+                expected: "a positive count",
             })
+        };
+        let raid_max_pass_percent = match lookup("RAID_MAX_PASS_PERCENT")? {
+            Some(value) => parse_decimal_i64(&value)
+                .and_then(|value| u8::try_from(value).ok())
+                .filter(|&value| value <= 100)
+                .ok_or(SettingsError::Invalid {
+                    name: "RAID_MAX_PASS_PERCENT",
+                    expected: "an integer from 0 to 100",
+                })?,
+            None => 20,
         };
 
         let bot_token = required("BOT_TOKEN")?;
@@ -468,6 +487,9 @@ impl Settings {
             account_scan: strict_boolean("ACCOUNT_SCAN", true)?,
             raid_joins_per_minute: raid_count("RAID_JOINS_PER_MINUTE", 10)?,
             raid_joins_per_5_minutes: raid_count("RAID_JOINS_PER_5_MINUTES", 15)?,
+            raid_min_resolved_outcomes: raid_count("RAID_MIN_RESOLVED_OUTCOMES", 10)?,
+            raid_max_pass_percent,
+            raid_rate_limit_min_joins_per_minute: raid_count("RAID_RATE_LIMIT_MIN_JOINS_PER_MINUTE", 5)?,
             raid_min_seconds: raid_positive("RAID_MIN_SECONDS", 600)?,
             raid_end_below_joins_per_5_minutes: raid_count("RAID_END_BELOW_JOINS_PER_5_MINUTES", 5)?,
             probation_seconds,
@@ -1002,17 +1024,41 @@ mod tests {
         let defaults = load(&[]).unwrap();
         assert_eq!(defaults.raid_joins_per_minute, 10);
         assert_eq!(defaults.raid_joins_per_5_minutes, 15);
+        assert_eq!(defaults.raid_min_resolved_outcomes, 10);
+        assert_eq!(defaults.raid_max_pass_percent, 20);
+        assert_eq!(defaults.raid_rate_limit_min_joins_per_minute, 5);
         assert_eq!(defaults.raid_min_seconds, 600);
         assert_eq!(defaults.raid_end_below_joins_per_5_minutes, 5);
         for key in [
             "RAID_JOINS_PER_MINUTE",
             "RAID_JOINS_PER_5_MINUTES",
+            "RAID_MIN_RESOLVED_OUTCOMES",
+            "RAID_RATE_LIMIT_MIN_JOINS_PER_MINUTE",
             "RAID_MIN_SECONDS",
             "RAID_END_BELOW_JOINS_PER_5_MINUTES",
         ] {
             for invalid in ["", "0", "-1", "broken"] {
                 assert!(matches!(load(&[(key, invalid)]), Err(SettingsError::Invalid { name, .. }) if name == key));
             }
+        }
+    }
+
+    #[test]
+    fn raid_outcome_and_rate_limit_thresholds_accept_overrides() {
+        let settings = load(&[
+            ("RAID_MIN_RESOLVED_OUTCOMES", "12"),
+            ("RAID_MAX_PASS_PERCENT", "0"),
+            ("RAID_RATE_LIMIT_MIN_JOINS_PER_MINUTE", "7"),
+        ])
+        .unwrap();
+        assert_eq!(settings.raid_min_resolved_outcomes, 12);
+        assert_eq!(settings.raid_max_pass_percent, 0);
+        assert_eq!(settings.raid_rate_limit_min_joins_per_minute, 7);
+
+        let key = "RAID_MAX_PASS_PERCENT";
+        assert_eq!(load(&[(key, "100")]).unwrap().raid_max_pass_percent, 100);
+        for invalid in ["", "-1", "101", "broken"] {
+            assert!(matches!(load(&[(key, invalid)]), Err(SettingsError::Invalid { name, .. }) if name == key));
         }
     }
 

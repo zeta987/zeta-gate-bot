@@ -35,12 +35,15 @@ Settings are environment variables. Parsing rules:
 
 ## Raid mode
 
-All four settings must be positive integers. The windows count the different accounts that made direct joins subject to the gate, in each group independently; an account that rejoins counts once. A Telegram verification-prompt response with `retry_after` also activates raid mode in that group.
+Raid settings take positive integers, with the pass percentage also accepting zero. Join windows count distinct direct joiners subject to the gate in each group independently. The five-minute trigger also requires enough resolved sessions and a low pass percentage. A Telegram 429 on a verification prompt requires enough joins in the 60-second window.
 
 | Name | Default | Meaning |
 |---|---|---|
-| `RAID_JOINS_PER_MINUTE` | `10` | Activate raid mode at this many joins in a rolling 60 seconds. |
-| `RAID_JOINS_PER_5_MINUTES` | `15` | Activate raid mode at this many joins in a rolling 300 seconds. |
+| `RAID_JOINS_PER_MINUTE` | `10` | Activate raid mode at this many distinct gated direct joiners in a rolling 60 seconds. |
+| `RAID_JOINS_PER_5_MINUTES` | `15` | Require this many distinct gated direct joiners in a rolling 300 seconds for the outcome-based trigger. |
+| `RAID_MIN_RESOLVED_OUTCOMES` | `10` | Require this many resolved direct sessions in the last `300 + VERIFY_TIMEOUT` seconds for the five-minute trigger. |
+| `RAID_MAX_PASS_PERCENT` | `20` | Maximum percentage of resolved sessions that may have passed for the five-minute trigger. Accepts integers from 0 to 100. |
+| `RAID_RATE_LIMIT_MIN_JOINS_PER_MINUTE` | `5` | Require this many distinct gated direct joiners in the last 60 seconds before a Telegram 429 on a gate prompt activates raid mode. |
 | `RAID_MIN_SECONDS` | `600` | Minimum duration before an automatically activated raid can end. |
 | `RAID_END_BELOW_JOINS_PER_5_MINUTES` | `5` | End an automatic raid once the minimum duration has elapsed and the rolling five-minute count is strictly below this number. |
 

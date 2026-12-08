@@ -11,7 +11,7 @@ English · [正體中文](zh-TW/overview.md) · [README](../README.md)
 - Join requests work too: in the classic flow the bot messages the requester; in the guard-bot flow the Mini App opens inside the join request itself.
 - After passing, the member is on probation for 24 hours by default (text and photos only), then gets full rights. The usual removal after a failure or timeout has a cooldown that grows with repeated failures within 24 hours (1 minute, 10 minutes, 1 hour, 1 day). Anything the member posted while verification was pending is deleted.
 - An unstarted timeout counts as a strike when the direct-join prompt arrives within five seconds, verification stays healthy throughout the window, and the group stays out of raid mode. Opening the bot conversation or the verification page before the deadline keeps a timeout on the usual cooldown. A second strike for the same member in the same group within seven days results in a permanent ban. Passing verification, an admin releasing a pending member through Telegram, or a successful `/unban` clears the member's strikes in that group.
-- [Raid mode](#raid-mode) pauses verification prompts for direct joins in a group during a burst of joins or when Telegram rate-limits a prompt.
+- [Raid mode](#raid-mode) pauses verification prompts for direct joins when a group meets its raid thresholds.
 - Admin review instead of a hard fail for configurable risk markers, for the per-IP farm rule, for accounts whose profile shows a destination already confirmed as spam, and when a real person cannot get through and asks for help.
 - Admins with the right to ban users can release or remove pending members with buttons on the prompt. Removing a member from the in-group verification prompt bans them permanently until an admin lifts the ban with `/unban`. After a declined join request, repeat requests still follow the cooldown ladder. Join and leave service messages are deleted (configurable).
 
@@ -38,15 +38,21 @@ English · [正體中文](zh-TW/overview.md) · [README](../README.md)
 
 ## Raid mode
 
-Raid mode starts independently in each group when 10 different accounts make gated direct joins in a rolling minute, or 15 in five minutes, or when Telegram returns `retry_after` for a verification prompt. The gate stops retrying rate-limited prompts. Join requests and joins exempt from direct verification are outside these windows.
+Raid mode starts independently in each group. By default, any of these triggers can start it:
 
-The gate removes the joiner who crossed the threshold and later gated joiners with a 60-second Telegram ban and no individual prompt. It also removes any in-flight direct joiners who have yet to start verification and deletes their prompts. Members who opened the bot conversation or verification page can still finish. Raid removals add neither a failure nor a strike. While the raid is active, the group receives no individual verification-timeout notices. Any overlap with a raid disqualifies a timeout from counting as a strike, even after the raid ends.
+- 10 distinct gated direct joiners in 60 seconds.
+- 15 distinct gated direct joiners in five minutes, with at least 10 resolved direct sessions and at most 20% of them passed. The gate checks on joins and during sweeps, counting outcomes resolved in the last `300 + VERIFY_TIMEOUT` seconds.
+- A Telegram 429 on a verification prompt, with at least five distinct gated direct joiners in the last 60 seconds. Rate-limited gate prompts are sent only once.
+
+Resolved outcomes include passes, explicit rejections and timeouts. The prompt must have arrived within five seconds of the join. For a timeout to count, Cap must also have stayed healthy throughout the verification window. Pending sessions, infrastructure failures, cancellations and raid removals are excluded. Join requests and joins exempt from direct verification are outside these windows.
+
+The gate removes the joiner who crossed the threshold and later gated joiners with a 60-second Telegram ban and no individual prompt. It also removes any in-flight direct joiners who have yet to start verification and deletes their prompts. Members who opened the bot conversation or verification page can still finish. If Telegram refuses a removal, the gate keeps the joiner muted while the sweep retries. Once the raid ends, the session can expire without a strike. Raid removals add neither a failure nor a strike. While the raid is active, the group receives no individual verification-timeout notices. Any overlap with a raid disqualifies a timeout from counting as a strike, even after the raid ends.
 
 A single bilingual notice stays in the group for the raid. If sending it fails, the next eligible sweep makes one more attempt after Telegram's `retry_after` delay, if given. The bot deletes the notice when the raid ends.
 
 Admins with the right to ban members can run `/raid status`, `/raid on` or `/raid off` in the group. In the configured admin chat, its admins can list all active raids with `/raid status` or target a group with `/raid on <group-id>` and `/raid off <group-id>`.
 
-The default automatic raid ends after at least 10 minutes once fewer than five different accounts made gated joins in the group in the last five minutes. An account that leaves and rejoins counts once. `/raid on` starts a manual raid or converts an active automatic raid to manual mode. A manual raid stays active until an admin runs `/raid off`. The [thresholds and minimum duration](configuration.md#raid-mode) are configurable. Active raids survive a restart and their rolling join windows begin accumulating again. The admin chat receives a start card with the trigger and an end card with the duration and counts of joins, silent removals and learned-rule bans.
+The default automatic raid ends after at least 10 minutes once fewer than five different accounts made gated joins in the group in the last five minutes. An account that leaves and rejoins counts once. `/raid on` starts a manual raid or converts an active automatic raid to manual mode. A manual raid stays active until an admin runs `/raid off`. The [thresholds and minimum duration](configuration.md#raid-mode) are configurable. Active raids survive a restart, and the rolling join and outcome windows begin accumulating again. The admin chat receives a start card with the trigger and an end card with the duration and counts of joins, silent removals and learned-rule bans.
 
 ## How it works
 

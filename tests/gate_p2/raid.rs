@@ -102,36 +102,240 @@ async fn assert_removal(fx: &Fixture, id: i64) {
 }
 
 #[tokio::test]
-async fn default_rolling_join_thresholds_activate_only_the_affected_group() {
-    for (batches, gap, limit, trigger) in [(1, 0, 10, "minute"), (5, 60, 15, "five_minutes")] {
-        let fx = Fixture::new().await;
-        let per_batch = limit / batches;
-        let mut id = 100;
-        for batch in 0..batches {
-            if batch != 0 {
-                fx.clock.advance(Duration::from_secs(gap));
-            }
-            for _ in 0..per_batch {
-                assert!(fx.verifier.active_raids().await.unwrap().is_empty());
-                join(&fx, CHAT_ID, id).await;
-                id += 1;
-            }
-            join(&fx, SECOND_CHAT, id).await;
+async fn default_minute_threshold_activates_only_the_affected_group() {
+    let fx = Fixture::new().await;
+    for id in 100..110 {
+        assert!(fx.verifier.active_raids().await.unwrap().is_empty());
+        join(&fx, CHAT_ID, id).await;
+    }
+    join(&fx, SECOND_CHAT, 110).await;
+    let raids = fx.verifier.active_raids().await.unwrap();
+    assert_eq!(raids.len(), 1);
+    assert_eq!(raids[0].chat_id, CHAT_ID);
+    assert!(!raids[0].manual);
+    assert_eq!(raids[0].trigger, "minute");
+    assert_eq!(raids[0].started_at, fx.clock.unix_seconds());
+    assert_eq!(prompt_count(&fx, CHAT_ID), 9);
+    assert_eq!(prompt_count(&fx, SECOND_CHAT), 1);
+    assert!(calls(&fx, "banChatMember", SECOND_CHAT).is_empty());
+    assert_removal(&fx, 109).await;
+    join(&fx, CHAT_ID, 110).await;
+    assert_removal(&fx, 110).await;
+    assert_eq!(prompt_count(&fx, CHAT_ID), 9);
+    assert_eq!(notices(&fx).len(), 1);
+}
+
+async fn three_batches_of_five_joins(fx: &Fixture) {
+    for batch in 0..3 {
+        if batch > 0 {
+            fx.clock.advance(Duration::from_secs(60));
         }
+        for id in (100 + batch * 5)..(105 + batch * 5) {
+            assert!(fx.verifier.active_raids().await.unwrap().is_empty());
+            join(fx, CHAT_ID, id).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn five_minute_trigger_requires_resolved_outcomes() {
+    let fx = Fixture::new().await;
+    three_batches_of_five_joins(&fx).await;
+    assert_eq!(prompt_count(&fx, CHAT_ID), 15);
+    assert_eq!(fx.verifier.sweep_once().await.unwrap(), 0);
+    assert!(fx.verifier.active_raids().await.unwrap().is_empty());
+    assert!(notices(&fx).is_empty());
+}
+
+#[tokio::test]
+async fn ten_healthy_timeouts_open_five_minute_raid_on_sweep() {
+    let server = mock_cap().await;
+    let admin_chat = ADMIN_CHAT.to_string();
+    let fx = Fixture::with_options(
+        Db::open(":memory:").await.unwrap(),
+        &server.uri(),
+        "log",
+        &[("ADMIN_CHAT_ID", &admin_chat)],
+    );
+    fx.verifier.bootstrap_cap().await.unwrap();
+    for batch in 0..2 {
+        for id in (42 + batch * 5)..(47 + batch * 5) {
+            join(&fx, CHAT_ID, id).await;
+        }
+        fx.clock.advance(Duration::from_secs(60));
+    }
+    let started = fx.db.active_session(CHAT_ID, 51).await.unwrap().unwrap();
+    fx.db.set_user_chat(&started.sid, 51).await.unwrap();
+
+    three_batches_of_five_joins(&fx).await;
+    let in_flight = fx.db.active_session(CHAT_ID, 100).await.unwrap().unwrap();
+    fx.clock.advance(Duration::from_secs(60));
+    assert_eq!(timeout_sweep_tick(&fx).await, 5);
+    assert!(fx.verifier.active_raids().await.unwrap().is_empty());
+
+    fx.clock.advance(Duration::from_secs(60));
+    assert_eq!(timeout_sweep_tick(&fx).await, 5);
+    let raid = fx.verifier.active_raids().await.unwrap().pop().unwrap();
+    assert_eq!(raid.trigger, "five_minutes");
+    assert_eq!(raid.started_at, fx.clock.unix_seconds());
+    assert_eq!(notices(&fx).len(), 1);
+    let admin_sends = calls(&fx, "sendMessage", ADMIN_CHAT);
+    assert_eq!(admin_sends.len(), 1);
+    assert_eq!(
+        admin_sends[0]["text"],
+        texts::raid_start_card(CHAT_ID, "five_minutes", Some(15))
+    );
+    assert!(fx.db.get_session(&in_flight.sid).await.unwrap().unwrap().active());
+    assert_eq!(
+        fx.db.get_session(&started.sid).await.unwrap().unwrap().status,
+        "expired"
+    );
+    assert_eq!(calls(&fx, "banChatMember", CHAT_ID).len(), 10);
+
+    fx.verifier.sweep_once().await.unwrap();
+    let removed = fx.db.get_session(&in_flight.sid).await.unwrap().unwrap();
+    assert_eq!(removed.status, "cancelled");
+    assert_eq!(removed.reason.as_deref(), Some("raid"));
+    assert_eq!(fx.verifier.active_raids().await.unwrap()[0].silent_removals, 15);
+    assert_eq!(notices(&fx).len(), 1);
+}
+
+#[tokio::test]
+async fn five_minute_trigger_checks_pass_ratio_on_join() {
+    for (passes, expected) in [(2, true), (3, false)] {
+        let fx = Fixture::new().await;
+        for (index, id) in (42..52).enumerate() {
+            if index == 5 {
+                fx.clock.advance(Duration::from_secs(60));
+            }
+            join(&fx, CHAT_ID, id).await;
+            let session = fx.db.active_session(CHAT_ID, id).await.unwrap().unwrap();
+            if index == 0 {
+                fx.verifier
+                    .on_member_changed(CHAT_ID, &member("member"), Some(GATE_MODERATOR_ID))
+                    .await
+                    .unwrap();
+                assert_eq!(fx.db.get_session(&session.sid).await.unwrap().unwrap().status, "passed");
+            } else if index < passes {
+                assert!(fx.verifier.finalize_pass(&session, None, None).await.unwrap());
+            } else if index == passes {
+                fx.fake.push_result("getChatMember", Ok(gate_moderator()));
+                press_gate_remove(&fx, &session).await;
+                assert_eq!(fx.db.get_session(&session.sid).await.unwrap().unwrap().status, "failed");
+            } else {
+                assert!(
+                    fx.verifier
+                        .finalize_fail(&session, "example", None, false, None)
+                        .await
+                        .unwrap()
+                        > 0
+                );
+            }
+        }
+
+        fx.clock.advance(Duration::from_secs(300));
+        three_batches_of_five_joins(&fx).await;
         let raids = fx.verifier.active_raids().await.unwrap();
-        assert_eq!(raids.len(), 1);
-        assert_eq!(raids[0].chat_id, CHAT_ID);
-        assert!(!raids[0].manual);
-        assert_eq!(raids[0].trigger, trigger);
-        assert_eq!(raids[0].started_at, fx.clock.unix_seconds());
-        assert_eq!(prompt_count(&fx, CHAT_ID), limit - 1);
-        assert_eq!(prompt_count(&fx, SECOND_CHAT), batches);
-        assert!(calls(&fx, "banChatMember", SECOND_CHAT).is_empty());
-        assert_removal(&fx, id - 1).await;
-        join(&fx, CHAT_ID, id + 1).await;
-        assert_removal(&fx, id + 1).await;
-        assert_eq!(prompt_count(&fx, CHAT_ID), limit - 1);
-        assert_eq!(notices(&fx).len(), 1);
+        if expected {
+            assert_eq!(raids[0].trigger, "five_minutes");
+            assert_removal(&fx, 114).await;
+        } else {
+            assert!(raids.is_empty());
+            assert_eq!(notices(&fx).len(), 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_explicit_cap_rejections_count_as_failed_gate_outcomes() {
+    for (status, error, activates) in [
+        (200, "Invalid solution", true),
+        (500, "Invalid solution", false),
+        (200, "Token expired", false),
+    ] {
+        let server = mock_cap().await;
+        let fx = Fixture::with_options(
+            Db::open(":memory:").await.unwrap(),
+            &server.uri(),
+            "log",
+            &[
+                ("MAX_CAP_ATTEMPTS", "1"),
+                ("RAID_JOINS_PER_5_MINUTES", "2"),
+                ("RAID_MIN_RESOLVED_OUTCOMES", "1"),
+            ],
+        );
+        fx.verifier.bootstrap_cap().await.unwrap();
+        let session = fx.direct(None).await;
+        Mock::given(method("POST"))
+            .and(path("/example-site/siteverify"))
+            .respond_with(ResponseTemplate::new(status).set_body_json(json!({"success":false,"error":error})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let bucket = "192.0.2.4";
+        let token = "example-token";
+        let page = fx
+            .verifier
+            .open_page(&session.sid, SIGNED_USER, bucket, "example", None)
+            .await
+            .unwrap();
+        fx.db
+            .bind(&digest(token), "token", &session.sid, fx.clock.unix_seconds())
+            .await
+            .unwrap();
+        let result = fx
+            .verifier
+            .complete(page["pt"].as_str().unwrap(), token, bucket)
+            .await
+            .unwrap();
+        assert_eq!(result["status"], "failed");
+        join(&fx, CHAT_ID, 43).await;
+        let raids = fx.verifier.active_raids().await.unwrap();
+        assert_eq!(
+            raids.first().map(|raid| raid.trigger.as_str()),
+            activates.then_some("five_minutes")
+        );
+    }
+}
+
+#[tokio::test]
+async fn undelivered_late_and_cap_down_timeouts_do_not_resolve_for_raid() {
+    for scenario in ["undelivered", "late", "cap_down"] {
+        let server = mock_cap().await;
+        let fx = Fixture::with_db(Db::open(":memory:").await.unwrap(), &server.uri(), "log");
+        fx.verifier.bootstrap_cap().await.unwrap();
+        for batch in 0..2 {
+            for id in (42 + batch * 5)..(47 + batch * 5) {
+                if scenario == "undelivered" {
+                    fx.fake.push_result("sendMessage", Err(TgError::new(403, "example")));
+                }
+                join(&fx, CHAT_ID, id).await;
+                let session = fx.db.active_session(CHAT_ID, id).await.unwrap().unwrap();
+                if scenario == "late" {
+                    fx.db
+                        .set_delivered_prompt(&session.sid, session.prompt_message_id.unwrap(), session.created_at + 6)
+                        .await
+                        .unwrap();
+                }
+            }
+            fx.clock.advance(Duration::from_secs(60));
+        }
+        if scenario == "cap_down" {
+            let _outage = Mock::given(method("GET"))
+                .and(path("/health"))
+                .respond_with(ResponseTemplate::new(503))
+                .with_priority(1)
+                .expect(1..)
+                .mount_as_scoped(&server)
+                .await;
+            fx.verifier.probe_cap_health().await;
+        }
+
+        three_batches_of_five_joins(&fx).await;
+        fx.clock.advance(Duration::from_secs(120));
+        assert_eq!(timeout_sweep_tick(&fx).await, 10, "{scenario}");
+        assert!(fx.verifier.active_raids().await.unwrap().is_empty(), "{scenario}");
+        assert!(notices(&fx).is_empty());
     }
 }
 
@@ -194,11 +398,46 @@ async fn restarting_raid_after_manual_off_reports_the_exact_window_count() {
         join(&fx, CHAT_ID, id).await;
     }
     assert!(fx.verifier.raid_off(CHAT_ID).await.unwrap());
+    fx.verifier.sweep_once().await.unwrap();
+    assert!(fx.verifier.active_raids().await.unwrap().is_empty());
     join(&fx, CHAT_ID, 120).await;
     assert_eq!(
         calls(&fx, "sendMessage", ADMIN_CHAT).last().unwrap()["text"],
         format!("🚨 群組 <code>{CHAT_ID}</code> 進入突襲模式：1 分鐘內 21 人加入")
     );
+}
+
+#[tokio::test]
+async fn lone_prompt_429_does_not_activate_raid_mode() {
+    let fx = Fixture::new().await;
+    for id in 42..46 {
+        join(&fx, SECOND_CHAT, id).await;
+    }
+    fx.fake.push_result("sendMessage", Err(limited(60)));
+    join(&fx, CHAT_ID, USER_ID).await;
+    assert_eq!(prompt_count(&fx, CHAT_ID), 1);
+    assert!(fx.active().await.prompt_message_id.is_none());
+    assert!(fx.verifier.active_raids().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn prompt_429_at_five_recent_distinct_joiners_opens_raid_mode() {
+    let fx = Fixture::new().await;
+    join(&fx, CHAT_ID, 42).await;
+    fx.clock.advance(Duration::from_secs(60));
+    for id in [43, 44, 45, 46, 46] {
+        join(&fx, CHAT_ID, id).await;
+    }
+    fx.fake.push_result("sendMessage", Err(limited(60)));
+    join(&fx, CHAT_ID, 46).await;
+    assert!(fx.verifier.active_raids().await.unwrap().is_empty());
+
+    fx.fake.push_result("sendMessage", Err(TgError::new(429, "example")));
+    join(&fx, CHAT_ID, 47).await;
+    let raids = fx.verifier.active_raids().await.unwrap();
+    assert_eq!(raids.len(), 1);
+    assert_eq!(raids[0].trigger, "rate_limit");
+    assert_eq!(notices(&fx).len(), 1);
 }
 
 struct ConcurrentRateLimit {
@@ -226,7 +465,7 @@ impl TelegramApi for ConcurrentRateLimit {
 
 #[tokio::test]
 async fn concurrent_prompt_rate_limits_do_not_retry_or_duplicate_the_raid() {
-    let mut fx = Fixture::new().await;
+    let mut fx = fixture(&[("RAID_RATE_LIMIT_MIN_JOINS_PER_MINUTE", "2")]).await;
     fx.replace_telegram(Arc::new(ConcurrentRateLimit {
         fake: fx.fake.clone(),
         both_prompts: Barrier::new(2),

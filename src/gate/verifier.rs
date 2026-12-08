@@ -517,7 +517,7 @@ impl Verifier {
                     "verification started"
                 );
             }
-            Err(error) if error.retry_after.is_some() => self.start_rate_limited_raid(chat.id, user.id).await?,
+            Err(error) if error.code == 429 => self.start_rate_limited_raid(chat.id, user.id).await?,
             Err(error) => tracing::warn!(chat_id = chat.id, user_id = user.id, %error, "verification prompt failed"),
         }
         Ok(())
@@ -681,14 +681,16 @@ impl Verifier {
             "member" | "administrator" | "creator" => {
                 let actor = by_user_id.map_or_else(|| "None".to_owned(), |id| id.to_string());
                 let reason = format!("admin_ui:{actor}");
+                let raid_chat = self.raid_chat(chat_id);
+                let mut activity = raid_chat.joins.lock().await;
+                let now = self.clock.unix_seconds();
                 if self
                     .db
-                    .transition(
-                        &session.sid,
-                        transition_at("passed", self.clock.unix_seconds(), &reason),
-                    )
+                    .transition(&session.sid, transition_at("passed", now, &reason))
                     .await?
                 {
+                    activity.record_outcome(&session, now, true);
+                    drop(activity);
                     self.delete_prompt(&session).await;
                     self.db.clear_failures(chat_id, user_id).await?;
                     self.db.clear_gate_strikes(chat_id, user_id).await?;
@@ -960,10 +962,11 @@ impl Verifier {
             },
         );
         // Expiry, credential errors and unavailable services say nothing about the account.
-        if learner_features::enabled(&self.settings, session.chat_id)
-            && cap_status.is_success()
+        let proof_rejected = cap_status.is_success()
             && result["success"] == false
-            && matches!(result["error"].as_str(), Some("Invalid solution" | "Invalid solutions"))
+            && matches!(result["error"].as_str(), Some("Invalid solution" | "Invalid solutions"));
+        if learner_features::enabled(&self.settings, session.chat_id)
+            && proof_rejected
             && let Err(error) = self
                 .db
                 .record_verification_rejection(
@@ -997,7 +1000,10 @@ impl Verifier {
                 if self.db.account_flag(&session.sid).await?.is_some() {
                     return self.review_page(session, "account_flag", &decision.flags, false).await;
                 }
-                if self.finalize_pass_locked(session, Some(&decision.flags), None).await? {
+                if self
+                    .finalize_pass_locked(session, Some(&decision.flags), None, cap_status.is_success())
+                    .await?
+                {
                     return Ok(json!({"status":"passed"}));
                 }
                 Ok(json!({"status":self.current_session(&session.sid).await?.status}))
@@ -1009,8 +1015,16 @@ impl Verifier {
                     .await
             }
             Outcome::Fail => {
+                let deliberate_rejection = proof_rejected || (cap_status.is_success() && result["success"] == true);
                 let ban = self
-                    .finalize_fail(session, &decision.reason, Some(&decision.flags), false, None)
+                    .fail_session(
+                        session,
+                        &decision.reason,
+                        Some(&decision.flags),
+                        false,
+                        None,
+                        deliberate_rejection,
+                    )
                     .await?;
                 if ban == 0 {
                     return Ok(json!({"status":self.current_session(&session.sid).await?.status}));
@@ -1070,7 +1084,7 @@ impl Verifier {
         admin: Option<&User>,
     ) -> Result<bool, DbError> {
         let _guard = self.user_lock(session.chat_id, session.user_id).await;
-        self.finalize_pass_locked(session, flags, admin).await
+        self.finalize_pass_locked(session, flags, admin, true).await
     }
 
     async fn finalize_pass_locked(
@@ -1078,6 +1092,7 @@ impl Verifier {
         session: &Session,
         flags: Option<&[String]>,
         admin: Option<&User>,
+        count_outcome: bool,
     ) -> Result<bool, DbError> {
         let now = self.clock.unix_seconds();
         let reason = admin.map_or_else(|| "cap_ok".to_owned(), |admin| format!("admin:{}", admin.id));
@@ -1100,6 +1115,8 @@ impl Verifier {
                     restriction_after(restore.as_deref(), now).unwrap_or((ALL_PERMISSIONS, None));
             }
             let payload = serde_json::to_string(&payload).expect("permission payload consists of primitive types");
+            let raid_chat = self.raid_chat(current.chat_id);
+            let mut activity = raid_chat.joins.lock().await;
             let Some(id) = self
                 .db
                 .pass_and_enqueue_permission(&current.sid, now, &reason, flags, kind, &payload)
@@ -1107,6 +1124,10 @@ impl Verifier {
             else {
                 return Ok(false);
             };
+            if count_outcome {
+                activity.record_outcome(&current, now, true);
+            }
+            drop(activity);
             self.apply_pending_permission(id).await?;
             self.capture_gate(session, now, Event::Verified).await;
             return Ok(true);
@@ -1434,24 +1455,37 @@ impl Verifier {
         expired: bool,
         admin: Option<&User>,
     ) -> Result<i64, DbError> {
+        self.fail_session(session, reason, flags, expired, admin, !expired)
+            .await
+    }
+
+    async fn fail_session(
+        &self,
+        session: &Session,
+        reason: &str,
+        flags: Option<&[String]>,
+        expired: bool,
+        admin: Option<&User>,
+        deliberate_rejection: bool,
+    ) -> Result<i64, DbError> {
         let _guard = self.user_lock(session.chat_id, session.user_id).await;
         let Some(session) = self.db.get_session(&session.sid).await?.filter(Session::active) else {
             return Ok(0);
         };
-        self.finalize_fail_locked(&session, reason, flags, expired, admin).await
+        self.finalize_fail_locked(&session, reason, flags, expired, admin, deliberate_rejection)
+            .await
     }
 
-    async fn eligible_for_unstarted_strike(&self, session: &Session, now: i64) -> Result<bool, DbError> {
-        let delivered = session.prompt_message_id.is_some_and(|id| id != 0)
-            && session
-                .prompt_at
-                .is_some_and(|at| (0..=PROMPT_DELIVERY_WINDOW).contains(&at.saturating_sub(session.created_at)));
-        let started = session.user_chat_id.is_some() || session.page_token_hash.is_some();
-        let healthy = self
-            .cap_health
+    fn cap_healthy_whole_window(&self, session: &Session, now: i64) -> bool {
+        self.cap_health
             .lock()
             .expect("cap health lock poisoned")
-            .healthy_whole_window(&session.sid, session.created_at, now);
+            .healthy_whole_window(&session.sid, session.created_at, now)
+    }
+
+    async fn eligible_for_unstarted_strike(&self, session: &Session, now: i64, healthy: bool) -> Result<bool, DbError> {
+        let delivered = prompt_delivered_in_time(session);
+        let started = session.user_chat_id.is_some() || session.page_token_hash.is_some();
         let raid_overlap =
             delivered && !started && healthy && self.db.raid_overlaps(session.chat_id, session.created_at, now).await?;
         Ok(unstarted_strike(delivered, started, healthy, raid_overlap))
@@ -1464,6 +1498,7 @@ impl Verifier {
         flags: Option<&[String]>,
         expired: bool,
         admin: Option<&User>,
+        deliberate_rejection: bool,
     ) -> Result<i64, DbError> {
         let now = self.clock.unix_seconds();
         let status = if expired { "expired" } else { "failed" };
@@ -1471,19 +1506,22 @@ impl Verifier {
             flags,
             ..transition_at(status, now, reason)
         };
-        let direct_timeout = session.kind == "direct" && expired && reason == "timeout";
-        let second_strike = if direct_timeout {
+        let second_strike = if session.kind == "direct" {
+            let timeout = expired && reason == "timeout";
             let raid_chat = self.raid_chat(session.chat_id);
             let _settlement = raid_chat.settlement.read().await;
-            let _joins = raid_chat.joins.lock().await;
-            if self.waits_for_raid_removal(session).await? {
+            let mut activity = raid_chat.joins.lock().await;
+            if timeout && self.waits_for_raid_removal(session).await? {
                 // The raid sweep owns removal retries, including after the gate deadline.
                 return Ok(0);
             }
-            if flags.is_none()
+            let healthy_timeout = timeout && session.expires_at <= now && self.cap_healthy_whole_window(session, now);
+            let repeat = if healthy_timeout
+                && flags.is_none()
                 && admin.is_none()
-                && session.expires_at <= now
-                && self.eligible_for_unstarted_strike(session, now).await?
+                && self
+                    .eligible_for_unstarted_strike(session, now, healthy_timeout)
+                    .await?
             {
                 let Some(repeat) = self.db.expire_with_gate_strike(&session.sid, now).await? else {
                     return Ok(0);
@@ -1494,7 +1532,11 @@ impl Verifier {
                     return Ok(0);
                 }
                 false
+            };
+            if healthy_timeout || deliberate_rejection {
+                activity.record_outcome(session, now, false);
             }
+            repeat
         } else {
             if !self.db.transition(&session.sid, transition).await? {
                 return Ok(0);
@@ -1794,6 +1836,7 @@ impl Verifier {
                 tracing::error!(sid = sid_prefix(&session.sid), %error, "verification timeout handling failed");
             }
         }
+        self.sweep_raid_triggers().await?;
         for action in self.db.due_permission_actions(self.clock.unix_seconds()).await? {
             let _guard = self.user_lock(action.chat_id, action.user_id).await;
             if let Err(error) = self.apply_pending_permission(action.id).await {
@@ -1808,7 +1851,8 @@ impl Verifier {
         if let Some(session) = self.db.get_session(&session.sid).await?.filter(Session::active)
             && session.expires_at <= self.clock.unix_seconds()
         {
-            self.finalize_fail_locked(&session, "timeout", None, true, None).await?;
+            self.finalize_fail_locked(&session, "timeout", None, true, None, false)
+                .await?;
         }
         Ok(())
     }
@@ -1928,6 +1972,13 @@ fn prompt_options(markup: &InlineKeyboardMarkup) -> SendMessageOptions<'_> {
         reply_markup: Some(markup),
         ..SendMessageOptions::default()
     }
+}
+
+fn prompt_delivered_in_time(session: &Session) -> bool {
+    session.prompt_message_id.is_some_and(|id| id != 0)
+        && session
+            .prompt_at
+            .is_some_and(|at| (0..=PROMPT_DELIVERY_WINDOW).contains(&at.saturating_sub(session.created_at)))
 }
 
 fn transition_at<'a>(status: &'a str, now: i64, reason: &'a str) -> Transition<'a> {

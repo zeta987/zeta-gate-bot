@@ -2185,6 +2185,9 @@ impl Verifier {
     }
 
     pub async fn sweep_once(&self) -> Result<usize, DbError> {
+        if let Err(error) = self.sweep_pending_join_rule_bans().await {
+            tracing::warn!(%error, "could not sweep pending join rule bans");
+        }
         self.sweep_raids().await?;
         let due = self.db.due_sessions(self.clock.unix_seconds()).await?;
         for session in &due {

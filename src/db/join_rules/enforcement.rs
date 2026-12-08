@@ -1,4 +1,5 @@
 use super::lifecycle::legacy_shadow_hourly_rate;
+use super::pending::{PendingJoinRuleBan, current_pending_ban, remove_pending_ban};
 use super::{Db, DbError, MINING_INTERVAL, decode_rule};
 use crate::bot::texts;
 use crate::db::learner_features::ensure_chat_key;
@@ -46,8 +47,20 @@ pub(super) fn recover_legacy_raid_bans(conn: &Connection) -> rusqlite::Result<()
 
 pub(crate) struct SelectedJoinRuleBan {
     pub rule_id: i64,
-    siblings: Vec<i64>,
-    observed_at: i64,
+    pub(super) siblings: Vec<i64>,
+    pub(super) observed_at: i64,
+}
+
+enum BanOrigin {
+    Accepted {
+        chat: i64,
+        at: i64,
+    },
+    Recovered {
+        ban: super::JoinRuleBan,
+        raid_id: Option<i64>,
+        now: i64,
+    },
 }
 
 pub(crate) struct JoinRuleNotice {
@@ -86,7 +99,7 @@ fn active_at(conn: &Connection, rule: i64, at: i64) -> rusqlite::Result<bool> {
     )
 }
 
-fn active_raid_at(conn: &Connection, chat: i64, at: i64) -> rusqlite::Result<Option<i64>> {
+pub(super) fn active_raid_at(conn: &Connection, chat: i64, at: i64) -> rusqlite::Result<Option<i64>> {
     conn.query_row(
         "SELECT id FROM gate_raids WHERE chat_id=?1 AND started_at<=?2 AND ended_at IS NULL",
         params![chat, at],
@@ -272,6 +285,46 @@ impl Db {
         raid_ceiling: i64,
         has_notice: bool,
     ) -> Result<Option<String>, DbError> {
+        self.write_join_rule_ban(
+            selection,
+            user,
+            BanOrigin::Accepted { chat, at },
+            raid_ceiling,
+            has_notice,
+        )
+        .await
+    }
+
+    pub(crate) async fn recover_pending_join_rule_ban(
+        &self,
+        pending: &PendingJoinRuleBan,
+        user: &User,
+        now: i64,
+        raid_ceiling: i64,
+        has_notice: bool,
+    ) -> Result<Option<String>, DbError> {
+        self.write_join_rule_ban(
+            &pending.selection,
+            user,
+            BanOrigin::Recovered {
+                ban: pending.ban,
+                raid_id: pending.raid_id,
+                now,
+            },
+            raid_ceiling,
+            has_notice,
+        )
+        .await
+    }
+
+    async fn write_join_rule_ban(
+        &self,
+        selection: &SelectedJoinRuleBan,
+        user: &User,
+        origin: BanOrigin,
+        raid_ceiling: i64,
+        has_notice: bool,
+    ) -> Result<Option<String>, DbError> {
         let SelectedJoinRuleBan {
             rule_id,
             observed_at,
@@ -287,8 +340,17 @@ impl Db {
         let username = user.username.clone();
         self.change_join_rules(move |conn| {
             let tx = conn.transaction()?;
-            // Settlement prevents a raid from closing before an accepted ban is recorded.
-            let raid = active_raid_at(&tx, chat, at)?;
+            let (chat, at, now, raid) = match origin {
+                BanOrigin::Accepted { chat, at } => (chat, at, at, active_raid_at(&tx, chat, at)?),
+                BanOrigin::Recovered { ban, raid_id, now } => {
+                    if current_pending_ban(&tx, ban.chat, ban.user)? != Some(ban) {
+                        remove_pending_ban(&tx, ban)?;
+                        tx.commit()?;
+                        return Ok(None);
+                    }
+                    (ban.chat, ban.banned_at, now, raid_id)
+                }
+            };
             let changed = tx.execute(
                 "INSERT INTO join_rule_hits(rule_id,chat_id,user_id,action,first_at,last_at,
                      last_non_raid_ban_at,last_raid_ban_at)
@@ -314,20 +376,28 @@ impl Db {
                     params![chat, user_id, rule_id],
                 )?;
                 if let Some(raid) = raid {
-                    tx.execute(
-                        "UPDATE gate_raids SET rule_bans=rule_bans+1 WHERE id=?1 AND chat_id=?2",
-                        params![raid, chat],
-                    )?;
-                    tx.execute(
-                        "INSERT INTO join_rule_raid_counts(raid_id,rule_id,bans) VALUES(?1,?2,1)
-                         ON CONFLICT(raid_id,rule_id) DO UPDATE SET bans=bans+1",
-                        params![raid, rule_id],
-                    )?;
+                    // A recovered intent can outlive its raid, whose SQLite ID may then be reused.
+                    if tx.execute(
+                        "UPDATE gate_raids SET rule_bans=rule_bans+1 WHERE id=?1 AND chat_id=?2
+                             AND started_at<=?3 AND (ended_at IS NULL OR ended_at>=?3)",
+                        params![raid, chat, at],
+                    )? != 0
+                    {
+                        tx.execute(
+                            "INSERT INTO join_rule_raid_counts(raid_id,rule_id,bans) VALUES(?1,?2,1)
+                             ON CONFLICT(raid_id,rule_id) DO UPDATE SET bans=bans+1",
+                            params![raid, rule_id],
+                        )?;
+                    }
                     tx.execute(
                         "DELETE FROM join_rule_ban_notices WHERE (rule_id,chat_id,user_id)=(?1,?2,?3)",
                         params![rule_id, chat, user_id],
                     )?;
-                    suspend_at_raid_ceiling(&tx, rule_id, at, raid_ceiling)?
+                    if at > now.saturating_sub(MINING_INTERVAL) {
+                        suspend_at_raid_ceiling(&tx, rule_id, now, raid_ceiling)?
+                    } else {
+                        None
+                    }
                 } else {
                     if has_notice {
                         tx.execute(
@@ -337,11 +407,20 @@ impl Db {
                             params![rule_id, chat, user_id, at],
                         )?;
                     }
-                    suspend_on_spike(&tx, rule_id, at)?
+                    if at > now.saturating_sub(MINING_INTERVAL) {
+                        suspend_on_spike(&tx, rule_id, now)?
+                    } else {
+                        None
+                    }
                 }
             } else {
                 None
             };
+            tx.execute(
+                "DELETE FROM join_rule_pending_bans
+                 WHERE (chat_id,user_id,rule_id)=(?1,?2,?3) AND requested_at<=?4",
+                params![chat, user_id, rule_id, at],
+            )?;
             tx.commit()?;
             Ok(suspension)
         })

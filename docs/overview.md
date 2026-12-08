@@ -6,7 +6,8 @@ English · [正體中文](zh-TW/overview.md) · [README](../README.md)
 
 **Join gate**
 
-- New members of a supergroup are muted on arrival. The group gets a prompt with a button that opens the bot in a private chat, and the bot replies with the verification Mini App.
+- The bot mutes members who enter the ordinary direct-join gate. The group gets a prompt with a button that opens the bot in a private chat, and the bot replies with the verification Mini App.
+- Active [learned join rules](moderation.md#learned-join-rules) can permanently ban a matching direct joiner before the prompt in Enforce or Confirmed groups with a separate admin chat. A stable 10% holdout per group and account goes through verification.
 - Self-hosted Cap: HashWX proof of work, browser instrumentation, automated-browser blocking and behaviour analysis. The bot configures capd and its own site key at startup, so the Cap dashboard needs no manual steps.
 - Join requests work too: in the classic flow the bot messages the requester; in the guard-bot flow the Mini App opens inside the join request itself.
 - After passing, the member is on probation for 24 hours by default (text and photos only), then gets full rights. The usual removal after a failure or timeout has a cooldown that grows with repeated failures within 24 hours (1 minute, 10 minutes, 1 hour, 1 day). Anything the member posted while verification was pending is deleted.
@@ -46,7 +47,7 @@ Raid mode starts independently in each group. By default, any of these triggers 
 
 Resolved outcomes include passes, explicit rejections and timeouts. The prompt must have arrived within five seconds of the join. For a timeout to count, Cap must also have stayed healthy throughout the verification window. Pending sessions, infrastructure failures, cancellations and raid removals are excluded. Join requests and joins exempt from direct verification are outside these windows.
 
-The gate removes the joiner who crossed the threshold and later gated joiners with a 60-second Telegram ban and no individual prompt. It also removes any in-flight direct joiners who have yet to start verification and deletes their prompts. Members who opened the bot conversation or verification page can still finish. Raid removals add neither a failure nor a strike. While the raid is active, the group receives no individual verification-timeout notices. Any overlap with a raid disqualifies a timeout from counting as a strike, even after the raid ends.
+The joiner who crossed the threshold and later gated joiners are subject to a 60-second Telegram ban with no individual prompt. An eligible learned rule can impose a permanent ban first. The bot suspends the rule when its raid bans reach the per-rule ceiling. During raids it reports these bans in the end summary. The gate also removes any in-flight direct joiners who have yet to start verification and deletes their prompts. Members who opened the bot conversation or verification page can still finish. Raid removals add neither a failure nor a strike. While the raid is active, the group receives no individual verification-timeout notices. Any overlap with a raid disqualifies a timeout from counting as a strike, even after the raid ends.
 
 If Telegram refuses a raid removal, the gate keeps the joiner muted while the sweep retries. After the raid ends, opening the bot conversation or verification page clears the raid-pending state so the session continues normally and a later pass or explicit rejection counts like any other resolved outcome. If the raid-pending session instead ends by timeout (including a pre-raid prompted session), the gate applies a 60-second removal with neither a failure nor a strike, and leaving before removal adds no failure either. The group receives a public verification-timeout notice only if that removal succeeds; if Telegram still refuses it, the gate stays quiet in the group, lifts the mute through the permission-action retry queue (restoring saved permissions or keeping any active moderation mute), and sends one notice to the configured admin chat.
 
@@ -73,7 +74,7 @@ flowchart LR
 
 One process long-polls Telegram, serves the Mini App and the verification API, and keeps its state in one SQLite file. The browser only ever talks to the bot: Cap's widget files, challenges and redeems go through the bot's same-origin proxy, which forwards them to capd on the private network together with the client IP. capd and Valkey are never exposed to the internet.
 
-A direct join goes like this:
+An ordinary direct join that reaches the verification gate goes like this:
 
 1. A member joins. The bot mutes them, opens a verification session and posts the prompt in the group. Anything they post before passing is deleted.
 2. The member taps the button. In the private chat the bot checks that the link belongs to them, runs the account scan, and replies with the Mini App button.

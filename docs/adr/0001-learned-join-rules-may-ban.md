@@ -29,3 +29,11 @@ Most ad accounts join, never post and never start verification. Learned rules th
   - an appeal through the bot's private chat;
   - suspension on the first unban or legitimate outcome.
 - **No self-training.** Accounts banned by a join rule never count as positive examples.
+
+## Amendments (2026-12-08, before the first deploy)
+
+- **Activation control floor.** It counts only people who passed verification: at least 30 distinct passers, each at least 24 hours past the pass and with the rule's traits known. Trusted members and flagged passers can still veto, but they never count toward the floor.
+- **Where rules ban.** Join rules ban only where a separate admin chat exists. A group that is its own admin chat only observes.
+- **Holdout assignment.** It is one stable assignment per account and group, shared by all rules. A holdout pass moves every rule that matched that account back to shadow. Such a rule returns to active only if a human moderator removes that account within 24 hours; otherwise it is suspended.
+- **After a release.** A released member is exempt from every join rule in that group for 24 hours. A suspended rule can be sent back to shadow, which starts a fresh observation.
+- **During a raid.** Rule bans count toward a per-rule raid ceiling that suspends the rule. Per-ban admin notices are replaced by the raid summary.

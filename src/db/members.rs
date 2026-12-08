@@ -297,8 +297,12 @@ impl Db {
     ) -> Result<(), DbError> {
         let name = name.to_owned();
         let username = username.map(str::to_owned);
-        self.call(move |conn| store_ban(conn, chat_id, user_id, &name, username.as_deref(), now, by_id))
-            .await
+        self.call(move |conn| {
+            // An accepted ban from another path replaces any older join-rule attempt independently of this write.
+            super::join_rules::remove_member_pending_bans(conn, chat_id, user_id, now)?;
+            store_ban(conn, chat_id, user_id, &name, username.as_deref(), now, by_id)
+        })
+        .await
     }
 
     pub async fn remove_ban(&self, chat_id: i64, user_id: i64) -> Result<(), DbError> {

@@ -96,9 +96,12 @@ impl Dispatcher {
                 continue;
             }
             let guard = self.verifier.user_lock(ban.chat, ban.user).await;
-            if self.db.join_rule_ban_source(ban).await? != JoinRuleBanSource::Rule
-                || self.target_is_banned(ban.chat, user.id).await != Some(true)
-            {
+            let banned = match self.db.join_rule_ban_source(ban).await? {
+                JoinRuleBanSource::Rule => self.target_is_banned(ban.chat, user.id).await == Some(true),
+                JoinRuleBanSource::Pending => self.verify_pending_rule_ban(ban).await,
+                JoinRuleBanSource::Independent | JoinRuleBanSource::Missing => false,
+            };
+            if !banned {
                 continue;
             }
             let now = self.clock.unix_seconds();

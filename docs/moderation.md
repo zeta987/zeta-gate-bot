@@ -144,18 +144,19 @@ group, hits are observational. The 10% holdout is assigned by group and account 
 joiners continue through the ordinary gate. Every matching active rule records the holdout against that session.
 Would-be matches in Shadow and Off groups continue through the ordinary gate.
 
-A holdout that passes verification without a human approval moves the matching rules back to shadow and alerts the admin chat. A rule can resume within the
-review window when each holdout has been removed by a human moderator in the same group within 24 hours of passing
-and the rule still passes its activation checks for support and zero control hits. The bot suspends the rule when an
-unconfirmed review expires or when the last deadline passes without reactivation. A later human release, suspension
-or disable ends the review. An administrator can also start a fresh shadow period from `/learned`.
+A holdout that passes verification without human approval moves the matching rules back to shadow and alerts the
+admin chat. A rule can resume within the review window when a human moderator has removed each holdout in the same
+group within 24 hours of passing and the rule still passes its activation checks for support and zero control hits.
+The bot suspends the rule when an unconfirmed review expires or when the last deadline passes without reactivation.
+A later human release, suspension or disable ends the review. An administrator can also start a fresh shadow period
+from `/learned`.
 
 Automatic activation requires at least 30 distinct accounts with an eligible verification pass at least 24 hours old,
-no session risk flags, and known values for all rule traits. A matching trusted member or eligible passer vetoes
-activation, including early approval. Trusted members, recent passers and passers with risk flags count only for the
-veto. Controls come from groups with learning enabled and moderation set to a mode other than Off. An account removed
-by a human moderator or used as positive join-rule evidence in any group during the last 30 days is excluded from
-controls across all groups.
+no session risk flags, and known values for all rule traits. Any matching control vetoes activation, including
+early approval. The floor excludes trusted-member observations, passes less than 24 hours old, and passes with risk
+flags. Controls come from groups with learning enabled and moderation set to a mode other than Off. An account
+removed by a human moderator or used as positive join-rule evidence in any group during the last 30 days is excluded
+from controls across all groups.
 
 The bot mutes an ordinary joiner before applying join rules. During a raid it first mutes the joiner only when a
 rule needs a bounded profile lookup, which may take up to 1.5 seconds. The permanent rule ban takes precedence
@@ -171,14 +172,25 @@ permanent bans made by each during that raid, one rule-wide 24-hour bulk-unban b
 number of additional rules. For a manual raid that remains open, admins can use the same buttons in `/learned`
 and accounts can use the ordinary private appeal flow.
 
-A refused permanent ban returns the joiner to the usual gate or raid handling. After Telegram accepts a rule ban,
-the bot retries a failed database write up to three times. If the record still cannot be saved, it tries to lift
-the ban before returning the joiner to the usual gate or raid handling. If it cannot lift the ban, it alerts the
-admin chat to use `/unban` manually.
+The bot saves a pending ban in SQLite before asking Telegram to apply it. If the pending record cannot be saved,
+the joiner goes through the usual gate or raid handling. A refused or failed request clears the pending record
+and returns the joiner to that same flow. After Telegram accepts a ban, the bot tries up to four
+times to save the confirmed ban and clear the pending record together. If all four writes fail, the bot tries to
+undo the ban. If the undo succeeds, the bot clears the pending record and resumes the usual join flow. If the undo
+fails, the bot keeps the pending record and alerts the admin chat.
 
-For a successful ban, the bot removes the join service message. For bans made outside raids it also sends a notice
-to the configured admin chat when it is separate from the source group. A rate-limited notice is retried once after
-Telegram's retry delay.
+Once the bot has processed queued Telegram updates at startup, the first verification sweep starts checking the
+status of pending bans in Telegram. Later sweeps continue these checks. The bot saves the final record when Telegram
+confirms a permanent ban. It clears an unneeded pending record when Telegram reports that the member has no permanent ban.
+Failed lookups leave the pending record in place, with up to six automatic attempts spaced at least 60 seconds apart
+and a warning if those attempts are exhausted. A newer join or an independently confirmed ban supersedes an older
+intent.
+Bulk unban and private appeals can still find a confirmed ban within their usual time windows, including while the
+pending record remains.
+
+During join handling, a successful ban removes the join service message. The bot sends individual notices to the
+separate admin chat for bans outside raids, including bans recovered within five minutes of the original request. The raid end summary
+reports bans made during a raid. A rate-limited notice is retried once after Telegram's retry delay.
 The notice's individual unban button requires current ban rights in the source group and a current ban attributed
 to the specified rule. The appeal card uses the same source-group authorization. The notice and the rule's `/learned`
 entry also offer bulk unban to admin-chat administrators. Bulk unban suspends the rule and considers its current

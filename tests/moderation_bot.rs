@@ -33,6 +33,8 @@ mod carrier_differential;
 mod join_rule_actions;
 #[path = "moderation_bot/join_rule_buttons.rs"]
 mod join_rule_buttons;
+#[path = "moderation_bot/join_rule_pending.rs"]
+mod join_rule_pending;
 #[path = "moderation_bot/join_rule_recovery.rs"]
 mod join_rule_recovery;
 #[path = "moderation_bot/join_rule_safety.rs"]
@@ -90,6 +92,7 @@ struct FixtureTelegram {
     member_lookup_delays: Mutex<HashMap<i64, Duration>>,
     pause_send: Mutex<Option<PausedCall>>,
     dated_member_lookups: Mutex<HashMap<i64, SystemTime>>,
+    banned_until: Mutex<HashMap<i64, Option<i64>>>,
 }
 
 impl TelegramApi for FixtureTelegram {
@@ -179,13 +182,24 @@ impl TelegramApi for FixtureTelegram {
                             "member"
                         };
                         let can_restrict = privileged && !self.restrict_revoked.lock().unwrap().contains(&id);
-                        return Ok(json!({"status":status,"can_restrict_members":can_restrict,"user":user(id)}));
+                        let mut result = json!({"status":status,"can_restrict_members":can_restrict,"user":user(id)});
+                        if status == "kicked"
+                            && let Some(until) = self.banned_until.lock().unwrap().get(&id).copied().unwrap_or(Some(0))
+                        {
+                            result["until_date"] = json!(until);
+                        }
+                        return Ok(result);
                     }
                     "banChatMember" if result == true => {
                         banned.insert(id);
+                        self.banned_until
+                            .lock()
+                            .unwrap()
+                            .insert(id, Some(body["until_date"].as_i64().unwrap_or(0)));
                     }
                     "unbanChatMember" if result == true => {
                         banned.remove(&id);
+                        self.banned_until.lock().unwrap().remove(&id);
                         self.restrictions.lock().unwrap().remove(&id);
                     }
                     "restrictChatMember" if result == true => {

@@ -166,9 +166,12 @@ impl Dispatcher {
         let Some(ban) = self.db.join_rule_ban(rule_id, chat_id, user_id).await? else {
             return self.reject_join_rule_unban(query).await;
         };
-        if self.db.join_rule_ban_source(ban).await? != JoinRuleBanSource::Rule
-            || (prefix == "jp:" && !self.db.has_join_rule_appeal(ban, card_banned_at).await?)
-        {
+        let owned = match self.db.join_rule_ban_source(ban).await? {
+            JoinRuleBanSource::Rule => true,
+            JoinRuleBanSource::Pending => self.verify_pending_rule_ban(ban).await,
+            JoinRuleBanSource::Independent | JoinRuleBanSource::Missing => false,
+        };
+        if !owned || (prefix == "jp:" && !self.db.has_join_rule_appeal(ban, card_banned_at).await?) {
             return self.reject_join_rule_unban(query).await;
         }
         let (status, target) = self.release_ban(chat_id, user_id).await?;
@@ -241,8 +244,9 @@ impl Dispatcher {
                 continue;
             }
             let _guard = self.verifier.user_lock(ban.chat, ban.user).await;
-            let can_release = match self.db.join_rule_ban_source(ban).await? {
-                JoinRuleBanSource::Rule => {
+            let source = self.db.join_rule_ban_source(ban).await?;
+            let can_release = match source {
+                JoinRuleBanSource::Rule | JoinRuleBanSource::Pending => {
                     let allowed = match rights_by_chat.entry(ban.chat) {
                         Entry::Occupied(entry) => *entry.get(),
                         Entry::Vacant(entry) => {
@@ -270,6 +274,9 @@ impl Dispatcher {
                 JoinRuleBanSource::Missing => continue,
             };
             if can_release {
+                if source == JoinRuleBanSource::Pending && !self.verify_pending_rule_ban(ban).await {
+                    continue;
+                }
                 match self.release_ban(ban.chat, ban.user).await?.0 {
                     UnbanStatus::Released => released += 1,
                     UnbanStatus::Failed => action_failed = true,
@@ -441,6 +448,16 @@ impl Dispatcher {
             Err(error) => {
                 tracing::warn!(chat_id, user_id, code = error.code, "could not verify ban status");
                 None
+            }
+        }
+    }
+
+    pub(super) async fn verify_pending_rule_ban(&self, ban: crate::db::join_rules::JoinRuleBan) -> bool {
+        match self.verifier.pending_join_rule_ban_status(ban).await {
+            Ok(status) => status == Some(true),
+            Err(error) => {
+                tracing::warn!(chat_id = ban.chat, user_id = ban.user, %error, "could not verify pending join rule ban");
+                false
             }
         }
     }

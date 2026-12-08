@@ -1,5 +1,6 @@
 use rusqlite::{Connection, OptionalExtension, params};
 
+use super::pending::{current_pending_ban, remove_member_pending_bans, remove_pending_ban};
 use super::{Db, DbError, decode_rule};
 use crate::join_rules::JoinRule;
 use crate::learner_features::DAY;
@@ -21,7 +22,7 @@ const OWNED_BY_HIT: &str = "b.banned_at=h.last_at AND b.by_id IS NULL AND (
     ))
 )";
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct JoinRuleBan {
     pub rule_id: i64,
     pub chat: i64,
@@ -32,6 +33,7 @@ pub(crate) struct JoinRuleBan {
 #[derive(PartialEq, Eq)]
 pub(crate) enum JoinRuleBanSource {
     Rule,
+    Pending,
     Independent,
     Missing,
 }
@@ -93,6 +95,9 @@ pub(super) fn prune(conn: &Connection, now: i64) -> rusqlite::Result<()> {
                  WHERE (h.rule_id,h.chat_id,h.user_id)=(a.rule_id,a.chat_id,a.user_id) AND h.action='ban'
                      AND (a.banned_at=h.last_at OR (a.banned_at IS NULL AND a.at>=h.last_at))
                      AND {OWNED_BY_HIT} AND NOT {INDEPENDENT_CASE}
+             ) AND NOT EXISTS (
+                 SELECT 1 FROM join_rule_pending_candidates p
+                 WHERE (p.rule_id,p.chat_id,p.user_id,p.requested_at)=(a.rule_id,a.chat_id,a.user_id,a.banned_at)
              )"
         ),
         [],
@@ -216,8 +221,13 @@ impl Db {
     pub(crate) async fn recent_join_rule_bans(&self, rule: i64, now: i64) -> Result<Vec<JoinRuleBan>, DbError> {
         self.call(move |conn| {
             conn.prepare_cached(
-                "SELECT chat_id,user_id,last_at FROM join_rule_hits
-                 WHERE rule_id=?1 AND action='ban' AND first_at BETWEEN ?2 AND ?3 ORDER BY first_at,chat_id,user_id",
+                "SELECT chat_id,user_id,last_at FROM (
+                     SELECT chat_id,user_id,last_at,first_at FROM join_rule_hits
+                     WHERE rule_id=?1 AND action='ban' AND first_at BETWEEN ?2 AND ?3
+                     UNION ALL
+                     SELECT chat_id,user_id,requested_at,requested_at FROM join_rule_pending_candidates
+                     WHERE rule_id=?1 AND requested_at BETWEEN ?2 AND ?3
+                 ) ORDER BY first_at,chat_id,user_id",
             )?
             .query_map(params![rule, now.saturating_sub(DAY), now], |row| {
                 Ok(JoinRuleBan {
@@ -234,6 +244,9 @@ impl Db {
 
     pub(crate) async fn join_rule_ban(&self, rule: i64, chat: i64, user: i64) -> Result<Option<JoinRuleBan>, DbError> {
         self.call(move |conn| {
+            if let Some(ban) = current_pending_ban(conn, chat, user)?.filter(|ban| ban.rule_id == rule) {
+                return Ok(Some(ban));
+            }
             conn.query_row(
                 "SELECT last_at FROM join_rule_hits WHERE (rule_id,chat_id,user_id)=(?1,?2,?3)
                      AND action='ban'",
@@ -254,6 +267,13 @@ impl Db {
 
     pub(crate) async fn join_rule_ban_source(&self, target: JoinRuleBan) -> Result<JoinRuleBanSource, DbError> {
         self.call(move |conn| {
+            if let Some(current) = current_pending_ban(conn, target.chat, target.user)? {
+                return Ok(if current == target {
+                    JoinRuleBanSource::Pending
+                } else {
+                    JoinRuleBanSource::Missing
+                });
+            }
             let kind = conn
                 .query_row(
                     &format!(
@@ -278,8 +298,12 @@ impl Db {
     }
 
     pub(crate) async fn has_current_join_rule_ban(&self, chat: i64, user: i64) -> Result<bool, DbError> {
-        self.call(move |conn| Ok(recovery_ready(conn)? && current_join_rule_ban(conn, chat, user)?.is_some()))
-            .await
+        self.call(move |conn| {
+            Ok(recovery_ready(conn)?
+                && (current_pending_ban(conn, chat, user)?.is_some()
+                    || current_join_rule_ban(conn, chat, user)?.is_some()))
+        })
+        .await
     }
 
     pub(crate) async fn finish_join_rule_unban(
@@ -294,7 +318,11 @@ impl Db {
                 return Ok(None);
             }
             let tx = conn.transaction()?;
-            let Some(rule) = current_join_rule_ban(&tx, chat, user)? else {
+            let pending_rule = current_pending_ban(&tx, chat, user)?.map(|ban| ban.rule_id);
+            let rule = pending_rule.or(current_join_rule_ban(&tx, chat, user)?);
+            remove_member_pending_bans(&tx, chat, user, at)?;
+            let Some(rule) = rule else {
+                tx.commit()?;
                 return Ok(None);
             };
             settle_rule_release(&tx, rule, chat, user, at)?;
@@ -317,6 +345,8 @@ impl Db {
         actor: i64,
     ) -> Result<(), DbError> {
         self.call(move |conn| {
+            // The native event supersedes the intent even if recording the new ban fails.
+            let superseded = remove_member_pending_bans(conn, chat, user, at)?;
             conn.execute(
                 "INSERT INTO bans(chat_id,user_id,banned_at,by_id)
                  SELECT ?1,?2,?3,?4 WHERE EXISTS (
@@ -324,10 +354,10 @@ impl Db {
                          AND last_at<=?3
                  ) OR EXISTS (
                      SELECT 1 FROM bans WHERE (chat_id,user_id)=(?1,?2) AND join_rule_id IS NOT NULL
-                 ) ON CONFLICT(chat_id,user_id) DO UPDATE SET banned_at=excluded.banned_at,by_id=excluded.by_id,
+                 ) OR ?5 ON CONFLICT(chat_id,user_id) DO UPDATE SET banned_at=excluded.banned_at,by_id=excluded.by_id,
                      join_rule_id=NULL
                      WHERE bans.banned_at<=excluded.banned_at",
-                params![chat, user, at, actor],
+                params![chat, user, at, actor, superseded],
             )?;
             Ok(())
         })
@@ -347,6 +377,17 @@ impl Db {
                 return Ok(None);
             }
             let tx = conn.transaction()?;
+            if let Some(ban) = current_pending_ban(&tx, chat, user)?.filter(|ban| ban.banned_at <= event_at) {
+                remove_pending_ban(&tx, ban)?;
+                settle_rule_release(&tx, ban.rule_id, chat, user, now)?;
+                let mut suspended = suspend_rules_for_member(&tx, chat, user, now, reason)?;
+                if suspend_rule(&tx, ban.rule_id, now, reason)? {
+                    suspended.push(ban.rule_id);
+                    suspended.sort_unstable();
+                }
+                tx.commit()?;
+                return Ok(Some(suspended));
+            }
             let has_ban_hits = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM join_rule_hits
                     WHERE (chat_id,user_id,action)=(?1,?2,'ban') AND first_at<=?3)",
@@ -382,13 +423,19 @@ impl Db {
     pub(crate) async fn join_rule_appeals_for(&self, user: i64, now: i64) -> Result<Vec<JoinRuleAppeal>, DbError> {
         self.call(move |conn| {
             let mut stmt = conn.prepare_cached(&format!(
-                "SELECT r.id,r.traits,r.cutoff,r.state,h.chat_id,h.last_at FROM join_rule_hits h
-                 JOIN bans b USING(chat_id,user_id) JOIN join_rules r ON r.id=h.rule_id
+                "WITH candidates(rule_id,chat_id,user_id,banned_at) AS (
+                     SELECT h.rule_id,h.chat_id,h.user_id,h.last_at FROM join_rule_hits h JOIN bans b USING(chat_id,user_id)
+                     WHERE h.user_id=?1 AND h.action='ban' AND h.last_at BETWEEN ?2 AND ?3
+                         AND {OWNED_BY_HIT} AND NOT {INDEPENDENT_CASE}
+                     UNION
+                     SELECT rule_id,chat_id,user_id,requested_at FROM join_rule_pending_candidates
+                     WHERE user_id=?1 AND requested_at BETWEEN ?2 AND ?3
+                 )
+                 SELECT r.id,r.traits,r.cutoff,r.state,h.chat_id,h.banned_at FROM candidates h
+                 JOIN join_rules r ON r.id=h.rule_id
                  LEFT JOIN join_rule_appeals a ON (a.rule_id,a.chat_id,a.user_id)=(h.rule_id,h.chat_id,h.user_id)
-                     AND (a.banned_at=h.last_at OR (a.banned_at IS NULL AND a.at>=h.last_at))
-                 WHERE h.user_id=?1 AND h.action='ban' AND h.last_at BETWEEN ?2 AND ?3
-                     AND {OWNED_BY_HIT} AND NOT {INDEPENDENT_CASE}
-                 ORDER BY a.at IS NOT NULL,h.last_at DESC,r.id,h.chat_id",
+                     AND (a.banned_at=h.banned_at OR (a.banned_at IS NULL AND a.at>=h.banned_at))
+                 ORDER BY a.at IS NOT NULL,h.banned_at DESC,r.id,h.chat_id",
             ))?;
             let mut rows = stmt.query(params![user, now.saturating_sub(APPEAL_WINDOW), now])?;
             let mut candidates = Vec::new();

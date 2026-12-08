@@ -33,7 +33,7 @@ Only the creator, or an administrator with ban permission, in the **source group
 | `LEARNER_PROFILE_LOOKUPS_PER_HOUR` | `180` | Shared hourly limit for join-time and other background member profile lookups. `0` disables lookups. |
 | `LEARNER_TRUSTED_SAMPLE_PER_DAY` | `30` | Trusted member profiles sampled across moderated chats per UTC day. `0` disables sampling. |
 | `LEARNER_NEW_ACCOUNT_ID_CUTOFF` | `8000000000` | Positive integer cutoff used to derive the new-account feature at mining time. Telegram user IDs at or above the cutoff match. |
-| `JOIN_RULES` | `auto` | `auto` enables activation and allows enforcement in Enforce or Confirmed groups with a separate admin chat while the learner is running. `shadow` records would-be hits and refuses activation. `off` disables join rules. Local mining, join-time profile collection and enforcement require `LEARNER_MODE=on`. |
+| `JOIN_RULES` | `auto` | `auto` allows rules to activate. While the learner is running, an active rule can ban in an Enforce or Confirmed group whose configured admin chat differs from the source group. `shadow` records would-be hits and refuses activation. `off` disables join rules. Local mining, join-time profile collection and enforcement require `LEARNER_MODE=on`. |
 | `LEARNER_PROFILE_SIGNALS` | `on` | `on` records strong profile signals for the `/learned` counters. `off` stops recording new signals. |
 | `LEARNER_TIMEOUT_MS` | `120000` | Deadline per learner call in milliseconds, clamped to 1–300000. |
 
@@ -195,6 +195,7 @@ that matched records a shadow hit for recovery.
 Shadow and Off source groups only record would-be hits. Profile-dependent enforcement uses the join lookup budget
 and respects the Telegram rate-limit pause. An unavailable profile falls back to the ordinary gate. A late result
 can record a shadow hit. Profile capture requires the learner and a mode other than Off in the source chat.
+See [Moderation](moderation.md#learned-join-rules) for how the bot records and recovers pending bans.
 
 A holdout that passes verification without a human approval immediately returns the rules that recorded that session's holdout
 to shadow across groups and sends a notice to the admin chat for each rule. A review opens for each matching rule

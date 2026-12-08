@@ -125,10 +125,10 @@ directly.
 - The pattern learner is `learner/`, `learner_features.rs` and `feature_rules.rs`.
 - The decision AI cannot ban by itself. Learned message rules can open review cards. Per
   [ADR 0001](docs/adr/0001-learned-join-rules-may-ban.md), active learned join rules can ban at a gated direct join
-  in Enforce or Confirmed mode. Automatic activation requires moderator-removal evidence and zero known control
-  matches. Admins, members added by admins, approved members, Veterans, members with at least three clean
-  messages, and previous direct verification passers in the same chat are exempt. A human legitimacy decision
-  or unban suspends the matching rules.
+  in Enforce or Confirmed mode when the configured admin chat differs from the source group. Automatic activation
+  requires moderator-removal evidence and zero known control matches. Admins, members added by admins, approved
+  members, Veterans, members with at least three clean messages, and previous direct verification passers in the
+  same chat are exempt. A human legitimacy decision or unban suspends the matching rules.
 - Learner storage holds flags, buckets and chat-keyed HMACs, never raw names, bios or message text. See
   `docs/pattern-learner.md` and `docs/privacy.md`.
 

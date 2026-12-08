@@ -2,12 +2,14 @@
 
 mod enforcement;
 mod lifecycle;
+mod pending;
 mod recovery;
 
 pub(crate) use enforcement::RaidRuleBans;
 pub(crate) use lifecycle::ActivationResult;
 pub(super) use lifecycle::settle_pass_join_rules;
-pub(crate) use recovery::JoinRuleBanSource;
+pub(super) use pending::remove_member_pending_bans;
+pub(crate) use recovery::{JoinRuleBan, JoinRuleBanSource};
 
 use std::collections::{HashSet, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
@@ -76,6 +78,7 @@ END;
 
 pub(super) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(TABLES)?;
+    pending::migrate(conn)?;
     if !super::migrate::has_column(conn, "learner_member_features", "join_shared_avatar")? {
         conn.execute_batch(
             "ALTER TABLE learner_member_features ADD COLUMN join_shared_avatar INTEGER CHECK(join_shared_avatar IN (0,1));",

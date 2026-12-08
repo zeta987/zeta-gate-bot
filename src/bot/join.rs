@@ -236,6 +236,11 @@ impl Dispatcher {
         if !now_in {
             return Ok(());
         }
+        if event.date > 0 && event.old_chat_member.user.id == user.id {
+            self.db
+                .discard_pending_bans_before_join(chat.id, user.id, event.date)
+                .await?;
+        }
         self.db
             .record_join(
                 chat.id,

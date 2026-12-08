@@ -9,8 +9,7 @@ use crate::learner_features::{self, Identity};
 use tokio::sync::mpsc;
 
 use super::{
-    ButtonAction, DbError, InlineKeyboardMarkup, ProfileQueue, Session, User, Verifier, button, prompt_options, texts,
-    user_name,
+    ButtonAction, DbError, InlineKeyboardMarkup, ProfileQueue, User, Verifier, button, prompt_options, texts, user_name,
 };
 
 #[derive(Clone, Copy)]
@@ -207,6 +206,27 @@ impl Verifier {
                     .await;
                 return JoinRuleOutcome::Continue;
             }
+            match self
+                .db
+                .check_raid_ban_ceiling(
+                    id,
+                    chat,
+                    self.clock.unix_seconds(),
+                    self.settings.join_rule_raid_ban_ceiling,
+                )
+                .await
+            {
+                Ok(Some(reason)) => {
+                    drop(ban_guard);
+                    self.announce_join_rule_suspensions(&[id], &reason).await;
+                    return JoinRuleOutcome::Continue;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(id, chat_id = chat, %error, "could not check raid rule ban ceiling");
+                    return JoinRuleOutcome::Continue;
+                }
+            }
             match self.bot.ban_chat_member(chat, user.id, None).await {
                 Ok(true) => {}
                 Ok(false) => {
@@ -233,7 +253,7 @@ impl Verifier {
                         chat,
                         user,
                         banned_at,
-                        raid.as_ref().map(|raid| raid.id),
+                        self.settings.join_rule_raid_ban_ceiling,
                         self.join_rule_notice_destination(chat).is_some(),
                     )
                 };
@@ -283,32 +303,14 @@ impl Verifier {
         }
     }
 
-    pub(super) async fn handle_join_rules_after_pass(&self, session: &Session, at: i64, holdouts: &[i64], admin: bool) {
-        let suspended = if admin {
-            match self
-                .db
-                .suspend_join_rules_for_member(
-                    session.chat_id,
-                    session.user_id,
-                    at,
-                    texts::JOIN_RULE_LEGIT_REASON,
-                    holdouts,
-                )
-                .await
-            {
-                Ok(ids) => ids,
-                Err(error) => {
-                    tracing::warn!(chat_id = session.chat_id, user_id = session.user_id, %error, "could not suspend join rules after admin pass");
-                    Vec::new()
-                }
-            }
+    pub(super) async fn handle_join_rules_after_pass(&self, affected: &[i64], human: bool) {
+        if human {
+            self.announce_join_rule_suspensions(affected, texts::JOIN_RULE_LEGIT_REASON)
+                .await;
         } else {
-            Vec::new()
-        };
-        self.announce_holdout_change(holdouts, texts::join_rule_holdout_review)
-            .await;
-        self.announce_join_rule_suspensions(&suspended, texts::JOIN_RULE_LEGIT_REASON)
-            .await;
+            self.announce_holdout_change(affected, texts::join_rule_holdout_review)
+                .await;
+        }
     }
 
     pub(super) async fn announce_holdout_change(&self, ids: &[i64], notice: impl Fn(i64) -> String) {

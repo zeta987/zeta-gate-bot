@@ -3,12 +3,16 @@ use std::sync::Arc;
 
 use tokio::sync::RwLock;
 
-use super::{AsyncMutex, DbError, SendMessageOptions, Session, Verifier, prompt_delivered_in_time, safe, texts};
+use super::{
+    AsyncMutex, ButtonAction, DbError, InlineKeyboardMarkup, SendMessageOptions, Session, Verifier, button,
+    prompt_delivered_in_time, prompt_options, safe, texts,
+};
 use crate::config::Settings;
 use crate::db::Raid;
 
 const FIVE_MINUTES: i64 = 300;
 const RAID_REMOVAL_SECONDS: i64 = 60;
+const RAID_END_RULE_LIMIT: usize = 10;
 
 #[derive(Default)]
 pub(super) struct RaidChat {
@@ -302,12 +306,31 @@ impl Verifier {
         }
         if let Some(chat) = self.settings.admin_chat_id.filter(|&chat| chat != 0) {
             let duration = raid.ended_at.unwrap_or(raid.started_at).saturating_sub(raid.started_at);
-            let text = texts::raid_end_card(raid.chat_id, duration, raid.joins, raid.silent_removals, raid.rule_bans);
-            safe(
-                self.bot.send_message(chat, &text, SendMessageOptions::default()),
-                "raid end card",
-            )
-            .await;
+            let mut text =
+                texts::raid_end_card(raid.chat_id, duration, raid.joins, raid.silent_removals, raid.rule_bans);
+            let mut markup = InlineKeyboardMarkup {
+                inline_keyboard: Vec::new(),
+            };
+            if raid.rule_bans > 0 {
+                match self.db.raid_rule_bans(raid.id, RAID_END_RULE_LIMIT).await {
+                    Ok((rules, omitted)) => {
+                        texts::append_raid_end_rule_bans(&mut text, &rules, omitted);
+                        for rule in rules {
+                            markup.inline_keyboard.push(vec![button(
+                                &texts::raid_rule_bulk_unban_button(rule.rule_id),
+                                ButtonAction::CallbackData(format!("jb:{}", rule.rule_id)),
+                            )]);
+                        }
+                    }
+                    Err(error) => tracing::warn!(raid_id = raid.id, %error, "could not list rules in raid end card"),
+                }
+            }
+            let options = if markup.inline_keyboard.is_empty() {
+                SendMessageOptions::default()
+            } else {
+                prompt_options(&markup)
+            };
+            safe(self.bot.send_message(chat, &text, options), "raid end card").await;
         }
     }
 

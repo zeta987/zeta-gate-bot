@@ -129,13 +129,18 @@ fn migration_is_additive_and_idempotent() {
         .unwrap();
     let recent: i64 = conn.query_row("SELECT unixepoch()-5", [], |row| row.get(0)).unwrap();
     conn.execute(
-        "INSERT INTO gate_raids(chat_id,started_at,ended_at,manual,trigger) VALUES(?1,?2,?3,0,'minute')",
+        "INSERT INTO gate_raids(chat_id,started_at,ended_at,manual,trigger,rule_bans) VALUES(?1,?2,?3,0,'minute',2)",
         params![OTHER_CHAT, recent - 20, recent + 1],
     )
     .unwrap();
     for chat in [CHAT, OTHER_CHAT] {
         conn.execute(
             "INSERT INTO join_rule_hits VALUES(1,?1,1000001,'ban',?2,?2)",
+            params![chat, recent],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO join_rule_ban_notices(rule_id,chat_id,user_id,banned_at,retry_at) VALUES(1,?1,1000001,?2,?2)",
             params![chat, recent],
         )
         .unwrap();
@@ -183,6 +188,39 @@ fn migration_is_additive_and_idempotent() {
             .unwrap();
         assert_eq!(rate_at, want);
     }
+    let raid_at = conn
+        .query_row(
+            "SELECT last_raid_ban_at FROM join_rule_hits WHERE chat_id=?1 AND user_id=1000001",
+            [OTHER_CHAT],
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .unwrap();
+    assert_eq!(
+        raid_at,
+        Some(recent),
+        "migration must recover a recorded raid ban for rolling ceiling checks"
+    );
+    assert_eq!(
+        conn.query_row("SELECT bans FROM join_rule_raid_counts WHERE rule_id=1", [], |row| row
+            .get::<_, i64>(
+            0
+        ))
+        .unwrap(),
+        2,
+        "migration must recover the known per-rule raid count only once"
+    );
+    for (chat, attempt) in [(CHAT, 0), (OTHER_CHAT, 2)] {
+        assert_eq!(
+            conn.query_row(
+                "SELECT attempt FROM join_rule_ban_notices WHERE chat_id=?1",
+                [chat],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            attempt,
+            "migration must retire queued raid notices while preserving ordinary notices"
+        );
+    }
     let safety_state: (Option<String>, Option<f64>) = conn
         .query_row(
             "SELECT suspension_reason,shadow_hourly_rate FROM join_rules WHERE id=1",
@@ -194,6 +232,66 @@ fn migration_is_additive_and_idempotent() {
     assert!(
         conn.execute("UPDATE learner_feature_rules SET state='active' WHERE id=1", [])
             .is_err()
+    );
+}
+
+#[tokio::test]
+async fn the_raid_ceiling_suspends_a_rule_paused_for_holdout_while_the_ban_was_in_flight() {
+    let db = Db::open(":memory:").await.unwrap();
+    let rules = db
+        .finish_join_rule_mining(vec![proposal()], NOW - DAY, 1, Diagnostics::default())
+        .await
+        .unwrap();
+    let rule = rules[0].id;
+    db.call(move |conn| {
+        conn.execute("UPDATE join_rules SET state='active' WHERE id=?1", [rule])?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    db.open_raid(CHAT, NOW, "manual", None).await.unwrap();
+    let user = crate::tg::types::User::from_raw(serde_json::json!({"id": 42, "first_name": "Test"}));
+    let selection = db
+        .select_join_rule_ban([0x42; 32], &[rule], "fixture-ban", CHAT, user.id, NOW)
+        .await
+        .unwrap()
+        .unwrap();
+    db.change_join_rules(move |conn| {
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO sessions(sid,kind,chat_id,user_id,status,created_at,expires_at,decided_at)
+             VALUES('fixture-pass','direct',?1,1000001,'passed',?2,?2+60,?2)",
+            params![CHAT, NOW],
+        )?;
+        tx.execute(
+            "INSERT INTO join_rule_hits(rule_id,chat_id,user_id,action,first_at,last_at,holdout_sid)
+             VALUES(?1,?2,1000001,'holdout',?3,?3,'fixture-pass')",
+            params![rule, CHAT, NOW],
+        )?;
+        assert_eq!(settle_pass_join_rules(&tx, "fixture-pass", None, None)?, [rule]);
+        tx.commit()
+    })
+    .await
+    .unwrap();
+    let reason = db
+        .record_join_rule_ban(&selection, CHAT, &user, NOW, 1, true)
+        .await
+        .unwrap();
+    assert!(
+        reason.is_some(),
+        "reaching the ceiling must suspend a rule during its pending holdout review"
+    );
+    assert_eq!(
+        db.call(move |conn| {
+            conn.query_row(
+                "SELECT count(*) FROM join_rule_holdout_reviews WHERE rule_id=?1",
+                [rule],
+                |row| row.get::<_, i64>(0),
+            )
+        })
+        .await
+        .unwrap(),
+        0
     );
 }
 
@@ -217,11 +315,11 @@ async fn a_later_raid_ban_preserves_the_previous_non_raid_ban_time() {
         .await
         .unwrap()
         .unwrap();
-    db.record_join_rule_ban(&selection, CHAT, &user, NOW, None, false)
+    db.record_join_rule_ban(&selection, CHAT, &user, NOW, 50, false)
         .await
         .unwrap();
-    let raid = db.open_raid(CHAT, NOW + 1, "manual", None).await.unwrap();
-    db.record_join_rule_ban(&selection, CHAT, &user, NOW + 2, Some(raid.id), false)
+    db.open_raid(CHAT, NOW + 1, "manual", None).await.unwrap();
+    db.record_join_rule_ban(&selection, CHAT, &user, NOW + 2, 50, false)
         .await
         .unwrap();
     let timestamps = db
@@ -370,7 +468,7 @@ async fn an_accepted_ban_records_sibling_hits_in_their_original_shadow_period() 
     .await
     .unwrap();
     db.record_join_rule_hits(vec![3], CHAT, user.id, NOW + 2).await.unwrap();
-    db.record_join_rule_ban(&selection, CHAT, &user, NOW + 3, None, false)
+    db.record_join_rule_ban(&selection, CHAT, &user, NOW + 3, 50, false)
         .await
         .unwrap();
 

@@ -182,19 +182,15 @@ pub(super) fn suspend_rules_for_member(
     user: i64,
     at: i64,
     reason: &str,
-    except: &[i64],
 ) -> rusqlite::Result<Vec<i64>> {
     let mut stmt = conn.prepare_cached(
         "UPDATE join_rules SET state='suspended',state_changed_at=max(state_changed_at,?3),suspension_reason=?4
          WHERE state IN ('shadow','active') AND id IN (
              SELECT h.rule_id FROM join_rule_hits h WHERE h.chat_id=?1 AND h.user_id=?2 AND h.first_at<=?3
-         ) AND id NOT IN (SELECT value FROM json_each(?5)) RETURNING id",
+         ) RETURNING id",
     )?;
     let mut ids = stmt
-        .query_map(
-            params![chat, user, at, reason, serde_json::json!(except).to_string()],
-            |row| row.get(0),
-        )?
+        .query_map(params![chat, user, at, reason], |row| row.get(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     ids.sort_unstable();
     Ok(ids)
@@ -302,7 +298,7 @@ impl Db {
                 return Ok(None);
             };
             settle_rule_release(&tx, rule, chat, user, at)?;
-            let mut suspended = suspend_rules_for_member(&tx, chat, user, at, reason, &[])?;
+            let mut suspended = suspend_rules_for_member(&tx, chat, user, at, reason)?;
             if suspend_rule(&tx, rule, at, reason)? {
                 suspended.push(rule);
                 suspended.sort_unstable();
@@ -358,7 +354,7 @@ impl Db {
                 |row| row.get::<_, bool>(0),
             )?;
             let suspended = has_ban_hits
-                .then(|| suspend_rules_for_member(&tx, chat, user, now, reason, &[]))
+                .then(|| suspend_rules_for_member(&tx, chat, user, now, reason))
                 .transpose()?;
             // A delayed event still suspends the matching rules. Preserve any later recorded ban.
             let near_join_rule = tx.query_row(

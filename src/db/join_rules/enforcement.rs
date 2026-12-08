@@ -8,6 +8,41 @@ use crate::tg::types::User;
 use rusqlite::{Connection, OptionalExtension, params};
 
 const NOTICE_ATTEMPTS: i64 = 2;
+const LEGACY_RAID_BANS: &str = "
+    WITH hit_times(rule_id,chat_id,user_id,banned_at,last_non_raid_ban_at) AS (
+        SELECT rule_id,chat_id,user_id,first_at,last_non_raid_ban_at FROM join_rule_hits WHERE action='ban'
+        UNION ALL
+        SELECT rule_id,chat_id,user_id,last_at,last_non_raid_ban_at FROM join_rule_hits
+        WHERE action='ban' AND last_at>first_at
+    ), legacy_raid_bans AS (
+        SELECT r.id AS raid_id,h.rule_id,h.chat_id,h.user_id,h.banned_at
+        FROM hit_times h JOIN gate_raids r ON r.chat_id=h.chat_id AND r.started_at<=h.banned_at
+             AND (r.ended_at IS NULL OR h.banned_at<r.ended_at)
+        WHERE h.last_non_raid_ban_at IS NOT h.banned_at
+    )";
+
+pub(super) fn recover_legacy_raid_bans(conn: &Connection) -> rusqlite::Result<()> {
+    // Older hits kept only their first and latest timestamps. Recover those provable events
+    // without replacing the raid's original cumulative count or guessing intervening bans.
+    conn.execute_batch(&format!(
+        "{LEGACY_RAID_BANS}
+         UPDATE join_rule_hits AS h SET last_raid_ban_at=recovered.banned_at
+         FROM (
+             SELECT rule_id,chat_id,user_id,max(banned_at) AS banned_at
+             FROM legacy_raid_bans GROUP BY rule_id,chat_id,user_id
+         ) recovered
+         WHERE (h.rule_id,h.chat_id,h.user_id,h.action)=(recovered.rule_id,recovered.chat_id,recovered.user_id,'ban');
+         {LEGACY_RAID_BANS}
+         INSERT INTO join_rule_raid_counts(raid_id,rule_id,bans)
+         SELECT raid_id,rule_id,count(*) FROM legacy_raid_bans GROUP BY raid_id,rule_id
+         ON CONFLICT(raid_id,rule_id) DO NOTHING;
+         {LEGACY_RAID_BANS}
+         UPDATE join_rule_ban_notices AS n SET attempt=max(attempt,{NOTICE_ATTEMPTS}) WHERE EXISTS (
+             SELECT 1 FROM legacy_raid_bans h
+             WHERE (h.rule_id,h.chat_id,h.user_id,h.banned_at)=(n.rule_id,n.chat_id,n.user_id,n.banned_at)
+         );",
+    ))
+}
 
 pub(crate) struct SelectedJoinRuleBan {
     pub rule_id: i64,
@@ -23,6 +58,12 @@ pub(crate) struct JoinRuleNotice {
     pub name: String,
     banned_at: i64,
     attempt: i64,
+}
+
+pub(crate) struct RaidRuleBans {
+    pub rule_id: i64,
+    pub rule: JoinRule,
+    pub count: i64,
 }
 
 pub(super) fn join_rule_exempt(conn: &Connection, chat: i64, user: i64, at: i64) -> rusqlite::Result<bool> {
@@ -43,6 +84,39 @@ fn active_at(conn: &Connection, rule: i64, at: i64) -> rusqlite::Result<bool> {
         params![rule, at],
         |row| row.get(0),
     )
+}
+
+fn active_raid_at(conn: &Connection, chat: i64, at: i64) -> rusqlite::Result<Option<i64>> {
+    conn.query_row(
+        "SELECT id FROM gate_raids WHERE chat_id=?1 AND started_at<=?2 AND ended_at IS NULL",
+        params![chat, at],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
+fn recent_raid_ban_count(conn: &Connection, rule: i64, at: i64) -> rusqlite::Result<i64> {
+    conn.prepare_cached(
+        "SELECT count(DISTINCT user_id) FROM join_rule_hits WHERE rule_id=?1 AND action='ban'
+         AND last_raid_ban_at>?2 AND last_raid_ban_at<=?3",
+    )?
+    .query_row(params![rule, at.saturating_sub(MINING_INTERVAL), at], |row| row.get(0))
+}
+
+fn suspend_at_raid_ceiling(conn: &Connection, rule: i64, at: i64, limit: i64) -> rusqlite::Result<Option<String>> {
+    let count = recent_raid_ban_count(conn, rule, at)?;
+    if count < limit {
+        return Ok(None);
+    }
+    let reason = texts::join_rule_raid_ceiling_reason(count, limit);
+    let changed = conn.execute(
+        "UPDATE join_rules SET state='suspended',state_changed_at=max(state_changed_at,?2),suspension_reason=?3
+         WHERE id=?1 AND (state='active' OR state='shadow' AND EXISTS (
+             SELECT 1 FROM join_rule_holdout_reviews q WHERE q.rule_id=join_rules.id
+         ))",
+        params![rule, at, reason],
+    )?;
+    Ok((changed != 0).then_some(reason))
 }
 
 fn suspend_on_spike(conn: &Connection, rule: i64, at: i64) -> rusqlite::Result<Option<String>> {
@@ -87,6 +161,26 @@ fn suspend_on_spike(conn: &Connection, rule: i64, at: i64) -> rusqlite::Result<O
 }
 
 impl Db {
+    pub(crate) async fn check_raid_ban_ceiling(
+        &self,
+        rule: i64,
+        chat: i64,
+        at: i64,
+        limit: i64,
+    ) -> Result<Option<String>, DbError> {
+        // An active rule can already be at the ceiling after a configuration change or a holdout review.
+        let reached = self
+            .call(move |conn| {
+                Ok(active_raid_at(conn, chat, at)?.is_some() && recent_raid_ban_count(conn, rule, at)? >= limit)
+            })
+            .await?;
+        if !reached {
+            return Ok(None);
+        }
+        self.change_join_rules(move |conn| suspend_at_raid_ceiling(conn, rule, at, limit))
+            .await
+    }
+
     pub(crate) async fn join_rule_exempt(&self, chat: i64, user: i64, at: i64) -> Result<bool, DbError> {
         self.call(move |conn| join_rule_exempt(conn, chat, user, at)).await
     }
@@ -175,7 +269,7 @@ impl Db {
         chat: i64,
         user: &User,
         at: i64,
-        raid: Option<i64>,
+        raid_ceiling: i64,
         has_notice: bool,
     ) -> Result<Option<String>, DbError> {
         let SelectedJoinRuleBan {
@@ -194,19 +288,23 @@ impl Db {
         self.change_join_rules(move |conn| {
             let tx = conn.transaction()?;
             // Settlement prevents a raid from closing before an accepted ban is recorded.
-            let non_raid_at = tx.query_row(
-                "SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM gate_raids
-                     WHERE chat_id=?1 AND started_at<=?2 AND ended_at IS NULL) THEN ?2 END",
-                params![chat, at],
-                |row| row.get::<_, Option<i64>>(0),
-            )?;
+            let raid = active_raid_at(&tx, chat, at)?;
             let changed = tx.execute(
-                "INSERT INTO join_rule_hits(rule_id,chat_id,user_id,action,first_at,last_at,last_non_raid_ban_at)
-                 VALUES(?1,?2,?3,'ban',?4,?4,?5)
+                "INSERT INTO join_rule_hits(rule_id,chat_id,user_id,action,first_at,last_at,
+                     last_non_raid_ban_at,last_raid_ban_at)
+                 VALUES(?1,?2,?3,'ban',?4,?4,?5,?6)
                  ON CONFLICT(rule_id,chat_id,user_id,action) DO UPDATE SET last_at=excluded.last_at,
-                     last_non_raid_ban_at=coalesce(excluded.last_non_raid_ban_at,last_non_raid_ban_at)
+                     last_non_raid_ban_at=coalesce(excluded.last_non_raid_ban_at,last_non_raid_ban_at),
+                     last_raid_ban_at=coalesce(excluded.last_raid_ban_at,last_raid_ban_at)
                  WHERE excluded.last_at>last_at",
-                params![rule_id, chat, user_id, at, non_raid_at],
+                params![
+                    rule_id,
+                    chat,
+                    user_id,
+                    at,
+                    raid.is_none().then_some(at),
+                    raid.map(|_| at)
+                ],
             )?;
             let suspension = if changed > 0 {
                 super::record_join_rule_shadows(&tx, siblings, chat, user_id, observed_at, true)?;
@@ -220,25 +318,59 @@ impl Db {
                         "UPDATE gate_raids SET rule_bans=rule_bans+1 WHERE id=?1 AND chat_id=?2",
                         params![raid, chat],
                     )?;
-                }
-                if has_notice {
                     tx.execute(
-                        "INSERT INTO join_rule_ban_notices(rule_id,chat_id,user_id,banned_at,retry_at)
+                        "INSERT INTO join_rule_raid_counts(raid_id,rule_id,bans) VALUES(?1,?2,1)
+                         ON CONFLICT(raid_id,rule_id) DO UPDATE SET bans=bans+1",
+                        params![raid, rule_id],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM join_rule_ban_notices WHERE (rule_id,chat_id,user_id)=(?1,?2,?3)",
+                        params![rule_id, chat, user_id],
+                    )?;
+                    suspend_at_raid_ceiling(&tx, rule_id, at, raid_ceiling)?
+                } else {
+                    if has_notice {
+                        tx.execute(
+                            "INSERT INTO join_rule_ban_notices(rule_id,chat_id,user_id,banned_at,retry_at)
                          VALUES(?1,?2,?3,?4,?4) ON CONFLICT(rule_id,chat_id,user_id)
                          DO UPDATE SET banned_at=excluded.banned_at,retry_at=excluded.retry_at,attempt=0",
-                        params![rule_id, chat, user_id, at],
-                    )?;
-                }
-                if non_raid_at.is_some() {
+                            params![rule_id, chat, user_id, at],
+                        )?;
+                    }
                     suspend_on_spike(&tx, rule_id, at)?
-                } else {
-                    None
                 }
             } else {
                 None
             };
             tx.commit()?;
             Ok(suspension)
+        })
+        .await
+    }
+
+    pub(crate) async fn raid_rule_bans(&self, raid: i64, limit: usize) -> Result<(Vec<RaidRuleBans>, usize), DbError> {
+        self.call(move |conn| {
+            let mut query = conn.prepare_cached(
+                "SELECT r.id,r.traits,r.cutoff,r.state,c.bans FROM join_rule_raid_counts c
+                 JOIN join_rules r ON r.id=c.rule_id WHERE c.raid_id=?1 ORDER BY c.bans DESC,r.id",
+            )?;
+            let mut rows = query.query([raid])?;
+            let mut rules = Vec::new();
+            let mut omitted = 0;
+            while let Some(row) = rows.next()? {
+                if rules.len() < limit
+                    && let Some(rule) = decode_rule(row).1
+                {
+                    rules.push(RaidRuleBans {
+                        rule_id: rule.id,
+                        rule: rule.rule,
+                        count: row.get(4)?,
+                    });
+                } else {
+                    omitted += 1;
+                }
+            }
+            Ok((rules, omitted))
         })
         .await
     }

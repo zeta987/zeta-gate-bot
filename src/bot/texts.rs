@@ -96,6 +96,29 @@ pub fn raid_removal_failed(chat_id: i64, user_mention: &str) -> String {
     )
 }
 
+pub(crate) fn append_raid_end_rule_bans(
+    text: &mut String,
+    rules: &[crate::db::join_rules::RaidRuleBans],
+    omitted: usize,
+) {
+    for rule in rules {
+        let _ = write!(
+            text,
+            "\n#{} {}｜{} 次",
+            rule.rule_id,
+            escape(&rule.rule.label()),
+            rule.count
+        );
+    }
+    if omitted != 0 {
+        let _ = write!(text, "\n另有 {omitted} 條規則未列出。");
+    }
+}
+
+pub(crate) fn raid_rule_bulk_unban_button(rule: i64) -> String {
+    format!("#{rule} 大量解除封鎖（近 24 小時）")
+}
+
 pub(super) const RAID_ON: &str = "🚨 已手動開啟突襲模式，關閉前不會自動結束。";
 pub(super) const RAID_OFF: &str = "✅ 已關閉突襲模式。";
 pub(super) const RAID_ALREADY_OFF: &str = "突襲模式本來就沒有開啟。";
@@ -1022,6 +1045,10 @@ pub(crate) const JOIN_RULE_HOLDOUT_REASON: &str = "保留對照的成員通過�
 
 pub(crate) fn join_rule_spike_reason(bans: i64, shadow_rate: f64) -> String {
     format!("封鎖速度異常（每小時 {bans} 個，影子期間平均 {shadow_rate:.1} 個）")
+}
+
+pub(crate) fn join_rule_raid_ceiling_reason(bans: i64, ceiling: i64) -> String {
+    format!("達到突襲封鎖上限（近 60 分鐘跨群組封鎖 {bans} 個不同帳號，上限 {ceiling} 個）")
 }
 
 pub(crate) fn join_rule_idle(id: i64) -> String {

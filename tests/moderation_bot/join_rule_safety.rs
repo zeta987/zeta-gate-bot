@@ -189,41 +189,100 @@ fn holdout_notice(fixture: &Fixture, rule: i64, expected: &str) -> bool {
 }
 
 #[tokio::test]
+async fn gate_button_approval_suspends_all_holdout_matches_without_review() {
+    let (_temp, fixture, conn) = setup().await;
+    let first = seed_rule(&conn, IDENTITY, NOW - HOUR, NOW - 1);
+    let second = seed_rule(&conn, "latin_name+no_username+premium", NOW - HOUR, NOW - 1);
+    let session = held_session(&fixture, &conn, &[first, second], HOLDOUT).await;
+    fixture.clock.advance(Duration::from_secs(1));
+    fixture
+        .dispatch(
+            "callback_query",
+            callback(
+                &format!("g:p:{}", session.sid),
+                ADMIN,
+                CHAT,
+                session.prompt_message_id.unwrap(),
+            ),
+        )
+        .await;
+    assert_human_approval_suspends_holdout_matches(&fixture, &conn, &[first, second], "gate button");
+}
+
+#[tokio::test]
+async fn native_admin_release_suspends_all_holdout_matches_without_review() {
+    let (_temp, fixture, conn) = setup().await;
+    let first = seed_rule(&conn, IDENTITY, NOW - HOUR, NOW - 1);
+    let second = seed_rule(&conn, "latin_name+no_username+premium", NOW - HOUR, NOW - 1);
+    let _session = held_session(&fixture, &conn, &[first, second], HOLDOUT).await;
+    fixture.clock.advance(Duration::from_secs(1));
+    native_holdout_release(&fixture, 401, NOW + 1, true).await;
+    assert_human_approval_suspends_holdout_matches(&fixture, &conn, &[first, second], "native release");
+}
+
+fn assert_human_approval_suspends_holdout_matches(fixture: &Fixture, conn: &Connection, rules: &[i64], path: &str) {
+    let legitimacy = "它命中的帳號後來被判定為正常";
+    for &rule in rules {
+        let (phase, reason, _) = state(conn, rule);
+        assert_eq!(phase, "suspended", "{path} must suspend every held-out rule match");
+        assert_eq!(reason.as_deref(), Some(legitimacy));
+        assert!(fixture.calls("sendMessage").iter().any(|body| {
+            body["chat_id"] == CARD_CHAT && body["text"] == format!("⏸️ 入群規則 #{rule} 已暫停：{legitimacy}")
+        }));
+        assert!(!holdout_notice(fixture, rule, "24 小時"));
+    }
+    let count: i64 = conn
+        .query_row("SELECT count(*) FROM join_rule_holdout_reviews", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[tokio::test]
+async fn replayed_native_admin_release_does_not_resuspend_an_owner_reobserved_rule() {
+    let (_temp, fixture, conn) = setup().await;
+    let rule = active_rule_with_support(&conn);
+    let _session = held_session(&fixture, &conn, &[rule], HOLDOUT).await;
+    fixture.clock.advance(Duration::from_secs(1));
+    native_holdout_release(&fixture, 401, NOW + 1, true).await;
+    assert_eq!(state(&conn, rule).0, "suspended");
+
+    fixture.clock.advance(Duration::from_secs(1));
+    fixture
+        .dispatch(
+            "callback_query",
+            callback(&format!("jr:s:{rule}"), CENTER_ADMIN, CARD_CHAT, 501),
+        )
+        .await;
+    assert_eq!(state(&conn, rule).0, "shadow");
+    native_holdout_release(&fixture, 401, NOW + 1, true).await;
+    assert_eq!(
+        state(&conn, rule).0,
+        "shadow",
+        "the same human release must not suspend a reobserved rule again"
+    );
+
+    native_holdout_release(&fixture, 402, NOW + 2, true).await;
+    assert_eq!(state(&conn, rule).0, "suspended");
+}
+
+#[tokio::test]
 async fn holdout_pass_moves_both_matched_rules_to_shadow_and_notifies() {
-    for entry in ["proof", "bot admin", "native"] {
-        let (_temp, fixture, conn) = setup().await;
-        let first = seed_rule(&conn, IDENTITY, NOW - HOUR, NOW - 1);
-        let second = seed_rule(&conn, "latin_name+no_username+premium", NOW - HOUR, NOW - 1);
-        let session = held_session(&fixture, &conn, &[first, second], HOLDOUT).await;
-        fixture.clock.advance(Duration::from_secs(1));
-        match entry {
-            "proof" => pass(&fixture, &session).await,
-            "bot admin" => {
-                fixture
-                    .dispatch(
-                        "callback_query",
-                        callback(
-                            &format!("g:p:{}", session.sid),
-                            ADMIN,
-                            CHAT,
-                            session.prompt_message_id.unwrap(),
-                        ),
-                    )
-                    .await;
-            }
-            _ => moderation_transition(&fixture, CHAT, HOLDOUT, "restricted", "member").await,
-        }
-        for rule in [first, second] {
-            assert_eq!(
-                state(&conn, rule).0,
-                "shadow",
-                "a holdout pass must send every matched rule to shadow ({entry})"
-            );
-            assert!(
-                holdout_notice(&fixture, rule, "24 小時"),
-                "the admin notice must describe the review deadline"
-            );
-        }
+    let (_temp, fixture, conn) = setup().await;
+    let first = seed_rule(&conn, IDENTITY, NOW - HOUR, NOW - 1);
+    let second = seed_rule(&conn, "latin_name+no_username+premium", NOW - HOUR, NOW - 1);
+    let session = held_session(&fixture, &conn, &[first, second], HOLDOUT).await;
+    fixture.clock.advance(Duration::from_secs(1));
+    pass(&fixture, &session).await;
+    for rule in [first, second] {
+        assert_eq!(
+            state(&conn, rule).0,
+            "shadow",
+            "a holdout pass must send every matched rule to shadow (proof)"
+        );
+        assert!(
+            holdout_notice(&fixture, rule, "24 小時"),
+            "the admin notice must describe the review deadline"
+        );
     }
 }
 
@@ -477,7 +536,7 @@ async fn native_release_from_before_the_join_cannot_pass_the_new_session() {
     let (_temp, fixture, conn) = setup().await;
     let rule = active_rule_with_support(&conn);
     let session = held_session(&fixture, &conn, &[rule], HOLDOUT).await;
-    native_holdout_release(&fixture, 401, NOW - 1).await;
+    native_holdout_release(&fixture, 401, NOW - 1, true).await;
     assert_eq!(
         fixture.db.get_session(&session.sid).await.unwrap().unwrap().status,
         "pending",
@@ -496,7 +555,7 @@ async fn native_release_review_uses_the_event_time_when_updates_arrive_late() {
     let rule = active_rule_with_support(&conn);
     let _session = held_session(&fixture, &conn, &[rule], HOLDOUT).await;
     fixture.clock.advance(Duration::from_secs(120));
-    native_holdout_release(&fixture, 401, NOW + 1).await;
+    native_holdout_release(&fixture, 401, NOW + 1, false).await;
     fixture
         .bot
         .dispatch(Update::from_raw(json!({
@@ -515,12 +574,14 @@ async fn native_release_review_uses_the_event_time_when_updates_arrive_late() {
     );
 }
 
-async fn native_holdout_release(fixture: &Fixture, update_id: i64, at: i64) {
+async fn native_holdout_release(fixture: &Fixture, update_id: i64, at: i64, human: bool) {
+    let mut actor = user(ADMIN);
+    actor["is_bot"] = json!(!human);
     fixture
         .bot
         .dispatch(Update::from_raw(json!({
             "update_id":update_id,"chat_member":{
-                "chat":group(CHAT),"from":user(ADMIN),"date":at,
+                "chat":group(CHAT),"from":actor,"date":at,
                 "old_chat_member":{"status":"restricted","is_member":true,"user":user(HOLDOUT)},
                 "new_chat_member":{"status":"member","user":user(HOLDOUT)}
             }
@@ -534,15 +595,15 @@ async fn native_release_redelivery_does_not_cancel_its_own_holdout_review() {
     let rule = active_rule_with_support(&conn);
     let _session = held_session(&fixture, &conn, &[rule], HOLDOUT).await;
     fixture.clock.advance(Duration::from_secs(1));
-    native_holdout_release(&fixture, 401, NOW + 1).await;
-    native_holdout_release(&fixture, 401, NOW + 1).await;
+    native_holdout_release(&fixture, 401, NOW + 1, false).await;
+    native_holdout_release(&fixture, 401, NOW + 1, false).await;
     assert_eq!(
         state(&conn, rule).0,
         "shadow",
         "a redelivered release must not cancel the review it originally opened"
     );
     fixture.clock.advance(Duration::from_secs(1));
-    native_holdout_release(&fixture, 402, NOW + 2).await;
+    native_holdout_release(&fixture, 402, NOW + 2, true).await;
     assert_eq!(
         state(&conn, rule).0,
         "suspended",

@@ -142,6 +142,7 @@ Bot API 不會提供成員入群日期，因此機器人只能從自身觀測到
 | `LEARNER_TRUSTED_SAMPLE_PER_DAY` | `30` | 每個 UTC 日跨所有開啟審核聊天室抽樣查詢可信任成員個人檔案的上限。設為 `0` 時停用抽樣。 |
 | `LEARNER_NEW_ACCOUNT_ID_CUTOFF` | `8000000000` | 正整數。學習器在挖掘時，會把 Telegram 使用者 ID 大於或等於此值的帳號視為「新帳號」特徵。 |
 | `JOIN_RULES` | `auto` | `auto` 會啟用規則的啟用流程，並在學習器執行時允許 Enforce 或 Confirmed 群組執行封鎖。`shadow` 只記錄可能命中，且拒絕啟用規則。`off` 會停用入群規則（不挖掘、不記錄命中、不封鎖）。本機挖掘、入群時的個人檔案收集與封鎖都需要 `LEARNER_MODE=on`。其他值會導致啟動中止。 |
+| `JOIN_RULE_RAID_BAN_CEILING` | `50` | 正整數。一條規則在最近 60 分鐘內，跨群組於突襲期間永久封鎖的不同帳號數達到此值時，就會暫停。 |
 
 `LEARNER_MODE=on` 且 `JOIN_RULES` 為 `auto` 或 `shadow` 時，即使沒有 `OPENAI_API_KEY`，本機的學習擷取與入群規則挖掘仍會執行。AI 詞句與特徵提案則需要 `ADMIN_CHAT_ID` 和 `OPENAI_API_KEY`。
 

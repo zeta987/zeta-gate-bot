@@ -272,7 +272,7 @@ async fn raid_start_and_end_cards_reach_admin_chat_when_it_is_the_source() {
 
 #[tokio::test]
 async fn active_rule_ban_counts_in_existing_and_new_raids_without_a_temporary_removal() {
-    for (already_active, expected_admin_sends) in [(true, 1), (false, 2)] {
+    for (already_active, expected_admin_sends) in [(true, 0), (false, 1)] {
         let (_temp, mut fixture, conn) =
             setup("enforce", &[("LEARNER_MODE", "on"), ("RAID_JOINS_PER_MINUTE", "1")]).await;
         let rule = seed_rule(&conn, IDENTITY_RULE, ACCOUNT, "active");

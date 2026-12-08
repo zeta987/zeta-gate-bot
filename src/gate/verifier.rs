@@ -849,18 +849,19 @@ impl Verifier {
         member: &ChatMember,
         by_user_id: Option<i64>,
         native_release: Option<NativeHoldoutRelease>,
-    ) -> Result<Vec<i64>, DbError> {
+    ) -> Result<bool, DbError> {
         if by_user_id == Some(self.bot.id) {
-            return Ok(Vec::new());
+            return Ok(false);
         }
         let user_id = member.user.id;
-        if let Some(update_id) = native_release.and_then(|release| release.update_id)
+        if let Some(release) = native_release.filter(|release| release.update_id.is_some())
             && matches!(member.status.as_str(), "member" | "administrator" | "creator")
+            && self
+                .db
+                .native_release_already_settled(chat_id, user_id, release)
+                .await?
         {
-            let reviews = self.db.native_holdout_review_rules(chat_id, user_id, update_id).await?;
-            if !reviews.is_empty() {
-                return Ok(reviews);
-            }
+            return Ok(true);
         }
         let Some(session) = self
             .db
@@ -868,7 +869,7 @@ impl Verifier {
             .await?
             .filter(|session| session.kind == "direct")
         else {
-            return Ok(Vec::new());
+            return Ok(false);
         };
         match member.status.as_str() {
             "member" | "administrator" | "creator" => {
@@ -882,8 +883,9 @@ impl Verifier {
                     ..release
                 });
                 if native_release.is_some_and(|release| release.at < session.created_at) {
-                    return Ok(Vec::new());
+                    return Ok(false);
                 }
+                let human = native_release.is_some_and(|release| release.human);
                 let (passed, reviews) = self
                     .db
                     .transition_with_holdouts(&session.sid, transition_at("passed", now, &reason), native_release)
@@ -891,8 +893,7 @@ impl Verifier {
                 if passed {
                     activity.record_outcome(&session, now, true);
                     drop(activity);
-                    self.announce_holdout_change(&reviews, texts::join_rule_holdout_review)
-                        .await;
+                    self.handle_join_rules_after_pass(&reviews, human).await;
                     self.delete_prompt(&session).await;
                     self.db.clear_failures(chat_id, user_id).await?;
                     self.db.clear_gate_strikes(chat_id, user_id).await?;
@@ -904,7 +905,7 @@ impl Verifier {
                         ?by_user_id,
                         "pending verification released in Telegram"
                     );
-                    return Ok(reviews);
+                    return Ok(true);
                 }
             }
             "restricted" if !is_our_mute(member) => {
@@ -914,7 +915,7 @@ impl Verifier {
             }
             _ => {}
         }
-        Ok(Vec::new())
+        Ok(false)
     }
 
     pub async fn private_start(
@@ -1410,8 +1411,7 @@ impl Verifier {
                 activity.record_outcome(&current, now, true);
             }
             drop(activity);
-            self.handle_join_rules_after_pass(&current, now, &reviews, admin.is_some())
-                .await;
+            self.handle_join_rules_after_pass(&reviews, admin.is_some()).await;
             self.apply_pending_permission(id).await?;
             self.capture_gate(session, now, Event::Verified).await;
             return Ok(true);
@@ -1424,8 +1424,7 @@ impl Verifier {
         if !passed {
             return Ok(false);
         }
-        self.handle_join_rules_after_pass(session, now, &reviews, admin.is_some())
-            .await;
+        self.handle_join_rules_after_pass(&reviews, admin.is_some()).await;
         if let Some(query_id) = guard_query(session) {
             safe(
                 self.bot

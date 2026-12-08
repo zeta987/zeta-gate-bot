@@ -1,6 +1,6 @@
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
-use super::join_rules::begin_holdout_reviews;
+use super::join_rules::settle_pass_join_rules;
 use super::sessions::{encode_flags, remember_direct_pass};
 use super::{Db, DbError};
 
@@ -202,6 +202,7 @@ impl Db {
         payload: &str,
     ) -> Result<(Option<i64>, Vec<i64>), DbError> {
         let sid = sid.to_owned();
+        let human_at = reason.starts_with("admin:").then_some(now);
         let reason = reason.to_owned();
         let flags = flags.map(encode_flags).transpose()?;
         let kind = kind.to_owned();
@@ -220,7 +221,7 @@ impl Db {
                 return Ok((None, Vec::new()));
             };
             remember_direct_pass(&tx, &sid)?;
-            let reviews = begin_holdout_reviews(&tx, &sid, None)?;
+            let reviews = settle_pass_join_rules(&tx, &sid, None, human_at)?;
             let action_id = tx.query_one(
                 "INSERT INTO permission_actions (chat_id, user_id, kind, payload, due_at, created_at) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?5) RETURNING id",

@@ -68,15 +68,38 @@ fn holdout_reviews_ready(conn: &Connection) -> rusqlite::Result<bool> {
     )
 }
 
-pub(in crate::db) fn begin_holdout_reviews(
+pub(in crate::db) fn settle_pass_join_rules(
     conn: &Connection,
     sid: &str,
     native_release: Option<super::NativeHoldoutRelease>,
+    human_at: Option<i64>,
 ) -> rusqlite::Result<Vec<i64>> {
     // The core gate can run without the optional learner migration.
     if !holdout_reviews_ready(conn)? {
         return Ok(Vec::new());
     }
+    let ids = if let Some(at) = human_at {
+        let (chat, user) = conn.query_row("SELECT chat_id,user_id FROM sessions WHERE sid=?1", [sid], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+        super::recovery::suspend_rules_for_member(conn, chat, user, at, texts::JOIN_RULE_LEGIT_REASON)?
+    } else {
+        begin_holdout_reviews(conn, sid, native_release.map(|release| release.at))?
+    };
+    if let Some(release) = native_release
+        && let Some(update_id) = release.update_id
+        && (release.human || !ids.is_empty())
+    {
+        conn.execute(
+            "UPDATE sessions SET native_holdout_release=json_object('update_id',?2,'rules',json(?3),'human',?4)
+             WHERE sid=?1",
+            params![sid, update_id, serde_json::json!(ids).to_string(), release.human],
+        )?;
+    }
+    Ok(ids)
+}
+
+fn begin_holdout_reviews(conn: &Connection, sid: &str, native_at: Option<i64>) -> rusqlite::Result<Vec<i64>> {
     let mut ids = conn
         .prepare_cached(
             "INSERT INTO join_rule_holdout_reviews(rule_id,session_id,chat_id,user_id,passed_at,active_since)
@@ -93,7 +116,7 @@ pub(in crate::db) fn begin_holdout_reviews(
                     r.state='shadow' AND h.last_at BETWEEN q.active_since AND r.state_changed_at)
              ON CONFLICT DO NOTHING RETURNING rule_id",
         )?
-        .query_map(params![sid, native_release.map(|release| release.at)], |row| row.get(0))?
+        .query_map(params![sid, native_at], |row| row.get(0))?
         .collect::<rusqlite::Result<Vec<i64>>>()?;
     for &id in &ids {
         // A pause keeps the original shadow evidence and the rate from the activation being reviewed.
@@ -115,14 +138,6 @@ pub(in crate::db) fn begin_holdout_reviews(
         }
     }
     ids.sort_unstable();
-    if let Some(update_id) = native_release.and_then(|release| release.update_id)
-        && !ids.is_empty()
-    {
-        conn.execute(
-            "UPDATE sessions SET native_holdout_release=json_object('update_id',?2,'rules',json(?3)) WHERE sid=?1",
-            params![sid, update_id, serde_json::json!(ids).to_string()],
-        )?;
-    }
     Ok(ids)
 }
 
@@ -248,23 +263,24 @@ fn activate(conn: &Connection, evidence: &ActivationEvidence, now: i64) -> rusql
 }
 
 impl Db {
-    pub(crate) async fn native_holdout_review_rules(
+    pub(crate) async fn native_release_already_settled(
         &self,
         chat: i64,
         user: i64,
-        update: i64,
-    ) -> Result<Vec<i64>, DbError> {
+        release: super::NativeHoldoutRelease,
+    ) -> Result<bool, DbError> {
         self.call(move |conn| {
             if !holdout_reviews_ready(conn)? {
-                return Ok(Vec::new());
+                return Ok(false);
             }
-            conn.prepare_cached(
-                "SELECT rule.value FROM sessions s, json_each(json_extract(s.native_holdout_release,'$.rules')) rule
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions s
                  WHERE s.chat_id=?1 AND s.user_id=?2 AND s.status='passed'
-                   AND json_extract(s.native_holdout_release,'$.update_id')=?3",
-            )?
-            .query_map(params![chat, user, update], |row| row.get(0))?
-            .collect()
+                   AND json_extract(s.native_holdout_release,'$.update_id')=?3
+                   AND (NOT ?4 OR json_extract(s.native_holdout_release,'$.human')=1))",
+                params![chat, user, release.update_id, release.human],
+                |row| row.get(0),
+            )
         })
         .await
     }
@@ -493,13 +509,9 @@ impl Db {
         user: i64,
         at: i64,
         reason: &'static str,
-        except: &[i64],
     ) -> Result<Vec<i64>, DbError> {
-        let except = except.to_vec();
-        self.change_join_rules(move |conn| {
-            super::recovery::suspend_rules_for_member(conn, chat, user, at, reason, &except)
-        })
-        .await
+        self.change_join_rules(move |conn| super::recovery::suspend_rules_for_member(conn, chat, user, at, reason))
+            .await
     }
 
     pub(in crate::db) async fn change_join_rules<T, F>(&self, change: F) -> Result<T, DbError>

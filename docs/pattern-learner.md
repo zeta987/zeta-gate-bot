@@ -196,7 +196,7 @@ Shadow and Off source groups only record would-be hits. Profile-dependent enforc
 and respects the Telegram rate-limit pause. An unavailable profile falls back to the ordinary gate. A late result
 can record a shadow hit. Profile capture requires the learner and a mode other than Off in the source chat.
 
-A holdout pass, including an admin release, immediately returns the rules that recorded that session's holdout
+A holdout that passes verification without a human approval immediately returns the rules that recorded that session's holdout
 to shadow across groups and sends a notice to the admin chat for each rule. A review opens for each matching rule
 and pass. The verification sweep checks these reviews without waiting for new joins. Each review needs a recorded
 human moderator removal of the same account in the same group, after the pass and before its 24-hour deadline.
@@ -212,6 +212,13 @@ The rule is suspended when the count exceeds both 10 and three times its average
 during its preceding shadow period. The shadow rate uses a minimum period of one hour. A rule approved early
 without shadow matches starts with a shadow rate of zero.
 
+Each permanent ban accepted during a raid counts toward `JOIN_RULE_RAID_BAN_CEILING` (50 by default). The ceiling
+counts distinct accounts banned by that rule during raids across all groups in the rolling last 60 minutes.
+The ban that reaches the ceiling suspends the rule and alerts the admin chat. Later matches of the suspended rule
+follow ordinary raid removal. The bot sends individual ban notices for bans outside raids. At raid end it reports
+per-rule totals and offers the existing rule-wide 24-hour bulk unban for the listed rules. In an open raid,
+`/learned` and private appeals remain available under their usual time windows.
+
 The hourly lifecycle pass returns an active rule to shadow after 14 days without a ban, shadow or holdout hit.
 For a rule with no hits since activation, the 14 days start at activation. The bot notifies the admin chat and
 starts a fresh shadow period. Admins can also return a suspended rule to shadow from `/learned` to observe it again.
@@ -219,8 +226,9 @@ Reactivation requires another 72 hours, fresh shadow hits and the usual activati
 available for new proposals. The bot also ages existing rules while the learner is off.
 
 A human decision that an account hit by a shadow or active rule is legitimate suspends the rule across all groups.
-Admin approval from the gate prompt, a legitimate or undo decision, and a successful unban qualify. An approval
-that is itself a holdout pass opens the holdout review for the rules that matched that session. A native unban
+Admin approval from the gate prompt or a native release by a human moderator, a legitimate or undo decision,
+and a successful unban qualify. Human approval of a held-out joiner suspends every matching rule immediately.
+A native unban
 reported by Telegram also suspends rules that banned the account, including when the actor is an admin bot or an
 anonymous admin. The bot checks rule hits against its processing time for this suspension. A released account gets
 a 24-hour exemption from all join rules in that group. A verification pass contributes to the passer controls. See

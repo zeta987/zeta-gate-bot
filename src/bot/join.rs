@@ -148,20 +148,7 @@ impl Dispatcher {
         {
             tracing::warn!(chat_id = chat.id, user_id = user.id, %error, "could not attribute native join rule reban");
         }
-        let by_user = (event.from.id > 0).then_some(event.from.id);
-        let reviews = if was_in && now_in {
-            // This release can itself be the pass that opened a holdout review.
-            let native_release = (event.date > 0).then_some(NativeHoldoutRelease {
-                at: event.date,
-                update_id,
-            });
-            self.verifier
-                .on_member_changed_with_holdout_reviews(chat.id, new, by_user, native_release)
-                .await?
-        } else {
-            Vec::new()
-        };
-        if chat.kind == "supergroup"
+        let human_release = chat.kind == "supergroup"
             && event.date > 0
             && event.old_chat_member.user.id == user.id
             && !user.is_bot
@@ -173,16 +160,23 @@ impl Dispatcher {
             && now_in
             && old.status == "restricted"
             && matches!(new.status.as_str(), "member" | "administrator" | "creator")
-            && self.has_current_moderation_rights(chat.id, event.from.id).await
-        {
-            self.suspend_join_rules_for_human_except(
-                chat.id,
-                user.id,
-                event.date,
-                texts::JOIN_RULE_LEGIT_REASON,
-                &reviews,
-            )
-            .await;
+            && self.has_current_moderation_rights(chat.id, event.from.id).await;
+        let by_user = (event.from.id > 0).then_some(event.from.id);
+        let settled = if was_in && now_in {
+            let native_release = (event.date > 0).then_some(NativeHoldoutRelease {
+                at: event.date,
+                update_id,
+                human: human_release,
+            });
+            self.verifier
+                .on_member_changed_with_holdout_reviews(chat.id, new, by_user, native_release)
+                .await?
+        } else {
+            false
+        };
+        if human_release && !settled {
+            self.suspend_join_rules_for_human(chat.id, user.id, event.date, texts::JOIN_RULE_LEGIT_REASON)
+                .await;
         }
         let removed_member = was_in && event.old_chat_member.user.id == user.id && event.date > 0;
         let native_ban = removed_member

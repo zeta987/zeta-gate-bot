@@ -144,7 +144,7 @@ group, hits are observational. The 10% holdout is assigned by group and account 
 joiners continue through the ordinary gate. Every matching active rule records the holdout against that session.
 Would-be matches in Shadow and Off groups continue through the ordinary gate.
 
-A holdout pass moves the matching rules back to shadow and alerts the admin chat. A rule can resume within the
+A holdout that passes verification without a human approval moves the matching rules back to shadow and alerts the admin chat. A rule can resume within the
 review window when each holdout has been removed by a human moderator in the same group within 24 hours of passing
 and the rule still passes its activation checks for support and zero control hits. The bot suspends the rule when an
 unconfirmed review expires or when the last deadline passes without reactivation. A later human release, suspension
@@ -159,19 +159,26 @@ controls across all groups.
 
 The bot mutes an ordinary joiner before applying join rules. During a raid it first mutes the joiner only when a
 rule needs a bounded profile lookup, which may take up to 1.5 seconds. The permanent rule ban takes precedence
-over the 60-second raid removal. Rule bans during a raid are excluded from the spike breaker's hourly rate.
+over the 60-second raid removal. A raid-time permanent ban counts toward the rule's separate ceiling of 50 distinct
+accounts by default across all groups in the last 60 minutes. The ban that reaches the ceiling suspends that rule
+and alerts the admin chat. Later matches of that rule follow the ordinary 60-second raid removal. Raid-time bans
+are excluded from the ordinary spike breaker.
 If the temporary removal fails, the bot applies or keeps the verification mute and saves a pending direct session
 without sending a prompt. The raid sweep retries removal. If raid mode ends first, the session can expire without a
 strike. A refused mute still leaves a pending session for retry. The raid start and end cards both go to the
-configured admin chat, including when it is the raid group.
+configured admin chat, including when it is the raid group. The end card lists up to ten rules with the count of
+permanent bans made by each during that raid, one rule-wide 24-hour bulk-unban button per listed rule, and the
+number of additional rules. For a manual raid that remains open, admins can use the same buttons in `/learned`
+and accounts can use the ordinary private appeal flow.
 
 A refused permanent ban returns the joiner to the usual gate or raid handling. After Telegram accepts a rule ban,
 the bot retries a failed database write up to three times. If the record still cannot be saved, it tries to lift
 the ban before returning the joiner to the usual gate or raid handling. If it cannot lift the ban, it alerts the
 admin chat to use `/unban` manually.
 
-For a successful ban, the bot removes the join service message and sends the configured admin chat a notice when
-that chat is separate from the source group. A rate-limited notice is retried once after Telegram's retry delay.
+For a successful ban, the bot removes the join service message. For bans made outside raids it also sends a notice
+to the configured admin chat when it is separate from the source group. A rate-limited notice is retried once after
+Telegram's retry delay.
 The notice's individual unban button requires current ban rights in the source group and a current ban attributed
 to the specified rule. The appeal card uses the same source-group authorization. The notice and the rule's `/learned`
 entry also offer bulk unban to admin-chat administrators. Bulk unban suspends the rule and considers its current
@@ -184,8 +191,8 @@ the hit exists, so the individual unban button remains usable after the ordinary
 A member released from a rule ban gets a 24-hour exemption from all join rules in that group. When several active
 rules match a ban, the bot records one ban hit and records shadow hits for the other matching rules. A successful
 unban, admin approval from the gate prompt, or a human legitimate or undo moderation decision suspends matching
-shadow or active rules across groups. If the release is itself a holdout pass, the matching holdout rules start the
-review described above. Suspension includes a native unban by another actor, such as an admin bot or an
+shadow or active rules across groups. Human approval of a held-out joiner, including a native release, suspends
+all matching rules immediately. Suspension includes a native unban by another actor, such as an admin bot or an
 anonymous admin. See [Pattern learner](pattern-learner.md#join-rules) for activation thresholds and automatic safeguards.
 
 An account with a current join-rule ban recorded in the previous 30 days can message the bot privately to appeal.

@@ -1,6 +1,6 @@
 use rusqlite::{Connection, OptionalExtension, Row, ToSql, params, params_from_iter};
 
-use super::join_rules::{NativeHoldoutRelease, begin_holdout_reviews};
+use super::join_rules::{NativeHoldoutRelease, settle_pass_join_rules};
 use super::{Db, DbError};
 
 pub const ACTIVE: [&str; 2] = ["pending", "review"];
@@ -347,6 +347,15 @@ impl Db {
         let sid = sid.to_owned();
         let status = transition.to.to_owned();
         let decided_at = transition.now.filter(|_| !ACTIVE.contains(&transition.to));
+        let human_at = native_release
+            .filter(|release| release.human)
+            .map(|release| release.at)
+            .or_else(|| {
+                transition
+                    .reason
+                    .filter(|reason| reason.starts_with("admin:"))
+                    .and(decided_at)
+            });
         let reason = transition.reason.map(str::to_owned);
         let flags = transition.flags.map(encode_flags).transpose()?;
         let allowed: Vec<_> = transition
@@ -377,7 +386,7 @@ impl Db {
             let changed = update(&tx)?;
             let reviews = if changed {
                 remember_direct_pass(&tx, &sid)?;
-                begin_holdout_reviews(&tx, &sid, native_release)?
+                settle_pass_join_rules(&tx, &sid, native_release, human_at)?
             } else {
                 Vec::new()
             };

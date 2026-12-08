@@ -180,6 +180,7 @@ pub struct Settings {
     pub llm_timeout_ms: i64,
     pub learner_on: bool,
     pub join_rules: JoinRulesMode,
+    pub join_rule_raid_ban_ceiling: i64,
     pub learner_interval_hours: i64,
     pub learner_shadow_hours: i64,
     pub learner_min_senders: usize,
@@ -225,6 +226,7 @@ impl fmt::Debug for Settings {
             .field("llm_provider", &self.llm_provider)
             .field("llm_fallback_provider", &self.llm_fallback_provider)
             .field("join_rules", &self.join_rules)
+            .field("join_rule_raid_ban_ceiling", &self.join_rule_raid_ban_ceiling)
             .finish_non_exhaustive()
     }
 }
@@ -606,6 +608,7 @@ impl Settings {
                 &[("off", false), ("on", true)],
                 "off or on",
             )?,
+            join_rule_raid_ban_ceiling: strict_positive("JOIN_RULE_RAID_BAN_CEILING", 50)?,
             join_rules: mode(
                 "JOIN_RULES",
                 lookup("JOIN_RULES")?,
@@ -1238,6 +1241,28 @@ mod tests {
             assert!(
                 matches!(result, Err(SettingsError::Invalid { name: NAME, .. })),
                 "{key}={value:?} unexpectedly produced {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn join_rule_raid_ban_ceiling_defaults_to_fifty_and_accepts_an_override() {
+        let defaults = load(&[]).unwrap();
+        assert!(
+            format!("{defaults:?}").contains("join_rule_raid_ban_ceiling: 50"),
+            "the raid ban ceiling must default to fifty and be visible in Settings Debug"
+        );
+        let configured = load(&[("JOIN_RULE_RAID_BAN_CEILING", "7")]).unwrap();
+        assert!(format!("{configured:?}").contains("join_rule_raid_ban_ceiling: 7"));
+    }
+
+    #[test]
+    fn join_rule_raid_ban_ceiling_rejects_nonpositive_or_invalid_values() {
+        let key = "JOIN_RULE_RAID_BAN_CEILING";
+        for invalid in ["", "0", "-1", "broken"] {
+            assert!(
+                matches!(load(&[(key, invalid)]), Err(SettingsError::Invalid { name, .. }) if name == key),
+                "the raid ban ceiling must reject {invalid:?}"
             );
         }
     }

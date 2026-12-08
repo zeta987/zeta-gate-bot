@@ -4,8 +4,9 @@ mod enforcement;
 mod lifecycle;
 mod recovery;
 
+pub(crate) use enforcement::RaidRuleBans;
 pub(crate) use lifecycle::ActivationResult;
-pub(super) use lifecycle::begin_holdout_reviews;
+pub(super) use lifecycle::settle_pass_join_rules;
 pub(crate) use recovery::JoinRuleBanSource;
 
 use std::collections::{HashSet, hash_map::DefaultHasher};
@@ -54,6 +55,12 @@ CREATE TABLE IF NOT EXISTS join_rule_ban_notices (
     rule_id INTEGER NOT NULL REFERENCES join_rules(id), chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
     banned_at INTEGER NOT NULL, attempt INTEGER NOT NULL DEFAULT 0, retry_at INTEGER NOT NULL,
     PRIMARY KEY(rule_id,chat_id,user_id)
+);
+CREATE TABLE IF NOT EXISTS join_rule_raid_counts (
+    raid_id INTEGER NOT NULL REFERENCES gate_raids(id) ON DELETE CASCADE,
+    rule_id INTEGER NOT NULL REFERENCES join_rules(id),
+    bans INTEGER NOT NULL,
+    PRIMARY KEY(raid_id,rule_id)
 );
 CREATE TABLE IF NOT EXISTS join_rule_holdout_reviews (
     rule_id INTEGER NOT NULL REFERENCES join_rules(id) ON DELETE CASCADE,
@@ -131,9 +138,15 @@ pub(super) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             [MINING_INTERVAL],
         )?;
     }
+    if !super::migrate::has_column(conn, "join_rule_hits", "last_raid_ban_at")? {
+        conn.execute_batch("ALTER TABLE join_rule_hits ADD COLUMN last_raid_ban_at INTEGER;")?;
+        enforcement::recover_legacy_raid_bans(conn)?;
+    }
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS join_rule_non_raid_bans ON join_rule_hits(rule_id,last_non_raid_ban_at,user_id)
-         WHERE action='ban' AND last_non_raid_ban_at IS NOT NULL;",
+         WHERE action='ban' AND last_non_raid_ban_at IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS join_rule_raid_bans ON join_rule_hits(rule_id,last_raid_ban_at,user_id)
+         WHERE action='ban' AND last_raid_ban_at IS NOT NULL;",
     )?;
     recovery::migrate(conn)
 }
@@ -196,6 +209,7 @@ pub(crate) struct ListedRule {
 pub(crate) struct NativeHoldoutRelease {
     pub at: i64,
     pub update_id: Option<i64>,
+    pub human: bool,
 }
 
 pub(crate) struct Inputs {

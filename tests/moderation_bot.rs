@@ -29,6 +29,8 @@ use zeta_gate::tg::{Bot, DatedTelegramResponse, TelegramApi, TgError};
 mod body_edits;
 #[path = "moderation_bot/carrier_differential.rs"]
 mod carrier_differential;
+#[path = "moderation_bot/join_rule_actions.rs"]
+mod join_rule_actions;
 #[path = "moderation_bot/join_rules.rs"]
 mod join_rules;
 #[path = "moderation_bot/learner.rs"]

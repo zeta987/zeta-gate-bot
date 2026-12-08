@@ -52,7 +52,7 @@ pub struct Db {
     connection: Connection,
     feature_work: tokio::sync::mpsc::UnboundedSender<feature_rules::Work>,
     learner_matcher: std::sync::Arc<tokio::sync::Mutex<learner::MatcherCache>>,
-    join_rule_matcher: std::sync::Arc<tokio::sync::Mutex<Option<std::sync::Arc<[join_rules::ShadowRule]>>>>,
+    join_rule_matcher: std::sync::Arc<tokio::sync::Mutex<Option<std::sync::Arc<[join_rules::LiveJoinRule]>>>>,
     pub(crate) learner_delivery: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 

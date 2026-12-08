@@ -278,18 +278,26 @@ impl Verifier {
     }
 
     pub(super) async fn announce_raid_start(&self, raid: &Raid, threshold: Option<usize>) -> Result<(), DbError> {
-        let admin = async {
-            if let Some(chat) = self.settings.admin_chat_id.filter(|&chat| chat != 0) {
-                let text = texts::raid_start_card(raid.chat_id, &raid.trigger, threshold);
-                safe(
-                    self.bot.send_message(chat, &text, SendMessageOptions::default()),
-                    "raid start card",
-                )
-                .await;
-            }
-        };
-        let (notice, ()) = tokio::join!(self.send_raid_notice(raid), admin);
+        let (notice, ()) = tokio::join!(
+            self.send_raid_notice(raid),
+            self.announce_raid_start_admin(raid, threshold)
+        );
         notice
+    }
+
+    pub(super) async fn announce_raid_start_admin(&self, raid: &Raid, threshold: Option<usize>) {
+        if let Some(chat) = self
+            .settings
+            .admin_chat_id
+            .filter(|&chat| chat != raid.chat_id && chat != 0)
+        {
+            let text = texts::raid_start_card(raid.chat_id, &raid.trigger, threshold);
+            safe(
+                self.bot.send_message(chat, &text, SendMessageOptions::default()),
+                "raid start card",
+            )
+            .await;
+        }
     }
 
     async fn announce_raid_end(&self, raid: &Raid) {

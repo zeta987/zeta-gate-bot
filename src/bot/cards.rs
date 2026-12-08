@@ -610,6 +610,10 @@ impl Dispatcher {
         if decided && matches!(action, CardAction::Confirm | CardAction::Legit | CardAction::Undo) {
             self.moderation.record_learner_case(&case, decided_at).await;
         }
+        if decided && matches!(action, CardAction::Legit) {
+            self.suspend_join_rules_for_human(case.chat_id, case.user_id, decided_at, texts::JOIN_RULE_LEGIT_REASON)
+                .await;
+        }
         if let Err(error) = self
             .answer_moderation_button(query, learning_note.unwrap_or(texts::DONE), learning_note.is_some())
             .await

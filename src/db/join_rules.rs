@@ -1,4 +1,9 @@
-//! Evidence snapshots and shadow-only storage for join rules.
+//! Evidence snapshots and storage for join rules.
+
+mod enforcement;
+mod lifecycle;
+
+pub(crate) use lifecycle::ActivationResult;
 
 use std::collections::{HashSet, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
@@ -17,7 +22,7 @@ use crate::learner_features::DAY;
 
 pub(crate) const MINING_INTERVAL: i64 = 3600;
 const CONTROL_WINDOW: i64 = 30 * DAY;
-const JOIN_PROFILE_MAX_AGE: i64 = 180;
+pub(super) const JOIN_PROFILE_MAX_AGE: i64 = 180;
 
 const TABLES: &str = "
 CREATE TABLE IF NOT EXISTS join_rules (
@@ -37,10 +42,25 @@ CREATE INDEX IF NOT EXISTS join_rule_hits_member ON join_rule_hits(chat_id,user_
 CREATE INDEX IF NOT EXISTS join_rule_bans_user ON join_rule_hits(user_id) WHERE action='ban';
 CREATE INDEX IF NOT EXISTS learner_features_join_avatar ON learner_member_features(chat_id,join_avatar_hmac)
     WHERE join_avatar_hmac IS NOT NULL;
+CREATE TABLE IF NOT EXISTS join_rule_activation_checks (
+    rule_id INTEGER PRIMARY KEY REFERENCES join_rules(id),
+    shadow_age INTEGER NOT NULL, hits INTEGER NOT NULL, removed INTEGER NOT NULL,
+    controls INTEGER NOT NULL, matching_controls INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS join_rule_ban_notices (
+    rule_id INTEGER NOT NULL REFERENCES join_rules(id), chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+    banned_at INTEGER NOT NULL, attempt INTEGER NOT NULL DEFAULT 0, retry_at INTEGER NOT NULL,
+    PRIMARY KEY(rule_id,chat_id,user_id)
+);
 ";
 
 pub(super) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(TABLES)?;
+    if !super::migrate::has_column(conn, "learner_member_features", "join_shared_avatar")? {
+        conn.execute_batch(
+            "ALTER TABLE learner_member_features ADD COLUMN join_shared_avatar INTEGER CHECK(join_shared_avatar IN (0,1));",
+        )?;
+    }
     if !super::migrate::has_column(conn, "learner_state", "join_rules_mined_at")? {
         conn.execute_batch(
             "ALTER TABLE learner_state ADD COLUMN join_rules_mined_at INTEGER;
@@ -50,6 +70,9 @@ pub(super) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     }
     if !super::migrate::has_column(conn, "learner_state", "join_rules_checked_at")? {
         conn.execute_batch("ALTER TABLE learner_state ADD COLUMN join_rules_checked_at INTEGER;")?;
+    }
+    if !super::migrate::has_column(conn, "learner_state", "join_rule_lifecycle_at")? {
+        conn.execute_batch("ALTER TABLE learner_state ADD COLUMN join_rule_lifecycle_at INTEGER;")?;
     }
     Ok(())
 }
@@ -61,13 +84,31 @@ pub(super) fn prune(conn: &Connection, now: i64) -> rusqlite::Result<()> {
         ))",
         params![now.saturating_sub(90 * DAY), now.saturating_sub(30 * DAY)],
     )?;
+    conn.execute(
+        "DELETE FROM join_rule_ban_notices WHERE banned_at<?1",
+        [now.saturating_sub(CONTROL_WINDOW)],
+    )?;
     Ok(())
 }
 
+#[cfg(test)]
 #[derive(Debug)]
 pub(crate) struct ShadowRule {
     pub id: i64,
     pub rule: JoinRule,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LiveJoinRuleState {
+    Shadow,
+    Active,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LiveJoinRule {
+    pub id: i64,
+    pub rule: JoinRule,
+    pub state: LiveJoinRuleState,
 }
 
 pub(crate) struct NewRule {
@@ -156,31 +197,40 @@ fn snapshot_fields() -> String {
         .map(|name| format!("coalesce(f.join_{name},CASE WHEN {legacy_identity} THEN f.{name} END)"))
         .join(",");
     let usable_profile = format!("{} AND f.join_profile_fetched_at<=?2", timely_join_profile("f"));
-    let peer_join_profile = timely_join_profile("p");
-    let joined = "coalesce(f.direct_gate_at,f.joined_at)";
     format!(
         "{fields},coalesce({usable_profile},0),
             f.join_photo_bucket,f.join_bio_flags,f.join_pchat_flags,f.join_bio_has_confirmed_destination,
-            CASE WHEN {usable_profile} AND f.join_photo_bucket='0' THEN 0
-                 WHEN {usable_profile} AND f.join_avatar_hmac IS NOT NULL THEN (
-                     SELECT count(*)=2 FROM (
-                         SELECT DISTINCT p.user_id FROM learner_member_features p
-                         JOIN learner_feature_positive_evidence e USING(chat_id,user_id,episode)
-                         WHERE p.chat_id=f.chat_id AND p.user_id<>f.user_id
-                           AND ((p.avatar_hmac=f.join_avatar_hmac AND p.profile_fetched_at<={joined})
-                                OR (p.join_avatar_hmac=f.join_avatar_hmac AND {peer_join_profile}
-                                    AND p.join_profile_fetched_at<={joined}))
-                           AND p.actioned_at IS NOT NULL AND p.reversed_at IS NULL
-                           AND coalesce(p.is_admin,0)=0 AND p.outcome_at<{joined}
-                           AND p.expires_at>?2 AND p.profile_sampled_at IS NULL
-                           AND NOT EXISTS (SELECT 1 FROM join_rule_hits h WHERE h.user_id=p.user_id AND h.action='ban')
-                         LIMIT 2
-                     )
-                 ) END"
+            f.join_shared_avatar"
     )
 }
 
-fn episodes(conn: &Connection, settings: &Settings, since: i64, now: i64) -> rusqlite::Result<Vec<Episode>> {
+struct EpisodeSnapshot {
+    chat: i64,
+    user: i64,
+    at: i64,
+    cohort: Cohort,
+    snapshot: JoinSnapshot,
+}
+
+impl EpisodeSnapshot {
+    fn episode(&self, cutoff: i64) -> Episode {
+        Episode {
+            chat: self.chat,
+            user: self.user,
+            at: self.at,
+            cohort: self.cohort,
+            traits: self.snapshot.traits(self.user, cutoff),
+        }
+    }
+}
+
+fn episode_snapshots(
+    conn: &Connection,
+    settings: &Settings,
+    since: i64,
+    now: i64,
+    activation_only: bool,
+) -> rusqlite::Result<Vec<EpisodeSnapshot>> {
     let fields = snapshot_fields();
     let mut query = conn.prepare_cached(&format!(
         "{VERIFICATION_EPISODES}, cohort_episodes AS (
@@ -196,15 +246,15 @@ fn episodes(conn: &Connection, settings: &Settings, since: i64, now: i64) -> rus
             SELECT f.chat_id,f.user_id,f.episode,f.first_post_at,5
             FROM learner_member_features f LEFT JOIN member_meta m USING(chat_id,user_id)
             LEFT JOIN members member USING(chat_id,user_id)
-            WHERE f.profile_sampled_at IS NULL AND f.outcome='none' AND NOT ({TRUSTED})
+            WHERE NOT ?4 AND f.profile_sampled_at IS NULL AND f.outcome='none' AND NOT ({TRUSTED})
                 AND f.first_post_at BETWEEN ?1 AND ?2 AND f.verified AND f.flagged_at IS NULL AND f.actioned_at IS NULL
             UNION ALL
             SELECT f.chat_id,f.user_id,f.episode,f.outcome_at,0
             FROM learner_member_features f
             WHERE f.profile_sampled_at IS NULL AND {POSITIVE} AND f.outcome_at BETWEEN ?1 AND ?2
-            UNION ALL SELECT chat_id,user_id,episode,at,1 FROM verification_episodes
-            UNION ALL SELECT chat_id,user_id,episode,at,2 FROM unstarted_episodes
-            UNION ALL SELECT chat_id,user_id,episode,at,3 FROM raid_episodes
+            UNION ALL SELECT chat_id,user_id,episode,at,1 FROM verification_episodes WHERE NOT ?4
+            UNION ALL SELECT chat_id,user_id,episode,at,2 FROM unstarted_episodes WHERE NOT ?4
+            UNION ALL SELECT chat_id,user_id,episode,at,3 FROM raid_episodes WHERE NOT ?4
          )
          SELECT f.chat_id,f.user_id,c.at,c.kind,{fields}
          FROM cohort_episodes c JOIN learner_member_features f USING(chat_id,user_id,episode)
@@ -216,9 +266,8 @@ fn episodes(conn: &Connection, settings: &Settings, since: i64, now: i64) -> rus
            ))
          ORDER BY f.chat_id,f.user_id,f.episode DESC"
     ))?;
-    let mut rows = query.query(params![since, now, now.saturating_sub(CONTROL_WINDOW)])?;
+    let mut rows = query.query(params![since, now, now.saturating_sub(CONTROL_WINDOW), activation_only])?;
     let mut episodes = Vec::new();
-    let cutoff = settings.learner_new_account_id_cutoff;
     while let Some(row) = rows.next()? {
         let chat = row.get(0)?;
         let kind = row.get::<_, i64>(3)?;
@@ -235,13 +284,12 @@ fn episodes(conn: &Connection, settings: &Settings, since: i64, now: i64) -> rus
             4 => Cohort::Trusted,
             _ => Cohort::Baseline,
         };
-        let traits = JoinSnapshot::from_row(row, 4)?.traits(user, cutoff);
-        episodes.push(Episode {
+        episodes.push(EpisodeSnapshot {
             chat,
             user,
             at,
             cohort,
-            traits,
+            snapshot: JoinSnapshot::from_row(row, 4)?,
         });
     }
     let mut passers = conn.prepare_cached(&format!(
@@ -257,13 +305,12 @@ fn episodes(conn: &Connection, settings: &Settings, since: i64, now: i64) -> rus
         let chat = row.get(0)?;
         if settings.chat_allowed(chat) {
             let user = row.get(1)?;
-            let traits = JoinSnapshot::from_row(row, 3)?.traits(user, cutoff);
-            episodes.push(Episode {
+            episodes.push(EpisodeSnapshot {
                 chat,
                 user,
                 at: row.get(2)?,
                 cohort: Cohort::Passer,
-                traits,
+                snapshot: JoinSnapshot::from_row(row, 3)?,
             });
         }
     }
@@ -297,14 +344,20 @@ fn decode_rule<'a>(row: &'a Row<'_>) -> (Option<&'a str>, Option<StoredRule<'a>>
     (key, decoded)
 }
 
-fn shadow_rules(conn: &Connection) -> rusqlite::Result<Arc<[ShadowRule]>> {
-    let mut stmt =
-        conn.prepare_cached("SELECT id,traits,cutoff,state FROM join_rules WHERE state='shadow' ORDER BY id")?;
+fn live_rules(conn: &Connection) -> rusqlite::Result<Arc<[LiveJoinRule]>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id,traits,cutoff,state FROM join_rules WHERE state IN ('shadow','active') ORDER BY id",
+    )?;
     let mut rows = stmt.query([])?;
     let mut rules = Vec::new();
     while let Some(row) = rows.next()? {
-        if let Some(StoredRule { id, rule, .. }) = decode_rule(row).1 {
-            rules.push(ShadowRule { id, rule });
+        if let Some(StoredRule { id, rule, state }) = decode_rule(row).1 {
+            let state = if state == "active" {
+                LiveJoinRuleState::Active
+            } else {
+                LiveJoinRuleState::Shadow
+            };
+            rules.push(LiveJoinRule { id, rule, state });
         }
     }
     Ok(rules.into())
@@ -321,8 +374,7 @@ fn inputs_fingerprint(episodes: &[Episode], cutoff: i64) -> u64 {
         .collect::<Vec<_>>();
     episode_hashes.sort_unstable();
     let mut hasher = DefaultHasher::new();
-    // Recompute after the join trait, time window and control veto changes in ticket #9.
-    "join-rule-inputs/v2".hash(&mut hasher);
+    "join-rule-inputs/v3".hash(&mut hasher);
     cutoff.hash(&mut hasher);
     episode_hashes.hash(&mut hasher);
     hasher.finish()
@@ -348,8 +400,12 @@ impl Db {
         now: i64,
     ) -> Result<Inputs, DbError> {
         self.call(move |conn| {
-            let episodes = episodes(conn, &settings, since, now)?;
-            let fingerprint = inputs_fingerprint(&episodes, settings.learner_new_account_id_cutoff);
+            let cutoff = settings.learner_new_account_id_cutoff;
+            let episodes: Vec<Episode> = episode_snapshots(conn, &settings, since, now, false)?
+                .iter()
+                .map(|episode| episode.episode(cutoff))
+                .collect();
+            let fingerprint = inputs_fingerprint(&episodes, cutoff);
             let mut stmt = conn.prepare_cached("SELECT id,traits,cutoff,state FROM join_rules")?;
             let mut rows = stmt.query([])?;
             let mut existing = HashSet::new();
@@ -406,8 +462,7 @@ impl Db {
         fingerprint: u64,
         diagnostics: Diagnostics,
     ) -> Result<Vec<NewRule>, DbError> {
-        let mut cache = self.join_rule_matcher.lock().await;
-        let (created, snapshot) = self.call(move |conn| {
+        self.change_join_rules(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let fingerprint = fingerprint.to_string();
             let diagnostics = serde_json::to_string(&diagnostics)
@@ -436,24 +491,34 @@ impl Db {
                     }
                 }
             }
-            let snapshot = (!created.is_empty()).then(|| shadow_rules(&tx)).transpose()?;
             tx.commit()?;
-            Ok((created, snapshot))
-        }).await?;
-        if let Some(snapshot) = snapshot {
-            *cache = Some(snapshot);
-        }
-        Ok(created)
+            Ok(created)
+        }).await
     }
 
-    pub(crate) async fn shadow_join_rules(&self) -> Result<Arc<[ShadowRule]>, DbError> {
+    pub(crate) async fn live_join_rules(&self) -> Result<Arc<[LiveJoinRule]>, DbError> {
         let mut cache = self.join_rule_matcher.lock().await;
         if let Some(loaded) = cache.as_ref() {
             return Ok(loaded.clone());
         }
-        let rules = self.call(|conn| shadow_rules(conn)).await?;
+        let rules = self.call(|conn| live_rules(conn)).await?;
         *cache = Some(rules.clone());
         Ok(rules)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn shadow_join_rules(&self) -> Result<Arc<[ShadowRule]>, DbError> {
+        Ok(self
+            .live_join_rules()
+            .await?
+            .iter()
+            .filter_map(|rule| {
+                (rule.state == LiveJoinRuleState::Shadow).then_some(ShadowRule {
+                    id: rule.id,
+                    rule: rule.rule,
+                })
+            })
+            .collect())
     }
 
     pub(crate) async fn join_rule_profile(
@@ -489,11 +554,14 @@ impl Db {
         }
         self.call(move |conn| {
             let tx = conn.transaction()?;
+            if enforcement::join_rule_exempt(&tx, chat, user, at)? {
+                return Ok(());
+            }
             {
                 let mut insert = tx.prepare_cached(
                     "INSERT INTO join_rule_hits(rule_id,chat_id,user_id,action,first_at,last_at)
-                     SELECT id,?2,?3,'shadow',?4,?4 FROM join_rules WHERE id=?1 AND state='shadow' AND created_at<=?4
-                       AND NOT EXISTS (SELECT 1 FROM member_meta WHERE chat_id=?2 AND user_id=?3 AND approved)
+                     SELECT id,?2,?3,'shadow',?4,?4 FROM join_rules
+                     WHERE id=?1 AND state IN ('shadow','active') AND created_at<=?4
                      ON CONFLICT(rule_id,chat_id,user_id,action)
                      DO UPDATE SET first_at=min(first_at,excluded.first_at),last_at=max(last_at,excluded.last_at)",
                 )?;
@@ -507,7 +575,12 @@ impl Db {
     }
 
     pub(crate) async fn shadow_join_rule_count(&self) -> Result<i64, DbError> {
-        Ok(self.shadow_join_rules().await?.len() as i64)
+        Ok(self
+            .live_join_rules()
+            .await?
+            .iter()
+            .filter(|rule| rule.state == LiveJoinRuleState::Shadow)
+            .count() as i64)
     }
 
     pub(super) async fn join_rule_count(&self) -> Result<i64, DbError> {
@@ -523,7 +596,7 @@ impl Db {
         .await
     }
 
-    pub(super) async fn join_rule_page(&self, offset: i64, limit: i64) -> Result<Vec<ListedRule>, DbError> {
+    pub(crate) async fn join_rule_page(&self, offset: i64, limit: i64) -> Result<Vec<ListedRule>, DbError> {
         self.call(move |conn| {
             let mut stmt = conn.prepare_cached(
                 "SELECT id,traits,cutoff,state,(

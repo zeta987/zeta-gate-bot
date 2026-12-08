@@ -230,7 +230,7 @@ impl Cells {
     }
 }
 
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Cohort {
     Positive,
     VerificationRejected { at: i64 },

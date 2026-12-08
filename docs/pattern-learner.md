@@ -33,7 +33,7 @@ Only the creator, or an administrator with ban permission, in the **source group
 | `LEARNER_PROFILE_LOOKUPS_PER_HOUR` | `180` | Shared hourly limit for join-time and other background member profile lookups. `0` disables lookups. |
 | `LEARNER_TRUSTED_SAMPLE_PER_DAY` | `30` | Trusted member profiles sampled across moderated chats per UTC day. `0` disables sampling. |
 | `LEARNER_NEW_ACCOUNT_ID_CUTOFF` | `8000000000` | Positive integer cutoff used to derive the new-account feature at mining time. Telegram user IDs at or above the cutoff match. |
-| `JOIN_RULES` | `auto` | `auto` and `shadow` record identity-only shadow hits for gated direct joins. With `LEARNER_MODE=on`, they also enable local mining and allow profile-based shadow hits in groups with moderation enabled. `off` stops join-rule mining and hit recording. |
+| `JOIN_RULES` | `auto` | `auto` enables activation and enforcement according to the source group's moderation mode. `shadow` records would-be hits and refuses activation. `off` disables join rules. Local mining and join-time profile collection require `LEARNER_MODE=on`. |
 | `LEARNER_PROFILE_SIGNALS` | `on` | `on` records strong profile signals for the `/learned` counters. `off` stops recording new signals. |
 | `LEARNER_TIMEOUT_MS` | `120000` | Deadline per learner call in milliseconds, clamped to 1–300000. |
 
@@ -50,7 +50,7 @@ measured from the latest leave, outcome or reversal, or from the last activity f
 Background `getChat` and `getUserProfilePhotos` (limit 1) lookups collect learner evidence in chats with moderation
 and the learner enabled. Admins and channel senders are excluded. Five events can trigger a lookup.
 
-- **Direct gated join.** The learner queues an asynchronous lookup for the joiner's avatar, bio and personal channel. In raid mode it samples joiners whose Telegram user ID is divisible by five, up to 12 per chat in any 60-second period, including across restarts. The gate proceeds independently of the lookup.
+- **Direct gated join.** The learner queues a lookup for the joiner's avatar, bio and personal channel. During a raid, ordinary background collection samples joiners whose Telegram user ID is divisible by five, up to 12 per chat in any 60-second period, including across restarts. A join that already matches the identity traits of an enforceable active rule can wait up to 1.5 seconds for its profile through the same lookup worker. Later results can record shadow hits.
 - **Recent observed join.** A first post or a profile pointer within seven days of an observed join can trigger a lookup for an unapproved member with fewer than three clean messages.
 - **Silent member's first post.** The first observed post in an episode can trigger a lookup for an unapproved member with zero clean messages, regardless of join time. The member must have had no profile lookup in that chat in the previous 30 days.
 - **Outcome.** An unreversed positive outcome can trigger a one-time lookup for its episode, including episodes without an observed join. It uses the existing 24-hour member cooldown.
@@ -125,16 +125,18 @@ The evidence table distinguishes a provider's explicit invalid-solution response
 bio or personal channel after applying member exemptions, or found the same avatar HMAC in at least two
 other unreversed positive episodes in the same chat. These signals only contribute to counters.
 
-## Join rules in shadow
+## Join rules
 
 Join rules combine two or three traits from the time of the join. The eight modifiers are Premium, a Latin-only
 name, a styled name, no username, no avatar, a bio, a personal channel, and a Telegram user ID at or above the
 configured new-account cutoff. The five anchors are a bio destination, a confirmed bio destination, bio ad
 words, a personal-channel destination, and an avatar shared with at least two other moderator-removed accounts
 in the same group. Each peer's removal must predate the direct join, and its matching avatar must already have been
-observed by the time of that join. Each rule retains its creation-time cutoff. Profile traits count only when a full
-join-time lookup completes within 180 seconds of the direct gate, including at exactly 180 seconds. Unknown traits
-exclude the episode from both the hit count and the denominator for that rule.
+observed by the time of that join. The bot stores the shared-avatar result when the qualifying join-time lookup
+completes. Mining and enforcement use that saved result even after peer records expire or are reversed. An episode
+without a saved result has unknown shared-avatar evidence. Each rule retains its creation-time cutoff. Profile
+traits count only when a full join-time lookup completes within 180 seconds of the direct gate, including at
+exactly 180 seconds. Unknown traits exclude the episode from both the hit count and the denominator for that rule.
 
 A rule needs at least two independent traits if it has an anchor, or three modifiers otherwise. An implied trait
 such as having a bio adds no independent support to a confirmed bio destination. The miner skips proposals with
@@ -154,16 +156,34 @@ a passer. The baseline uses episodes of members who posted cleanly, excluding po
 
 The miner prefers smaller matching trait sets, avoids subsets and supersets of shadow or active rules and of rules
 already selected in the run, and creates up to three shadow rules per run. It announces each new rule in the
-configured admin chat. Direct joins, including raid joiners, record shadow hits after gate start for identity-only
-rules. A profile-based hit also needs a qualifying join-time lookup. With `LEARNER_MODE=off` or moderation off
-for the group, only identity-only rules can record shadow hits. The join creates no learner episode and queues no
-profile lookup in either case. Admins, members added by admins, and approved members are exempt. Hits never
-trigger bans, restrictions, deletions or review cards.
+configured admin chat. Admins, members added by admins, and approved members are exempt from join-rule matching.
+Returning members follow the normal gate with no join-rule hit if they were Veterans, have at least three clean
+messages, or previously passed direct verification in the same group. The exemption keeps previously observed
+Veteran status across repeated rejoins and retains the direct-pass marker when old sessions are pruned.
+
+On each hourly join-rule pass, a shadow rule can activate after 72 hours with at least ten distinct accounts first
+hit during shadow, five distinct matching moderator-removed accounts in the last 30 days, and zero hits across at
+least 30 known passer and trusted accounts. The evidence window is fixed at 30 days. Repeated verification
+rejections, unstarted timeouts, and raid joins can support proposals. Only moderator removals count toward the
+five-account activation requirement. Join-rule bans are excluded from positive evidence. A profile rule counts only
+controls with a qualifying join-time profile, and a match in any known control episode blocks activation.
 
 `/learned` lists join rules after feature rules and shows state and distinct shadow-hit accounts. `/digest` reports
-the number of shadow rules and the latest candidate and gate-rejection counts while join-rule mining is enabled.
-Local join-rule mining runs independently of the phrase learner's pause switch, proposal interval, LLM credentials,
-and LLM call budget.
+mining counts and the conditions holding each displayed shadow rule back. An administrator of the configured admin chat
+can approve a shadow rule early if no current control matches, or disable a rule, from either command. With
+`JOIN_RULES=shadow`, all hits are observational and activation is refused. Local join-rule mining and activation
+run independently of the phrase learner's pause switch, proposal interval, LLM credentials and LLM call budget.
+
+In Enforce or Confirmed mode, a successful match against an active rule permanently bans the joiner before any
+verification prompt and sends an admin-chat notice with an unban button. Shadow and Off source groups only record
+would-be hits. Profile-dependent enforcement uses the join lookup budget and respects the Telegram rate-limit pause.
+An unavailable profile falls back to the ordinary gate. A late result can record a shadow hit. Profile capture
+requires the learner and a mode other than Off in the source chat.
+
+A human decision that an account hit by a shadow or active rule is legitimate suspends the rule across all groups.
+An admin release, a legitimate or undo decision, and a successful unban qualify. A verification pass contributes
+to the passer controls. Suspended rules stay suspended until disabled. See [Moderation](moderation.md#learned-join-rules)
+for enforcement order and the companion release requirements.
 
 ## Member sweep
 

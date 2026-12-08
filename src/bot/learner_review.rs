@@ -188,6 +188,8 @@ impl Dispatcher {
         };
         if !confirm {
             self.db.learner_review_not_ad(id, user, &rev, now).await?;
+            self.suspend_join_rules_for_human(chat, user, now, texts::JOIN_RULE_LEGIT_REASON)
+                .await;
             self.capture_feature(chat, user, now, Event::NotAd).await;
             return Ok(("已標記為非廣告。", false, vec![id]));
         }

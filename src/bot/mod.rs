@@ -4,6 +4,7 @@ mod cards;
 mod commands;
 mod dispatch;
 mod join;
+mod join_rule_actions;
 mod learner;
 mod learner_review;
 mod probe;
@@ -15,5 +16,6 @@ mod unban;
 
 pub use dispatch::Dispatcher;
 pub use join::missing_rights;
+pub(crate) use join_rule_actions::append_join_rule_buttons;
 pub(crate) use learner::learner_digest_markup;
 pub(crate) use learner_review::flush_learner_reviews;

@@ -194,6 +194,10 @@ impl JoinRule {
         self.mask & PROFILE_TRAITS != 0
     }
 
+    pub(crate) fn identity_matches(&self, traits: &JoinTraits) -> bool {
+        traits.0.matches_mask(self.mask & !PROFILE_TRAITS) == Some(true)
+    }
+
     pub(crate) fn matches(&self, traits: &JoinTraits) -> Option<bool> {
         traits.0.matches_mask(self.mask)
     }
@@ -304,16 +308,17 @@ struct Observations {
     baseline_known: usize,
     controls: usize,
     trusted_known: usize,
-    control_hit: bool,
+    matching_controls: usize,
 }
 
-fn measure(rule: JoinRule, episodes: &[&Episode]) -> Observations {
+fn measure<'a>(rule: JoinRule, episodes: impl IntoIterator<Item = &'a Episode>) -> Observations {
     let mut observations = Observations::default();
     let mut controls = HashSet::new();
     let mut trusted = HashSet::new();
+    let mut matching_controls = HashSet::new();
     for (episode, hit) in episodes
-        .iter()
-        .filter_map(|episode| rule.matches(&episode.traits).map(|hit| (*episode, hit)))
+        .into_iter()
+        .filter_map(|episode| rule.matches(&episode.traits).map(|hit| (episode, hit)))
     {
         if let Some((group, at)) = EvidenceGroup::for_episode(episode) {
             let counts = &mut observations.evidence[group as usize];
@@ -331,11 +336,14 @@ fn measure(rule: JoinRule, episodes: &[&Episode]) -> Observations {
             if episode.cohort == Cohort::Trusted {
                 trusted.insert(episode.user);
             }
-            observations.control_hit |= hit;
+            if hit {
+                matching_controls.insert(episode.user);
+            }
         }
     }
     observations.controls = controls.len();
     observations.trusted_known = trusted.len();
+    observations.matching_controls = matching_controls.len();
     observations
 }
 
@@ -359,13 +367,13 @@ impl Observations {
         let baseline_ok = self.baseline_known >= MIN_BASELINE
             && (self.baseline_hits as f64) < MAX_BASELINE_RATE * self.baseline_known as f64;
         let trusted_ok = self.trusted_known >= MIN_TRUSTED;
-        diagnostics.g_control += usize::from(self.control_hit);
+        diagnostics.g_control += usize::from(self.matching_controls != 0);
         diagnostics.g_support += usize::from(!has_support);
         diagnostics.g_lift += usize::from(has_support && evidence.is_none());
         diagnostics.g_baseline += usize::from(!baseline_ok);
         diagnostics.g_trusted += usize::from(!trusted_ok);
         let (group, positive, lift) = evidence?;
-        if self.control_hit || !baseline_ok || !trusted_ok {
+        if self.matching_controls != 0 || !baseline_ok || !trusted_ok {
             return None;
         }
         diagnostics.passed += 1;
@@ -384,6 +392,15 @@ impl Observations {
             },
         })
     }
+}
+
+pub(crate) fn activation_support(rule: JoinRule, episodes: &[Episode]) -> (usize, usize, usize) {
+    let observations = measure(rule, episodes);
+    (
+        observations.evidence[EvidenceGroup::Moderator as usize].accounts.len(),
+        observations.controls,
+        observations.matching_controls,
+    )
 }
 
 fn distinct_gate_episodes(episodes: &[Episode]) -> Vec<&Episode> {
@@ -423,7 +440,7 @@ pub(crate) fn mine(
                     && let Some(rule) = JoinRule::new(mask, cutoff)
                 {
                     diagnostics.candidates += 1;
-                    if let Some(proposal) = measure(rule, &episodes).qualify(rule, &mut diagnostics) {
+                    if let Some(proposal) = measure(rule, episodes.iter().copied()).qualify(rule, &mut diagnostics) {
                         let key = rule.key();
                         if !existing.contains(&key) && !live.iter().any(|other| rule.overlaps(*other)) {
                             candidates.push((key, proposal));

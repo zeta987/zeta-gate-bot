@@ -134,6 +134,27 @@ pub(crate) fn since(settings: &Settings, now: i64) -> i64 {
     now.saturating_sub(settings.learner_lookback_days * DAY)
 }
 
+pub(crate) async fn check_join_rule_lifecycle(settings: &Arc<Settings>, db: &Db, bot: &Bot, now: i64, force: bool) {
+    match db.advance_join_rule_lifecycle(settings.clone(), now, force).await {
+        Ok(activated) => {
+            if let Some(chat) = settings.admin_chat_id.filter(|&chat| chat != 0) {
+                for rule in activated {
+                    let label = rule.rule.label();
+                    let text = texts::join_rule_activated(rule.id, &label, rule.hits, rule.removed, rule.controls);
+                    if let Err(error) = bot.send_plain_message(chat, &text, Default::default()).await {
+                        tracing::warn!(
+                            rule_id = rule.id,
+                            code = error.code,
+                            "could not announce active join rule"
+                        );
+                    }
+                }
+            }
+        }
+        Err(error) => tracing::warn!(%error, "could not check join-rule activation"),
+    }
+}
+
 fn counts(examples: &[Example]) -> (usize, usize) {
     let positives = examples.iter().filter(|example| example.positive);
     (
@@ -202,8 +223,9 @@ impl Service {
                 if let Some(features) = &diagnostics.features {
                     features.append(&mut text);
                 }
-                append_diagnostics_stats(&self.db, &self.settings, now, &mut text, diagnostics.offered == 0).await;
-                send_diagnostics(&self.bot, self.chat, reply, &text).await;
+                let markup =
+                    append_diagnostics_stats(&self.db, &self.settings, now, &mut text, diagnostics.offered == 0).await;
+                send_diagnostics(&self.bot, self.chat, reply, &text, &markup).await;
             }
         }
     }
@@ -230,6 +252,7 @@ impl Service {
                 Ok(_) => {}
                 Err(error) => tracing::warn!(%error, "could not mine join rules"),
             }
+            check_join_rule_lifecycle(&self.settings, &self.db, &self.bot, self.clock.unix_seconds(), false).await;
         }
     }
 
@@ -613,8 +636,8 @@ pub(crate) async fn busy(
     let mut text = texts::learner_diagnostics(settings.learner_min_senders, &diagnostics);
     insert_join_language_line(&mut text, metrics.join_language);
     learner_features::append_lookup_counts(db, now, &mut text).await;
-    append_diagnostics_stats(db, settings, now, &mut text, true).await;
-    send_diagnostics(bot, chat, reply, &text).await;
+    let markup = append_diagnostics_stats(db, settings, now, &mut text, true).await;
+    send_diagnostics(bot, chat, reply, &text, &markup).await;
 }
 
 struct DigestAccounts {
@@ -645,13 +668,27 @@ async fn digest_accounts(db: &Db, settings: &Arc<Settings>, now: i64) -> DigestA
     }
 }
 
-async fn append_diagnostics_stats(db: &Db, settings: &Arc<Settings>, now: i64, text: &mut String, include_chats: bool) {
+async fn append_diagnostics_stats(
+    db: &Db,
+    settings: &Arc<Settings>,
+    now: i64,
+    text: &mut String,
+    include_chats: bool,
+) -> crate::tg::types::InlineKeyboardMarkup {
+    use std::fmt::Write;
+
+    let mut markup = crate::tg::types::InlineKeyboardMarkup::default();
     let accounts = digest_accounts(db, settings, now).await;
     texts::append_learner_evidence(text, accounts.evidence);
     texts::append_learner_control_accounts(text, accounts.controls);
     texts::append_learner_join_profiles(text, accounts.join_profiles);
     if settings.join_rule_learning() {
-        let (shadow, state) = tokio::join!(db.shadow_join_rule_count(), db.join_rule_mining_state());
+        let (shadow, state, rules, activation) = tokio::join!(
+            db.shadow_join_rule_count(),
+            db.join_rule_mining_state(),
+            db.join_rule_page(0, 5),
+            db.join_rule_activation_status(),
+        );
         let shadow = shadow.unwrap_or_else(|error| {
             tracing::warn!(%error, "could not count shadow join rules");
             0
@@ -663,14 +700,53 @@ async fn append_diagnostics_stats(db: &Db, settings: &Arc<Settings>, now: i64, t
             })
             .map_or_else(join_rules::Diagnostics::default, |state| state.diagnostics);
         text.push_str(&texts::join_rules_diagnostics(shadow, &diagnostics));
+        let rules = rules.unwrap_or_else(|error| {
+            tracing::warn!(%error, "could not read join rules for diagnostics");
+            Vec::new()
+        });
+        let activation = activation.unwrap_or_else(|error| {
+            tracing::warn!(%error, "could not read join-rule activation diagnostics");
+            Vec::new()
+        });
+        if !rules.is_empty() && settings.join_rules == crate::config::JoinRulesMode::Shadow {
+            text.push_str("\nJOIN_RULES=shadow");
+        }
+        for rule in rules {
+            let mut entry = String::new();
+            texts::join_rule_list_entry(&mut entry, &rule);
+            if let Some(status) = activation.iter().find(|status| status.id == rule.id) {
+                let blockers = status.blocking_reasons().collect::<Vec<_>>().join(", ");
+                let _ = write!(
+                    entry,
+                    "\nshadow_age={}s | hits={} | removed={} | controls={} | matching_controls={} | blocked=[{blockers}]",
+                    status.shadow_age, status.hits, status.removed, status.controls, status.matching_controls,
+                );
+            }
+            if text.encode_utf16().count() + entry.encode_utf16().count() > 4096 {
+                break;
+            }
+            text.push_str(&entry);
+            crate::bot::append_join_rule_buttons(&mut markup.inline_keyboard, &rule);
+        }
     }
     if include_chats {
         learner_features::append_stats(db, settings, now, text, 4096).await;
     }
+    markup
 }
 
-async fn send_diagnostics(bot: &Bot, chat: i64, reply: Reply, text: &str) {
-    if let Err(error) = bot.send_plain_message(chat, text, reply.options()).await {
+async fn send_diagnostics(
+    bot: &Bot,
+    chat: i64,
+    reply: Reply,
+    text: &str,
+    markup: &crate::tg::types::InlineKeyboardMarkup,
+) {
+    let options = SendMessageOptions {
+        reply_markup: (!markup.inline_keyboard.is_empty()).then_some(markup),
+        ..reply.options()
+    };
+    if let Err(error) = bot.send_plain_message(chat, text, options).await {
         tracing::warn!(error = %error.code, "could not send learner diagnostics");
     }
 }

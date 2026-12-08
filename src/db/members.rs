@@ -29,6 +29,25 @@ impl BanRecord {
     }
 }
 
+pub(super) fn store_ban(
+    conn: &Connection,
+    chat_id: i64,
+    user_id: i64,
+    name: &str,
+    username: Option<&str>,
+    now: i64,
+    by_id: Option<i64>,
+) -> rusqlite::Result<()> {
+    let username = username.filter(|name| !name.is_empty()).map(str::to_lowercase);
+    conn.execute(
+        "INSERT INTO bans (chat_id, user_id, name, username, banned_at, by_id) VALUES (?,?,?,?,?,?)
+         ON CONFLICT(chat_id, user_id) DO UPDATE SET name=excluded.name, username=excluded.username,
+         banned_at=excluded.banned_at, by_id=excluded.by_id",
+        params![chat_id, user_id, name, username, now, by_id],
+    )?;
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KickPrompt {
     pub id: String,
@@ -67,6 +86,8 @@ fn upsert_username(conn: &Connection, username: Option<&str>, user_id: i64, now:
     Ok(())
 }
 
+pub(super) const JOIN_RULE_VETERAN_AGE: i64 = 30 * crate::learner_features::DAY;
+
 impl Db {
     pub async fn record_join(
         &self,
@@ -82,6 +103,13 @@ impl Db {
         let full_name = full_name.to_owned();
         self.call(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            // Once observed, Veteran tenure protects later rejoins even if they happen in quick succession.
+            tx.execute(
+                "INSERT INTO member_meta(chat_id,user_id,join_rule_veteran)
+                 SELECT chat_id,user_id,1 FROM members WHERE chat_id=?1 AND user_id=?2 AND joined_at<=?3
+                 ON CONFLICT(chat_id,user_id) DO UPDATE SET join_rule_veteran=1 WHERE join_rule_veteran=0",
+                params![chat_id, user_id, joined_at.saturating_sub(JOIN_RULE_VETERAN_AGE)],
+            )?;
             let changed: bool = tx.query_row(
                 "SELECT EXISTS (SELECT 1 FROM members WHERE chat_id=? AND user_id=?
                     AND (joined_at IS NOT ? OR source IS NOT ?))",
@@ -268,17 +296,9 @@ impl Db {
         by_id: Option<i64>,
     ) -> Result<(), DbError> {
         let name = name.to_owned();
-        let username = username.filter(|name| !name.is_empty()).map(str::to_lowercase);
-        self.call(move |conn| {
-            conn.execute(
-                "INSERT INTO bans (chat_id, user_id, name, username, banned_at, by_id) VALUES (?,?,?,?,?,?) \
-                 ON CONFLICT(chat_id, user_id) DO UPDATE SET name=excluded.name, username=excluded.username, \
-                 banned_at=excluded.banned_at, by_id=excluded.by_id",
-                params![chat_id, user_id, name, username, now, by_id],
-            )?;
-            Ok(())
-        })
-        .await
+        let username = username.map(str::to_owned);
+        self.call(move |conn| store_ban(conn, chat_id, user_id, &name, username.as_deref(), now, by_id))
+            .await
     }
 
     pub async fn remove_ban(&self, chat_id: i64, user_id: i64) -> Result<(), DbError> {

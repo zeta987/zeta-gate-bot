@@ -75,12 +75,29 @@ async fn join(db: &Db, chat: i64, user: i64, at: i64, profile: Option<Profile>) 
     }
 }
 
+fn avatar_profile(name: &str) -> Profile {
+    Profile {
+        photo_bucket: Some("1"),
+        avatar: Some(crate::learner_features::hashed(&[0; 32], b"avatar", name)),
+        complete: true,
+        ..Profile::default()
+    }
+}
+
 #[test]
 fn migration_is_additive_and_idempotent() {
     let mut conn = Connection::open_in_memory().unwrap();
     super::super::migrate::apply(&mut conn).unwrap();
     conn.execute_batch(super::super::learner_features::V7).unwrap();
     conn.execute_batch(super::super::feature_rules::V8).unwrap();
+    super::super::learner_features::migrate_v9(&conn).unwrap();
+    super::super::learner_features::migrate_v10(&conn).unwrap();
+    conn.execute(
+        "INSERT INTO learner_member_features(chat_id,user_id,episode,joined_at,direct_gate_at,join_profile_fetched_at,
+              join_photo_bucket,updated_at,expires_at) VALUES(?1,42,1,?2,?2,?2,'0',?2,?3)",
+        params![CHAT, NOW, NOW + DAY],
+    )
+    .unwrap();
     let feature_schema = |conn: &Connection| -> Vec<String> {
         let mut stmt = conn
             .prepare(
@@ -108,6 +125,12 @@ fn migration_is_additive_and_idempotent() {
     .unwrap();
     super::super::learner::migrate(&mut conn).unwrap();
     assert_eq!(feature_schema(&conn), original);
+    let shared_avatar: Option<bool> = conn
+        .query_row("SELECT join_shared_avatar FROM learner_member_features", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(shared_avatar, None);
     let state = |table| {
         conn.query_row(&format!("SELECT state FROM {table} WHERE id=1"), [], |row| {
             row.get::<_, String>(0)
@@ -347,7 +370,7 @@ async fn capture_snapshots_keep_posting_passers_and_exclude_join_bans_globally()
 }
 
 #[tokio::test]
-async fn shared_avatar_uses_two_distinct_prior_same_chat_removals_and_observations() {
+async fn shared_avatar_freezes_two_distinct_prior_same_chat_removals_and_observations() {
     let db = Db::open(":memory:").await.unwrap();
     let at = NOW - 3 * DAY;
     let peer = 1000001;
@@ -358,13 +381,7 @@ async fn shared_avatar_uses_two_distinct_prior_same_chat_removals_and_observatio
             .unwrap()
             .and_then(|facts| rule.matches(&facts.traits(user, CUTOFF)))
     };
-    let avatar = |name| Profile {
-        photo_bucket: Some("1"),
-        avatar: Some(crate::learner_features::hashed(&[0; 32], b"avatar", name)),
-        complete: true,
-        ..Profile::default()
-    };
-    join(&db, CHAT, 42, at - 200, Some(avatar("first"))).await;
+    join(&db, CHAT, 42, at - 200, Some(avatar_profile("first"))).await;
     db.call(|conn| {
         conn.execute(
             "UPDATE learner_member_features SET join_profile_fetched_at=direct_gate_at+181 WHERE user_id=42",
@@ -380,32 +397,65 @@ async fn shared_avatar_uses_two_distinct_prior_same_chat_removals_and_observatio
         (CHAT, peer, at + 40, "second"),
         (OTHER_CHAT, 1000002, at + 40, "first"),
     ] {
-        join(&db, chat, user, joined, Some(avatar(name))).await;
+        join(&db, chat, user, joined, Some(avatar_profile(name))).await;
         capture(&db, chat, user, joined + 10, Event::Outcome("admin_kick")).await;
     }
     let second = 1000003;
-    join(&db, CHAT, second, at + 60, Some(avatar("first"))).await;
+    join(&db, CHAT, second, at + 60, Some(avatar_profile("first"))).await;
     join(&db, CHAT, 1000008, at + 60, None).await;
-    join(&db, CHAT, 1000004, at + 90, Some(avatar("first"))).await;
+    join(&db, CHAT, 1000004, at + 90, Some(avatar_profile("first"))).await;
     assert_eq!(runtime_match(1000004, at + 90).await, Some(false));
     capture(&db, CHAT, second, at + 120, Event::Outcome("admin_kick")).await;
-    join(&db, CHAT, 1000005, at + 120, Some(avatar("first"))).await;
+    join(&db, CHAT, 1000005, at + 120, Some(avatar_profile("first"))).await;
     assert_eq!(runtime_match(1000005, at + 120).await, Some(false));
     let request = db
         .capture_join_rule_event(CHAT, 1000008, at + 121, Event::Outcome("admin_kick"), CUTOFF)
         .await
         .unwrap()
         .unwrap();
-    join(&db, CHAT, 1000009, at + 125, Some(avatar("first"))).await;
+    join(&db, CHAT, 1000009, at + 125, Some(avatar_profile("first"))).await;
     assert_eq!(runtime_match(1000009, at + 125).await, Some(true));
-    join(&db, CHAT, 1000006, at + 125, Some(avatar("second"))).await;
+    join(&db, CHAT, 1000006, at + 125, Some(avatar_profile("second"))).await;
     assert_eq!(runtime_match(1000006, at + 125).await, Some(false));
     assert!(db.claim_profile(request, at + 130, true).await.unwrap().is_some());
-    db.store_join_rule_evidence_profile(request, at + 130, at + 130, avatar("second"), CUTOFF)
+    db.store_join_rule_evidence_profile(request, at + 130, at + 130, avatar_profile("second"), CUTOFF)
         .await
         .unwrap();
-    join(&db, CHAT, 1000007, at + 140, Some(avatar("second"))).await;
+    join(&db, CHAT, 1000007, at + 140, Some(avatar_profile("second"))).await;
     assert_eq!(runtime_match(1000007, at + 140).await, Some(true));
+
+    join(&db, CHAT, 1000010, at + 141, Some(avatar_profile("first"))).await;
+    join(
+        &db,
+        CHAT,
+        1000011,
+        at + 142,
+        Some(Profile {
+            photo_bucket: Some("0"),
+            complete: true,
+            ..Profile::default()
+        }),
+    )
+    .await;
+    db.call(move |conn| {
+        conn.execute(
+            "UPDATE learner_member_features SET join_shared_avatar=NULL WHERE user_id=1000010",
+            [],
+        )?;
+        conn.execute(
+            "UPDATE learner_member_features SET reversed_at=?1 WHERE user_id=?2",
+            params![at + 150, peer],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        runtime_match(1000010, NOW).await,
+        None,
+        "legacy profile without a classification"
+    );
+    assert_eq!(runtime_match(1000011, NOW).await, Some(false));
 
     let subjects = [
         (1000004, 200, false),
@@ -423,6 +473,64 @@ async fn shared_avatar_uses_two_distinct_prior_same_chat_removals_and_observatio
         assert_eq!(runtime_match(user, NOW).await, Some(expected), "{user}");
         assert_eq!(rule.matches(&mined.traits), Some(expected), "{user}");
     }
+}
+
+#[tokio::test]
+async fn shared_avatar_passer_veto_survives_pruning_its_older_peers() {
+    let db = Db::open(":memory:").await.unwrap();
+    let removed = NOW - 35 * DAY;
+    let joined = removed + 10 * DAY;
+    for user in 1000001..=1000002 {
+        join(&db, CHAT, user, removed - 60, Some(avatar_profile("shared"))).await;
+        capture(&db, CHAT, user, removed, Event::Outcome("admin_kick")).await;
+    }
+    let passer = 42;
+    join(&db, CHAT, passer, joined, Some(avatar_profile("shared"))).await;
+    db.call(move |conn| {
+        conn.execute(
+            "INSERT INTO sessions(sid,kind,chat_id,user_id,status,created_at,expires_at,decided_at,reason)
+         VALUES('shared-avatar-passer','direct',?1,?2,'passed',?3,?3+60,?3+10,'cap_ok')",
+            params![CHAT, passer, joined],
+        )
+    })
+    .await
+    .unwrap();
+    db.prune(NOW).await.unwrap();
+    let members: i64 = db
+        .call(|conn| conn.query_row("SELECT count(*) FROM learner_member_features", [], |row| row.get(0)))
+        .await
+        .unwrap();
+    assert_eq!(members, 1);
+
+    let rule = JoinRule::parse("premium+shared_avatar", CUTOFF).unwrap();
+    let settings = settings();
+    let inputs = db
+        .join_rule_inputs(settings.clone(), NOW - CONTROL_WINDOW, NOW)
+        .await
+        .unwrap();
+    let episode = inputs
+        .episodes
+        .iter()
+        .find(|episode| episode.user == passer && episode.cohort == Cohort::Passer)
+        .expect("pruning preserves the newer passer episode");
+    assert_eq!(rule.matches(&episode.traits), Some(true));
+    let (_, diagnostics) = crate::join_rules::mine(&inputs.episodes, CUTOFF, &inputs.existing, &inputs.live);
+    assert!(diagnostics.g_control > 0);
+
+    let id = db
+        .finish_join_rule_mining(
+            vec![Proposal { rule, ..proposal() }],
+            NOW,
+            inputs.fingerprint,
+            diagnostics,
+        )
+        .await
+        .unwrap()[0]
+        .id;
+    assert!(matches!(
+        db.early_activate_join_rule(settings, id, NOW).await.unwrap(),
+        ActivationResult::ControlMatched
+    ));
 }
 
 #[tokio::test]

@@ -1,6 +1,9 @@
 //! Join verification lifecycle and Telegram side effects.
 
+mod join_rules;
 mod raid;
+
+pub(crate) use self::join_rules::JoinObservation;
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -91,6 +94,7 @@ pub enum VerifierError {
 pub(crate) enum DirectJoin {
     Gate,
     Raid,
+    RuleBanned,
     RestrictionFailed,
 }
 
@@ -456,7 +460,7 @@ impl Verifier {
         member: Option<&ChatMember>,
         member_language: Option<&str>,
     ) -> Result<(), VerifierError> {
-        self.start_direct_with_outcome(chat, user, member, member_language)
+        self.start_direct_with_outcome(chat, user, member, member_language, None)
             .await
             .map(|_| ())
     }
@@ -467,6 +471,7 @@ impl Verifier {
         user: &User,
         member: Option<&ChatMember>,
         member_language: Option<&str>,
+        observation: Option<JoinObservation<'_>>,
     ) -> Result<DirectJoin, VerifierError> {
         let member_language = normalize_language_code(member_language);
         let key = (chat.id, user.id);
@@ -523,9 +528,23 @@ impl Verifier {
             safe(self.bot.delete_message(chat.id, prompt), "delete old prompt").await;
         }
         let restrict = || self.bot.restrict_chat_member(chat.id, user.id, &NO_PERMISSIONS, None);
-        let mut restricted = None;
-        if raid.is_none() {
-            restricted = Some(restrict().await);
+        let restricted = restrict().await;
+        self.attach_new_raid(&mut raid, chat.id, user.id).await?;
+        if matches!(restricted, Ok(true))
+            && let Some(observation) = observation
+            && let Some(rule) = self
+                .apply_join_rules(chat.id, user, observation, &raid_chat, &mut raid)
+                .await
+        {
+            if let (Some(raid), Some(count)) = (&raid, threshold) {
+                // The next raid sweep can publish the group-level notice.
+                self.announce_raid_start_admin(raid, Some(count)).await;
+            }
+            drop(settlement);
+            if let Err(error) = self.send_join_rule_notice(rule, chat.id, user.id).await {
+                tracing::warn!(chat_id = chat.id, user_id = user.id, %error, "join rule ban notice failed");
+            }
+            return Ok(DirectJoin::RuleBanned);
         }
         let joins = raid_chat.joins.lock().await;
         self.attach_new_raid(&mut raid, chat.id, user.id).await?;
@@ -550,7 +569,7 @@ impl Verifier {
             let remove_or_mute = async {
                 if !self.ban_raid_joiner(&raid, user.id, None).await? {
                     let persisted = self.db.create_raid_removal_session(new_session).await;
-                    if !matches!(restricted, Some(Ok(true))) {
+                    if !matches!(restricted, Ok(true)) {
                         match restrict().await {
                             Ok(true) => {}
                             Ok(false) => {
@@ -577,9 +596,20 @@ impl Verifier {
             }
             return Ok(DirectJoin::Raid);
         }
-        if let Err(error) = restricted.expect("a join outside a raid attempts a verification mute") {
-            tracing::error!(chat_id = chat.id, user_id = user.id, %error, "cannot restrict new member");
-            return Ok(DirectJoin::RestrictionFailed);
+        match restricted {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::error!(
+                    chat_id = chat.id,
+                    user_id = user.id,
+                    "Telegram declined to restrict new member"
+                );
+                return Ok(DirectJoin::RestrictionFailed);
+            }
+            Err(error) => {
+                tracing::error!(chat_id = chat.id, user_id = user.id, %error, "cannot restrict new member");
+                return Ok(DirectJoin::RestrictionFailed);
+            }
         }
         self.db.create_session(new_session).await?;
         drop(joins);
@@ -2086,6 +2116,7 @@ impl Verifier {
                 tracing::error!(id = action.id, %error, "permission retry could not be recorded");
             }
         }
+        self.sweep_join_rule_notices().await?;
         Ok(due.len())
     }
 

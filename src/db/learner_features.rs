@@ -5,6 +5,7 @@ use std::collections::{BTreeSet, HashMap};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use super::feature_rules::{Change, Outcome, Work, snapshot};
+use super::join_rules::JOIN_PROFILE_MAX_AGE;
 use super::{Db, DbError};
 use crate::config::Settings;
 use crate::feature_rules::new_account;
@@ -592,18 +593,31 @@ impl Db {
         raid: bool,
         queue_at: Option<i64>,
     ) -> Result<Option<Request>, DbError> {
+        self.record_direct_gate_with_priority(chat, user, at, raid, queue_at, false)
+            .await
+    }
+
+    pub(crate) async fn record_direct_gate_with_priority(
+        &self,
+        chat: i64,
+        user: i64,
+        at: i64,
+        raid: bool,
+        queue_at: Option<i64>,
+        priority: bool,
+    ) -> Result<Option<Request>, DbError> {
         self.call(move |conn| {
             // Reserve the sample with the join record so a restart cannot reset the per-chat cap.
             let join = conn
                 .query_row(
                     "UPDATE learner_member_features SET direct_gate_at=?3,direct_gate_raid=?4,
-                        raid_profile_queued_at=CASE WHEN ?4 AND ?5 IS NOT NULL AND user_id%5=0 AND (
+                        raid_profile_queued_at=CASE WHEN ?4 AND ?5 IS NOT NULL AND NOT ?6 AND user_id%5=0 AND (
                             SELECT count(*) FROM learner_member_features
                             WHERE chat_id=?1 AND raid_profile_queued_at>?5-60 AND raid_profile_queued_at<=?5
                         )<12 THEN ?5 END
                     WHERE chat_id=?1 AND user_id=?2 AND joined_at=?3 AND direct_gate_at IS NULL
-                    RETURNING episode, ?5 IS NOT NULL AND (NOT ?4 OR raid_profile_queued_at IS NOT NULL)",
-                    params![chat, user, at, raid, queue_at],
+                    RETURNING episode, ?5 IS NOT NULL AND (?6 OR NOT ?4 OR raid_profile_queued_at IS NOT NULL)",
+                    params![chat, user, at, raid, queue_at, priority],
                     |row| Ok((row.get(0)?, row.get::<_, bool>(1)?)),
                 )
                 .optional()?;
@@ -901,12 +915,33 @@ impl Db {
         let work = signals.map(|_| self.feature_work.clone());
         self.call(move |conn| {
             if request.kind == LookupKind::Join {
-                conn.execute(&format!("UPDATE learner_member_features SET
+                let avatar = "CASE WHEN f.join_photo_bucket IS NULL THEN ?7 ELSE f.join_avatar_hmac END";
+                // Freeze the classification with the first usable profile, before its peer evidence can expire.
+                conn.execute(&format!("UPDATE learner_member_features AS f SET
                     join_profile_fetched_at=CASE WHEN ?6 THEN coalesce(join_profile_fetched_at,?5) ELSE join_profile_fetched_at END,
-                    join_avatar_hmac=CASE WHEN join_photo_bucket IS NULL THEN ?7 ELSE join_avatar_hmac END,
+                    join_avatar_hmac={avatar},
                     join_photo_bucket=coalesce(join_photo_bucket,?8),
                     join_bio_has_confirmed_destination=CASE WHEN join_bio_flags IS NULL THEN ?9 ELSE join_bio_has_confirmed_destination END,
-                    join_bio_flags=coalesce(join_bio_flags,?10), join_pchat_flags=coalesce(join_pchat_flags,?11)
+                    join_bio_flags=coalesce(join_bio_flags,?10), join_pchat_flags=coalesce(join_pchat_flags,?11),
+                    join_shared_avatar=CASE WHEN ?6 AND f.join_profile_fetched_at IS NULL
+                         AND ?5 BETWEEN f.direct_gate_at AND f.direct_gate_at+{JOIN_PROFILE_MAX_AGE} THEN CASE
+                        WHEN coalesce(f.join_photo_bucket,?8)='0' THEN 0
+                        WHEN ({avatar}) IS NOT NULL THEN (
+                            SELECT count(*)=2 FROM (
+                                SELECT DISTINCT p.user_id FROM learner_member_features p
+                                JOIN learner_feature_positive_evidence e USING(chat_id,user_id,episode)
+                                WHERE p.chat_id=f.chat_id AND p.user_id<>f.user_id
+                                  AND ((p.avatar_hmac=({avatar}) AND p.profile_fetched_at<=f.direct_gate_at)
+                                       OR (p.join_avatar_hmac=({avatar})
+                                           AND p.join_profile_fetched_at BETWEEN p.direct_gate_at
+                                               AND min(p.direct_gate_at+{JOIN_PROFILE_MAX_AGE},f.direct_gate_at)))
+                                  AND p.actioned_at IS NOT NULL AND p.reversed_at IS NULL
+                                  AND coalesce(p.is_admin,0)=0 AND p.outcome_at<f.direct_gate_at
+                                  AND p.expires_at>?5 AND p.profile_sampled_at IS NULL
+                                  AND NOT EXISTS (SELECT 1 FROM join_rule_hits h WHERE h.user_id=p.user_id AND h.action='ban')
+                                LIMIT 2
+                            )
+                        ) END ELSE f.join_shared_avatar END
                     WHERE {ROW} AND join_profile_claimed_at=?4 AND expires_at>?5
                       AND episode=(SELECT episode FROM learner_member_features WHERE chat_id=?1 AND user_id=?2 {LATEST})"),
                     params![chat,user,episode,claimed,at,profile.complete,profile.avatar,profile.photo_bucket,

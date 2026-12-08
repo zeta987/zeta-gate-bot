@@ -1,6 +1,6 @@
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
-use super::sessions::encode_flags;
+use super::sessions::{encode_flags, remember_direct_pass};
 use super::{Db, DbError};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -203,6 +203,7 @@ impl Db {
             let Some((chat_id, user_id)) = member else {
                 return Ok(None);
             };
+            remember_direct_pass(&tx, &sid)?;
             let action_id = tx.query_one(
                 "INSERT INTO permission_actions (chat_id, user_id, kind, payload, due_at, created_at) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?5) RETURNING id",

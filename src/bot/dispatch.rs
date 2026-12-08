@@ -143,6 +143,8 @@ impl Dispatcher {
                 data if data.starts_with("g:") => self.on_prompt_button(&query, data).await,
                 data if data.starts_with("k:") => self.on_kick_button(&query, data).await,
                 data if data.starts_with("ub:") => self.on_unban_button(&query, data).await,
+                data if data.starts_with("ju:") => self.on_join_rule_unban(&query, data).await,
+                data if data.starts_with("jr:") => self.on_join_rule_button(&query, data).await,
                 data if data.starts_with("mc:") => self.on_moderation_button(&query, data).await,
                 data if data.starts_with("pd:") => self.on_probe_button(&query, data).await,
                 data if data.starts_with("pt:") => self.on_profile_attribution_test_button(&query, data).await,

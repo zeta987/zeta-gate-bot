@@ -5,6 +5,16 @@ use super::{Db, DbError};
 pub const ACTIVE: [&str; 2] = ["pending", "review"];
 pub(super) const RAID_REMOVAL_PENDING: &str = "raid_removal_pending";
 
+pub(super) fn remember_direct_pass(conn: &Connection, sid: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO member_meta(chat_id,user_id,passed_direct)
+         SELECT chat_id,user_id,1 FROM sessions WHERE sid=?1 AND kind='direct' AND status='passed'
+         ON CONFLICT(chat_id,user_id) DO UPDATE SET passed_direct=1 WHERE passed_direct=0",
+        [sid],
+    )?;
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Session {
     pub sid: String,
@@ -346,7 +356,17 @@ impl Db {
                 .iter()
                 .copied()
                 .chain(allowed.iter().map(|status| status as &dyn ToSql));
-            Ok(conn.execute(&sql, params_from_iter(params))? == 1)
+            let update = |conn: &Connection| Ok(conn.execute(&sql, params_from_iter(params))? == 1);
+            if status != "passed" {
+                return update(conn);
+            }
+            let tx = conn.transaction()?;
+            let changed = update(&tx)?;
+            if changed {
+                remember_direct_pass(&tx, &sid)?;
+            }
+            tx.commit()?;
+            Ok(changed)
         })
         .await
     }

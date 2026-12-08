@@ -896,20 +896,11 @@ async fn raid_profile_queue_samples_only_modulo_five_and_caps_each_chat_minute()
         assert!(f.db.claim_profile(request, NOW + 60, false).await.unwrap().is_some());
     }
     assert_eq!(requests, expected);
-    assert_eq!(
-        f.api
-            .calls()
-            .iter()
-            .filter(|(method, _)| method == "banChatMember")
-            .count(),
-        16
-    );
-    assert!(
-        f.api
-            .calls()
-            .iter()
-            .all(|(name, _)| name != "restrictChatMember" && name != "getChat")
-    );
+    let calls = f.api.calls();
+    for method in ["restrictChatMember", "banChatMember"] {
+        assert_eq!(calls.iter().filter(|(name, _)| name == method).count(), 16);
+    }
+    assert!(calls.iter().all(|(name, _)| name != "getChat"));
     assert_eq!(
         f.db.learner_join_profile_accounts(f.settings.clone(), NOW + 60)
             .await
@@ -2814,11 +2805,11 @@ async fn c1_rate_limit_429_slow_call_and_drop_oldest() {
             ..TgError::new(429, "hidden response")
         }),
     );
-    assert!(worker.call(request, f.bot.profile_chat(USER)).await.is_none());
+    assert!(worker.call(request, false, f.bot.profile_chat(USER)).await.is_none());
     assert_eq!(f.api.calls().len(), 1);
     assert_eq!(worker.limit.pause, now + Duration::from_secs(90));
     let start = Instant::now();
-    let timed_out = worker.call::<()>(request, std::future::pending()).await;
+    let timed_out = worker.call::<()>(request, false, std::future::pending()).await;
     assert!(timed_out.is_none());
     assert!((Duration::from_secs(10)..=Duration::from_millis(10_010)).contains(&start.elapsed()));
     assert!(worker.limit.pause >= Instant::now() + Duration::from_secs(60));

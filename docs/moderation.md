@@ -133,6 +133,27 @@ Spam that has been labelled teaches two registries per group: destinations and m
 
 An entry becomes confirmed after one explicit admin confirmation, or after votes from two different admins. Members and automatic bans can only add provisional entries, which raise the score but never unlock the ban tier. Release, undo and `/unban` withdraw the labels of that case, and entries that lose their support are dropped or downgraded. Handles of known group members are never learned as spam destinations. Provisional entries expire 7 days after creation; confirmed entries expire 30 days after their last hit.
 
+## Learned join rules
+
+At a gated direct join, the bot counts the arrival in the raid windows and mutes the new member before applying
+active join rules. Admins, members added by admins, and approved members are exempt. With `JOIN_RULES=auto`,
+Enforce and Confirmed groups permanently ban matching joiners before creating a verification session or posting
+a prompt. The permanent ban also takes precedence over the temporary raid removal. Shadow and Off groups
+continue through the ordinary gate and record would-be hits. A refused ban also returns the joiner to the ordinary
+gate. Profile rules may wait up to 1.5 seconds through the learner's rate-limited join lookup.
+
+For a successful ban, the bot removes the join service message and sends the configured admin chat a notice with
+an unban button when that chat is separate from the source group. A rate-limited notice is retried once after
+Telegram's retry delay. The button requires current
+ban rights in the source group and a recorded ban by the specified rule. A successful unban, an admin release,
+or a human legitimate or undo moderation decision suspends matching shadow or active rules across all groups.
+See [Pattern learner](pattern-learner.md#join-rules) for activation thresholds and controls.
+
+Ship enforcement together with the safeguards in ticket #11. The pre-ban decision in
+`src/gate/verifier/join_rules.rs` is the entry point for the 10% holdout, spike breaker and 24-hour rejoin exemption.
+The join-rule ban hits provide attribution for bulk unban and appeals. The hourly lifecycle pass is the entry point
+for idle-rule transitions.
+
 ## Warnings and quoted reports
 
 Groups that fight spam talk about spam. A message that warns about ads without its own call to action, or that quotes a campaign to report it, is capped at a score of 6.9 (`訊息包含警示語境`). For a young sender such a message goes to Review at most, it never reaches an automatic tier, and the decision AI cannot change its tier. Quoted text is never scored as the sender's own words.

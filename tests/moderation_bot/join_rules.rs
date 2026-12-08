@@ -6,6 +6,9 @@ use zeta_gate::clock::Clock;
 use super::learner::{admin_command, wait_for};
 use super::*;
 
+#[path = "join_rule_enforcement.rs"]
+mod enforcement;
+
 const LOCAL_LEARNER: [(&str, &str); 2] = [("LEARNER_MODE", "on"), ("ALLOWED_CHAT_IDS", "-100123,-100999")];
 const ACCOUNT: i64 = 8_000_000_001;
 const IDENTITY_RULE: &str = "latin_name+new_account+premium";
@@ -120,7 +123,134 @@ async fn matching_raid_join_records_shadow_without_changing_raid_removal() {
         assert_eq!(removal["user_id"], id);
         assert_eq!(removal["until_date"], NOW + 60);
     }
-    assert!(fixture.calls("restrictChatMember").is_empty());
+    assert_eq!(fixture.calls("restrictChatMember").len(), 2);
+}
+
+#[tokio::test]
+async fn active_identity_rule_bans_before_prompt_and_notifies_admins() {
+    for mode in ["enforce", "confirmed"] {
+        let (_temp, fixture, conn) = setup(mode, &[]).await;
+        let rule = seed_rule(&conn, IDENTITY_RULE, ACCOUNT, "active");
+        join(&fixture, ACCOUNT, ACCOUNT, "member").await;
+
+        let mut service = message(501, ACCOUNT, "");
+        service.as_object_mut().unwrap().remove("text");
+        service["new_chat_members"] = json!([user(ACCOUNT)]);
+        fixture.dispatch("message", service).await;
+
+        assert!(fixture.db.last_session(CHAT, ACCOUNT).await.unwrap().is_none());
+        assert_eq!(hits(&conn), [(rule, ACCOUNT, "ban".into(), NOW, NOW)]);
+        let actor: Option<i64> = conn
+            .query_row(
+                "SELECT by_id FROM bans WHERE chat_id=? AND user_id=?",
+                params![CHAT, ACCOUNT],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(actor, None);
+        let calls = fixture.api.wire.calls();
+        let mute = calls
+            .iter()
+            .position(|(method, _)| method == "restrictChatMember")
+            .unwrap();
+        let ban = calls.iter().position(|(method, _)| method == "banChatMember").unwrap();
+        let notice = calls.iter().position(|(method, _)| method == "sendMessage").unwrap();
+        assert!(mute < ban && ban < notice);
+        assert_eq!(calls[ban].1["user_id"], ACCOUNT);
+        assert!(!calls[ban].1.as_object().unwrap().contains_key("until_date"));
+        assert_eq!(fixture.calls("banChatMember").len(), 1);
+        let sends = fixture.calls("sendMessage");
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0]["chat_id"], CARD_CHAT);
+        assert_eq!(
+            sends[0]["text"],
+            format!(
+                "🚫 入群規則 #{rule} 已封鎖 {}\n群組 <code>{CHAT}</code>｜條件：{IDENTITY_LABEL}\n若為誤判，請按下方按鈕解除封鎖；解除後這條規則會立即暫停。",
+                texts::mention(ACCOUNT, "Test"),
+            )
+        );
+        let button = &sends[0]["reply_markup"]["inline_keyboard"][0][0];
+        assert_eq!(button["text"], "🔓 誤判解封");
+        assert_eq!(button["callback_data"], format!("ju:{rule}:{CHAT}:{ACCOUNT}"));
+        assert!(
+            fixture
+                .calls("deleteMessage")
+                .iter()
+                .any(|body| body["chat_id"] == CHAT && body["message_id"] == 501)
+        );
+    }
+}
+
+#[tokio::test]
+async fn active_identity_rule_exempts_admin_admin_added_and_approved_members() {
+    let (_temp, fixture, conn) = setup("enforce", &[]).await;
+    seed_rule(&conn, IDENTITY_RULE, ACCOUNT, "active");
+    let added = ACCOUNT + 1;
+    let approved = ACCOUNT + 2;
+    fixture.db.approve_member(CHAT, approved).await.unwrap();
+
+    join(&fixture, ACCOUNT, ACCOUNT, "administrator").await;
+    join(&fixture, added, ADMIN, "member").await;
+    join(&fixture, approved, approved, "member").await;
+
+    assert!(hits(&conn).is_empty());
+    assert!(fixture.calls("banChatMember").is_empty());
+    assert!(
+        fixture
+            .calls("sendMessage")
+            .iter()
+            .all(|body| body["chat_id"] != CARD_CHAT)
+    );
+}
+
+#[tokio::test]
+async fn active_rule_records_a_shadow_hit_when_either_switch_prevents_enforcement() {
+    for (mode, global) in [("shadow", "auto"), ("off", "auto"), ("enforce", "shadow")] {
+        let (_temp, fixture, conn) = setup(mode, &[("JOIN_RULES", global)]).await;
+        let rule = seed_rule(&conn, IDENTITY_RULE, ACCOUNT, "active");
+        join(&fixture, ACCOUNT, ACCOUNT, "member").await;
+
+        assert_eq!(hits(&conn), [(rule, ACCOUNT, "shadow".into(), NOW, NOW)]);
+        assert!(fixture.db.active_session(CHAT, ACCOUNT).await.unwrap().is_some());
+        assert!(fixture.calls("banChatMember").is_empty());
+        assert!(fixture.calls("sendMessage").iter().any(|body| body["chat_id"] == CHAT));
+        assert!(
+            fixture
+                .calls("sendMessage")
+                .iter()
+                .all(|body| body["chat_id"] != CARD_CHAT)
+        );
+    }
+}
+
+#[tokio::test]
+async fn active_rule_ban_counts_in_existing_and_new_raids_without_a_temporary_removal() {
+    for (already_active, expected_admin_sends) in [(true, 1), (false, 2)] {
+        let (_temp, fixture, conn) = setup("enforce", &[("RAID_JOINS_PER_MINUTE", "1")]).await;
+        let rule = seed_rule(&conn, IDENTITY_RULE, ACCOUNT, "active");
+        if already_active {
+            fixture.verifier.raid_on(CHAT).await.unwrap();
+        }
+        let calls_before_join = fixture.calls("sendMessage").len();
+        join(&fixture, ACCOUNT, ACCOUNT, "member").await;
+
+        let raids = fixture.verifier.active_raids().await.unwrap();
+        assert_eq!(raids.len(), 1);
+        let raid = &raids[0];
+        assert_eq!((raid.joins, raid.rule_bans, raid.silent_removals), (1, 1, 0));
+        assert_eq!(hits(&conn), [(rule, ACCOUNT, "ban".into(), NOW, NOW)]);
+        assert!(fixture.db.last_session(CHAT, ACCOUNT).await.unwrap().is_none());
+        let bans = fixture.calls("banChatMember");
+        assert_eq!(bans.len(), 1);
+        assert!(!bans[0].as_object().unwrap().contains_key("until_date"));
+        let sends = fixture.calls("sendMessage");
+        assert_eq!(sends.len(), calls_before_join + expected_admin_sends);
+        assert!(
+            sends[calls_before_join..]
+                .iter()
+                .all(|message| message["chat_id"] == CARD_CHAT)
+        );
+    }
 }
 
 #[tokio::test]

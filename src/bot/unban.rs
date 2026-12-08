@@ -23,7 +23,7 @@ impl Dispatcher {
             }
         } else {
             let mut allowed = false;
-            if let Some(user) = message.from.as_ref().filter(|user| user.id > 0) {
+            if let Some(user) = message.from.as_ref().filter(|user| user.id > 0 && !user.is_bot) {
                 allowed = self.verifier.can_moderate(chat_id, user.id).await;
             }
             if !allowed {
@@ -79,7 +79,8 @@ impl Dispatcher {
             self.bot.answer_callback_query(&query.id, None, false).await?;
             return Ok(());
         };
-        if query.from.id <= 0 || !self.verifier.can_moderate(message.chat.id, query.from.id).await {
+        if query.from.id <= 0 || query.from.is_bot || !self.verifier.can_moderate(message.chat.id, query.from.id).await
+        {
             self.bot
                 .answer_callback_query(&query.id, Some(texts::ADMIN_ONLY_COMMAND), true)
                 .await?;
@@ -94,6 +95,74 @@ impl Dispatcher {
             .await;
         self.verifier
             .delete_later(message.chat.id, vec![message.message_id], 15);
+        Ok(())
+    }
+
+    pub(super) async fn on_join_rule_unban(&self, query: &CallbackQuery, data: &str) -> HandlerResult {
+        let Some(message) =
+            accessible_callback_message(query).filter(|message| self.settings.admin_chat_id == Some(message.chat.id))
+        else {
+            return self.reject_join_rule_unban(query).await;
+        };
+        let mut parts = data.split(':');
+        let (Some("ju"), Some(rule_id), Some(chat_id), Some(user_id), None) = (
+            parts.next(),
+            parts
+                .next()
+                .and_then(|part| part.parse::<i64>().ok())
+                .filter(|&id| id > 0),
+            parts
+                .next()
+                .and_then(|part| part.parse::<i64>().ok())
+                .filter(|&id| id < 0),
+            parts
+                .next()
+                .and_then(|part| part.parse::<i64>().ok())
+                .filter(|&id| id > 0),
+            parts.next(),
+        ) else {
+            return self.reject_join_rule_unban(query).await;
+        };
+        if query.from.id <= 0 || query.from.is_bot {
+            return self.reject_join_rule_unban(query).await;
+        }
+        let actor = texts::mention(query.from.id, &full_name(&query.from));
+        let guard = self.verifier.user_lock(chat_id, user_id).await;
+        if !self.has_current_moderation_rights(chat_id, query.from.id).await
+            || !self.db.has_join_rule_ban_hit(rule_id, chat_id, user_id).await?
+        {
+            return self.reject_join_rule_unban(query).await;
+        }
+        let (status, target) = self.release_ban(chat_id, user_id).await?;
+        drop(guard);
+        if matches!(status, UnbanStatus::Failed) {
+            self.bot
+                .answer_callback_query(&query.id, Some(texts::MOD_ACTION_FAILED), true)
+                .await?;
+            return Ok(());
+        }
+        let answer = self.bot.answer_callback_query(&query.id, None, false).await;
+        let edit = self
+            .bot
+            .edit_message_text(
+                message.chat.id,
+                message.message_id,
+                &texts::join_rule_notice_unbanned(rule_id, &target),
+                Some(&InlineKeyboardMarkup::default()),
+            )
+            .await;
+        if matches!(status, UnbanStatus::Released) {
+            self.notify_unban(chat_id, user_id, None, &actor).await;
+        }
+        answer?;
+        edit?;
+        Ok(())
+    }
+
+    async fn reject_join_rule_unban(&self, query: &CallbackQuery) -> HandlerResult {
+        self.bot
+            .answer_callback_query(&query.id, Some(texts::ADMIN_ONLY_COMMAND), true)
+            .await?;
         Ok(())
     }
 
@@ -123,6 +192,22 @@ impl Dispatcher {
     async fn unban(&self, chat: &Chat, user_id: i64, actor: &str) -> Result<String, DbError> {
         let chat_id = chat.id;
         let guard = self.verifier.user_lock(chat_id, user_id).await;
+        let (status, label) = self.release_ban(chat_id, user_id).await?;
+        drop(guard);
+        Ok(match status {
+            UnbanStatus::Failed => texts::unban_failed(&label),
+            UnbanStatus::AlreadyReleased => texts::unban_not_banned(&label),
+            UnbanStatus::Released => {
+                if user_id > 0 {
+                    self.notify_unban(chat_id, user_id, chat.title.as_deref(), actor).await;
+                }
+                texts::unban_done(&label)
+            }
+        })
+    }
+
+    // Caller holds the per-member lock across authorization, Telegram and local state changes.
+    async fn release_ban(&self, chat_id: i64, user_id: i64) -> Result<(UnbanStatus, String), DbError> {
         let ban = self.db.ban_record(chat_id, user_id).await?;
         let label = ban
             .as_ref()
@@ -135,10 +220,10 @@ impl Dispatcher {
         let banned = if user_id > 0 {
             match self.bot.get_chat_member(chat_id, user_id).await {
                 Ok(member) if member.user.id == user_id && membership(&member).is_some() => member.status == "kicked",
-                Ok(_) => return Ok(texts::unban_failed(&label)),
+                Ok(_) => return Ok((UnbanStatus::Failed, label)),
                 Err(error) => {
                     tracing::warn!(chat_id, user_id, code = error.code, "could not verify ban status");
-                    return Ok(texts::unban_failed(&label));
+                    return Ok((UnbanStatus::Failed, label));
                 }
             }
         } else {
@@ -151,7 +236,16 @@ impl Dispatcher {
             None
         };
         if banned && !self.unban_target(chat_id, user_id).await? {
-            return Ok(texts::unban_failed(&label));
+            return Ok((UnbanStatus::Failed, label));
+        }
+        if !banned {
+            self.suspend_join_rules_for_human(
+                chat_id,
+                user_id,
+                self.clock.unix_seconds(),
+                texts::JOIN_RULE_UNBAN_REASON,
+            )
+            .await;
         }
         self.db
             .undo_user_registry_evidence(chat_id, user_id, self.clock.unix_seconds())
@@ -168,7 +262,7 @@ impl Dispatcher {
                 Event::Reverse { min_age: 0 },
             )
             .await;
-            return Ok(texts::unban_not_banned(&label));
+            return Ok((UnbanStatus::AlreadyReleased, label));
         }
         if track_moderation
             && let Err(error) = self
@@ -178,20 +272,8 @@ impl Dispatcher {
         {
             tracing::warn!(chat_id, user_id, %error, "could not retract moderation learning from unban");
         }
-        drop(guard);
         tracing::info!(chat_id, user_id, "unban completed");
-        if user_id > 0 {
-            let markup = self.chat_link(chat_id).await.map(|url| InlineKeyboardMarkup {
-                inline_keyboard: vec![vec![InlineKeyboardButton {
-                    text: texts::BTN_REJOIN.to_owned(),
-                    action: ButtonAction::Url(url),
-                }]],
-            });
-            let title = chat.title.as_deref().unwrap_or_default();
-            self.notify_dm(user_id, &texts::unban_dm(actor, title), markup.as_ref())
-                .await;
-        }
-        Ok(texts::unban_done(&label))
+        Ok((UnbanStatus::Released, label))
     }
 
     pub(super) async fn unban_target(&self, chat_id: i64, user_id: i64) -> Result<bool, DbError> {
@@ -208,6 +290,13 @@ impl Dispatcher {
                 return Ok(false);
             }
         }
+        self.suspend_join_rules_for_human(
+            chat_id,
+            user_id,
+            self.clock.unix_seconds(),
+            texts::JOIN_RULE_UNBAN_REASON,
+        )
+        .await;
         self.db.remove_ban(chat_id, user_id).await?;
         self.relabel_unbanned_kicks(chat_id, user_id).await;
         self.capture_feature(
@@ -229,10 +318,32 @@ impl Dispatcher {
         }
     }
 
-    async fn chat_link(&self, chat_id: i64) -> Option<String> {
-        let chat = self.bot.get_chat(chat_id).await.ok()?;
-        chat.username
-            .filter(|name| !name.is_empty())
-            .map_or(chat.invite_link, |name| Some(format!("https://t.me/{name}")))
+    async fn notify_unban(&self, chat_id: i64, user_id: i64, title: Option<&str>, actor: &str) {
+        let chat = self.bot.get_chat(chat_id).await.ok();
+        let markup = chat.as_ref().and_then(|chat| {
+            let url = chat
+                .username
+                .as_ref()
+                .filter(|name| !name.is_empty())
+                .map(|name| format!("https://t.me/{name}"))
+                .or_else(|| chat.invite_link.clone())?;
+            Some(InlineKeyboardMarkup {
+                inline_keyboard: vec![vec![InlineKeyboardButton {
+                    text: texts::BTN_REJOIN.to_owned(),
+                    action: ButtonAction::Url(url),
+                }]],
+            })
+        });
+        let title = title
+            .or_else(|| chat.as_ref().and_then(|chat| chat.title.as_deref()))
+            .unwrap_or_default();
+        self.notify_dm(user_id, &texts::unban_dm(actor, title), markup.as_ref())
+            .await;
     }
+}
+
+enum UnbanStatus {
+    Released,
+    AlreadyReleased,
+    Failed,
 }

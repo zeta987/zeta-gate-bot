@@ -370,6 +370,32 @@ fn seed_member_history(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+fn retain_join_rule_exemptions(conn: &Connection) -> rusqlite::Result<()> {
+    if !has_column(conn, "member_meta", "join_rule_veteran")? {
+        conn.execute_batch("ALTER TABLE member_meta ADD COLUMN join_rule_veteran INTEGER NOT NULL DEFAULT 0")?;
+    }
+    if !has_column(conn, "member_meta", "passed_direct")? {
+        conn.execute_batch(
+            "ALTER TABLE member_meta ADD COLUMN passed_direct INTEGER NOT NULL DEFAULT 0;
+             INSERT INTO member_meta(chat_id,user_id,passed_direct)
+             SELECT DISTINCT chat_id,user_id,1 FROM sessions WHERE kind='direct' AND status='passed'
+             ON CONFLICT(chat_id,user_id) DO UPDATE SET passed_direct=1",
+        )?;
+        if conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='learner_passer_history')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )? {
+            conn.execute_batch(
+                "INSERT INTO member_meta(chat_id,user_id,passed_direct)
+                 SELECT DISTINCT chat_id,user_id,1 FROM learner_passer_history WHERE TRUE
+                 ON CONFLICT(chat_id,user_id) DO UPDATE SET passed_direct=1",
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn adopt_early_v3_labels(conn: &Connection) -> rusqlite::Result<()> {
     const GROUP_ANONYMOUS_BOT: i64 = 1_087_968_824;
     if has_column(conn, "labels", "admin_actor")? {
@@ -461,6 +487,7 @@ pub(super) fn apply(conn: &mut Connection) -> rusqlite::Result<()> {
     if needs_member_history {
         seed_member_history(&tx)?;
     }
+    retain_join_rule_exemptions(&tx)?;
     adopt_early_v3_labels(&tx)?;
     super::registry::adopt_confirmation_provenance(&tx)?;
     super::moderation::adopt_case_revisions(&tx)?;

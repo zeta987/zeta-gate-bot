@@ -76,6 +76,9 @@ fn rule_markup(page: &RulePage) -> InlineKeyboardMarkup {
                 )]
             }),
     );
+    for rule in &page.joins {
+        super::append_join_rule_buttons(&mut rows, rule);
+    }
     let mut navigation = Vec::new();
     if page.page > 0 {
         navigation.push(callback_button("上一頁", format!("lw:p:{}", page.page - 1)));

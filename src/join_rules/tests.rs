@@ -48,7 +48,7 @@ fn run(rows: &[Episode]) -> (Vec<Proposal>, Diagnostics) {
 fn inspect(rows: &[Episode], key: &str) -> (Option<Proposal>, Diagnostics) {
     let mut diagnostics = Diagnostics::default();
     let rule = JoinRule::parse(key, CUTOFF).unwrap();
-    let proposal = measure(rule, &distinct_gate_episodes(rows)).qualify(rule, &mut diagnostics);
+    let proposal = measure(rule, distinct_gate_episodes(rows)).qualify(rule, &mut diagnostics);
     (proposal, diagnostics)
 }
 

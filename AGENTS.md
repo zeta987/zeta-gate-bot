@@ -83,6 +83,8 @@ mocks.
 | `pt:` | Profile test |
 | `sw:` | Sweep |
 | `lv:` `ls:` `la:` `lw:` | Learner |
+| `jr:` | Join-rule approval and disable |
+| `ju:` | Join-rule ban notice unban |
 
 A new button needs its own unused prefix.
 
@@ -119,7 +121,13 @@ directly.
 
 - The decision AI (`judge/`) guards every provider call with a cache, a breaker, a daily budget and a timeout.
 - The pattern learner is `learner/`, `learner_features.rs` and `feature_rules.rs`.
-- Neither may ban anyone by itself. Learned rules only open review cards.
+- The decision AI cannot ban by itself. Learned message rules can open review cards. Per
+  [ADR 0001](docs/adr/0001-learned-join-rules-may-ban.md), active learned join rules can ban at a gated direct join
+  in Enforce or Confirmed mode. Automatic activation requires moderator-removal evidence and zero known control
+  matches. Admins, members added by admins, and approved members are exempt. A human legitimacy decision or unban
+  suspends the matching rules.
+  Release join-rule enforcement only with the companion holdout, spike breaker, bulk unban, appeals and idle-rule
+  safeguards in ticket #11.
 - Learner storage holds flags, buckets and chat-keyed HMACs, never raw names, bios or message text. See
   `docs/pattern-learner.md` and `docs/privacy.md`.
 

@@ -1,11 +1,8 @@
-use crate::config::{JoinRulesMode, ModerationMode};
+use crate::config::ModerationMode;
 use crate::db::registry::RegistrySignal;
-use crate::gate::verifier::{DirectJoin, normalize_language_code};
-use crate::join_rules;
-use crate::learner_features::{self, Event, Identity};
-use crate::tg::types::{
-    CallbackQuery, ChatJoinRequest, ChatMember, ChatMemberUpdated, Message, SendMessageOptions, User,
-};
+use crate::gate::verifier::{JoinObservation, normalize_language_code};
+use crate::learner_features::{self, Event};
+use crate::tg::types::{CallbackQuery, ChatJoinRequest, ChatMember, ChatMemberUpdated, Message, SendMessageOptions};
 
 use super::dispatch::{Dispatcher, HandlerResult, is_group};
 use super::{targets, texts};
@@ -109,6 +106,43 @@ impl Dispatcher {
             self.moderation
                 .record_native_learner_unban(chat.id, user.id, event.date)
                 .await;
+        }
+        if chat.kind == "supergroup"
+            && event.date > 0
+            && event.old_chat_member.user.id == user.id
+            && event.from.id != self.bot.id
+            && ((event.old_chat_member.status == "kicked") != (new.status == "kicked"))
+            && let Err(error) = self
+                .db
+                .invalidate_native_join_rule_ban(chat.id, user.id, event.date)
+                .await
+        {
+            tracing::warn!(chat_id = chat.id, user_id = user.id, %error, "could not reconcile join rule ban provenance");
+        }
+        if chat.kind == "supergroup"
+            && event.date > 0
+            && event.old_chat_member.user.id == user.id
+            && !user.is_bot
+            && !event.from.is_bot
+            && event.from.id > 0
+            && event.from.id != self.bot.id
+            && event.from.id != user.id
+        {
+            let old_status = event.old_chat_member.status.as_str();
+            let manual_unban = old_status == "kicked" && new.status != "kicked";
+            let manual_release = was_in
+                && now_in
+                && old_status == "restricted"
+                && matches!(new.status.as_str(), "member" | "administrator" | "creator");
+            if (manual_unban || manual_release) && self.has_current_moderation_rights(chat.id, event.from.id).await {
+                let reason = if manual_unban {
+                    texts::JOIN_RULE_UNBAN_REASON
+                } else {
+                    texts::JOIN_RULE_LEGIT_REASON
+                };
+                self.suspend_join_rules_for_human(chat.id, user.id, event.date, reason)
+                    .await;
+            }
         }
         let by_user = (event.from.id > 0).then_some(event.from.id);
         let removed_member = was_in && event.old_chat_member.user.id == user.id && event.date > 0;
@@ -237,61 +271,14 @@ impl Dispatcher {
                 .then(|| normalize_language_code(event.from.language_code.as_deref()))
                 .flatten()
         });
-        let outcome = self
-            .verifier
-            .start_direct_with_outcome(chat, user, Some(new), member_language)
+        let observation = (event.date > 0).then_some(JoinObservation {
+            at: event.date,
+            queue: self.moderation.profile_queue.as_deref(),
+        });
+        self.verifier
+            .start_direct_with_outcome(chat, user, Some(new), member_language, observation)
             .await?;
-        if matches!(outcome, DirectJoin::RestrictionFailed) || event.date <= 0 {
-            return Ok(());
-        }
-        if self.settings.join_rules != JoinRulesMode::Off
-            && let Err(error) = self.record_join_identity_hits(chat.id, user).await
-        {
-            tracing::warn!(%error, "could not record join identity shadow hits");
-        }
-        if capture_join {
-            let raid = matches!(outcome, DirectJoin::Raid);
-            let queue = self.moderation.profile_queue.as_deref();
-            let queue_at = queue.map(|_| self.clock.unix_seconds());
-            match self
-                .db
-                .record_direct_gate(chat.id, user.id, event.date, raid, queue_at)
-                .await
-            {
-                Ok(request) => {
-                    if let (Some(queue), Some(request)) = (queue, request) {
-                        queue.push(request);
-                    }
-                }
-                Err(_) => tracing::warn!(
-                    chat_id = chat.id,
-                    user_id = user.id,
-                    code = "db",
-                    "could not record direct gate for learner profile lookup"
-                ),
-            }
-        }
         Ok(())
-    }
-
-    async fn record_join_identity_hits(&self, chat: i64, user: &User) -> Result<(), crate::db::DbError> {
-        let rules = self.db.shadow_join_rules().await?;
-        if rules.iter().all(|rule| rule.rule.needs_profile()) {
-            return Ok(());
-        }
-        let identity = Identity::from(user).join_snapshot();
-        let mut hits = Vec::new();
-        for rule in rules.iter() {
-            if !rule.rule.needs_profile() {
-                let traits = join_rules::derive_traits(identity, None, user.id, rule.rule.cutoff);
-                if rule.rule.matches(&traits) == Some(true) {
-                    hits.push(rule.id);
-                }
-            }
-        }
-        self.db
-            .record_join_rule_hits(hits, chat, user.id, self.clock.unix_seconds())
-            .await
     }
 
     pub(super) async fn on_join_request(&self, event: &ChatJoinRequest) -> HandlerResult {

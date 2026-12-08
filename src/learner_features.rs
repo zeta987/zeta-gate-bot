@@ -1,6 +1,6 @@
 //! Aggregate-only learner observations. Profile lookups use a separate, bounded worker.
 
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::future::Future;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -9,8 +9,8 @@ use std::time::Duration;
 use hmac::{Hmac, Mac};
 use regex::Regex;
 use sha2::Sha256;
-use tokio::sync::Notify;
-use tokio::time::{Instant, sleep, sleep_until, timeout};
+use tokio::sync::{Notify, oneshot};
+use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
 use unicode_normalization::UnicodeNormalization;
 use unicode_properties::UnicodeEmoji;
 use unicode_segmentation::UnicodeSegmentation;
@@ -18,6 +18,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::clock::Clock;
 use crate::config::{ModerationMode, Settings};
 use crate::db::Db;
+use crate::db::join_rules::JoinSnapshot;
 use crate::db::learner_features::ProfileClaim;
 use crate::gate::verifier::Verifier;
 use crate::model::Authored;
@@ -204,7 +205,7 @@ pub(crate) enum Event {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum LookupKind {
     Join,
     FirstPost,
@@ -237,7 +238,7 @@ impl LookupKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct Request {
     pub chat: i64,
     pub user: i64,
@@ -587,6 +588,7 @@ pub(crate) async fn sweep_profile(
 #[derive(Default)]
 struct Pending {
     requests: VecDeque<Request>,
+    join_waiters: HashMap<Request, oneshot::Sender<JoinSnapshot>>,
     dropped: u64,
     join_dropped: u64,
 }
@@ -598,7 +600,8 @@ impl Pending {
             .front()
             .is_some_and(|request| request.kind == LookupKind::Join)
         {
-            self.requests.pop_front();
+            let request = self.requests.pop_front().expect("front is a join");
+            self.join_waiters.remove(&request);
             self.join_dropped = self.join_dropped.saturating_add(1);
             true
         } else {
@@ -620,6 +623,19 @@ pub(crate) struct ProfileQueue {
 
 impl ProfileQueue {
     pub(crate) fn push(&self, request: Request) {
+        self.enqueue(request, None);
+    }
+
+    pub(crate) async fn wait_for_join(&self, request: Request) -> Option<(JoinSnapshot, bool)> {
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        let (reply, result) = oneshot::channel();
+        self.enqueue(request, Some(reply));
+        let snapshot = timeout_at(deadline, result).await.ok()?.ok()?;
+        // Tokio may return a ready response on the same poll that observes the deadline.
+        Some((snapshot, Instant::now() < deadline))
+    }
+
+    fn enqueue(&self, request: Request, reply: Option<oneshot::Sender<JoinSnapshot>>) {
         let mut pending = self.pending.lock().expect("profile queue poisoned");
         if !pending.requests.contains(&request) {
             let priority = request.kind.priority();
@@ -649,6 +665,9 @@ impl ProfileQueue {
                 .unwrap_or(pending.requests.len());
             pending.requests.insert(index, request);
             self.ready.notify_one();
+        }
+        if let Some(reply) = reply {
+            pending.join_waiters.insert(request, reply);
         }
     }
 
@@ -890,13 +909,25 @@ impl Worker {
 
     async fn fetch(&mut self, request: Request) {
         let Request { chat, user, .. } = request;
-        // Cross the handler's lock as a barrier. The network operations do not own the guard.
-        let Some(guard) = self.verifier.try_user_lock(chat, user) else {
-            self.queue.push(request);
-            sleep(Duration::from_millis(25)).await;
-            return;
-        };
-        drop(guard);
+        let join_waiter = self
+            .queue
+            .pending
+            .lock()
+            .expect("profile queue poisoned")
+            .join_waiters
+            .remove(&request)
+            .filter(|reply| !reply.is_closed());
+        let join_waiting = join_waiter.is_some();
+        // A join waiting for its result already holds the member lock. Other requests
+        // cross the handler's lock as a barrier without holding it across Telegram calls.
+        if !join_waiting {
+            let Some(guard) = self.verifier.try_user_lock(chat, user) else {
+                self.queue.push(request);
+                sleep(Duration::from_millis(25)).await;
+                return;
+            };
+            drop(guard);
+        }
         let bot = self.bot.clone();
         let sample = request.kind.is_sample();
         let check_role = request.kind == LookupKind::FirstPost || sample;
@@ -906,7 +937,7 @@ impl Worker {
                 return;
             }
             self.limit.consume(Instant::now(), request.kind);
-            let member = self.call(request, bot.get_chat_member(chat, user)).await;
+            let member = self.call(request, false, bot.get_chat_member(chat, user)).await;
             let Some(member) = member.filter(|member| {
                 member.user.id == user
                     && !member.user.is_bot
@@ -937,14 +968,14 @@ impl Worker {
         let profile = if self.limit.pause > Instant::now() {
             None
         } else {
-            self.call(request, bot.profile_chat(user))
+            self.call(request, join_waiting, bot.profile_chat(user))
                 .await
                 .filter(|profile| profile.id == user)
         };
         let photos = if self.limit.pause > Instant::now() {
             None
         } else {
-            self.call(request, bot.profile_photos(user)).await
+            self.call(request, join_waiting, bot.profile_photos(user)).await
         };
         if sample && self.limit.pause > pause_before_reads {
             if self.db.rollback_sample_claim(request, claimed_at, claim).await.is_err() {
@@ -1004,6 +1035,13 @@ impl Worker {
                 "could not store learner profile features"
             );
         } else if evaluate_join {
+            if let Some(reply) = join_waiter
+                && !reply.is_closed()
+                && let Ok(Some(snapshot)) = self.db.join_rule_profile(chat, user, request.episode, at).await
+                && reply.send(snapshot).is_ok()
+            {
+                return;
+            }
             let _guard = self.verifier.user_lock(chat, user).await;
             if let Err(error) = self.record_join_profile_hits(request, at).await {
                 tracing::warn!(%error, "could not record join profile shadow hits");
@@ -1012,7 +1050,7 @@ impl Worker {
     }
 
     async fn record_join_profile_hits(&self, request: Request, at: i64) -> Result<(), crate::db::DbError> {
-        let rules = self.db.shadow_join_rules().await?;
+        let rules = self.db.live_join_rules().await?;
         if rules.iter().any(|rule| rule.rule.needs_profile())
             && let Some(snapshot) = self
                 .db
@@ -1034,8 +1072,15 @@ impl Worker {
         Ok(())
     }
 
-    async fn call<T>(&mut self, request: Request, future: impl Future<Output = Result<T, TgError>>) -> Option<T> {
-        drop(self.verifier.user_lock(request.chat, request.user).await);
+    async fn call<T>(
+        &mut self,
+        request: Request,
+        join_waiting: bool,
+        future: impl Future<Output = Result<T, TgError>>,
+    ) -> Option<T> {
+        if !join_waiting {
+            drop(self.verifier.user_lock(request.chat, request.user).await);
+        }
         let start = Instant::now();
         let result = timeout(Duration::from_secs(10), future).await;
         if start.elapsed() >= Duration::from_secs(5) {

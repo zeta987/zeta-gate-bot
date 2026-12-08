@@ -994,16 +994,58 @@ pub(super) fn learner_rule_list(page: &crate::db::learner::RulePage) -> String {
         }
     }
     for rule in &page.joins {
-        let _ = write!(
-            text,
-            "\n\n入群規則 #{} {}（{}）\n影子命中 {} 個帳號",
-            rule.id,
-            rule.rule.label(),
-            learner_rule_state(&rule.state),
-            rule.shadow_accounts,
-        );
+        join_rule_list_entry(&mut text, rule);
     }
     text
+}
+
+pub(crate) fn join_rule_list_entry(text: &mut String, rule: &crate::db::join_rules::ListedRule) {
+    let _ = write!(
+        text,
+        "\n\n入群規則 #{} {}（{}）\n影子命中 {} 個帳號",
+        rule.id,
+        rule.rule.label(),
+        learner_rule_state(&rule.state),
+        rule.shadow_accounts,
+    );
+}
+
+pub(crate) const JOIN_RULE_UNBAN_BUTTON: &str = "🔓 誤判解封";
+pub(crate) const JOIN_RULE_APPROVE_BUTTON: &str = "✅ 提前啟用";
+pub(crate) const JOIN_RULE_DISABLE_BUTTON: &str = "⛔ 停用";
+pub(crate) const JOIN_RULE_UNBAN_REASON: &str = "管理員解除了它的封鎖";
+pub(crate) const JOIN_RULE_LEGIT_REASON: &str = "它命中的帳號後來被判定為正常";
+
+pub(crate) fn join_rule_ban_notice(id: i64, user: &str, chat_id: i64, labels: &str) -> String {
+    format!(
+        "🚫 入群規則 #{id} 已封鎖 {user}\n群組 <code>{chat_id}</code>｜條件：{labels}\n若為誤判，請按下方按鈕解除封鎖；解除後這條規則會立即暫停。"
+    )
+}
+
+pub(crate) fn join_rule_notice_unbanned(id: i64, user: &str) -> String {
+    format!("🔓 已解除 {user} 的封鎖，入群規則 #{id} 已暫停。")
+}
+
+pub(crate) fn join_rule_activated(id: i64, labels: &str, hits: i64, removed: i64, controls: i64) -> String {
+    format!(
+        "✅ 入群規則 #{id} 已啟用\n條件：{labels}\n影子期間命中 {hits} 個帳號｜相符的管理員移出 {removed} 個｜對照 {controls} 人命中 0\n符合條件的新成員會在驗證前直接被永久封鎖。"
+    )
+}
+
+pub(crate) fn join_rule_approved(id: i64) -> String {
+    format!("✅ 入群規則 #{id} 已由管理員提前啟用。")
+}
+
+pub(crate) fn join_rule_disabled(id: i64) -> String {
+    format!("⛔ 入群規則 #{id} 已停用。")
+}
+
+pub(crate) fn join_rule_approval_refused(id: i64) -> String {
+    format!("入群規則 #{id} 目前命中對照組成員，無法啟用。")
+}
+
+pub(crate) fn join_rule_suspended(id: i64, reason: &str) -> String {
+    format!("⏸️ 入群規則 #{id} 已暫停：{reason}")
 }
 
 pub(crate) fn join_rule_announcement(id: i64, proposal: &crate::join_rules::Proposal) -> String {

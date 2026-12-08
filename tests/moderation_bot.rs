@@ -33,6 +33,8 @@ mod carrier_differential;
 mod join_rule_actions;
 #[path = "moderation_bot/join_rule_buttons.rs"]
 mod join_rule_buttons;
+#[path = "moderation_bot/join_rule_native_review.rs"]
+mod join_rule_native_review;
 #[path = "moderation_bot/join_rule_pending.rs"]
 mod join_rule_pending;
 #[path = "moderation_bot/join_rule_recovery.rs"]
@@ -93,6 +95,7 @@ struct FixtureTelegram {
     pause_send: Mutex<Option<PausedCall>>,
     dated_member_lookups: Mutex<HashMap<i64, SystemTime>>,
     banned_until: Mutex<HashMap<i64, Option<i64>>>,
+    apply_ban_before_error: Mutex<Option<i64>>,
 }
 
 impl TelegramApi for FixtureTelegram {
@@ -147,7 +150,16 @@ impl TelegramApi for FixtureTelegram {
                 entered.send(()).unwrap();
                 release.await.unwrap();
             }
-            let mut result = self.wire.call_raw(method, body.clone()).await?;
+            let response = self.wire.call_raw(method, body.clone()).await;
+            if method == "banChatMember" && response.is_err() {
+                let mut apply = self.apply_ban_before_error.lock().unwrap();
+                if apply.is_some() && *apply == body["user_id"].as_i64() {
+                    let id = apply.take().unwrap();
+                    self.banned.lock().unwrap().insert(id);
+                    self.banned_until.lock().unwrap().insert(id, Some(0));
+                }
+            }
+            let mut result = response?;
             if method == "sendMessage" && result.is_object() {
                 let id = if learner_card {
                     2 * FIXTURE_SENT_ID_BASE + self.review_sends.fetch_add(1, Ordering::Relaxed) + 1

@@ -159,8 +159,12 @@ fn ready_holdout_rules(conn: &Connection, now: i64, can_resume: bool) -> rusqlit
                  SELECT 1 FROM learner_feature_removals e WHERE (e.chat_id,e.user_id)=(q.chat_id,q.user_id)
                    AND e.at>q.passed_at AND e.at<q.passed_at+?2 AND e.at<=?1
                    AND NOT EXISTS (
+                       SELECT 1 FROM learner_member_features f WHERE (f.chat_id,f.user_id,f.episode) =
+                           (e.chat_id,e.user_id,e.episode) AND f.reversed_at BETWEEN e.at AND ?1
+                   )
+                   AND NOT EXISTS (
                        SELECT 1 FROM learner_feature_reversals v
-                       WHERE (v.chat_id,v.user_id)=(q.chat_id,q.user_id) AND v.at BETWEEN q.passed_at AND ?1
+                       WHERE (v.chat_id,v.user_id)=(q.chat_id,q.user_id) AND v.min_age=0 AND v.at BETWEEN e.at AND ?1
                    )
              ) AS confirmed
              FROM join_rule_holdout_reviews q

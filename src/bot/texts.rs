@@ -96,11 +96,16 @@ pub fn raid_removal_failed(chat_id: i64, user_mention: &str) -> String {
     )
 }
 
-pub(crate) fn append_raid_end_rule_bans(
-    text: &mut String,
-    rules: &[crate::db::join_rules::RaidRuleBans],
-    omitted: usize,
-) {
+pub(crate) fn raid_interim_card(raid: &crate::db::Raid, now: i64) -> String {
+    let chat_id = raid.chat_id;
+    let elapsed = duration(now.saturating_sub(raid.started_at));
+    format!(
+        "🚨 群組 <code>{chat_id}</code> 的突襲模式仍在進行，已持續 {elapsed}。\n加入 {} 人｜靜默移出 {} 人｜規則封鎖 {} 人",
+        raid.joins, raid.silent_removals, raid.rule_bans
+    )
+}
+
+pub(crate) fn append_raid_rule_bans(text: &mut String, rules: &[crate::db::join_rules::RaidRuleBans], omitted: usize) {
     for rule in rules {
         let _ = write!(
             text,
@@ -116,7 +121,7 @@ pub(crate) fn append_raid_end_rule_bans(
 }
 
 pub(crate) fn raid_rule_bulk_unban_button(rule: i64) -> String {
-    format!("#{rule} 大量解除封鎖（近 24 小時）")
+    format!("#{rule} 解除本次突襲的封鎖")
 }
 
 pub(super) const RAID_ON: &str = "🚨 已手動開啟突襲模式，關閉前不會自動結束。";
@@ -1055,9 +1060,14 @@ pub(crate) fn join_rule_idle(id: i64) -> String {
     format!("💤 入群規則 #{id} 已 14 天沒有命中，回到影子模式。")
 }
 
-pub(crate) fn join_rule_bulk_unban(id: i64, n: usize, kept: usize, failed: usize) -> String {
+pub(crate) fn join_rule_bulk_unban(id: i64, raid_scoped: bool, n: usize, kept: usize, failed: usize) -> String {
+    let scope = if raid_scoped {
+        "在本次突襲中"
+    } else {
+        "近 24 小時"
+    };
     let mut text =
-        format!("🔓 已解除入群規則 #{id} 近 24 小時的 {n} 筆封鎖（{kept} 筆另有管理員封鎖或你無權解除，維持不變）。");
+        format!("🔓 已解除入群規則 #{id} {scope}的 {n} 筆封鎖（{kept} 筆另有管理員封鎖或你無權解除，維持不變）。");
     if failed > 0 {
         let _ = write!(text, "另有 {failed} 筆暫時無法確認權限，未解除，請稍後再試。");
     }

@@ -85,7 +85,7 @@ mocks.
 | `lv:` `ls:` `la:` `lw:` | Learner |
 | `jr:` | Join-rule approval and disable |
 | `ju:` | Join-rule ban notice unban |
-| `jb:` | Join-rule bulk unban |
+| `jb:` | Join-rule bulk unban, either the last 24 hours or a specific raid |
 | `jp:` | Join-rule appeal unban |
 
 A new button needs its own unused prefix.

@@ -6,6 +6,8 @@ use super::join_rule_actions::SECOND_SOURCE;
 use super::learner::admin_command;
 use super::*;
 
+const DAY: u64 = 86_400;
+
 // These synthetic accounts fall outside the holdout for CHAT and the fixture's learner key.
 const ACCOUNTS: [i64; 15] = [
     8_000_000_102,
@@ -241,6 +243,7 @@ async fn manual_and_automatic_raid_end_cards_include_rule_labels_counts_and_bulk
         join_premium_with_username(&fixture, CHAT, ACCOUNTS[0]).await;
         join_premium_with_username(&fixture, CHAT, ACCOUNTS[1]).await;
         join_account(&fixture, CHAT, user(ACCOUNTS[2])).await;
+        let raid = fixture.verifier.active_raids().await.unwrap().pop().unwrap();
         fixture.clock.advance(Duration::from_secs(300));
         if manual {
             assert!(fixture.verifier.raid_off(CHAT).await.unwrap());
@@ -270,12 +273,12 @@ async fn manual_and_automatic_raid_end_cards_include_rule_labels_counts_and_bulk
                     .any(|line| line.contains(&rule) && line.contains(label) && line.contains(&count)),
                 "raid end must show #{id}'s label and its own ban count: {text}"
             );
-            let data = format!("jb:{id}");
+            let data = format!("jb:{id}:{}:{}", raid.id, raid.started_at);
             assert!(
                 buttons_with_prefix(&summary, "jb:").iter().any(|button| {
-                    button["callback_data"] == data && button["text"].as_str().unwrap().contains("24 小時")
+                    button["callback_data"] == data && button["text"].as_str().unwrap().contains("本次突襲")
                 }),
-                "raid end must offer the existing 24-hour bulk unban for rule #{id}"
+                "raid end must offer raid-scoped bulk unban for rule #{id}"
             );
         }
         assert_eq!(
@@ -284,16 +287,17 @@ async fn manual_and_automatic_raid_end_cards_include_rule_labels_counts_and_bulk
             "one bulk-unban button per rule"
         );
         fixture.api.chat_admins.lock().unwrap().insert((CHAT, CENTER_ADMIN));
+        let data = format!("jb:1:{}:{}", raid.id, raid.started_at);
         fixture
             .dispatch(
                 "callback_query",
-                callback("jb:1", CENTER_ADMIN, CARD_CHAT, fixture.last_sent_id()),
+                callback(&data, CENTER_ADMIN, CARD_CHAT, fixture.last_sent_id()),
             )
             .await;
         assert_eq!(
             fixture.calls("unbanChatMember").len(),
             2,
-            "the raid summary button releases this rule's recent bans"
+            "the raid summary button releases this rule's bans from that raid"
         );
     }
 }
@@ -405,6 +409,175 @@ async fn raid_rule_bans_are_recoverable_through_learned_and_appeals_while_raid_i
         fixture.verifier.active_raids().await.unwrap().len(),
         1,
         "recovery works during the open raid"
+    );
+}
+
+#[tokio::test]
+async fn old_raid_end_control_releases_only_current_bans_attributed_to_that_raid() {
+    let (_dir, fixture, _conn) = raid_fixture("10", "50").await;
+    fixture.api.chat_admins.lock().unwrap().insert((CHAT, CENTER_ADMIN));
+    fixture.verifier.raid_on(CHAT).await.unwrap();
+    let original_raid = fixture.verifier.active_raids().await.unwrap().pop().unwrap();
+    let [still_from_raid, rebanned, overridden, ordinary, other_raid] = ACCOUNTS[..5].try_into().unwrap();
+    for account in [still_from_raid, rebanned, overridden] {
+        join(&fixture, account).await;
+    }
+    fixture.clock.advance(Duration::from_secs(DAY + 1));
+    assert!(fixture.verifier.raid_off(CHAT).await.unwrap());
+
+    let summary = fixture.card();
+    let summary_id = fixture.last_sent_id();
+    let buttons = buttons_with_prefix(&summary, "jb:");
+    assert_eq!(
+        buttons.len(),
+        1,
+        "raid end shows one recovery button for the matching rule"
+    );
+    let data = buttons[0]["callback_data"].as_str().unwrap();
+
+    fixture.clock.advance(Duration::from_secs(1));
+    join(&fixture, ordinary).await;
+    fixture
+        .db
+        .record_ban(
+            CHAT,
+            overridden,
+            "Test",
+            None,
+            fixture.clock.unix_seconds(),
+            Some(ADMIN),
+        )
+        .await
+        .unwrap();
+    // Model the previous ban having been lifted. The next raid applies a fresh ban with the same rule.
+    fixture.db.remove_ban(CHAT, rebanned).await.unwrap();
+    assert!(fixture.api.banned.lock().unwrap().remove(&rebanned));
+    fixture.verifier.raid_on(CHAT).await.unwrap();
+    join(&fixture, rebanned).await;
+    join(&fixture, other_raid).await;
+    assert!(
+        fixture
+            .db
+            .ban_record(CHAT, rebanned)
+            .await
+            .unwrap()
+            .is_some_and(|ban| ban.banned_at == fixture.clock.unix_seconds()),
+        "the repeated account really has a newer ban from the second raid"
+    );
+    assert_eq!(
+        fixture.calls("banChatMember").len(),
+        6,
+        "all six rule bans were accepted"
+    );
+
+    fixture
+        .dispatch("callback_query", callback(data, CENTER_ADMIN, CARD_CHAT, summary_id))
+        .await;
+    let releases = fixture.calls("unbanChatMember");
+    assert_eq!(
+        releases
+            .iter()
+            .map(|body| body["user_id"].as_i64().unwrap())
+            .collect::<Vec<_>>(),
+        [still_from_raid],
+        "raid-end recovery lifts the older-than-24h ban and preserves the ordinary, moderator, and later raid bans"
+    );
+    assert_eq!(
+        data,
+        format!("jb:1:{}:{}", original_raid.id, original_raid.started_at),
+        "the button carries the specific raid ID"
+    );
+    assert_eq!(
+        *fixture.api.banned.lock().unwrap(),
+        HashSet::from([rebanned, overridden, ordinary, other_raid])
+    );
+}
+
+#[tokio::test]
+async fn open_manual_raid_sends_daily_rule_summaries_with_actionable_recovery_for_old_bans() {
+    let (_dir, fixture, conn) = raid_fixture("10", "50").await;
+    seed_raid_test_rule(&conn, 2, "latin_name+new_account+no_username");
+    fixture.api.chat_admins.lock().unwrap().insert((CHAT, CENTER_ADMIN));
+    fixture.verifier.raid_on(CHAT).await.unwrap();
+    let raid = fixture.verifier.active_raids().await.unwrap().pop().unwrap();
+    let old_user = ACCOUNTS[0];
+    let recent_user = ACCOUNTS[1];
+    join_premium_with_username(&fixture, CHAT, old_user).await;
+
+    let summaries = || {
+        fixture
+            .calls("sendMessage")
+            .into_iter()
+            .filter(|body| body["chat_id"] == CARD_CHAT && !buttons_with_prefix(body, "jb:").is_empty())
+            .collect::<Vec<_>>()
+    };
+    fixture.clock.advance(Duration::from_secs(DAY - 1));
+    fixture.verifier.sweep_once().await.unwrap();
+    assert!(summaries().is_empty(), "no periodic card before the first 24 hours");
+
+    fixture.clock.advance(Duration::from_secs(1));
+    fixture.verifier.sweep_once().await.unwrap();
+    let first = summaries();
+    assert_eq!(first.len(), 1, "the 24-hour sweep sends the first raid summary");
+    let first_text = first[0]["text"].as_str().unwrap();
+    assert!(
+        first_text.lines().any(|line| line.contains("#1")
+            && line.contains("純拉丁字母姓名＋新帳號＋Premium")
+            && line.contains("1 次")),
+        "the first summary includes the rule label and its accepted ban count: {first_text}"
+    );
+
+    join_account(&fixture, CHAT, user(recent_user)).await;
+    fixture.clock.advance(Duration::from_secs(DAY - 1));
+    fixture.verifier.sweep_once().await.unwrap();
+    assert_eq!(summaries().len(), 1, "the next summary waits a full day");
+
+    fixture.clock.advance(Duration::from_secs(1));
+    fixture.verifier.sweep_once().await.unwrap();
+    let second = summaries();
+    assert_eq!(second.len(), 2, "the 48-hour sweep sends a second raid summary");
+    let second_text = second[1]["text"].as_str().unwrap();
+    for (id, label) in [
+        (1, "純拉丁字母姓名＋新帳號＋Premium"),
+        (2, "純拉丁字母姓名＋新帳號＋沒有使用者名稱"),
+    ] {
+        assert!(
+            second_text
+                .lines()
+                .any(|line| line.contains(&format!("#{id}")) && line.contains(label) && line.contains("1 次")),
+            "the second summary includes each rule's total accepted bans: {second_text}"
+        );
+    }
+    fixture.verifier.sweep_once().await.unwrap();
+    assert_eq!(
+        summaries().len(),
+        2,
+        "sweeping twice at the same time sends one summary"
+    );
+
+    let data = format!("jb:1:{}:{}", raid.id, raid.started_at);
+    assert_eq!(Fixture::callback_data(&second[1], &data), data);
+    fixture
+        .dispatch(
+            "callback_query",
+            callback(&data, CENTER_ADMIN, CARD_CHAT, fixture.last_sent_id()),
+        )
+        .await;
+    let releases = fixture.calls("unbanChatMember");
+    assert_eq!(
+        releases.len(),
+        1,
+        "the interim summary releases a ban far older than 24 hours"
+    );
+    assert_eq!(
+        releases[0]["user_id"], old_user,
+        "the interim control releases only its own rule's ban"
+    );
+    assert!(fixture.api.banned.lock().unwrap().contains(&recent_user));
+    assert_eq!(
+        fixture.verifier.active_raids().await.unwrap()[0].id,
+        raid.id,
+        "the original raid stays open"
     );
 }
 

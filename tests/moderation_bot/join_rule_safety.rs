@@ -261,6 +261,11 @@ async fn replayed_native_admin_release_does_not_resuspend_an_owner_reobserved_ru
         "the same human release must not suspend a reobserved rule again"
     );
 
+    conn.execute(
+        "UPDATE join_rule_hits SET last_at=?2 WHERE rule_id=?1 AND action='holdout'",
+        [rule, NOW + 2],
+    )
+    .unwrap();
     native_holdout_release(&fixture, 402, NOW + 2, true).await;
     assert_eq!(state(&conn, rule).0, "suspended");
 }

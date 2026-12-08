@@ -155,6 +155,162 @@ async fn declined_ban_clears_intent_and_continues_verification() {
     }
 }
 
+fn lose_ban_response(fixture: &Fixture) {
+    *fixture.api.apply_ban_before_error.lock().unwrap() = Some(ACCOUNT);
+    fixture
+        .api
+        .wire
+        .push_result("banChatMember", Err(TgError::new(0, "fixture lost the ban response")));
+}
+
+#[tokio::test]
+async fn ambiguous_ban_can_be_confirmed_immediately_without_opening_the_gate() {
+    let (_dir, fixture, conn, _rule) = setup().await;
+    lose_ban_response(&fixture);
+    join(&fixture).await;
+    assert!(
+        fixture.db.ban_record(CHAT, ACCOUNT).await.unwrap().is_some(),
+        "a permanent ban confirmed after a lost response must be recorded"
+    );
+    assert_eq!(member_checks(&fixture), 1);
+    assert!(fixture.db.active_session(CHAT, ACCOUNT).await.unwrap().is_none());
+    assert_eq!(pending_count(&conn), 0);
+}
+
+#[tokio::test]
+async fn ambiguous_ban_survives_until_swept_then_gate_quietly_closes_and_ban_is_actionable() {
+    for appeal in [false, true] {
+        let (_dir, fixture, conn, rule) = setup().await;
+        lose_ban_response(&fixture);
+        fixture.api.wire.push_result(
+            "getChatMember",
+            Err(TgError::new(0, "fixture membership response lost")),
+        );
+        join(&fixture).await;
+        assert_eq!(
+            pending_count(&conn),
+            1,
+            "an ambiguous ban and unavailable membership must retain its intent"
+        );
+        let session = fixture.db.active_session(CHAT, ACCOUNT).await.unwrap().unwrap();
+        fixture
+            .clock
+            .advance(Duration::from_secs((session.expires_at - NOW) as u64));
+        fixture.verifier.sweep_once().await.unwrap();
+        assert!(fixture.db.ban_record(CHAT, ACCOUNT).await.unwrap().is_some());
+        assert_eq!(pending_count(&conn), 0);
+        assert!(fixture.db.active_session(CHAT, ACCOUNT).await.unwrap().is_none());
+        assert_eq!(
+            fixture.calls("banChatMember").len(),
+            1,
+            "gate timeout must not remove an already banned member"
+        );
+        assert!(
+            fixture
+                .calls("deleteMessage")
+                .iter()
+                .any(|body| body["message_id"].as_i64() == session.prompt_message_id)
+        );
+
+        fixture.api.chat_admins.lock().unwrap().insert((CHAT, CENTER_ADMIN));
+        if appeal {
+            fixture
+                .dispatch(
+                    "message",
+                    json!({
+                        "message_id":501,"date":fixture.clock.unix_seconds(),"chat":{"id":ACCOUNT,"type":"private"},
+                        "from":user(ACCOUNT),"text":"/start"
+                    }),
+                )
+                .await;
+            let messages = fixture.calls("sendMessage");
+            let (index, button) = messages
+                .iter()
+                .enumerate()
+                .find_map(|(index, body)| {
+                    body["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+                        .as_str()
+                        .filter(|data| data.starts_with("jp:"))
+                        .map(|button| (index, button))
+                })
+                .expect("the reconciled ban must offer an appeal");
+            fixture
+                .dispatch(
+                    "callback_query",
+                    callback(button, ADMIN, CARD_CHAT, FIXTURE_SENT_ID_BASE + index as i64 + 1),
+                )
+                .await;
+        } else {
+            fixture
+                .dispatch(
+                    "callback_query",
+                    callback(&format!("jb:{rule}"), CENTER_ADMIN, CARD_CHAT, 501),
+                )
+                .await;
+        }
+        assert_released(&fixture, &conn, rule);
+    }
+}
+
+#[tokio::test]
+async fn gate_rejection_cannot_replace_a_permanent_ban_awaiting_confirmation() {
+    let (_dir, fixture, conn, _rule) = setup().await;
+    lose_ban_response(&fixture);
+    fixture.api.wire.push_result(
+        "getChatMember",
+        Err(TgError::new(0, "fixture membership response lost")),
+    );
+    join(&fixture).await;
+    let session = fixture.db.active_session(CHAT, ACCOUNT).await.unwrap().unwrap();
+
+    fixture
+        .verifier
+        .finalize_fail(&session, "rejected", None, false, None)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        fixture.calls("banChatMember").len(),
+        1,
+        "gate rejection must not replace the pending rule ban"
+    );
+    assert_eq!(pending_count(&conn), 1);
+    assert!(fixture.db.active_session(CHAT, ACCOUNT).await.unwrap().is_none());
+    fixture.verifier.sweep_once().await.unwrap();
+    assert!(fixture.db.ban_record(CHAT, ACCOUNT).await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn exhausted_pending_bans_are_retained_for_thirty_days() {
+    let (_dir, fixture, conn, _rule) = setup().await;
+    interrupt_in_flight_ban(&fixture).await;
+    conn.execute("UPDATE join_rule_pending_bans SET attempts=6", [])
+        .unwrap();
+    let day = 86_400;
+    fixture.db.prune(NOW + 29 * day).await.unwrap();
+    assert_eq!(pending_count(&conn), 1);
+    fixture.db.prune(NOW + 31 * day).await.unwrap();
+    assert_eq!(
+        pending_count(&conn),
+        0,
+        "exhausted pending rows must be pruned after the retention window"
+    );
+}
+
+#[tokio::test]
+async fn exhausted_pending_row_does_not_block_a_new_ban_intent() {
+    let (_dir, fixture, conn, _rule) = setup().await;
+    interrupt_in_flight_ban(&fixture).await;
+    conn.execute("UPDATE join_rule_pending_bans SET attempts=6", [])
+        .unwrap();
+    join(&fixture).await;
+    assert!(
+        fixture.db.ban_record(CHAT, ACCOUNT).await.unwrap().is_some(),
+        "an exhausted intent must not block a new ban for that group and account"
+    );
+    assert_eq!(pending_count(&conn), 0);
+}
+
 #[tokio::test]
 async fn pending_ban_remains_eligible_for_bulk_unban_after_restart() {
     let (dir, fixture, conn, rule) = setup().await;

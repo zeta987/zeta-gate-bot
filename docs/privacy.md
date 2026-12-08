@@ -23,9 +23,10 @@ Everything is stored in the SQLite file at `DB_PATH`. Pruning runs at most every
 | Learner review excerpts and revision snapshots | 48 hours after the last hit |
 | Learned patterns, rule states and global pause flag | Kept across restarts |
 | Join rules (`join_rules`): trait keys, account-ID cutoff, evidence group, rule ID and state, timestamps, aggregate proposal counts, hourly shadow rate and suspension reason | Kept across restarts |
-| Join-rule hits (`join_rule_hits`): rule, chat, and account IDs, action key, first/last hit timestamps, latest raid and non-raid ban times, and the verification session ID for holdouts | 30 days since last hit for disabled rules, 90 days for other rules. Ban hits and their notices stay while the corresponding ban record exists. |
-| Pending join-rule bans (`join_rule_pending_bans`): group, account, and rule IDs, request and observation timestamps, other matching rule IDs, raid ID if applicable, automatic attempt count and next retry time | Until the ban is confirmed, dismissed, released or superseded. The pending record stays across restarts and after automatic attempts are exhausted. |
-| Raid-rule totals (`join_rule_raid_counts`): raid and rule IDs and a permanent ban count | Kept with the raid record, pruned 30 days after raid end. |
+| Join-rule hits (`join_rule_hits`): rule, chat, and account IDs, action key, first/last hit timestamps, latest raid and non-raid ban times, raid ID and start time for the latest ban if applicable, and the verification session ID for holdouts | 30 days since last hit for disabled rules, 90 days for other rules. Ban hits and their notices stay while the corresponding ban record exists. |
+| Pending join-rule bans (`join_rule_pending_bans`): group, account, and rule IDs, request and observation timestamps, other matching rule IDs, raid ID and start time if applicable, automatic attempt count and next retry time | Survives restarts. Cleared on confirmation, dismissal, release or replacement. When automatic attempts are exhausted, eligible for pruning 30 days after the request. |
+| Native ban markers (`join_rule_native_bans`): group and account IDs, human actor ID if known, and Telegram ban time | Latest native ban per group and account, eligible for pruning after 24 hours. Used to recognize a ban and unban by the same moderator as a kick. |
+| Raid-rule totals (`join_rule_raid_counts`): raid and rule IDs and a permanent ban count. The raid record also stores when the last interim card was sent. | Kept with the raid record, pruned 30 days after raid end. |
 | Open holdout reviews (`join_rule_holdout_reviews`): rule, verification session, group and account IDs, pass time and the start of the reviewed activation | Cleared when the rule resumes, is suspended or disabled, or starts a fresh shadow period. Each pass has a 24-hour deadline checked by the verification sweep. A confirmed review can remain open until any later outstanding reviews are settled. |
 | Native holdout release replay marker (`sessions.native_holdout_release`): Telegram update ID, automated or human release, and IDs of rules it put under review or suspended | Same retention as the verification session. Used to recognize a replay of that release. |
 | Join-rule exemptions (`join_rule_exemptions`): originating rule, chat, and account IDs and expiry | 24 hours after release, then eligible for pruning. Covers all rules in that chat. |
@@ -47,7 +48,7 @@ chat's server-side learner HMAC key from SQLite with a versioned holdout label a
 The bot computes the holdout digest in memory and stores the resulting hit when applicable.
 
 Pending join-rule ban records omit names and raw profile data. The bot checks the account's membership status
-with Telegram during recovery.
+with Telegram when a ban response is ambiguous and during recovery.
 
 The bot does not store or forward an appeal message's contents. It looks up the current ban and sends the admin chat
 the account, group and rule criteria. The appeal record is tied to the current rule ban in that group and is cleared

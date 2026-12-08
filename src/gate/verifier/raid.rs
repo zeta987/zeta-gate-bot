@@ -12,14 +12,17 @@ use crate::db::Raid;
 
 const FIVE_MINUTES: i64 = 300;
 const RAID_REMOVAL_SECONDS: i64 = 60;
-const RAID_END_RULE_LIMIT: usize = 10;
+const RAID_SUMMARY_RULE_LIMIT: usize = 10;
+const RAID_INTERIM_SUMMARY_INTERVAL: i64 = 86_400;
 
 #[derive(Default)]
 pub(super) struct RaidChat {
-    // A member lock, when needed, precedes these locks. Only settlement spans Telegram calls.
+    // A member lock, when needed, precedes settlement. The joins lock never spans Telegram calls.
     pub(super) settlement: RwLock<()>,
     /// Gated joins and resolved gate outcomes of the last few minutes.
     pub(super) joins: AsyncMutex<RaidActivity>,
+    // A sweep holds a settlement read guard before taking this lock.
+    interim_summary: AsyncMutex<()>,
 }
 
 #[derive(Default)]
@@ -304,34 +307,76 @@ impl Verifier {
         if let Some(message) = raid.notice_message_id {
             safe(self.bot.delete_message(raid.chat_id, message), "delete raid notice").await;
         }
-        if let Some(chat) = self.settings.admin_chat_id.filter(|&chat| chat != 0) {
-            let duration = raid.ended_at.unwrap_or(raid.started_at).saturating_sub(raid.started_at);
-            let mut text =
-                texts::raid_end_card(raid.chat_id, duration, raid.joins, raid.silent_removals, raid.rule_bans);
-            let mut markup = InlineKeyboardMarkup {
-                inline_keyboard: Vec::new(),
-            };
-            if raid.rule_bans > 0 {
-                match self.db.raid_rule_bans(raid.id, RAID_END_RULE_LIMIT).await {
-                    Ok((rules, omitted)) => {
-                        texts::append_raid_end_rule_bans(&mut text, &rules, omitted);
-                        for rule in rules {
-                            markup.inline_keyboard.push(vec![button(
-                                &texts::raid_rule_bulk_unban_button(rule.rule_id),
-                                ButtonAction::CallbackData(format!("jb:{}", rule.rule_id)),
-                            )]);
-                        }
+        self.send_raid_summary(raid).await;
+    }
+
+    async fn send_raid_summary(&self, raid: &Raid) -> bool {
+        let Some(chat) = self.settings.admin_chat_id.filter(|&chat| chat != 0) else {
+            return false;
+        };
+        let mut text = if let Some(ended_at) = raid.ended_at {
+            texts::raid_end_card(
+                raid.chat_id,
+                ended_at.saturating_sub(raid.started_at),
+                raid.joins,
+                raid.silent_removals,
+                raid.rule_bans,
+            )
+        } else {
+            texts::raid_interim_card(raid, self.clock.unix_seconds())
+        };
+        let mut markup = InlineKeyboardMarkup {
+            inline_keyboard: Vec::new(),
+        };
+        if raid.rule_bans > 0 {
+            match self.db.raid_rule_bans(raid.id, RAID_SUMMARY_RULE_LIMIT).await {
+                Ok((rules, omitted)) => {
+                    texts::append_raid_rule_bans(&mut text, &rules, omitted);
+                    for rule in rules {
+                        markup.inline_keyboard.push(vec![button(
+                            &texts::raid_rule_bulk_unban_button(rule.rule_id),
+                            ButtonAction::CallbackData(format!("jb:{}:{}:{}", rule.rule_id, raid.id, raid.started_at)),
+                        )]);
                     }
-                    Err(error) => tracing::warn!(raid_id = raid.id, %error, "could not list rules in raid end card"),
+                }
+                Err(error) => {
+                    tracing::warn!(raid_id = raid.id, %error, "could not list rules in raid summary");
+                    if raid.ended_at.is_none() {
+                        return false;
+                    }
                 }
             }
-            let options = if markup.inline_keyboard.is_empty() {
-                SendMessageOptions::default()
-            } else {
-                prompt_options(&markup)
-            };
-            safe(self.bot.send_message(chat, &text, options), "raid end card").await;
         }
+        let options = if markup.inline_keyboard.is_empty() {
+            SendMessageOptions::default()
+        } else {
+            prompt_options(&markup)
+        };
+        match self.bot.send_message(chat, &text, options).await {
+            Ok(_) => true,
+            Err(error) => {
+                tracing::warn!(raid_id = raid.id, %error, "raid summary failed");
+                false
+            }
+        }
+    }
+
+    async fn send_due_raid_interim_summary(&self, raid: &Raid, state: &RaidChat) -> Result<(), DbError> {
+        let cutoff = self.clock.unix_seconds().saturating_sub(RAID_INTERIM_SUMMARY_INTERVAL);
+        if !raid.manual || raid.rule_bans == 0 || raid.started_at > cutoff {
+            return Ok(());
+        }
+        let Ok(_summary) = state.interim_summary.try_lock() else {
+            return Ok(());
+        };
+        if let Some(current) = self.db.due_raid_interim_summary(raid, cutoff).await?
+            && self.send_raid_summary(&current).await
+        {
+            self.db
+                .record_raid_interim_summary(&current, self.clock.unix_seconds())
+                .await?;
+        }
+        Ok(())
     }
 
     pub(super) async fn sweep_raids(&self) -> Result<(), DbError> {
@@ -355,6 +400,10 @@ impl Verifier {
                     .get_session(&candidate.sid)
                     .await?
                     .filter(|session| raid_can_remove(session, &raid))
+                    && !self
+                        .db
+                        .has_pending_join_rule_ban(candidate.chat_id, candidate.user_id)
+                        .await?
                 {
                     self.remove_raid_session(&raid, &session).await?;
                 }
@@ -379,6 +428,7 @@ impl Verifier {
             }
             let _settlement = state.settlement.read().await;
             self.send_raid_notice(&raid).await?;
+            self.send_due_raid_interim_summary(&raid, &state).await?;
         }
         Ok(())
     }

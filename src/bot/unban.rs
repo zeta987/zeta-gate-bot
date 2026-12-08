@@ -51,6 +51,20 @@ fn join_rule_unban_target(data: &str, prefix: &str) -> Option<(i64, i64, i64, Op
     (rule > 0 && chat < 0 && user > 0).then_some((rule, chat, user, stamp))
 }
 
+fn join_rule_bulk_unban_target(data: &str) -> Option<(i64, Option<String>)> {
+    fn positive_id(raw: &str) -> Option<i64> {
+        raw.parse().ok().filter(|&id| id > 0)
+    }
+
+    let payload = data.strip_prefix("jb:")?;
+    let Some((rule, scope)) = payload.split_once(':') else {
+        return Some((positive_id(payload)?, None));
+    };
+    let (raid, started_at) = scope.split_once(':')?;
+    let (raid, started_at) = (positive_id(raid)?, positive_id(started_at)?);
+    Some((positive_id(rule)?, Some(format!("{raid}:{started_at}"))))
+}
+
 impl Dispatcher {
     pub(super) async fn cmd_unban(&self, message: &Message, args: &str) -> HandlerResult {
         if !self.command_allowed(message) {
@@ -211,15 +225,16 @@ impl Dispatcher {
         {
             return self.reject_join_rule_unban(query).await;
         }
-        let Some(rule) = data
-            .strip_prefix("jb:")
-            .and_then(|id| id.parse::<i64>().ok())
-            .filter(|&id| id > 0)
-        else {
+        let Some((rule, scope)) = join_rule_bulk_unban_target(data) else {
             return self.join_rule_callback(query, texts::LEARNER_STALE).await;
         };
         let guard = self.verifier.join_rule_ban_lock(rule).await;
         let now = self.clock.unix_seconds();
+        let candidates = self.db.recent_join_rule_bans(rule, now, scope.as_deref()).await?;
+        if scope.is_some() && candidates.is_empty() {
+            drop(guard);
+            return self.join_rule_callback(query, texts::LEARNER_STALE).await;
+        }
         let Some(suspended) = self
             .db
             .suspend_join_rule_for_bulk_unban(rule, now, texts::JOIN_RULE_UNBAN_REASON)
@@ -227,7 +242,6 @@ impl Dispatcher {
         else {
             return self.join_rule_callback(query, texts::LEARNER_STALE).await;
         };
-        let candidates = self.db.recent_join_rule_bans(rule, now).await?;
         drop(guard);
         if let Err(error) = self.bot.answer_callback_query(&query.id, None, false).await {
             tracing::debug!(rule, code = error.code, "could not acknowledge bulk unban callback");
@@ -292,7 +306,7 @@ impl Dispatcher {
         }
         self.send_to_message(
             message,
-            &texts::join_rule_bulk_unban(rule, released, kept, rights_unavailable),
+            &texts::join_rule_bulk_unban(rule, scope.is_some(), released, kept, rights_unavailable),
             None,
             false,
         )

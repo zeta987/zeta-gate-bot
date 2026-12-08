@@ -25,6 +25,7 @@ pub(crate) struct JoinObservation<'a> {
 
 pub(super) enum JoinRuleOutcome {
     Continue,
+    Pending,
     Banned(i64),
     RolledBack,
     RollbackFailed(i64),
@@ -237,7 +238,13 @@ impl Verifier {
                 .await
             {
                 Ok(Some(intent)) => intent,
-                Ok(None) => return JoinRuleOutcome::Continue,
+                Ok(None) => {
+                    return if matches!(self.db.has_pending_join_rule_ban(chat, user.id).await, Ok(true)) {
+                        JoinRuleOutcome::Pending
+                    } else {
+                        JoinRuleOutcome::Continue
+                    };
+                }
                 Err(error) => {
                     tracing::warn!(id, chat_id = chat, %error, "could not record pending join rule ban");
                     return JoinRuleOutcome::Continue;
@@ -252,8 +259,18 @@ impl Verifier {
                 }
                 Err(error) => {
                     tracing::warn!(id, chat_id = chat, user_id = user.id, %error, "join rule ban failed");
-                    self.discard_pending_ban(intent).await;
-                    return JoinRuleOutcome::Continue;
+                    if (400..500).contains(&error.code) && error.code != 429 {
+                        self.discard_pending_ban(intent).await;
+                        return JoinRuleOutcome::Continue;
+                    }
+                    match self.pending_join_rule_ban_status(intent).await {
+                        Ok(Some(true)) => {}
+                        Ok(Some(false)) => {
+                            self.discard_pending_ban(intent).await;
+                            return JoinRuleOutcome::Continue;
+                        }
+                        Ok(None) | Err(_) => return JoinRuleOutcome::Pending,
+                    }
                 }
             }
             // A raid can open while the profile or Telegram response is pending. Settlement
@@ -389,8 +406,18 @@ impl Verifier {
                         )
                         .await
                     {
-                        Ok(Some(reason)) => self.announce_join_rule_suspensions(&[ban.rule_id], &reason).await,
-                        Ok(None) => {}
+                        Ok((reason, prompts)) => {
+                            for prompt in prompts {
+                                super::safe(
+                                    self.bot.delete_message(ban.chat, prompt),
+                                    "delete reconciled ban prompt",
+                                )
+                                .await;
+                            }
+                            if let Some(reason) = reason {
+                                self.announce_join_rule_suspensions(&[ban.rule_id], &reason).await;
+                            }
+                        }
                         Err(error) => self.defer_pending_ban(ban, 0, error).await?,
                     }
                 }

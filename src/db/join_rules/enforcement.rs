@@ -59,6 +59,7 @@ enum BanOrigin {
     Recovered {
         ban: super::JoinRuleBan,
         raid_id: Option<i64>,
+        raid_key: Option<String>,
         now: i64,
     },
 }
@@ -99,11 +100,11 @@ fn active_at(conn: &Connection, rule: i64, at: i64) -> rusqlite::Result<bool> {
     )
 }
 
-pub(super) fn active_raid_at(conn: &Connection, chat: i64, at: i64) -> rusqlite::Result<Option<i64>> {
+pub(super) fn active_raid_at(conn: &Connection, chat: i64, at: i64) -> rusqlite::Result<Option<(i64, String)>> {
     conn.query_row(
-        "SELECT id FROM gate_raids WHERE chat_id=?1 AND started_at<=?2 AND ended_at IS NULL",
+        "SELECT id,id || ':' || started_at FROM gate_raids WHERE chat_id=?1 AND started_at<=?2 AND ended_at IS NULL",
         params![chat, at],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )
     .optional()
 }
@@ -293,6 +294,7 @@ impl Db {
             has_notice,
         )
         .await
+        .map(|(reason, _)| reason)
     }
 
     pub(crate) async fn recover_pending_join_rule_ban(
@@ -302,13 +304,14 @@ impl Db {
         now: i64,
         raid_ceiling: i64,
         has_notice: bool,
-    ) -> Result<Option<String>, DbError> {
+    ) -> Result<(Option<String>, Vec<i64>), DbError> {
         self.write_join_rule_ban(
             &pending.selection,
             user,
             BanOrigin::Recovered {
                 ban: pending.ban,
                 raid_id: pending.raid_id,
+                raid_key: pending.raid_key.clone(),
                 now,
             },
             raid_ceiling,
@@ -324,7 +327,7 @@ impl Db {
         origin: BanOrigin,
         raid_ceiling: i64,
         has_notice: bool,
-    ) -> Result<Option<String>, DbError> {
+    ) -> Result<(Option<String>, Vec<i64>), DbError> {
         let SelectedJoinRuleBan {
             rule_id,
             observed_at,
@@ -340,24 +343,34 @@ impl Db {
         let username = user.username.clone();
         self.change_join_rules(move |conn| {
             let tx = conn.transaction()?;
-            let (chat, at, now, raid) = match origin {
-                BanOrigin::Accepted { chat, at } => (chat, at, at, active_raid_at(&tx, chat, at)?),
-                BanOrigin::Recovered { ban, raid_id, now } => {
+            let recovered = matches!(origin, BanOrigin::Recovered { .. });
+            let (chat, at, now, raid, raid_key) = match origin {
+                BanOrigin::Accepted { chat, at } => {
+                    let (raid, key) = active_raid_at(&tx, chat, at)?.unzip();
+                    (chat, at, at, raid, key)
+                }
+                BanOrigin::Recovered {
+                    ban,
+                    raid_id,
+                    raid_key,
+                    now,
+                } => {
                     if current_pending_ban(&tx, ban.chat, ban.user)? != Some(ban) {
                         remove_pending_ban(&tx, ban)?;
                         tx.commit()?;
-                        return Ok(None);
+                        return Ok((None, Vec::new()));
                     }
-                    (ban.chat, ban.banned_at, now, raid_id)
+                    (ban.chat, ban.banned_at, now, raid_id, raid_key)
                 }
             };
             let changed = tx.execute(
                 "INSERT INTO join_rule_hits(rule_id,chat_id,user_id,action,first_at,last_at,
-                     last_non_raid_ban_at,last_raid_ban_at)
-                 VALUES(?1,?2,?3,'ban',?4,?4,?5,?6)
+                     last_non_raid_ban_at,last_raid_ban_at,last_ban_raid_key)
+                 VALUES(?1,?2,?3,'ban',?4,?4,?5,?6,?7)
                  ON CONFLICT(rule_id,chat_id,user_id,action) DO UPDATE SET last_at=excluded.last_at,
                      last_non_raid_ban_at=coalesce(excluded.last_non_raid_ban_at,last_non_raid_ban_at),
-                     last_raid_ban_at=coalesce(excluded.last_raid_ban_at,last_raid_ban_at)
+                     last_raid_ban_at=coalesce(excluded.last_raid_ban_at,last_raid_ban_at),
+                     last_ban_raid_key=excluded.last_ban_raid_key
                  WHERE excluded.last_at>last_at",
                 params![
                     rule_id,
@@ -365,7 +378,8 @@ impl Db {
                     user_id,
                     at,
                     raid.is_none().then_some(at),
-                    raid.map(|_| at)
+                    raid.map(|_| at),
+                    raid_key
                 ],
             )?;
             let suspension = if changed > 0 {
@@ -379,8 +393,9 @@ impl Db {
                     // A recovered intent can outlive its raid, whose SQLite ID may then be reused.
                     if tx.execute(
                         "UPDATE gate_raids SET rule_bans=rule_bans+1 WHERE id=?1 AND chat_id=?2
-                             AND started_at<=?3 AND (ended_at IS NULL OR ended_at>=?3)",
-                        params![raid, chat, at],
+                             AND started_at<=?3 AND (ended_at IS NULL OR ended_at>=?3)
+                             AND (?4 IS NULL OR id || ':' || started_at=?4)",
+                        params![raid, chat, at, raid_key],
                     )? != 0
                     {
                         tx.execute(
@@ -421,8 +436,23 @@ impl Db {
                  WHERE (chat_id,user_id,rule_id)=(?1,?2,?3) AND requested_at<=?4",
                 params![chat, user_id, rule_id, at],
             )?;
+            let prompts = if recovered {
+                tx.prepare_cached(
+                    "UPDATE sessions SET status='cancelled',decided_at=?3,reason='join_rule_ban'
+                     WHERE (chat_id,user_id)=(?1,?2) AND kind='direct' AND status IN ('pending','review')
+                     RETURNING prompt_message_id",
+                )?
+                .query_map(params![chat, user_id, now], |row| row.get::<_, Option<i64>>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .into_iter()
+                .flatten()
+                .filter(|&id| id != 0)
+                .collect()
+            } else {
+                Vec::new()
+            };
             tx.commit()?;
-            Ok(suspension)
+            Ok((suspension, prompts))
         })
         .await
     }

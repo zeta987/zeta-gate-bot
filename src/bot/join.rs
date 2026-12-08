@@ -52,7 +52,6 @@ impl Dispatcher {
         }
         self.verifier.observe_permission_change(event).await?;
         if !user.is_bot {
-            let old = &event.old_chat_member;
             let probe_kick = was_in
                 && !now_in
                 && new.status == "kicked"
@@ -86,17 +85,6 @@ impl Dispatcher {
                 )
                 .await;
             }
-            if old.status == "kicked"
-                && new.status != "kicked"
-                && !event.from.is_bot
-                && event.from.id > 0
-                && event.from.id != self.bot.id
-                && event.from.id != user.id
-            {
-                // Telegram clients can implement a kick as a ban followed immediately by an unban.
-                self.capture_feature(chat.id, user.id, event.date, Event::Reverse { min_age: 5 })
-                    .await;
-            }
         }
         let old = &event.old_chat_member;
         let event_at = if event.date > 0 {
@@ -112,7 +100,41 @@ impl Dispatcher {
             && old.status == "kicked"
             && !old.until_date.is_some_and(|until| until > 0 && until <= event_at)
             && new.status != "kicked";
-        if native_unban {
+        let native_ban_change = chat.kind == "supergroup"
+            && event.date > 0
+            && old.user.id == user.id
+            && new.status == "kicked"
+            && (old.status != "kicked" || old.until_date != new.until_date);
+        let human_actor =
+            (event.from.id > 0 && event.from.id != self.bot.id && event.from.id != user.id && !event.from.is_bot)
+                .then_some(event.from.id);
+        if native_ban_change
+            && let Err(error) = self
+                .db
+                .remember_native_member_ban(chat.id, user.id, human_actor, event.date)
+                .await
+        {
+            tracing::warn!(chat_id = chat.id, user_id = user.id, %error, "could not remember native ban actor");
+        }
+        let kick = if native_unban
+            && event.date > 0
+            && let Some(actor) = human_actor
+        {
+            self.db
+                .is_native_kick(chat.id, user.id, actor, event.date)
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::warn!(chat_id = chat.id, user_id = user.id, %error, "could not recognize native kick");
+                    false
+                })
+        } else {
+            false
+        };
+        if !kick && !user.is_bot && human_actor.is_some() && old.status == "kicked" && new.status != "kicked" {
+            self.capture_feature(chat.id, user.id, event.date, Event::Reverse { min_age: 5 })
+                .await;
+        }
+        if native_unban && !kick {
             let now = self.clock.unix_seconds();
             if event.date > 0 {
                 self.moderation
@@ -121,11 +143,14 @@ impl Dispatcher {
             }
             let reason = texts::JOIN_RULE_UNBAN_REASON;
             // Telegram has already authorized the unban, including actions by other bots.
-            match self
-                .db
-                .reconcile_native_join_rule_unban(chat.id, user.id, event.date, now, reason)
-                .await
-            {
+            let released_rule_ban = if old.until_date.is_some_and(|until| until > 0) {
+                Ok(None)
+            } else {
+                self.db
+                    .reconcile_native_join_rule_unban(chat.id, user.id, event.date, now, reason)
+                    .await
+            };
+            match released_rule_ban {
                 Ok(Some(ids)) => self.announce_join_rule_suspensions(ids, reason).await,
                 Ok(None) => {
                     if !user.is_bot
@@ -141,14 +166,10 @@ impl Dispatcher {
                     tracing::warn!(chat_id = chat.id, user_id = user.id, %error, "could not reconcile native join rule unban");
                 }
             }
-        } else if chat.kind == "supergroup"
-            && event.date > 0
-            && old.user.id == user.id
+        } else if native_ban_change
             && event.from.id > 0
             && event.from.id != self.bot.id
             && event.from.id != user.id
-            && new.status == "kicked"
-            && (old.status != "kicked" || old.until_date != new.until_date)
             && let Err(error) = self
                 .db
                 .attribute_native_join_rule_reban(chat.id, user.id, event.date, event.from.id)

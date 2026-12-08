@@ -201,6 +201,7 @@ A holdout that passes verification without a human approval immediately returns 
 to shadow across groups and sends a notice to the admin chat for each rule. A review opens for each matching rule
 and pass. The verification sweep checks these reviews without waiting for new joins. Each review needs a recorded
 human moderator removal of the same account in the same group, after the pass and before its 24-hour deadline.
+A kick made by banning and unbanning within five seconds by the same moderator can confirm the review.
 A rule resumes when every open review is confirmed, activation support still holds, and no control matches. The
 rule keeps its earlier shadow evidence and skips the 72-hour waiting period for this check. Any unconfirmed review
 that reaches its deadline suspends the rule. The rule is also suspended at the last deadline if it still cannot
@@ -216,9 +217,11 @@ without shadow matches starts with a shadow rate of zero.
 Each permanent ban accepted during a raid counts toward `JOIN_RULE_RAID_BAN_CEILING` (50 by default). The ceiling
 counts distinct accounts banned by that rule during raids across all groups in the rolling last 60 minutes.
 The ban that reaches the ceiling suspends the rule and alerts the admin chat. Later matches of the suspended rule
-follow ordinary raid removal. The bot sends individual ban notices for bans outside raids. At raid end it reports
-per-rule totals and offers the existing rule-wide 24-hour bulk unban for the listed rules. In an open raid,
-`/learned` and private appeals remain available under their usual time windows.
+follow ordinary raid removal. The bot sends individual ban notices for bans outside raids. The final raid card
+and the interim cards for open manual raids with rule bans report per-rule counts and offer bulk unban for that
+raid. The first interim card is due after 24 hours and the next ones at 24-hour intervals. The raid buttons can
+lift an older ban while it is still attributed to that raid. `/learned` and private appeals keep their usual
+24-hour and 30-day windows.
 
 The hourly lifecycle pass returns an active rule to shadow after 14 days without a ban, shadow or holdout hit.
 For a rule with no hits since activation, the 14 days start at activation. The bot notifies the admin chat and
@@ -229,9 +232,11 @@ available for new proposals. The bot also ages existing rules while the learner 
 A human decision that an account hit by a shadow or active rule is legitimate suspends the rule across all groups.
 Admin approval from the gate prompt or a native release by a human moderator, a legitimate or undo decision,
 and a successful unban qualify. Human approval of a held-out joiner suspends every matching rule immediately.
-A native unban
-reported by Telegram also suspends rules that banned the account, including when the actor is an admin bot or an
-anonymous admin. The bot checks rule hits against its processing time for this suspension. A released account gets
+A native unban reported by Telegram also suspends the rule that owns the current ban and rules with matching
+hits from their current shadow period. This can include an unban by an admin bot or an anonymous admin when
+the bot identifies the ban as a pending or recorded rule ban. Other native unbans require a human with current
+ban rights to suspend matching rules. A same-moderator kick grants no exemption and leaves rules under
+observation. An account released from a rule ban gets
 a 24-hour exemption from all join rules in that group. A verification pass contributes to the passer controls. See
 [Moderation](moderation.md#learned-join-rules) for the ban notice, bulk unban, rejoin exemption and appeal controls.
 

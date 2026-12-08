@@ -32,7 +32,11 @@ pub(super) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             at INTEGER NOT NULL,
             PRIMARY KEY(raid_id,user_id)
         );",
-    )
+    )?;
+    if !super::migrate::has_column(conn, "gate_raids", "interim_summary_at")? {
+        conn.execute_batch("ALTER TABLE gate_raids ADD COLUMN interim_summary_at INTEGER;")?;
+    }
+    Ok(())
 }
 
 pub(super) fn prune(conn: &Connection, now: i64) -> rusqlite::Result<()> {
@@ -128,6 +132,32 @@ impl Db {
             conn.prepare("SELECT * FROM gate_raids WHERE ended_at IS NULL ORDER BY chat_id")?
                 .query_map([], Raid::from_row)?
                 .collect()
+        })
+        .await
+    }
+
+    pub(crate) async fn due_raid_interim_summary(&self, raid: &Raid, cutoff: i64) -> Result<Option<Raid>, DbError> {
+        let (id, started_at) = (raid.id, raid.started_at);
+        self.call(move |conn| {
+            conn.query_row(
+                "SELECT * FROM gate_raids WHERE id=?1 AND started_at=?2 AND ended_at IS NULL
+                 AND manual AND rule_bans>0 AND coalesce(interim_summary_at,started_at)<=?3",
+                params![id, started_at, cutoff],
+                Raid::from_row,
+            )
+            .optional()
+        })
+        .await
+    }
+
+    pub(crate) async fn record_raid_interim_summary(&self, raid: &Raid, now: i64) -> Result<(), DbError> {
+        let (id, started_at) = (raid.id, raid.started_at);
+        self.call(move |conn| {
+            conn.execute(
+                "UPDATE gate_raids SET interim_summary_at=?3 WHERE id=?1 AND started_at=?2 AND ended_at IS NULL",
+                params![id, started_at, now],
+            )?;
+            Ok(())
         })
         .await
     }

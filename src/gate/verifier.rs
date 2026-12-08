@@ -542,6 +542,7 @@ impl Verifier {
         }
         let restrict = || self.bot.restrict_chat_member(chat.id, user.id, &NO_PERMISSIONS, None);
         let mut restricted = None;
+        let mut awaiting_rule_ban = false;
         if raid.is_none() {
             restricted = Some(restrict().await);
             self.attach_new_raid(&mut raid, chat.id, user.id).await?;
@@ -564,6 +565,12 @@ impl Verifier {
                     .await;
                 match outcome {
                     JoinRuleOutcome::Continue => {}
+                    JoinRuleOutcome::Pending => {
+                        awaiting_rule_ban = true;
+                        if restricted.is_none() {
+                            restricted = Some(restrict().await);
+                        }
+                    }
                     JoinRuleOutcome::RolledBack => {
                         // A Telegram ban may have removed the original verification mute.
                         restricted = if raid.is_none() { Some(restrict().await) } else { None };
@@ -606,10 +613,10 @@ impl Verifier {
             user_chat_id: None,
             restore_perms: restore.as_deref(),
         };
-        if let Some(raid) = raid {
+        if let Some(raid) = raid.as_ref().filter(|_| !awaiting_rule_ban) {
             drop(joins);
             let remove_or_mute = async {
-                if !self.ban_raid_joiner(&raid, user.id, None).await? {
+                if !self.ban_raid_joiner(raid, user.id, None).await? {
                     let persisted = self.db.create_raid_removal_session(new_session).await;
                     if !matches!(restricted, Some(Ok(true))) {
                         match restrict().await {
@@ -627,8 +634,7 @@ impl Verifier {
                 Ok::<(), DbError>(())
             };
             if let Some(count) = threshold {
-                let (removal, announcement) =
-                    tokio::join!(remove_or_mute, self.announce_raid_start(&raid, Some(count)));
+                let (removal, announcement) = tokio::join!(remove_or_mute, self.announce_raid_start(raid, Some(count)));
                 if let Err(error) = announcement {
                     tracing::warn!(chat_id = chat.id, %error, "could not record raid announcement");
                 }
@@ -656,6 +662,11 @@ impl Verifier {
         self.db.create_session(new_session).await?;
         drop(joins);
         drop(settlement);
+        if let (Some(raid), Some(count)) = (&raid, threshold)
+            && let Err(error) = self.announce_raid_start(raid, Some(count)).await
+        {
+            tracing::warn!(chat_id = chat.id, %error, "could not record raid announcement");
+        }
         if starts_in_baseline_second {
             self.cap_health
                 .lock()
@@ -1836,6 +1847,22 @@ impl Verifier {
         deliberate_rejection: bool,
     ) -> Result<i64, DbError> {
         let now = self.clock.unix_seconds();
+        if session.kind == "direct"
+            && self
+                .db
+                .has_pending_join_rule_ban(session.chat_id, session.user_id)
+                .await?
+        {
+            // Verification rejection or timeout must never replace an unresolved permanent ban.
+            if self
+                .db
+                .transition(&session.sid, transition_at("cancelled", now, "pending_join_rule_ban"))
+                .await?
+            {
+                self.delete_prompt(session).await;
+            }
+            return Ok(0);
+        }
         let status = if expired { "expired" } else { "failed" };
         let transition = Transition {
             flags,
@@ -2175,7 +2202,7 @@ impl Verifier {
                 .transition(&session.sid, transition_at("cancelled", now, "left"))
                 .await?
             {
-                if !session.raid_removal_pending() {
+                if !session.raid_removal_pending() && !self.db.has_pending_join_rule_ban(chat_id, user_id).await? {
                     self.db.add_failure(chat_id, user_id, now).await?;
                 }
                 self.delete_prompt(&session).await;

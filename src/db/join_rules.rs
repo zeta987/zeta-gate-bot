@@ -145,6 +145,16 @@ pub(super) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         conn.execute_batch("ALTER TABLE join_rule_hits ADD COLUMN last_raid_ban_at INTEGER;")?;
         enforcement::recover_legacy_raid_bans(conn)?;
     }
+    if !super::migrate::has_column(conn, "join_rule_hits", "last_ban_raid_key")? {
+        conn.execute_batch(
+            "ALTER TABLE join_rule_hits ADD COLUMN last_ban_raid_key TEXT;
+             UPDATE join_rule_hits AS h SET last_ban_raid_key=(
+                 SELECT CASE WHEN count(*)=1 THEN min(r.id || ':' || r.started_at) END
+                 FROM gate_raids r WHERE r.chat_id=h.chat_id AND r.started_at<=h.last_at
+                    AND (r.ended_at IS NULL OR r.ended_at>=h.last_at)
+             ) WHERE action='ban' AND last_at=last_raid_ban_at;",
+        )?;
+    }
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS join_rule_non_raid_bans ON join_rule_hits(rule_id,last_non_raid_ban_at,user_id)
          WHERE action='ban' AND last_non_raid_ban_at IS NOT NULL;
@@ -170,6 +180,7 @@ pub(super) fn prune(conn: &Connection, now: i64) -> rusqlite::Result<()> {
         )",
         [],
     )?;
+    pending::prune(conn, now)?;
     recovery::prune(conn, now)
 }
 

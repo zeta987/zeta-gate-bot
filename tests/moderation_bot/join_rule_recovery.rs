@@ -2,6 +2,7 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::join_rule_actions::{SECOND_SOURCE, fixture, native_change, seed_rule, state};
+use super::learner::admin_command;
 use super::*;
 
 const DAY: i64 = 86_400;
@@ -41,7 +42,7 @@ fn appeal_button(rule: i64, chat: i64, user: i64, at: i64) -> String {
 }
 
 #[tokio::test]
-async fn join_rule_native_unban_suspends_on_processing_time_without_checking_actor_rights() {
+async fn join_rule_native_unban_uses_event_time_to_identify_the_ban() {
     let (_dir, fixture, conn) = fixture("enforce", "auto").await;
     let now = NOW + 600;
     fixture.clock.advance(Duration::from_secs(600));
@@ -51,9 +52,9 @@ async fn join_rule_native_unban_suspends_on_processing_time_without_checking_act
     let anonymous_admin = user(1087968824);
     assert_eq!(anonymous_admin["is_bot"], true);
     for (offset, actor, event_at, suspend, clear_ban) in [
-        (0, third_party_bot, NOW - 60, true, false),
+        (0, third_party_bot, NOW - 60, false, false),
         (1, anonymous_admin, now + 120, true, true),
-        (2, user(ADMIN), 0, true, false),
+        (2, user(ADMIN), 0, false, false),
         (3, user(BOT), now, false, false),
     ] {
         let account = SENDER + offset;
@@ -84,12 +85,16 @@ async fn join_rule_native_unban_suspends_on_processing_time_without_checking_act
         assert_eq!(fixture.db.ban_record(CHAT, account).await.unwrap().is_none(), clear_ban);
         assert_eq!(exemption(&conn, rule, account), clear_ban.then_some(now + DAY));
     }
-    assert!(fixture.calls("getChatMember").is_empty());
+    assert_eq!(
+        fixture.calls("getChatMember").len(),
+        1,
+        "only the unverified human's rights are checked"
+    );
     assert!(fixture.calls("unbanChatMember").is_empty());
 }
 
 #[tokio::test]
-async fn join_rule_native_unban_ignores_the_member_and_expired_temporary_bans() {
+async fn join_rule_native_unban_ignores_the_member_and_unrelated_temporary_bans() {
     let (_dir, fixture, conn) = fixture("enforce", "auto").await;
     let now = NOW + 600;
     fixture.clock.advance(Duration::from_secs(600));
@@ -101,6 +106,8 @@ async fn join_rule_native_unban_ignores_the_member_and_expired_temporary_bans() 
         (1, None, Some(now - 30)),
         // An expired temporary ban is not the rule's permanent ban being lifted.
         (2, Some(third_party_bot.clone()), Some(now - 30)),
+        // Lifting an unexpired temporary ban also cannot lift a permanent rule ban.
+        (3, Some(third_party_bot), Some(now + 30)),
     ] {
         let account = SENDER + offset;
         let rule = seed_rule(&conn, "active", account);
@@ -176,7 +183,40 @@ async fn join_rule_notice_can_release_a_disabled_rules_ban_after_100_days() {
 }
 
 #[tokio::test]
-async fn join_rule_bulk_unban_keeps_independent_bans_and_respects_first_hit_window() {
+async fn learned_bulk_unban_uses_the_latest_ban_for_its_24_hour_window() {
+    let (_dir, mut fixture, conn) = fixture("enforce", "auto").await;
+    let rule = seed_rule(&conn, "active", SENDER);
+    let repeated = SENDER;
+    let stale = SENDER + 1;
+    rule_ban(&fixture, &conn, rule, CHAT, repeated, NOW - DAY - 10, NOW - 1).await;
+    rule_ban(&fixture, &conn, rule, CHAT, stale, NOW - DAY - 10, NOW - DAY - 1).await;
+    fixture.api.chat_admins.lock().unwrap().insert((CHAT, CENTER_ADMIN));
+    fixture.start_join_rule_learner();
+    fixture
+        .dispatch("message", admin_command(501, CENTER_ADMIN, "/learned"))
+        .await;
+    let data = format!("jb:{rule}");
+    let card = fixture.card();
+    assert_eq!(Fixture::callback_data(&card, &data), data);
+    fixture
+        .dispatch(
+            "callback_query",
+            callback(&data, CENTER_ADMIN, CARD_CHAT, fixture.last_sent_id()),
+        )
+        .await;
+
+    let releases = fixture.calls("unbanChatMember");
+    assert_eq!(
+        releases.len(),
+        1,
+        "a recent reban is recoverable even when its first ban is older than 24 hours"
+    );
+    assert_eq!(releases[0]["user_id"], repeated);
+    assert_eq!(*fixture.api.banned.lock().unwrap(), HashSet::from([stale]));
+}
+
+#[tokio::test]
+async fn join_rule_bulk_unban_keeps_independent_bans_and_respects_the_24_hour_window() {
     let (_dir, fixture, conn) = fixture("enforce", "auto").await;
     fixture.api.chat_admins.lock().unwrap().insert((CHAT, CENTER_ADMIN));
     let rule = seed_rule(&conn, "active", SENDER);
@@ -188,7 +228,7 @@ async fn join_rule_bulk_unban_keeps_independent_bans_and_respects_first_hit_wind
     let no_longer_banned = SENDER + 5;
     for (user, first_at, last_at) in [
         (boundary, NOW - DAY, NOW - DAY),
-        (old, NOW - DAY - 1, NOW - 5),
+        (old, NOW - DAY - 2, NOW - DAY - 1),
         (kicked, NOW, NOW),
         (moderation, NOW - 50, NOW),
         (native, NOW, NOW),

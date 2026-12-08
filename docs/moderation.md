@@ -168,33 +168,39 @@ If the temporary removal fails, the bot applies or keeps the verification mute a
 without sending a prompt. The raid sweep retries removal. If raid mode ends first, the session can expire without a
 strike. A refused mute still leaves a pending session for retry. The raid start and end cards both go to the
 configured admin chat, including when it is the raid group. The end card lists up to ten rules with the count of
-permanent bans made by each during that raid, one rule-wide 24-hour bulk-unban button per listed rule, and the
-number of additional rules. For a manual raid that remains open, admins can use the same buttons in `/learned`
-and accounts can use the ordinary private appeal flow.
+permanent bans each made during that raid, one bulk-unban button scoped to that raid per listed rule, and the
+number of additional rules. An open manual raid with rule bans gets an interim card after 24 hours and every
+24 hours thereafter. Both cards can lift bans still attributed to that raid, including bans made more than
+24 hours ago. The ordinary `/learned` buttons and private appeals remain available.
 
 The bot saves a pending ban in SQLite before asking Telegram to apply it. If the pending record cannot be saved,
-the joiner goes through the usual gate or raid handling. A refused or failed request clears the pending record
-and returns the joiner to that same flow. After Telegram accepts a ban, the bot tries up to four
-times to save the confirmed ban and clear the pending record together. If all four writes fail, the bot tries to
+the joiner goes through the usual gate or raid handling. A refusal or a definite client error clears the pending
+record. If the response leaves the outcome uncertain, such as a timeout, server error or rate limit, the bot
+checks the member's status once. A confirmed ban follows the normal rule-ban path. If Telegram reports no ban,
+the bot clears the intent and resumes the usual join flow. If the status check also fails, the intent stays and
+the joiner gets the ordinary verification flow with the mute applied as usual. The pending ban takes precedence
+over gate and raid removals until reconciliation. After Telegram confirms a ban, the bot tries up to four times
+to save the confirmed ban and clear the pending record together. If all four writes fail, the bot tries to
 undo the ban. If the undo succeeds, the bot clears the pending record and resumes the usual join flow. If the undo
 fails, the bot keeps the pending record and alerts the admin chat.
 
 Once the bot has processed queued Telegram updates at startup, the first verification sweep starts checking the
 status of pending bans in Telegram. Later sweeps continue these checks. The bot saves the final record when Telegram
-confirms a permanent ban. It clears an unneeded pending record when Telegram reports that the member has no permanent ban.
+confirms a permanent ban and quietly closes any open verification session for the account. It clears an unneeded
+pending record when Telegram reports that the member has no permanent ban.
 Failed lookups leave the pending record in place, with up to six automatic attempts spaced at least 60 seconds apart
-and a warning if those attempts are exhausted. A newer join or an independently confirmed ban supersedes an older
-intent.
+and a warning if those attempts are exhausted. An exhausted intent can be replaced by a new one and is pruned
+after 30 days from the request. A newer join or an independently confirmed ban supersedes an older intent.
 Bulk unban and private appeals can still find a confirmed ban within their usual time windows, including while the
 pending record remains.
 
 During join handling, a successful ban removes the join service message. The bot sends individual notices to the
-separate admin chat for bans outside raids, including bans recovered within five minutes of the original request. The raid end summary
-reports bans made during a raid. A rate-limited notice is retried once after Telegram's retry delay.
+separate admin chat for bans outside raids, including bans recovered within five minutes of the original request.
+Raid summaries report bans made during that raid. A rate-limited notice is retried once after Telegram's retry delay.
 The notice's individual unban button requires current ban rights in the source group and a current ban attributed
 to the specified rule. The appeal card uses the same source-group authorization. The notice and the rule's `/learned`
 entry also offer bulk unban to admin-chat administrators. Bulk unban suspends the rule and considers its current
-bans whose first hit was within the previous 24 hours. The bot checks the administrator's ban rights once per
+bans whose latest ban time was within the previous 24 hours. The bot checks the administrator's ban rights once per
 source group during the batch. The kept count includes independent moderator bans and bans the administrator
 lacks permission to lift. The result reports permission lookup failures separately and leaves those bans in place.
 The bot retains the ban hit while the account still has a ban record and keeps the notice record for as long as
@@ -204,8 +210,11 @@ A member released from a rule ban gets a 24-hour exemption from all join rules i
 rules match a ban, the bot records one ban hit and records shadow hits for the other matching rules. A successful
 unban, admin approval from the gate prompt, or a human legitimate or undo moderation decision suspends matching
 shadow or active rules across groups. Human approval of a held-out joiner, including a native release, suspends
-all matching rules immediately. Suspension includes a native unban by another actor, such as an admin bot or an
-anonymous admin. See [Pattern learner](pattern-learner.md#join-rules) for activation thresholds and automatic safeguards.
+all matching rules immediately. A native unban can suspend the rules tied to the current rule ban, including when
+an admin bot or an anonymous admin lifts it. For other native unbans, suspension requires a human with current
+ban rights. Hits from before a rule's current shadow period are ignored. When the same human bans and unbans an
+account within five seconds, the bot treats the pair as a kick and keeps the moderator-removal evidence.
+See [Pattern learner](pattern-learner.md#join-rules) for activation thresholds and automatic safeguards.
 
 An account with a current join-rule ban recorded in the previous 30 days can message the bot privately to appeal.
 A private `/start` without a payload also initiates an appeal. The bot sends one card per current rule ban for each

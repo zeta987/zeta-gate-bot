@@ -2,14 +2,17 @@ use rusqlite::{Connection, OptionalExtension, Row, params, types::Type};
 
 use super::enforcement::{SelectedJoinRuleBan, active_raid_at};
 use super::{Db, DbError, JoinRuleBan};
+use crate::learner_features::DAY;
 
 const MAX_ATTEMPTS: i64 = 6;
+const EXHAUSTED_RETENTION: i64 = 30 * DAY;
 const SWEEP_BATCH: i64 = 32;
 
 pub(crate) struct PendingJoinRuleBan {
     pub ban: JoinRuleBan,
     pub(super) selection: SelectedJoinRuleBan,
     pub(super) raid_id: Option<i64>,
+    pub(super) raid_key: Option<String>,
 }
 
 pub(super) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
@@ -18,7 +21,7 @@ pub(super) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
              chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
              rule_id INTEGER NOT NULL REFERENCES join_rules(id),
              requested_at INTEGER NOT NULL, observed_at INTEGER NOT NULL,
-             siblings TEXT NOT NULL, raid_id INTEGER,
+             siblings TEXT NOT NULL, raid_id INTEGER, raid_key TEXT,
              attempts INTEGER NOT NULL DEFAULT 0, retry_at INTEGER NOT NULL,
              PRIMARY KEY(chat_id,user_id)
          );
@@ -35,7 +38,17 @@ pub(super) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
                    AND c.state IN ('banned','learned_ban','confirmed')
                    AND coalesce(c.decided_at,c.created_at)>=p.requested_at
              );",
-    )
+    )?;
+    if !crate::db::migrate::has_column(conn, "join_rule_pending_bans", "raid_key")? {
+        conn.execute_batch(
+            "ALTER TABLE join_rule_pending_bans ADD COLUMN raid_key TEXT;
+             UPDATE join_rule_pending_bans AS p SET raid_key=(
+                 SELECT r.id || ':' || r.started_at FROM gate_raids r WHERE (r.id,r.chat_id)=(p.raid_id,p.chat_id)
+                 AND r.started_at<=p.requested_at AND (r.ended_at IS NULL OR r.ended_at>=p.requested_at)
+             ) WHERE raid_id IS NOT NULL;",
+        )?;
+    }
+    Ok(())
 }
 
 pub(super) fn pending_ready(conn: &Connection) -> rusqlite::Result<bool> {
@@ -45,6 +58,14 @@ pub(super) fn pending_ready(conn: &Connection) -> rusqlite::Result<bool> {
         [],
         |row| row.get(0),
     )
+}
+
+pub(super) fn prune(conn: &Connection, now: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM join_rule_pending_bans WHERE attempts>=?1 AND requested_at<?2",
+        params![MAX_ATTEMPTS, now.saturating_sub(EXHAUSTED_RETENTION)],
+    )?;
+    Ok(())
 }
 
 pub(super) fn current_pending_ban(conn: &Connection, chat: i64, user: i64) -> rusqlite::Result<Option<JoinRuleBan>> {
@@ -107,6 +128,7 @@ impl PendingJoinRuleBan {
                 siblings,
             },
             raid_id: row.get(6)?,
+            raid_key: row.get(7)?,
         })
     }
 }
@@ -123,14 +145,28 @@ impl Db {
         let observed_at = selection.observed_at;
         let siblings = serde_json::json!(selection.siblings).to_string();
         self.call(move |conn| {
-            let raid_id = active_raid_at(conn, chat, now)?;
+            let (raid_id, raid_key) = active_raid_at(conn, chat, now)?.unzip();
             let inserted = conn.execute(
                 "INSERT INTO join_rule_pending_bans
-                     (chat_id,user_id,rule_id,requested_at,observed_at,siblings,raid_id,retry_at)
-                 SELECT ?1,?2,?3,?4,?5,?6,?7,?4 FROM join_rules WHERE id=?3 AND state='active'
+                     (chat_id,user_id,rule_id,requested_at,observed_at,siblings,raid_id,raid_key,retry_at)
+                 SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?4 FROM join_rules WHERE id=?3 AND state='active'
                      AND state_changed_at<=?5
-                 ON CONFLICT(chat_id,user_id) DO NOTHING",
-                params![chat, user, rule_id, now, observed_at, siblings, raid_id],
+                 ON CONFLICT(chat_id,user_id) DO UPDATE SET
+                     rule_id=excluded.rule_id, requested_at=excluded.requested_at, observed_at=excluded.observed_at,
+                     siblings=excluded.siblings, raid_id=excluded.raid_id, raid_key=excluded.raid_key,
+                     attempts=0, retry_at=excluded.retry_at
+                 WHERE join_rule_pending_bans.attempts>=?9",
+                params![
+                    chat,
+                    user,
+                    rule_id,
+                    now,
+                    observed_at,
+                    siblings,
+                    raid_id,
+                    raid_key,
+                    MAX_ATTEMPTS
+                ],
             )?;
             Ok((inserted != 0).then_some(JoinRuleBan {
                 rule_id,
@@ -138,6 +174,20 @@ impl Db {
                 user,
                 banned_at: now,
             }))
+        })
+        .await
+    }
+
+    pub(crate) async fn has_pending_join_rule_ban(&self, chat: i64, user: i64) -> Result<bool, DbError> {
+        self.call(move |conn| {
+            if !pending_ready(conn)? {
+                return Ok(false);
+            }
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM join_rule_pending_bans WHERE (chat_id,user_id)=(?1,?2))",
+                params![chat, user],
+                |row| row.get(0),
+            )
         })
         .await
     }
@@ -165,7 +215,7 @@ impl Db {
                 return Ok(Vec::new());
             }
             conn.prepare_cached(
-                "SELECT rule_id,chat_id,user_id,requested_at,observed_at,siblings,raid_id FROM join_rule_pending_bans
+                "SELECT rule_id,chat_id,user_id,requested_at,observed_at,siblings,raid_id,raid_key FROM join_rule_pending_bans
                  WHERE attempts<?1 AND retry_at<=?2 ORDER BY retry_at,chat_id,user_id LIMIT ?3",
             )?
             .query_map(params![MAX_ATTEMPTS, now, SWEEP_BATCH], PendingJoinRuleBan::from_row)?

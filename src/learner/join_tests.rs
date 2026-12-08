@@ -151,6 +151,16 @@ impl Fixture {
         ).unwrap();
     }
 
+    fn seed_pass(&self, user: i64, joined: i64, decided: i64) {
+        self.sql
+            .execute(
+                "INSERT INTO sessions(sid,kind,chat_id,user_id,status,created_at,expires_at,decided_at,reason)
+                 VALUES(?1,'direct',?2,?3,'passed',?4,?4+60,?5,'cap_ok')",
+                params![format!("example-pass-{user}"), CHAT, user, joined, decided],
+            )
+            .unwrap();
+    }
+
     async fn controls(&self) {
         let joined = NOW - 2 * DAY;
         for user in (6..=30).chain([PASSER]) {
@@ -417,6 +427,51 @@ async fn scheduled_local_mining_announces_and_matches_replayed_joins_with_no_mod
             .all(|(method, _)| method != "banChatMember")
     );
     assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn mining_suppresses_overlaps_with_suspended_and_disabled_rules() {
+    for (state, key) in [
+        ("suspended", "bio_destination+latin_name+premium"),
+        ("disabled", "bio_confirmed+latin_name"),
+    ] {
+        let fixture = Fixture::open("http://127.0.0.1:1", false).await;
+        fixture.controls().await;
+        fixture.positives(1..=5).await;
+        let service = &fixture.service;
+        let inputs = service
+            .db
+            .join_rule_inputs(service.settings.clone(), since(&service.settings, NOW), NOW)
+            .await
+            .unwrap();
+        let (without_stored, _) = join_rules::mine(&inputs.episodes, CUTOFF, &inputs.existing, &inputs.stored);
+        let stored = join_rules::JoinRule::parse(key, CUTOFF).unwrap();
+        assert!(without_stored.iter().any(|proposal| proposal.rule.overlaps(stored)));
+        fixture
+            .sql
+            .execute(
+                "INSERT INTO join_rules(id,traits,cutoff,evidence_group,state,created_at,shadow_since,state_changed_at,proposal)
+                 VALUES(1,?1,?2,'moderator_removal',?3,1,1,1,'{}')",
+                params![key, CUTOFF, state],
+            )
+            .unwrap();
+
+        let created = service.mine_join_rules().await.unwrap();
+        assert!(created.iter().all(|entry| !entry.proposal.rule.overlaps(stored)));
+        assert!(
+            service
+                .db
+                .live_join_rules()
+                .await
+                .unwrap()
+                .iter()
+                .all(|rule| rule.id != 1)
+        );
+        assert_eq!(
+            service.db.join_rule_page(0, 10).await.unwrap().last().unwrap().state,
+            state
+        );
+    }
 }
 
 #[tokio::test]
@@ -694,6 +749,9 @@ async fn join_rule_activation_uses_fixed_windows_frozen_traits_and_all_automatic
         fixture.seed_episode(user, joined, false).await;
         fixture.trust(user);
     }
+    let recent_join = NOW - 60;
+    fixture.seed_episode(133, recent_join, false).await;
+    fixture.seed_pass(133, recent_join, recent_join + 10);
     fixture
         .capture(
             130,
@@ -784,7 +842,35 @@ async fn join_rule_activation_uses_fixed_windows_frozen_traits_and_all_automatic
         )
         .unwrap();
 
+    // The verified pass is still recent at NOW + 1 even though the user joined more than a day ago.
+    let recent_match = CUTOFF + 10;
+    let decision = NOW + 2 - DAY;
+    fixture.seed_episode(recent_match, decision - 10, true).await;
+    fixture.seed_pass(recent_match, decision - 10, decision);
     check_join_rule_lifecycle(&fixture.service.settings, db, &fixture.service.bot, NOW + 1, true).await;
+    let recent = db.join_rule_activation_status().await.unwrap().pop().unwrap();
+    assert_eq!((recent.controls, recent.matching_controls), (30, 1));
+    assert_eq!(recent.blocking_reasons().collect::<Vec<_>>(), ["control_match"]);
+    assert!(matches!(
+        db.early_activate_join_rule(fixture.service.settings.clone(), 1, NOW + 1)
+            .await
+            .unwrap(),
+        ActivationResult::ControlMatched,
+    ));
+    assert_eq!(db.live_join_rules().await.unwrap()[0].state, LiveJoinRuleState::Shadow);
+    check_join_rule_lifecycle(&fixture.service.settings, db, &fixture.service.bot, NOW + 2, true).await;
+    let mature = db.join_rule_activation_status().await.unwrap().pop().unwrap();
+    assert_eq!((mature.controls, mature.matching_controls), (31, 1));
+    assert!(fixture.telegram.calls().is_empty());
+
+    fixture
+        .sql
+        .execute(
+            "UPDATE learner_member_features SET join_profile_fetched_at=direct_gate_at+181 WHERE user_id=?1",
+            [recent_match],
+        )
+        .unwrap();
+    check_join_rule_lifecycle(&fixture.service.settings, db, &fixture.service.bot, NOW + 2, true).await;
     let rule = db.live_join_rules().await.unwrap()[0];
     assert_eq!(rule.state, LiveJoinRuleState::Active);
     assert_eq!(rule.rule.cutoff, CUTOFF);

@@ -450,9 +450,9 @@ const PASSER_FEATURE_RISK: &str = "EXISTS (
     )
 )";
 
-pub(super) fn passer_eligibility() -> String {
+pub(super) fn passer_eligibility(minimum_age: i64) -> String {
     format!(
-        "s.decided_at BETWEEN ?1 AND ?2-{DAY} AND NOT s.has_session_risk
+        "s.decided_at BETWEEN ?1 AND ?2-{minimum_age} AND NOT s.has_session_risk
           AND coalesce(f.is_admin,0)=0 AND coalesce(f.direct_gate_raid,0)=0
           AND (f.left_at IS NULL OR f.left_at>=s.decided_at)
           AND NOT {PASSER_FEATURE_RISK}
@@ -512,7 +512,7 @@ fn query_passers(conn: &Connection, now: i64, cutoff: i64) -> rusqlite::Result<V
                       AND newer.joined_at>s.created_at AND newer.joined_at<=n.first_post_at
                 )
           ))",
-        passer_eligibility()
+        passer_eligibility(DAY)
     ))?;
     stmt.query_map([now.saturating_sub(CONTROL_WINDOW), now], |row| {
         let user = row.get(1)?;

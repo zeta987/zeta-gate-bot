@@ -23,9 +23,10 @@ Everything is stored in the SQLite file at `DB_PATH`. Pruning runs at most every
 | Learner review excerpts and revision snapshots | 48 hours after the last hit |
 | Learned patterns, rule states and global pause flag | Kept across restarts |
 | Join rules (`join_rules`): trait keys, account-ID cutoff, evidence group, rule ID and state, timestamps, aggregate proposal counts, hourly shadow rate and suspension reason | Kept across restarts |
-| Join-rule hits (`join_rule_hits`): rule, chat, and account IDs, action key, first/last hit timestamps, and the verification session ID for holdouts | 30 days since last hit for disabled rules, 90 days for all rules |
-| Join-rule exemptions (`join_rule_exemptions`): rule, chat, and account IDs and expiry | 24 hours after release, then eligible for pruning |
-| Join-rule appeal rate limits (`join_rule_appeals`): rule, chat, and account IDs and submission time | Kept across restarts to allow one appeal per account and rule |
+| Join-rule hits (`join_rule_hits`): rule, chat, and account IDs, action key, first/last hit timestamps, latest non-raid ban time, and the verification session ID for holdouts | 30 days since last hit for disabled rules, 90 days for other rules. Ban hits and their notices stay while the corresponding ban record exists. |
+| Join-rule exemptions (`join_rule_exemptions`): originating rule, chat, and account IDs and expiry | 24 hours after release, then eligible for pruning. Covers all rules in that chat. |
+| Join-rule appeals (`join_rule_appeals`): account, rule, and chat IDs, with ban and submission timestamps | Until the ban is released or superseded |
+| Join-rule appeal rate limit (`join_rule_appeal_rate`): account ID and most recent submission timestamp | 24 hours, then eligible for pruning |
 | Members: observed join time, username, display name, first seen, clean-message count, approved flag | **Not pruned** (needed for tenure and `@username` lookup) |
 | Bans made through the bot (name, username, time, actor, and the rule ID for join-rule bans) | Until unbanned |
 | Chat ids and titles | **Not pruned** |
@@ -37,10 +38,13 @@ A member's Telegram `language_code` — including the `language_code` carried in
 Join-rule mining and shadow checks run locally. Mining uses captured flags and chat-keyed HMACs from the learner
 tables. The rule and hit tables store neither those HMACs nor names, bios or message text. The admin announcement
 contains trait labels and aggregate counts. The learner state keeps the last input check time, last successful
-mining time, input fingerprint, and aggregate gate diagnostics across restarts.
+mining time, input fingerprint, and aggregate gate diagnostics across restarts. Holdout selection reuses the admin
+chat's server-side learner HMAC key from SQLite with a separate holdout label. The bot computes the holdout digest
+in memory and stores the resulting hit when applicable.
 
 The bot does not store or forward an appeal message's contents. It looks up the current ban and sends the admin chat
-the account, group and rule criteria. The appeal rate-limit record contains only the three IDs and a timestamp.
-One account can generate at most one new appeal card in 24 hours across all served groups.
+the account, group and rule criteria. The appeal record is tied to the current rule ban in that group and is cleared
+when the ban is released. A separate account timestamp enforces the limit of one new appeal card per 24 hours
+across all served groups, even after the corresponding ban is released.
 
 The verification page footer tells members: 「由 Cap 工作量證明驗證，不使用 Cookie、不追蹤。為防止濫用，會暫時記錄你的 Telegram ID、IP 與瀏覽器資訊，最多保留 30 天。」 It describes the verification data. The member, username and chat records above are kept without a time limit, and flagged message text stays with a moderation case for 30 days. Make sure what you tell your members matches this.

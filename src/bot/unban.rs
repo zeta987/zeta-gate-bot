@@ -1,3 +1,7 @@
+use std::collections::{HashMap, hash_map::Entry};
+
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+
 use crate::config::ModerationMode;
 use crate::db::join_rules::JoinRuleBanSource;
 use crate::db::{BanRecord, DbError};
@@ -11,6 +15,41 @@ use super::targets::{Mention, actor_link, first_mention, full_name, is_anonymous
 use super::texts;
 
 const BAN_PICKER_LIMIT: i64 = 10;
+
+pub(super) fn join_rule_appeal_unban_data(rule: i64, chat: i64, user: i64, banned_at: i64) -> String {
+    let stamp = [rule, chat, user, banned_at].map(i64::to_be_bytes);
+    format!("jp:{}", URL_SAFE_NO_PAD.encode(stamp.as_flattened()))
+}
+
+fn join_rule_unban_target(data: &str, prefix: &str) -> Option<(i64, i64, i64, Option<i64>)> {
+    let payload = data.strip_prefix(prefix)?;
+    let (rule, chat, user, stamp) = if prefix == "jp:" && !payload.contains(':') {
+        // The unpadded encoding of four i64 values is 43 bytes.
+        if payload.len() != 43 {
+            return None;
+        }
+        let bytes = URL_SAFE_NO_PAD.decode(payload).ok()?;
+        let ([rule, chat, user, stamp], []) = bytes.as_chunks::<8>() else {
+            return None;
+        };
+        (
+            i64::from_be_bytes(*rule),
+            i64::from_be_bytes(*chat),
+            i64::from_be_bytes(*user),
+            Some(i64::from_be_bytes(*stamp)),
+        )
+    } else {
+        let mut parts = payload.split(':');
+        let rule = parts.next()?.parse().ok()?;
+        let chat = parts.next()?.parse().ok()?;
+        let user = parts.next()?.parse().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        (rule, chat, user, None)
+    };
+    (rule > 0 && chat < 0 && user > 0).then_some((rule, chat, user, stamp))
+}
 
 impl Dispatcher {
     pub(super) async fn cmd_unban(&self, message: &Message, args: &str) -> HandlerResult {
@@ -113,22 +152,7 @@ impl Dispatcher {
         else {
             return self.reject_join_rule_unban(query).await;
         };
-        let mut parts = data.strip_prefix(prefix).unwrap_or_default().split(':');
-        let (Some(rule_id), Some(chat_id), Some(user_id), None) = (
-            parts
-                .next()
-                .and_then(|part| part.parse::<i64>().ok())
-                .filter(|&id| id > 0),
-            parts
-                .next()
-                .and_then(|part| part.parse::<i64>().ok())
-                .filter(|&id| id < 0),
-            parts
-                .next()
-                .and_then(|part| part.parse::<i64>().ok())
-                .filter(|&id| id > 0),
-            parts.next(),
-        ) else {
+        let Some((rule_id, chat_id, user_id, card_banned_at)) = join_rule_unban_target(data, prefix) else {
             return self.reject_join_rule_unban(query).await;
         };
         if query.from.id <= 0 || query.from.is_bot || !self.settings.chat_allowed(chat_id) {
@@ -143,7 +167,7 @@ impl Dispatcher {
             return self.reject_join_rule_unban(query).await;
         };
         if self.db.join_rule_ban_source(ban).await? != JoinRuleBanSource::Rule
-            || (prefix == "jp:" && !self.db.has_join_rule_appeal(ban).await?)
+            || (prefix == "jp:" && !self.db.has_join_rule_appeal(ban, card_banned_at).await?)
         {
             return self.reject_join_rule_unban(query).await;
         }
@@ -209,29 +233,64 @@ impl Dispatcher {
             self.announce_join_rule_suspensions([rule], texts::JOIN_RULE_UNBAN_REASON)
                 .await;
         }
-        let (mut released, mut kept, mut failed) = (0, 0, false);
+        let (mut released, mut kept, mut rights_unavailable) = (0, 0, 0);
+        let mut action_failed = false;
+        let mut rights_by_chat = HashMap::new();
         for ban in candidates {
             if ban.chat >= 0 || ban.user <= 0 || !self.settings.chat_allowed(ban.chat) {
                 continue;
             }
             let _guard = self.verifier.user_lock(ban.chat, ban.user).await;
-            match self.db.join_rule_ban_source(ban).await? {
-                JoinRuleBanSource::Rule => match self.release_ban(ban.chat, ban.user).await?.0 {
+            let can_release = match self.db.join_rule_ban_source(ban).await? {
+                JoinRuleBanSource::Rule => {
+                    let allowed = match rights_by_chat.entry(ban.chat) {
+                        Entry::Occupied(entry) => *entry.get(),
+                        Entry::Vacant(entry) => {
+                            let allowed = match self.current_moderation_rights(ban.chat, query.from.id).await {
+                                Ok(allowed) => Some(allowed),
+                                Err(error) => {
+                                    tracing::warn!(
+                                        chat_id = ban.chat,
+                                        code = error.code,
+                                        "could not check bulk unban rights"
+                                    );
+                                    None
+                                }
+                            };
+                            *entry.insert(allowed)
+                        }
+                    };
+                    let Some(allowed) = allowed else {
+                        rights_unavailable += 1;
+                        continue;
+                    };
+                    allowed
+                }
+                JoinRuleBanSource::Independent => false,
+                JoinRuleBanSource::Missing => continue,
+            };
+            if can_release {
+                match self.release_ban(ban.chat, ban.user).await?.0 {
                     UnbanStatus::Released => released += 1,
-                    UnbanStatus::Failed => failed = true,
+                    UnbanStatus::Failed => action_failed = true,
                     UnbanStatus::AlreadyReleased => {}
-                },
-                JoinRuleBanSource::Independent => match self.target_is_banned(ban.chat, ban.user).await {
+                }
+            } else {
+                match self.target_is_banned(ban.chat, ban.user).await {
                     Some(true) => kept += 1,
-                    None => failed = true,
+                    None => action_failed = true,
                     Some(false) => {}
-                },
-                JoinRuleBanSource::Missing => {}
+                }
             }
         }
-        self.send_to_message(message, &texts::join_rule_bulk_unban(rule, released, kept), None, false)
-            .await?;
-        if failed {
+        self.send_to_message(
+            message,
+            &texts::join_rule_bulk_unban(rule, released, kept, rights_unavailable),
+            None,
+            false,
+        )
+        .await?;
+        if action_failed {
             self.send_to_message(message, texts::MOD_ACTION_FAILED, None, false)
                 .await?;
         }

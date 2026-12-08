@@ -83,22 +83,50 @@ pub(super) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     if !super::migrate::has_column(conn, "join_rules", "shadow_hourly_rate")? {
         conn.execute_batch("ALTER TABLE join_rules ADD COLUMN shadow_hourly_rate REAL;")?;
     }
+    if !super::migrate::has_column(conn, "join_rules", "owner_reobserved")? {
+        conn.execute_batch(
+            "ALTER TABLE join_rules ADD COLUMN owner_reobserved INTEGER NOT NULL DEFAULT 0 CHECK(owner_reobserved IN (0,1));",
+        )?;
+    }
     if !super::migrate::has_column(conn, "join_rule_hits", "holdout_sid")? {
         conn.execute_batch("ALTER TABLE join_rule_hits ADD COLUMN holdout_sid TEXT;")?;
     }
+    if !super::migrate::has_column(conn, "join_rule_hits", "last_non_raid_ban_at")? {
+        conn.execute_batch("ALTER TABLE join_rule_hits ADD COLUMN last_non_raid_ban_at INTEGER;")?;
+        // Legacy rows retain only the first and latest bans. Recover the most recent known non-raid ban.
+        conn.execute(
+            "UPDATE join_rule_hits AS h SET last_non_raid_ban_at=(
+                 SELECT max(known.at) FROM (SELECT h.first_at AS at UNION ALL SELECT h.last_at) AS known
+                 WHERE known.at>unixepoch()-?1 AND NOT EXISTS (
+                     SELECT 1 FROM gate_raids r WHERE r.chat_id=h.chat_id AND r.started_at<=known.at
+                         AND (r.ended_at IS NULL OR r.ended_at>=known.at)
+                 )
+             ) WHERE h.action='ban' AND h.last_at>unixepoch()-?1",
+            [MINING_INTERVAL],
+        )?;
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS join_rule_non_raid_bans ON join_rule_hits(rule_id,last_non_raid_ban_at,user_id)
+         WHERE action='ban' AND last_non_raid_ban_at IS NOT NULL;",
+    )?;
     recovery::migrate(conn)
 }
 
 pub(super) fn prune(conn: &Connection, now: i64) -> rusqlite::Result<()> {
     conn.execute(
-        "DELETE FROM join_rule_hits WHERE last_at<?1 OR (last_at<?2 AND rule_id IN (
+        "DELETE FROM join_rule_hits AS h WHERE (last_at<?1 OR (last_at<?2 AND rule_id IN (
             SELECT id FROM join_rules WHERE state='disabled'
+        ))) AND (h.action<>'ban' OR NOT EXISTS (
+            SELECT 1 FROM bans b WHERE (b.chat_id,b.user_id)=(h.chat_id,h.user_id)
         ))",
         params![now.saturating_sub(90 * DAY), now.saturating_sub(30 * DAY)],
     )?;
     conn.execute(
-        "DELETE FROM join_rule_ban_notices WHERE banned_at<?1",
-        [now.saturating_sub(CONTROL_WINDOW)],
+        "DELETE FROM join_rule_ban_notices AS n WHERE NOT EXISTS (
+            SELECT 1 FROM join_rule_hits h
+            WHERE (h.rule_id,h.chat_id,h.user_id,h.action)=(n.rule_id,n.chat_id,n.user_id,'ban')
+        )",
+        [],
     )?;
     recovery::prune(conn, now)
 }
@@ -140,7 +168,7 @@ pub(crate) struct ListedRule {
 pub(crate) struct Inputs {
     pub episodes: Vec<Episode>,
     pub existing: HashSet<String>,
-    pub live: Vec<JoinRule>,
+    pub stored: Vec<JoinRule>,
     pub fingerprint: u64,
 }
 
@@ -222,6 +250,7 @@ struct EpisodeSnapshot {
     user: i64,
     at: i64,
     cohort: Cohort,
+    recent_passer: bool,
     snapshot: JoinSnapshot,
 }
 
@@ -232,6 +261,7 @@ impl EpisodeSnapshot {
             user: self.user,
             at: self.at,
             cohort: self.cohort,
+            recent_passer: self.recent_passer,
             traits: self.snapshot.traits(self.user, cutoff),
         }
     }
@@ -302,28 +332,31 @@ fn episode_snapshots(
             user,
             at,
             cohort,
+            recent_passer: false,
             snapshot: JoinSnapshot::from_row(row, 4)?,
         });
     }
     let mut passers = conn.prepare_cached(&format!(
-        "SELECT s.chat_id,s.user_id,coalesce(f.joined_at,s.created_at),{fields}
+        "SELECT s.chat_id,s.user_id,coalesce(f.joined_at,s.created_at),s.decided_at,{fields}
          FROM learner_passer_sessions s
          LEFT JOIN learner_member_features f ON (f.chat_id,f.user_id)=(s.chat_id,s.user_id) AND f.episode={PASS_EPISODE}
              AND f.expires_at>?2
          WHERE {} ORDER BY s.created_at DESC",
-        passer_eligibility()
+        passer_eligibility(if activation_only { 0 } else { DAY })
     ))?;
     let mut rows = passers.query(params![now.saturating_sub(CONTROL_WINDOW), now])?;
     while let Some(row) = rows.next()? {
         let chat = row.get(0)?;
         if settings.chat_allowed(chat) {
             let user = row.get(1)?;
+            let decided_at = row.get::<_, i64>(3)?;
             episodes.push(EpisodeSnapshot {
                 chat,
                 user,
                 at: row.get(2)?,
                 cohort: Cohort::Passer,
-                snapshot: JoinSnapshot::from_row(row, 3)?,
+                recent_passer: decided_at > now.saturating_sub(DAY),
+                snapshot: JoinSnapshot::from_row(row, 4)?,
             });
         }
     }
@@ -376,6 +409,54 @@ fn live_rules(conn: &Connection) -> rusqlite::Result<Arc<[LiveJoinRule]>> {
     Ok(rules.into())
 }
 
+fn record_join_rule_shadows(
+    conn: &Connection,
+    rule_ids: Vec<i64>,
+    chat: i64,
+    user: i64,
+    at: i64,
+    selected_for_ban: bool,
+) -> rusqlite::Result<()> {
+    if rule_ids.is_empty() {
+        return Ok(());
+    }
+    let mut insert = conn.prepare_cached(
+        "INSERT INTO join_rule_hits(rule_id,chat_id,user_id,action,first_at,last_at)
+         SELECT id,?2,?3,'shadow',?4,?4 FROM join_rules WHERE id=?1 AND (?5 OR (
+             state IN ('shadow','active') AND (shadow_since<?4 OR (shadow_since=?4 AND NOT owner_reobserved))
+         )) ON CONFLICT(rule_id,chat_id,user_id,action) DO UPDATE SET first_at=CASE
+             WHEN (SELECT (?5 AND excluded.first_at<shadow_since) OR (owner_reobserved AND excluded.first_at<=shadow_since)
+                 FROM join_rules WHERE id=?1) THEN first_at
+             WHEN (SELECT (owner_reobserved AND first_at<=shadow_since) OR (
+                 NOT owner_reobserved AND shadow_since>created_at AND first_at<shadow_since
+             ) FROM join_rules WHERE id=?1) THEN excluded.first_at
+             ELSE min(first_at,excluded.first_at) END,last_at=max(last_at,excluded.last_at)",
+    )?;
+    for id in rule_ids {
+        insert.execute(params![id, chat, user, at, selected_for_ban])?;
+    }
+    Ok(())
+}
+
+fn stored_rules(conn: &Connection) -> rusqlite::Result<(HashSet<String>, Vec<JoinRule>)> {
+    let mut stmt = conn.prepare_cached("SELECT id,traits,cutoff,state FROM join_rules")?;
+    let mut rows = stmt.query([])?;
+    let mut keys = HashSet::new();
+    let mut rules = Vec::new();
+    while let Some(row) = rows.next()? {
+        let (key, decoded) = decode_rule(row);
+        // Even a malformed record can occupy its exact key in SQLite's unique index.
+        if let Some(key) = key {
+            keys.insert(key.to_owned());
+        }
+        if let Some(StoredRule { rule, .. }) = decoded {
+            keys.insert(rule.key());
+            rules.push(rule);
+        }
+    }
+    Ok((keys, rules))
+}
+
 fn inputs_fingerprint(episodes: &[Episode], cutoff: i64) -> u64 {
     let mut episode_hashes = episodes
         .iter()
@@ -387,7 +468,7 @@ fn inputs_fingerprint(episodes: &[Episode], cutoff: i64) -> u64 {
         .collect::<Vec<_>>();
     episode_hashes.sort_unstable();
     let mut hasher = DefaultHasher::new();
-    "join-rule-inputs/v3".hash(&mut hasher);
+    "join-rule-inputs/v4".hash(&mut hasher);
     cutoff.hash(&mut hasher);
     episode_hashes.hash(&mut hasher);
     hasher.finish()
@@ -419,27 +500,11 @@ impl Db {
                 .map(|episode| episode.episode(cutoff))
                 .collect();
             let fingerprint = inputs_fingerprint(&episodes, cutoff);
-            let mut stmt = conn.prepare_cached("SELECT id,traits,cutoff,state FROM join_rules")?;
-            let mut rows = stmt.query([])?;
-            let mut existing = HashSet::new();
-            let mut live = Vec::new();
-            while let Some(row) = rows.next()? {
-                let (key, decoded) = decode_rule(row);
-                // Even a malformed record can occupy its exact key in SQLite's unique index.
-                if let Some(key) = key {
-                    existing.insert(key.to_owned());
-                }
-                if let Some(StoredRule { rule, state, .. }) = decoded {
-                    existing.insert(rule.key());
-                    if matches!(state, "shadow" | "active") {
-                        live.push(rule);
-                    }
-                }
-            }
+            let (existing, stored) = stored_rules(conn)?;
             Ok(Inputs {
                 episodes,
                 existing,
-                live,
+                stored,
                 fingerprint,
             })
         })
@@ -487,19 +552,25 @@ impl Db {
                 params![now, fingerprint, diagnostics, now.saturating_sub(MINING_INTERVAL)],
             )?;
             let mut created = Vec::new();
-            if changed != 0 {
+            if changed != 0 && !proposals.is_empty() {
+                let (keys, mut stored) = stored_rules(&tx)?;
                 let mut insert = tx.prepare_cached(
                     "INSERT INTO join_rules(traits,cutoff,evidence_group,state,created_at,shadow_since,state_changed_at,proposal)
                      VALUES(?1,?2,?3,'shadow',?4,?4,?4,?5) ON CONFLICT(traits) DO NOTHING RETURNING id",
                 )?;
                 for proposal in proposals {
+                    let key = proposal.rule.key();
+                    if keys.contains(&key) || stored.iter().any(|rule| proposal.rule.overlaps(*rule)) {
+                        continue;
+                    }
                     let counts = serde_json::to_string(&proposal.counts)
                         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
                     let id = insert.query_row(
-                        params![proposal.rule.key(), proposal.rule.cutoff, proposal.group.key(), now, counts],
+                        params![key, proposal.rule.cutoff, proposal.group.key(), now, counts],
                         |row| row.get(0),
                     ).optional()?;
                     if let Some(id) = id {
+                        stored.push(proposal.rule);
                         created.push(NewRule { id, proposal });
                     }
                 }
@@ -572,22 +643,7 @@ impl Db {
             if enforcement::join_rule_exempt(&tx, chat, user, at)? {
                 return Ok(());
             }
-            {
-                let mut insert = tx.prepare_cached(
-                    "INSERT INTO join_rule_hits(rule_id,chat_id,user_id,action,first_at,last_at)
-                     SELECT id,?2,?3,'shadow',?4,?4 FROM join_rules
-                     WHERE id=?1 AND state IN ('shadow','active') AND shadow_since<=?4
-                     ON CONFLICT(rule_id,chat_id,user_id,action)
-                     DO UPDATE SET first_at=CASE WHEN first_at < (SELECT shadow_since FROM join_rules
-                         WHERE id=?1 AND shadow_since>created_at) THEN excluded.first_at
-                         ELSE min(first_at,excluded.first_at) END,last_at=max(last_at,excluded.last_at)",
-                )?;
-                for id in rule_ids {
-                    if !recovery::has_join_rule_exemption(&tx, id, chat, user, at)? {
-                        insert.execute(params![id, chat, user, at])?;
-                    }
-                }
-            }
+            record_join_rule_shadows(&tx, rule_ids, chat, user, at, false)?;
             tx.commit()
         })
         .await
@@ -620,7 +676,7 @@ impl Db {
             let mut stmt = conn.prepare_cached(
                 "SELECT id,traits,cutoff,state,(
                     SELECT count(DISTINCT user_id) FROM join_rule_hits h WHERE h.rule_id=join_rules.id AND h.action='shadow'
-                 ), state='shadow' AND shadow_since=created_at FROM join_rules ORDER BY id DESC",
+                 ), state='shadow' AND shadow_since=created_at AND NOT owner_reobserved FROM join_rules ORDER BY id DESC",
             )?;
             let mut rows = stmt.query([])?;
             let mut page = Vec::new();

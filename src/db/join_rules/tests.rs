@@ -127,6 +127,25 @@ fn migration_is_additive_and_idempotent() {
     .unwrap();
     conn.execute("INSERT INTO join_rule_hits VALUES(1,?1,42,'ban',1,1)", [CHAT])
         .unwrap();
+    let recent: i64 = conn.query_row("SELECT unixepoch()-5", [], |row| row.get(0)).unwrap();
+    conn.execute(
+        "INSERT INTO gate_raids(chat_id,started_at,ended_at,manual,trigger) VALUES(?1,?2,?3,0,'minute')",
+        params![OTHER_CHAT, recent - 20, recent + 1],
+    )
+    .unwrap();
+    for chat in [CHAT, OTHER_CHAT] {
+        conn.execute(
+            "INSERT INTO join_rule_hits VALUES(1,?1,1000001,'ban',?2,?2)",
+            params![chat, recent],
+        )
+        .unwrap();
+    }
+    let outside_first = recent - 30;
+    conn.execute(
+        "INSERT INTO join_rule_hits VALUES(1,?1,1000002,'ban',?2,?3)",
+        params![OTHER_CHAT, outside_first, recent],
+    )
+    .unwrap();
     super::super::learner::migrate(&mut conn).unwrap();
     super::super::learner::migrate(&mut conn).unwrap();
     assert_eq!(feature_schema(&conn), original);
@@ -145,9 +164,25 @@ fn migration_is_additive_and_idempotent() {
     assert_eq!(state("learner_feature_rules"), "shadow");
     assert_eq!(state("join_rules"), "active");
     let prior_hit: String = conn
-        .query_row("SELECT action FROM join_rule_hits", [], |row| row.get(0))
+        .query_row("SELECT action FROM join_rule_hits WHERE user_id=42", [], |row| {
+            row.get(0)
+        })
         .unwrap();
     assert_eq!(prior_hit, "ban");
+    for (chat, user, want) in [
+        (CHAT, 1000001, Some(recent)),
+        (OTHER_CHAT, 1000001, None),
+        (OTHER_CHAT, 1000002, Some(outside_first)),
+    ] {
+        let rate_at = conn
+            .query_row(
+                "SELECT last_non_raid_ban_at FROM join_rule_hits WHERE chat_id=?1 AND user_id=?2",
+                params![chat, user],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .unwrap();
+        assert_eq!(rate_at, want);
+    }
     let safety_state: (Option<String>, Option<f64>) = conn
         .query_row(
             "SELECT suspension_reason,shadow_hourly_rate FROM join_rules WHERE id=1",
@@ -160,6 +195,234 @@ fn migration_is_additive_and_idempotent() {
         conn.execute("UPDATE learner_feature_rules SET state='active' WHERE id=1", [])
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn a_later_raid_ban_preserves_the_previous_non_raid_ban_time() {
+    let db = Db::open(":memory:").await.unwrap();
+    let rules = db
+        .finish_join_rule_mining(vec![proposal()], NOW - DAY, 1, Diagnostics::default())
+        .await
+        .unwrap();
+    let id = rules[0].id;
+    let user = crate::tg::types::User::from_raw(serde_json::json!({"id": 42, "first_name": "Test"}));
+    db.call(move |conn| {
+        conn.execute("UPDATE join_rules SET state='active' WHERE id=?1", [id])?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let selection = db
+        .select_join_rule_ban([0x42; 32], &[id], "fixture", CHAT, user.id, NOW)
+        .await
+        .unwrap()
+        .unwrap();
+    db.record_join_rule_ban(&selection, CHAT, &user, NOW, None, false)
+        .await
+        .unwrap();
+    let raid = db.open_raid(CHAT, NOW + 1, "manual", None).await.unwrap();
+    db.record_join_rule_ban(&selection, CHAT, &user, NOW + 2, Some(raid.id), false)
+        .await
+        .unwrap();
+    let timestamps = db
+        .call(move |conn| {
+            conn.query_row(
+                "SELECT last_at,last_non_raid_ban_at FROM join_rule_hits
+                 WHERE rule_id=?1 AND chat_id=?2 AND user_id=42 AND action='ban'",
+                params![id, CHAT],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?)),
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(timestamps, (NOW + 2, Some(NOW)));
+}
+
+#[test]
+fn appeal_upgrade_preserves_current_cards_and_the_latest_global_quota_once() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    super::super::migrate::apply(&mut conn).unwrap();
+    conn.execute_batch(super::super::learner_features::V7).unwrap();
+    conn.execute_batch(super::super::feature_rules::V8).unwrap();
+    super::super::learner_features::migrate_v9(&conn).unwrap();
+    super::super::learner_features::migrate_v10(&conn).unwrap();
+    conn.execute_batch(TABLES).unwrap();
+    let now: i64 = conn.query_row("SELECT unixepoch()", [], |row| row.get(0)).unwrap();
+    conn.execute_batch(
+        "INSERT INTO join_rules VALUES(1,'bio_destination+premium',9000000000,'moderator_removal','active',1,1,1,'{}');
+         INSERT INTO join_rules VALUES(2,'latin_name+no_username+premium',9000000000,'moderator_removal','active',1,1,1,'{}');
+         CREATE TABLE join_rule_appeals (
+             rule_id INTEGER NOT NULL REFERENCES join_rules(id),
+             chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL, at INTEGER NOT NULL,
+             PRIMARY KEY(user_id,rule_id)
+         );
+         CREATE INDEX join_rule_appeals_user_at ON join_rule_appeals(user_id,at);",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO join_rule_appeals VALUES(1,?1,42,?2),(2,?3,42,?4)",
+        params![CHAT, now - 5, OTHER_CHAT, now],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO join_rule_hits VALUES(1,?1,42,'ban',?2,?2)",
+        params![CHAT, now - 10],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO bans(chat_id,user_id,banned_at,join_rule_id) VALUES(?1,42,?2,1)",
+        params![CHAT, now - 10],
+    )
+    .unwrap();
+
+    super::super::learner::migrate(&mut conn).unwrap();
+    let active = conn
+        .query_row(
+            "SELECT rule_id,chat_id,user_id,at,banned_at FROM join_rule_appeals",
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(active, (1_i64, CHAT, 42_i64, now - 5, None));
+    assert_eq!(
+        conn.query_row("SELECT at FROM join_rule_appeal_rate WHERE user_id=42", [], |row| row
+            .get::<_, i64>(
+            0
+        ))
+        .unwrap(),
+        now
+    );
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM join_rule_appeals_legacy", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+
+    conn.execute("UPDATE bans SET by_id=9,join_rule_id=NULL WHERE user_id=42", [])
+        .unwrap();
+    recovery::prune(&conn, now).unwrap();
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM join_rule_appeals", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        conn.query_row("SELECT at FROM join_rule_appeal_rate WHERE user_id=42", [], |row| row
+            .get::<_, i64>(
+            0
+        ))
+        .unwrap(),
+        now
+    );
+
+    conn.execute("UPDATE bans SET by_id=NULL,join_rule_id=1 WHERE user_id=42", [])
+        .unwrap();
+    super::super::learner::migrate(&mut conn).unwrap();
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM join_rule_appeals", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn an_accepted_ban_records_sibling_hits_in_their_original_shadow_period() {
+    let db = Db::open(":memory:").await.unwrap();
+    db.call(move |conn| {
+        for (id, traits) in [
+            (1, "bio_destination+premium"),
+            (2, "latin_name+no_username+premium"),
+            (3, "latin_name+new_account+premium"),
+        ] {
+            conn.execute(
+                "INSERT INTO join_rules(id,traits,cutoff,evidence_group,state,created_at,shadow_since,state_changed_at,proposal)
+                 VALUES (?1,?2,?3,'moderator_removal','active',?4,?4,?4,'{}')",
+                params![id, traits, CUTOFF, NOW - DAY],
+            )?;
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let user = crate::tg::types::User::from_raw(serde_json::json!({"id": 42, "first_name": "Test"}));
+    let selection = db
+        .select_join_rule_ban([0x42; 32], &[1, 2, 3], "fixture", CHAT, user.id, NOW)
+        .await
+        .unwrap()
+        .unwrap();
+    db.call(move |conn| {
+        conn.execute(
+            "UPDATE join_rules SET state='shadow',shadow_since=?1,state_changed_at=?1,owner_reobserved=(id=2)
+             WHERE id IN (2,3)",
+            [NOW + 1],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    db.record_join_rule_hits(vec![3], CHAT, user.id, NOW + 2).await.unwrap();
+    db.record_join_rule_ban(&selection, CHAT, &user, NOW + 3, None, false)
+        .await
+        .unwrap();
+
+    let hits: Vec<(i64, String, i64, i64)> = db
+        .call(move |conn| {
+            conn.prepare("SELECT rule_id,action,first_at,last_at FROM join_rule_hits ORDER BY rule_id")?
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        hits,
+        [
+            (1, "ban".into(), NOW + 3, NOW + 3),
+            (2, "shadow".into(), NOW, NOW),
+            (3, "shadow".into(), NOW + 2, NOW + 2)
+        ]
+    );
+}
+
+#[tokio::test]
+async fn concurrent_appeal_claims_share_quota_and_only_its_holder_can_roll_it_back() {
+    let db = Db::open(":memory:").await.unwrap();
+    let rules = db
+        .finish_join_rule_mining(vec![proposal()], NOW - DAY, 1, Diagnostics::default())
+        .await
+        .unwrap();
+    let first = recovery::JoinRuleBan {
+        rule_id: rules[0].id,
+        chat: CHAT,
+        user: 42,
+        banned_at: NOW - 1,
+    };
+    let second = recovery::JoinRuleBan {
+        chat: OTHER_CHAT,
+        ..first
+    };
+    let (a, b) = tokio::join!(
+        db.claim_join_rule_appeal(first, NOW),
+        db.claim_join_rule_appeal(second, NOW)
+    );
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert_ne!(a, b);
+    let (claimed, other) = if a { (first, second) } else { (second, first) };
+
+    db.release_join_rule_appeal(other, NOW).await.unwrap();
+    assert!(!db.claim_join_rule_appeal(other, NOW).await.unwrap());
+    db.release_join_rule_appeal(claimed, NOW).await.unwrap();
+    assert!(db.claim_join_rule_appeal(other, NOW).await.unwrap());
+    db.release_join_rule_appeal(claimed, NOW).await.unwrap();
+    assert!(!db.claim_join_rule_appeal(claimed, NOW).await.unwrap());
 }
 
 #[tokio::test]
@@ -283,14 +546,17 @@ async fn invalid_stored_join_rules_do_not_break_matching_mining_or_pagination() 
     assert_eq!(ids(&db.shadow_join_rules().await.unwrap()), [2, 7, 10]);
 
     let inputs = db.join_rule_inputs(settings(), NOW - 7 * DAY, NOW).await.unwrap();
-    let mut live_keys: Vec<_> = inputs.live.iter().map(|rule| rule.key()).collect();
-    live_keys.sort_unstable();
+    let mut stored_keys: Vec<_> = inputs.stored.iter().map(|rule| rule.key()).collect();
+    stored_keys.sort_unstable();
     assert_eq!(
-        live_keys,
+        stored_keys,
         [
             "bio_ad+latin_name",
+            "bio_ad+premium",
             "bio_confirmed+premium",
+            "bio_destination+latin_name",
             "bio_destination+premium",
+            "channel_destination+premium",
             "premium+shared_avatar"
         ]
     );
@@ -315,6 +581,46 @@ async fn invalid_stored_join_rules_do_not_break_matching_mining_or_pagination() 
         .await
         .unwrap();
     assert_eq!(ids(&db.shadow_join_rules().await.unwrap()), [2, 7, 10, created[0].id]);
+}
+
+#[tokio::test]
+async fn mining_publication_rechecks_stored_overlaps_within_the_write() {
+    let db = Db::open(":memory:").await.unwrap();
+    let inputs = db
+        .join_rule_inputs(settings(), NOW - CONTROL_WINDOW, NOW)
+        .await
+        .unwrap();
+    assert!(inputs.stored.is_empty());
+
+    db.call(|conn| {
+        conn.execute_batch(
+            "INSERT INTO join_rules(id,traits,cutoff,evidence_group,state,created_at,shadow_since,state_changed_at,proposal) VALUES
+             (1,'bio_destination+premium',8000000000,'moderator_removal','disabled',1,1,1,'{}'),
+             (2,'bio_ad+new_account+premium',8000000000,'moderator_removal','suspended',1,1,1,'{}'),
+             (3,'bio_confirmed+latin_name',8000000000,'moderator_removal','suspended',1,1,1,'{}');",
+        )
+    })
+    .await
+    .unwrap();
+    let proposals = [
+        "bio_destination+new_account+premium",
+        "bio_ad+new_account",
+        "bio_destination+latin_name",
+        "premium+shared_avatar",
+    ]
+    .into_iter()
+    .map(|key| Proposal {
+        rule: JoinRule::parse(key, CUTOFF).unwrap(),
+        ..proposal()
+    })
+    .collect();
+    let created = db
+        .finish_join_rule_mining(proposals, NOW, inputs.fingerprint, Diagnostics::default())
+        .await
+        .unwrap();
+    assert_eq!(created.len(), 1);
+    assert_eq!(created[0].proposal.rule.key(), "premium+shared_avatar");
+    assert_eq!(db.join_rule_count().await.unwrap(), 4);
 }
 
 #[tokio::test]
@@ -566,7 +872,7 @@ async fn shared_avatar_passer_veto_survives_pruning_its_older_peers() {
         .find(|episode| episode.user == passer && episode.cohort == Cohort::Passer)
         .expect("pruning preserves the newer passer episode");
     assert_eq!(rule.matches(&episode.traits), Some(true));
-    let (_, diagnostics) = crate::join_rules::mine(&inputs.episodes, CUTOFF, &inputs.existing, &inputs.live);
+    let (_, diagnostics) = crate::join_rules::mine(&inputs.episodes, CUTOFF, &inputs.existing, &inputs.stored);
     assert!(diagnostics.g_control > 0);
 
     let id = db

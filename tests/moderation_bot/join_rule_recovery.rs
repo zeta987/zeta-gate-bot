@@ -1,19 +1,21 @@
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::join_rule_actions::{fixture, native_change, seed_rule, state};
+use super::join_rule_actions::{SECOND_SOURCE, fixture, native_change, seed_rule, state};
 use super::*;
 
 const DAY: i64 = 86_400;
 
-async fn rule_ban(fixture: &Fixture, conn: &Connection, rule: i64, user: i64, first_at: i64, last_at: i64) {
+async fn rule_ban(fixture: &Fixture, conn: &Connection, rule: i64, chat: i64, user: i64, first_at: i64, last_at: i64) {
     conn.execute(
-        "INSERT INTO join_rule_hits(rule_id,chat_id,user_id,action,first_at,last_at) VALUES(?1,?2,?3,'ban',?4,?5)",
-        params![rule, CHAT, user, first_at, last_at],
+        "INSERT INTO join_rule_hits(rule_id,chat_id,user_id,action,first_at,last_at) VALUES(?1,?2,?3,'ban',?4,?5)
+         ON CONFLICT(rule_id,chat_id,user_id,action) DO UPDATE SET last_at=excluded.last_at",
+        params![rule, chat, user, first_at, last_at],
     )
     .unwrap();
     fixture
         .db
-        .record_ban(CHAT, user, "Test", None, last_at, None)
+        .record_ban(chat, user, "Test", None, last_at, None)
         .await
         .unwrap();
     fixture.api.banned.lock().unwrap().insert(user);
@@ -33,9 +35,105 @@ fn pm(id: i64, account: i64, body: &str) -> Value {
     json!({"message_id":id,"date":NOW,"chat":{"id":account,"type":"private"},"from":user(account),"text":body})
 }
 
+fn appeal_button(rule: i64, chat: i64, user: i64, at: i64) -> String {
+    let fields = [rule, chat, user, at].map(i64::to_be_bytes);
+    format!("jp:{}", URL_SAFE_NO_PAD.encode(fields.as_flattened()))
+}
+
+#[tokio::test]
+async fn join_rule_native_unban_suspends_on_processing_time_without_checking_actor_rights() {
+    let (_dir, fixture, conn) = fixture("enforce", "auto").await;
+    let now = NOW + 600;
+    fixture.clock.advance(Duration::from_secs(600));
+    fixture.api.restrict_revoked.lock().unwrap().insert(ADMIN);
+    let mut third_party_bot = user(SENDER + 9);
+    third_party_bot["is_bot"] = json!(true);
+    let anonymous_admin = user(1087968824);
+    assert_eq!(anonymous_admin["is_bot"], true);
+    for (offset, actor, event_at, suspend, clear_ban) in [
+        (0, third_party_bot, NOW - 60, true, false),
+        (1, anonymous_admin, now + 120, true, true),
+        (2, user(ADMIN), 0, true, false),
+        (3, user(BOT), now, false, false),
+    ] {
+        let account = SENDER + offset;
+        let rule = seed_rule(&conn, "active", account);
+        rule_ban(&fixture, &conn, rule, CHAT, account, NOW, NOW).await;
+        if clear_ban {
+            assert!(fixture.api.banned.lock().unwrap().remove(&account));
+        }
+        fixture
+            .dispatch(
+                "chat_member",
+                json!({
+                    "chat":group(CHAT),"from":actor,"date":event_at,
+                    "old_chat_member":{"status":"kicked","user":user(account)},
+                    "new_chat_member":{"status":"left","user":user(account)},
+                }),
+            )
+            .await;
+
+        assert_eq!(state(&conn, rule), if suspend { "suspended" } else { "active" });
+        assert_eq!(
+            conn.query_row("SELECT state_changed_at FROM join_rules WHERE id=?", [rule], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap(),
+            if suspend { now } else { NOW }
+        );
+        assert_eq!(fixture.db.ban_record(CHAT, account).await.unwrap().is_none(), clear_ban);
+        assert_eq!(exemption(&conn, rule, account), clear_ban.then_some(now + DAY));
+    }
+    assert!(fixture.calls("getChatMember").is_empty());
+    assert!(fixture.calls("unbanChatMember").is_empty());
+}
+
+#[tokio::test]
+async fn join_rule_notice_can_release_a_disabled_rules_ban_after_100_days() {
+    let (_dir, fixture, conn) = fixture("enforce", "auto").await;
+    let rule = seed_rule(&conn, "disabled", SENDER);
+    rule_ban(&fixture, &conn, rule, CHAT, SENDER, NOW, NOW).await;
+    conn.execute(
+        "INSERT INTO join_rule_ban_notices(rule_id,chat_id,user_id,banned_at,retry_at) VALUES (?1,?2,?3,?4,?4)",
+        params![rule, CHAT, SENDER, NOW],
+    )
+    .unwrap();
+    fixture.verifier.sweep_once().await.unwrap();
+    let notice = fixture.card();
+    let notice_id = fixture.last_sent_id();
+    let button = format!("ju:{rule}:{CHAT}:{SENDER}");
+    assert_eq!(notice["reply_markup"]["inline_keyboard"][0][0]["callback_data"], button);
+
+    let provenance_counts = || {
+        conn.query_row(
+            "SELECT (SELECT count(*) FROM join_rule_hits), (SELECT count(*) FROM join_rule_ban_notices)",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .unwrap()
+    };
+    let now = NOW + 100 * DAY;
+    fixture.clock.advance(Duration::from_secs(100 * DAY as u64));
+    fixture.db.prune(now).await.unwrap();
+    fixture.verifier.sweep_once().await.unwrap();
+    assert_eq!(fixture.calls("sendMessage").len(), 1);
+    assert_eq!(provenance_counts(), (1, 1));
+
+    fixture
+        .dispatch("callback_query", callback(&button, ADMIN, CARD_CHAT, notice_id))
+        .await;
+    assert_eq!(fixture.calls("unbanChatMember").len(), 1);
+    assert_eq!(fixture.calls("editMessageText")[0]["message_id"], notice_id);
+    assert_eq!(exemption(&conn, rule, SENDER), Some(now + DAY));
+    assert_eq!(state(&conn, rule), "disabled");
+    fixture.db.prune(now).await.unwrap();
+    assert_eq!(provenance_counts(), (0, 0));
+}
+
 #[tokio::test]
 async fn join_rule_bulk_unban_keeps_independent_bans_and_respects_first_hit_window() {
     let (_dir, fixture, conn) = fixture("enforce", "auto").await;
+    fixture.api.chat_admins.lock().unwrap().insert((CHAT, CENTER_ADMIN));
     let rule = seed_rule(&conn, "active", SENDER);
     let boundary = SENDER;
     let old = SENDER + 1;
@@ -51,7 +149,7 @@ async fn join_rule_bulk_unban_keeps_independent_bans_and_respects_first_hit_wind
         (native, NOW, NOW),
         (no_longer_banned, NOW, NOW),
     ] {
-        rule_ban(&fixture, &conn, rule, user, first_at, last_at).await;
+        rule_ban(&fixture, &conn, rule, CHAT, user, first_at, last_at).await;
     }
     fixture
         .dispatch("message", message(501, ADMIN, &format!("/kick {kicked}")))
@@ -107,17 +205,18 @@ async fn join_rule_bulk_unban_keeps_independent_bans_and_respects_first_hit_wind
     }
     assert_eq!(
         fixture.calls("sendMessage").last().unwrap()["text"],
-        format!("🔓 已解除入群規則 #{rule} 近 24 小時的 1 筆封鎖（3 筆另有管理員封鎖，維持不變）。")
+        format!("🔓 已解除入群規則 #{rule} 近 24 小時的 1 筆封鎖（3 筆另有管理員封鎖或你無權解除，維持不變）。")
     );
 }
 
 #[tokio::test]
 async fn join_rule_bulk_unban_uses_explicit_ownership_when_two_hits_share_a_timestamp() {
     let (_dir, fixture, conn) = fixture("enforce", "auto").await;
+    fixture.api.chat_admins.lock().unwrap().insert((CHAT, CENTER_ADMIN));
     let first = seed_rule(&conn, "active", SENDER);
     let owner = seed_rule(&conn, "active", SENDER);
     for rule in [first, owner] {
-        rule_ban(&fixture, &conn, rule, SENDER, NOW, NOW).await;
+        rule_ban(&fixture, &conn, rule, CHAT, SENDER, NOW, NOW).await;
     }
     conn.execute(
         "UPDATE bans SET join_rule_id=? WHERE (chat_id,user_id)=(?,?)",
@@ -144,11 +243,111 @@ async fn join_rule_bulk_unban_uses_explicit_ownership_when_two_hits_share_a_time
 }
 
 #[tokio::test]
-async fn join_rule_command_unban_exempts_the_rule_until_24_hours_and_prunes() {
+async fn join_rule_bulk_unban_keeps_live_bans_in_sources_the_actor_cannot_moderate() {
     let (_dir, fixture, conn) = fixture("enforce", "auto").await;
+    fixture
+        .api
+        .chat_admins
+        .lock()
+        .unwrap()
+        .extend([(CHAT, CENTER_ADMIN), (SECOND_SOURCE, CENTER_ADMIN)]);
+    assert!(fixture.verifier.can_moderate(SECOND_SOURCE, CENTER_ADMIN).await);
+    fixture
+        .api
+        .chat_admins
+        .lock()
+        .unwrap()
+        .remove(&(SECOND_SOURCE, CENTER_ADMIN));
+    let rule = seed_rule(&conn, "active", SENDER);
+    let denied = SENDER + 1;
+    let independent = SENDER + 2;
+    let stale = SENDER + 3;
+    let missing = SENDER + 4;
+    for (chat, user) in [
+        (CHAT, SENDER),
+        (SECOND_SOURCE, denied),
+        (SECOND_SOURCE, independent),
+        (SECOND_SOURCE, stale),
+        (SECOND_SOURCE, missing),
+    ] {
+        rule_ban(&fixture, &conn, rule, chat, user, NOW, NOW).await;
+    }
+    fixture
+        .db
+        .record_ban(SECOND_SOURCE, independent, "Test", None, NOW, Some(ADMIN))
+        .await
+        .unwrap();
+    fixture.api.banned.lock().unwrap().remove(&stale);
+    fixture.db.remove_ban(SECOND_SOURCE, missing).await.unwrap();
+
+    fixture
+        .dispatch(
+            "callback_query",
+            callback(&format!("jb:{rule}"), CENTER_ADMIN, CARD_CHAT, 502),
+        )
+        .await;
+
+    let released = fixture.calls("unbanChatMember");
+    assert_eq!(released.len(), 1);
+    assert_eq!(released[0]["chat_id"], CHAT);
+    assert_eq!(released[0]["user_id"], SENDER);
+    assert_eq!(
+        *fixture.api.banned.lock().unwrap(),
+        HashSet::from([denied, independent, missing])
+    );
+    assert_eq!(state(&conn, rule), "suspended");
+    assert_eq!(
+        fixture.calls("sendMessage").last().unwrap()["text"],
+        format!("🔓 已解除入群規則 #{rule} 近 24 小時的 1 筆封鎖（2 筆另有管理員封鎖或你無權解除，維持不變）。")
+    );
+}
+
+#[tokio::test]
+async fn join_rule_notice_and_appeal_unban_require_rights_in_each_source() {
+    for prefix in ["ju", "jp"] {
+        let (_dir, fixture, conn) = fixture("enforce", "auto").await;
+        fixture.api.chat_admins.lock().unwrap().insert((CHAT, CENTER_ADMIN));
+        let rule = seed_rule(&conn, "active", SENDER);
+        let denied = SENDER + 1;
+        for (chat, user) in [(CHAT, SENDER), (SECOND_SOURCE, denied)] {
+            rule_ban(&fixture, &conn, rule, chat, user, NOW, NOW).await;
+            if prefix == "jp" {
+                conn.execute(
+                    "INSERT INTO join_rule_appeals(rule_id,chat_id,user_id,at) VALUES (?1,?2,?3,?4)",
+                    params![rule, chat, user, NOW],
+                )
+                .unwrap();
+            }
+        }
+
+        let blocked = format!("{prefix}:{rule}:{SECOND_SOURCE}:{denied}");
+        fixture
+            .dispatch("callback_query", callback(&blocked, CENTER_ADMIN, CARD_CHAT, 501))
+            .await;
+        let answers = fixture.calls("answerCallbackQuery");
+        assert_eq!(answers[0]["text"], texts::ADMIN_ONLY_COMMAND, "{prefix}");
+        assert_eq!(answers[0]["show_alert"], true, "{prefix}");
+        assert!(fixture.calls("unbanChatMember").is_empty(), "{prefix}");
+
+        let allowed = format!("{prefix}:{rule}:{CHAT}:{SENDER}");
+        fixture
+            .dispatch("callback_query", callback(&allowed, CENTER_ADMIN, CARD_CHAT, 502))
+            .await;
+        let released = fixture.calls("unbanChatMember");
+        assert_eq!(released.len(), 1, "{prefix}");
+        assert_eq!(released[0]["chat_id"], CHAT, "{prefix}");
+        assert_eq!(released[0]["user_id"], SENDER, "{prefix}");
+        assert_eq!(*fixture.api.banned.lock().unwrap(), HashSet::from([denied]), "{prefix}");
+    }
+}
+
+#[tokio::test]
+async fn join_rule_command_unban_exempts_the_rule_until_24_hours_and_prunes() {
+    let (_dir, mut fixture, conn) = fixture("enforce", "auto").await;
+    fixture.start_join_rule_learner();
     let account = SENDER + 1;
     let rule = seed_rule(&conn, "active", account);
-    rule_ban(&fixture, &conn, rule, account, NOW, NOW).await;
+    rule_ban(&fixture, &conn, rule, CHAT, account, NOW, NOW).await;
     fixture
         .dispatch("message", message(501, ADMIN, &format!("/unban {account}")))
         .await;
@@ -182,6 +381,70 @@ async fn join_rule_command_unban_exempts_the_rule_until_24_hours_and_prunes() {
 }
 
 #[tokio::test]
+async fn join_rule_unban_buttons_suspend_both_matching_enforcing_rules_and_exempt_the_member() {
+    for action in ["ju", "jp", "jb"] {
+        let (_dir, mut fixture, conn) = fixture("enforce", "auto").await;
+        let winner = seed_rule(&conn, "active", SENDER);
+        let sibling = seed_rule(&conn, "active", SENDER);
+        fixture.api.chat_admins.lock().unwrap().insert((CHAT, CENTER_ADMIN));
+        let _learner = fixture.start_join_rule_learner();
+
+        let mut premium = user(SENDER);
+        premium["is_premium"] = json!(true);
+        let join = |at| {
+            json!({
+                "chat":group(CHAT),"from":premium,"date":at,
+                "old_chat_member":{"status":"left","user":premium},
+                "new_chat_member":{"status":"member","user":premium},
+            })
+        };
+        fixture.dispatch("chat_member", join(NOW)).await;
+        assert_eq!(fixture.calls("banChatMember").len(), 1, "{action}");
+        let hits = conn
+            .prepare("SELECT rule_id,action FROM join_rule_hits WHERE user_id=?1 ORDER BY rule_id,action")
+            .unwrap()
+            .query_map([SENDER], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(hits, [(winner, "ban".into()), (sibling, "shadow".into())]);
+
+        let (data, actor, card_id) = match action {
+            "ju" => (format!("ju:{winner}:{CHAT}:{SENDER}"), ADMIN, fixture.last_sent_id()),
+            "jp" => {
+                fixture.dispatch("message", pm(310, SENDER, "Appeal")).await;
+                (
+                    appeal_button(winner, CHAT, SENDER, NOW),
+                    ADMIN,
+                    fixture.last_sent_id() - 1,
+                )
+            }
+            "jb" => (format!("jb:{winner}"), CENTER_ADMIN, fixture.last_sent_id()),
+            _ => unreachable!(),
+        };
+        fixture
+            .dispatch("callback_query", callback(&data, actor, CARD_CHAT, card_id))
+            .await;
+        assert_eq!(fixture.calls("unbanChatMember").len(), 1, "{action}");
+        for rule in [winner, sibling] {
+            assert_eq!(state(&conn, rule), "suspended", "{action}");
+            conn.execute("UPDATE join_rules SET state='active' WHERE id=?1", [rule])
+                .unwrap();
+        }
+        assert_eq!(exemption(&conn, winner, SENDER), Some(NOW + DAY));
+        assert_eq!(exemption(&conn, sibling, SENDER), None);
+
+        fixture.clock.advance(Duration::from_secs((DAY - 1) as u64));
+        fixture.dispatch("chat_member", join(NOW + DAY - 1)).await;
+        assert_eq!(fixture.calls("banChatMember").len(), 1, "{action}");
+        assert!(
+            fixture.db.active_session(CHAT, SENDER).await.unwrap().is_some(),
+            "{action}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn join_rule_appeal_card_deduplicates_and_unbans_only_its_current_rule() {
     let (_dir, fixture, conn) = fixture("enforce", "auto").await;
     let rule = seed_rule(&conn, "active", SENDER);
@@ -189,7 +452,7 @@ async fn join_rule_appeal_card_deduplicates_and_unbans_only_its_current_rule() {
     let expired = SENDER + 2;
     let never_banned = SENDER + 3;
     for (user, at) in [(SENDER, NOW), (former, NOW), (expired, NOW - 30 * DAY - 1)] {
-        rule_ban(&fixture, &conn, rule, user, at, at).await;
+        rule_ban(&fixture, &conn, rule, CHAT, user, at, at).await;
     }
     assert!(fixture.api.banned.lock().unwrap().remove(&former));
     let pitch = "Private fixture body";
@@ -219,7 +482,7 @@ async fn join_rule_appeal_card_deduplicates_and_unbans_only_its_current_rule() {
     let messages = fixture.calls("sendMessage");
     assert_eq!(messages.len(), 3);
     let card = &messages[0];
-    let button = format!("jp:{rule}:{CHAT}:{SENDER}");
+    let button = appeal_button(rule, CHAT, SENDER, NOW);
     assert_eq!(card["chat_id"], CARD_CHAT);
     assert_eq!(
         card["reply_markup"]["inline_keyboard"][0][0],
@@ -274,6 +537,14 @@ async fn join_rule_appeal_card_deduplicates_and_unbans_only_its_current_rule() {
     assert_eq!(fixture.calls("unbanChatMember").len(), 1);
     assert_eq!(state(&conn, rule), "suspended");
     assert_eq!(exemption(&conn, rule, SENDER), Some(NOW + DAY));
+    let no_card_but_quota_remains: (i64, i64) = conn
+        .query_row(
+            "SELECT (SELECT count(*) FROM join_rule_appeals),(SELECT at FROM join_rule_appeal_rate WHERE user_id=?1)",
+            [SENDER],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(no_card_but_quota_remains, (0, NOW));
     let sent = fixture.calls("sendMessage").len();
     fixture.dispatch("message", pm(308, SENDER, pitch)).await;
     assert_eq!(fixture.calls("sendMessage").len(), sent);
@@ -284,10 +555,10 @@ async fn join_rule_appeal_rate_limit_spans_distinct_rules_for_the_account() {
     let (_dir, fixture, conn) = fixture("enforce", "auto").await;
     let first = seed_rule(&conn, "active", SENDER);
     let second = seed_rule(&conn, "active", SENDER + 1);
-    rule_ban(&fixture, &conn, first, SENDER, NOW, NOW).await;
+    rule_ban(&fixture, &conn, first, CHAT, SENDER, NOW, NOW).await;
     fixture.dispatch("message", pm(301, SENDER, "First")).await;
     fixture.clock.advance(Duration::from_secs((DAY - 1) as u64));
-    rule_ban(&fixture, &conn, second, SENDER, NOW + DAY - 1, NOW + DAY - 1).await;
+    rule_ban(&fixture, &conn, second, CHAT, SENDER, NOW + DAY - 1, NOW + DAY - 1).await;
     fixture.dispatch("message", pm(302, SENDER, "Second")).await;
     assert_eq!(
         conn.query_row("SELECT count(*) FROM join_rule_appeals", [], |row| row.get::<_, i64>(0))
@@ -307,4 +578,76 @@ async fn join_rule_appeal_rate_limit_spans_distinct_rules_for_the_account() {
         .unwrap(),
         NOW + DAY
     );
+}
+
+#[tokio::test]
+async fn one_rule_can_receive_appeals_in_two_groups_and_again_after_release() {
+    let (_dir, fixture, conn) = fixture("enforce", "auto").await;
+    fixture.api.chat_admins.lock().unwrap().insert((SECOND_SOURCE, ADMIN));
+    let rule = seed_rule(&conn, "active", SENDER);
+    rule_ban(&fixture, &conn, rule, CHAT, SENDER, NOW, NOW).await;
+    rule_ban(&fixture, &conn, rule, SECOND_SOURCE, SENDER, NOW - 1, NOW - 1).await;
+    let cards = || {
+        fixture
+            .calls("sendMessage")
+            .into_iter()
+            .filter_map(|body| {
+                body["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+                    .as_str()
+                    .filter(|data| data.starts_with("jp:"))
+                    .map(str::to_owned)
+            })
+            .collect::<Vec<_>>()
+    };
+
+    fixture.dispatch("message", pm(401, SENDER, "First")).await;
+    let first = appeal_button(rule, CHAT, SENDER, NOW);
+    assert_eq!(cards().as_slice(), std::slice::from_ref(&first));
+    let first_card = fixture.last_sent_id() - 1;
+    fixture.clock.advance(Duration::from_secs((DAY - 1) as u64));
+    fixture.dispatch("message", pm(402, SENDER, "Too soon")).await;
+    assert_eq!(cards().as_slice(), std::slice::from_ref(&first));
+
+    fixture.clock.advance(Duration::from_secs(1));
+    fixture.dispatch("message", pm(403, SENDER, "Second group")).await;
+    let second = appeal_button(rule, SECOND_SOURCE, SENDER, NOW - 1);
+    assert_eq!(cards(), [first.clone(), second.clone()]);
+    let second_card = fixture.last_sent_id() - 1;
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM join_rule_appeals", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    fixture
+        .dispatch("callback_query", callback(&first, ADMIN, CARD_CHAT, first_card))
+        .await;
+    // The Telegram fixture stores bans by user ID, so restore the second group's ban.
+    fixture.api.banned.lock().unwrap().insert(SENDER);
+    fixture
+        .dispatch("callback_query", callback(&second, ADMIN, CARD_CHAT, second_card))
+        .await;
+    assert_eq!(fixture.calls("unbanChatMember").len(), 2);
+
+    fixture.clock.advance(Duration::from_secs(DAY as u64));
+    let later = NOW + 2 * DAY;
+    rule_ban(&fixture, &conn, rule, CHAT, SENDER, later, later).await;
+    fixture.dispatch("message", pm(404, SENDER, "Later ban")).await;
+    let fresh = appeal_button(rule, CHAT, SENDER, later);
+    assert_eq!(cards(), [first.clone(), second, fresh.clone()]);
+    let fresh_card = fixture.last_sent_id() - 1;
+
+    fixture
+        .dispatch("callback_query", callback(&first, ADMIN, CARD_CHAT, first_card))
+        .await;
+    fixture
+        .dispatch(
+            "callback_query",
+            callback(&format!("jp:{rule}:{CHAT}:{SENDER}"), ADMIN, CARD_CHAT, first_card),
+        )
+        .await;
+    assert_eq!(fixture.calls("unbanChatMember").len(), 2);
+    fixture
+        .dispatch("callback_query", callback(&fresh, ADMIN, CARD_CHAT, fresh_card))
+        .await;
+    assert_eq!(fixture.calls("unbanChatMember").len(), 3);
 }

@@ -26,7 +26,7 @@ pub(crate) struct JoinRuleBan {
     pub rule_id: i64,
     pub chat: i64,
     pub user: i64,
-    banned_at: i64,
+    pub banned_at: i64,
 }
 
 #[derive(PartialEq, Eq)]
@@ -42,6 +42,11 @@ pub(crate) struct JoinRuleAppeal {
 }
 
 pub(super) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
+    let legacy = has_table(conn, "join_rule_appeals")?
+        && !crate::db::migrate::has_column(conn, "join_rule_appeals", "banned_at")?;
+    if legacy {
+        conn.execute_batch("ALTER TABLE join_rule_appeals RENAME TO join_rule_appeals_legacy;")?;
+    }
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS join_rule_exemptions (
              rule_id INTEGER NOT NULL REFERENCES join_rules(id),
@@ -49,18 +54,68 @@ pub(super) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
              PRIMARY KEY(rule_id,chat_id,user_id)
          );
          CREATE INDEX IF NOT EXISTS join_rule_exemptions_until ON join_rule_exemptions(until);
+         CREATE INDEX IF NOT EXISTS join_rule_exemptions_member ON join_rule_exemptions(chat_id,user_id,until);
          CREATE TABLE IF NOT EXISTS join_rule_appeals (
              rule_id INTEGER NOT NULL REFERENCES join_rules(id),
              chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL, at INTEGER NOT NULL,
-             PRIMARY KEY(user_id,rule_id)
+             banned_at INTEGER,
+             PRIMARY KEY(user_id,rule_id,chat_id)
          );
-         CREATE INDEX IF NOT EXISTS join_rule_appeals_user_at ON join_rule_appeals(user_id,at);",
-    )
+         CREATE TABLE IF NOT EXISTS join_rule_appeal_rate (
+             user_id INTEGER PRIMARY KEY, at INTEGER NOT NULL
+         );",
+    )?;
+    if legacy {
+        conn.execute(
+            "INSERT INTO join_rule_appeal_rate(user_id,at)
+             SELECT user_id,max(at) FROM join_rule_appeals_legacy WHERE at>unixepoch()-?1 GROUP BY user_id",
+            [DAY],
+        )?;
+        conn.execute(
+            &format!(
+                "INSERT INTO join_rule_appeals(rule_id,chat_id,user_id,at)
+                 SELECT a.rule_id,a.chat_id,a.user_id,a.at FROM join_rule_appeals_legacy a
+                 JOIN join_rule_hits h USING(rule_id,chat_id,user_id) JOIN bans b USING(chat_id,user_id)
+                 WHERE h.action='ban' AND a.at>=h.last_at AND {OWNED_BY_HIT} AND NOT {INDEPENDENT_CASE}"
+            ),
+            [],
+        )?;
+    }
+    Ok(())
 }
 
 pub(super) fn prune(conn: &Connection, now: i64) -> rusqlite::Result<()> {
     conn.execute("DELETE FROM join_rule_exemptions WHERE until<=?1", [now])?;
+    conn.execute(
+        &format!(
+            "DELETE FROM join_rule_appeals AS a WHERE NOT EXISTS (
+                 SELECT 1 FROM join_rule_hits h JOIN bans b USING(chat_id,user_id)
+                 WHERE (h.rule_id,h.chat_id,h.user_id)=(a.rule_id,a.chat_id,a.user_id) AND h.action='ban'
+                     AND (a.banned_at=h.last_at OR (a.banned_at IS NULL AND a.at>=h.last_at))
+                     AND {OWNED_BY_HIT} AND NOT {INDEPENDENT_CASE}
+             )"
+        ),
+        [],
+    )?;
+    conn.execute(
+        "DELETE FROM join_rule_appeal_rate WHERE at<=?1",
+        [now.saturating_sub(DAY)],
+    )?;
+    if has_table(conn, "join_rule_appeals_legacy")? {
+        conn.execute(
+            "DELETE FROM join_rule_appeals_legacy WHERE at<?1",
+            [now.saturating_sub(APPEAL_WINDOW)],
+        )?;
+    }
     Ok(())
+}
+
+fn has_table(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+        [name],
+        |row| row.get(0),
+    )
 }
 
 fn recovery_ready(conn: &Connection) -> rusqlite::Result<bool> {
@@ -68,21 +123,6 @@ fn recovery_ready(conn: &Connection) -> rusqlite::Result<bool> {
         "SELECT count(*)=2 FROM sqlite_schema WHERE type='table'
             AND name IN ('join_rule_hits','join_rule_exemptions')",
         [],
-        |row| row.get(0),
-    )
-}
-
-pub(super) fn has_join_rule_exemption(
-    conn: &Connection,
-    rule_id: i64,
-    chat: i64,
-    user: i64,
-    at: i64,
-) -> rusqlite::Result<bool> {
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM join_rule_exemptions
-            WHERE (rule_id,chat_id,user_id)=(?1,?2,?3) AND until>?4)",
-        params![rule_id, chat, user, at],
         |row| row.get(0),
     )
 }
@@ -109,7 +149,22 @@ fn settle_rule_release(conn: &Connection, rule: i64, chat: i64, user: i64, at: i
          ON CONFLICT(rule_id,chat_id,user_id) DO UPDATE SET until=max(until,excluded.until)",
         params![rule, chat, user, at.saturating_add(DAY)],
     )?;
+    delete_member_appeals(conn, chat, user)?;
     conn.execute("DELETE FROM bans WHERE (chat_id,user_id)=(?1,?2)", [chat, user])?;
+    Ok(())
+}
+
+fn delete_member_appeals(conn: &Connection, chat: i64, user: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM join_rule_appeals WHERE (chat_id,user_id)=(?1,?2)",
+        [chat, user],
+    )?;
+    if has_table(conn, "join_rule_appeals_legacy")? {
+        conn.execute(
+            "DELETE FROM join_rule_appeals_legacy WHERE (chat_id,user_id)=(?1,?2)",
+            [chat, user],
+        )?;
+    }
     Ok(())
 }
 
@@ -279,27 +334,47 @@ impl Db {
         .await
     }
 
-    pub(crate) async fn reconcile_native_join_rule_unban(&self, chat: i64, user: i64, at: i64) -> Result<(), DbError> {
-        self.call(move |conn| {
+    pub(crate) async fn reconcile_native_join_rule_unban(
+        &self,
+        chat: i64,
+        user: i64,
+        event_at: i64,
+        now: i64,
+        reason: &'static str,
+    ) -> Result<Option<Vec<i64>>, DbError> {
+        self.change_join_rules(move |conn| {
+            if !recovery_ready(conn)? {
+                return Ok(None);
+            }
             let tx = conn.transaction()?;
+            let has_ban_hits = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM join_rule_hits
+                    WHERE (chat_id,user_id,action)=(?1,?2,'ban') AND first_at<=?3)",
+                params![chat, user, now],
+                |row| row.get::<_, bool>(0),
+            )?;
+            let suspended = has_ban_hits
+                .then(|| suspend_rules_for_member(&tx, chat, user, now, reason))
+                .transpose()?;
+            // A delayed event still suspends the matching rules. Preserve any later recorded ban.
             let near_join_rule = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM bans b WHERE (b.chat_id,b.user_id)=(?1,?2) AND b.banned_at<=?3 AND (
                     b.join_rule_id IS NOT NULL OR EXISTS (SELECT 1 FROM join_rule_hits h
                         WHERE (h.chat_id,h.user_id)=(b.chat_id,b.user_id) AND h.action='ban' AND h.last_at<=b.banned_at)
                 ))",
-                params![chat, user, at],
+                params![chat, user, event_at],
                 |row| row.get::<_, bool>(0),
             )?;
             if near_join_rule {
-                if recovery_ready(&tx)?
-                    && let Some(rule) = current_join_rule_ban(&tx, chat, user)?
-                {
-                    settle_rule_release(&tx, rule, chat, user, at)?;
+                if let Some(rule) = current_join_rule_ban(&tx, chat, user)? {
+                    settle_rule_release(&tx, rule, chat, user, now)?;
                 } else {
                     tx.execute("DELETE FROM bans WHERE (chat_id,user_id)=(?1,?2)", [chat, user])?;
+                    delete_member_appeals(&tx, chat, user)?;
                 }
             }
-            tx.commit()
+            tx.commit()?;
+            Ok(suspended)
         })
         .await
     }
@@ -309,7 +384,8 @@ impl Db {
             let mut stmt = conn.prepare_cached(&format!(
                 "SELECT r.id,r.traits,r.cutoff,r.state,h.chat_id,h.last_at FROM join_rule_hits h
                  JOIN bans b USING(chat_id,user_id) JOIN join_rules r ON r.id=h.rule_id
-                 LEFT JOIN join_rule_appeals a ON (a.user_id,a.rule_id)=(h.user_id,h.rule_id)
+                 LEFT JOIN join_rule_appeals a ON (a.rule_id,a.chat_id,a.user_id)=(h.rule_id,h.chat_id,h.user_id)
+                     AND (a.banned_at=h.last_at OR (a.banned_at IS NULL AND a.at>=h.last_at))
                  WHERE h.user_id=?1 AND h.action='ban' AND h.last_at BETWEEN ?2 AND ?3
                      AND {OWNED_BY_HIT} AND NOT {INDEPENDENT_CASE}
                  ORDER BY a.at IS NOT NULL,h.last_at DESC,r.id,h.chat_id",
@@ -336,23 +412,47 @@ impl Db {
 
     pub(crate) async fn claim_join_rule_appeal(&self, target: JoinRuleBan, now: i64) -> Result<bool, DbError> {
         self.call(move |conn| {
-            Ok(conn.execute(
-                "INSERT INTO join_rule_appeals(rule_id,chat_id,user_id,at)
-                 SELECT ?1,?2,?3,?4 WHERE NOT EXISTS (
-                     SELECT 1 FROM join_rule_appeals WHERE user_id=?3 AND at>?5
-                 ) ON CONFLICT(user_id,rule_id) DO NOTHING",
-                params![target.rule_id, target.chat, target.user, now, now.saturating_sub(DAY)],
-            )? != 0)
+            let tx = conn.transaction()?;
+            if tx.execute(
+                "INSERT INTO join_rule_appeal_rate(user_id,at) VALUES(?1,?2)
+                 ON CONFLICT(user_id) DO UPDATE SET at=excluded.at WHERE at<=?3",
+                params![target.user, now, now.saturating_sub(DAY)],
+            )? == 0
+            {
+                return Ok(false);
+            }
+            if tx.execute(
+                "INSERT INTO join_rule_appeals(rule_id,chat_id,user_id,at,banned_at) VALUES(?1,?2,?3,?4,?5)
+                 ON CONFLICT(user_id,rule_id,chat_id) DO UPDATE SET at=excluded.at,banned_at=excluded.banned_at
+                 WHERE coalesce(banned_at,at)<excluded.banned_at",
+                params![target.rule_id, target.chat, target.user, now, target.banned_at],
+            )? == 0
+            {
+                return Ok(false);
+            }
+            tx.commit()?;
+            Ok(true)
         })
         .await
     }
 
-    pub(crate) async fn has_join_rule_appeal(&self, target: JoinRuleBan) -> Result<bool, DbError> {
+    pub(crate) async fn has_join_rule_appeal(
+        &self,
+        target: JoinRuleBan,
+        card_banned_at: Option<i64>,
+    ) -> Result<bool, DbError> {
         self.call(move |conn| {
             conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM join_rule_appeals
-                    WHERE (rule_id,chat_id,user_id)=(?1,?2,?3) AND at>=?4)",
-                params![target.rule_id, target.chat, target.user, target.banned_at],
+                    WHERE (rule_id,chat_id,user_id)=(?1,?2,?3) AND banned_at IS ?5
+                        AND ((?5 IS NULL AND at>=?4) OR ?5=?4))",
+                params![
+                    target.rule_id,
+                    target.chat,
+                    target.user,
+                    target.banned_at,
+                    card_banned_at
+                ],
                 |row| row.get(0),
             )
         })
@@ -361,11 +461,18 @@ impl Db {
 
     pub(crate) async fn release_join_rule_appeal(&self, target: JoinRuleBan, now: i64) -> Result<(), DbError> {
         self.call(move |conn| {
-            conn.execute(
-                "DELETE FROM join_rule_appeals WHERE (rule_id,chat_id,user_id,at)=(?1,?2,?3,?4)",
-                params![target.rule_id, target.chat, target.user, now],
-            )?;
-            Ok(())
+            let tx = conn.transaction()?;
+            if tx.execute(
+                "DELETE FROM join_rule_appeals WHERE (rule_id,chat_id,user_id,at,banned_at)=(?1,?2,?3,?4,?5)",
+                params![target.rule_id, target.chat, target.user, now, target.banned_at],
+            )? != 0
+            {
+                tx.execute(
+                    "DELETE FROM join_rule_appeal_rate WHERE (user_id,at)=(?1,?2)",
+                    params![target.user, now],
+                )?;
+            }
+            tx.commit()
         })
         .await
     }

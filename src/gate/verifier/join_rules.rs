@@ -4,16 +4,27 @@ use crate::config::{JoinRulesMode, ModerationMode};
 use crate::db::Raid;
 use crate::db::join_rules::{JoinSnapshot, LiveJoinRule, LiveJoinRuleState};
 use crate::join_rules::{derive_traits, is_holdout};
+use crate::learner::Trigger;
 use crate::learner_features::{self, Identity};
+use tokio::sync::mpsc;
 
 use super::{
-    ButtonAction, DbError, InlineKeyboardMarkup, ProfileQueue, RaidChat, User, Verifier, button, prompt_options, texts,
+    ButtonAction, DbError, InlineKeyboardMarkup, ProfileQueue, Session, User, Verifier, button, prompt_options, texts,
+    user_name,
 };
 
 #[derive(Clone, Copy)]
 pub(crate) struct JoinObservation<'a> {
     pub at: i64,
     pub queue: Option<&'a ProfileQueue>,
+    pub learner: Option<&'a mpsc::Sender<Trigger>>,
+}
+
+pub(super) enum JoinRuleOutcome {
+    Continue,
+    Banned(i64),
+    RolledBack,
+    RollbackFailed(i64),
 }
 
 impl Verifier {
@@ -28,15 +39,74 @@ impl Verifier {
         Ok(rules)
     }
 
+    fn join_rule_enforcement_admin(&self, chat: i64, observation: JoinObservation<'_>) -> Option<i64> {
+        self.join_rule_notice_destination(chat).filter(|_| {
+            observation.learner.is_some_and(|sender| !sender.is_closed())
+                && self.settings.join_rule_learning()
+                && self.settings.join_rules == JoinRulesMode::Auto
+                && matches!(
+                    self.settings.moderation_mode_for(chat),
+                    ModerationMode::Enforce | ModerationMode::Confirmed
+                )
+        })
+    }
+
+    pub(super) async fn waits_for_join_rule_profile(
+        &self,
+        chat: i64,
+        user: &User,
+        observation: JoinObservation<'_>,
+    ) -> Result<bool, DbError> {
+        let Some(admin_chat) = self.join_rule_enforcement_admin(chat, observation) else {
+            return Ok(false);
+        };
+        if observation.queue.is_none() || !user.raw.is_object() || !learner_features::enabled(&self.settings, chat) {
+            return Ok(false);
+        }
+        let rules = self.eligible_join_rules(chat, user.id, observation.at).await?;
+        let identity = Identity::from(user).join_snapshot();
+        let candidates: Vec<_> = rules
+            .iter()
+            .filter(|rule| {
+                rule.state == LiveJoinRuleState::Active
+                    && rule
+                        .rule
+                        .identity_matches(&derive_traits(identity, None, user.id, rule.rule.cutoff))
+            })
+            .collect();
+        if !candidates.iter().any(|rule| rule.rule.needs_profile()) {
+            return Ok(false);
+        }
+        let active = self
+            .db
+            .filter_active_join_rules(
+                candidates.iter().map(|rule| rule.id).collect(),
+                chat,
+                user.id,
+                observation.at,
+            )
+            .await?;
+        let key = self.db.join_rule_holdout_key(admin_chat, observation.at).await?;
+        let has_identity_ban = candidates
+            .iter()
+            .any(|rule| !rule.rule.needs_profile() && active.contains(&rule.id) && !is_holdout(&key, rule.id, user.id));
+        Ok(self.join_rule_enforcement_admin(chat, observation).is_some()
+            && candidates.iter().any(|rule| {
+                rule.rule.needs_profile()
+                    && active.contains(&rule.id)
+                    && (!has_identity_ban || is_holdout(&key, rule.id, user.id))
+            }))
+    }
+
     pub(super) async fn apply_join_rules(
         &self,
         chat: i64,
         user: &User,
         observation: JoinObservation<'_>,
         sid: &str,
-        raid_chat: &RaidChat,
+        wait_for_profile: bool,
         raid: &mut Option<Raid>,
-    ) -> Option<i64> {
+    ) -> JoinRuleOutcome {
         let rules = self
             .eligible_join_rules(chat, user.id, observation.at)
             .await
@@ -47,29 +117,14 @@ impl Verifier {
         if rules.is_empty() {
             self.observe_direct_gate(chat, user, observation, raid.is_some(), false)
                 .await;
-            return None;
+            return JoinRuleOutcome::Continue;
         }
-        let can_enforce = self.settings.join_rules == JoinRulesMode::Auto
-            && matches!(
-                self.settings.moderation_mode_for(chat),
-                ModerationMode::Enforce | ModerationMode::Confirmed
-            );
         let identity = Identity::from(user).join_snapshot();
-        let active = |rule: &LiveJoinRule| can_enforce && rule.state == LiveJoinRuleState::Active;
         let identity_matches = |rule: &LiveJoinRule| {
             rule.rule
                 .identity_matches(&derive_traits(identity, None, user.id, rule.rule.cutoff))
         };
-        let has_identity_match = rules
-            .iter()
-            .any(|rule| active(rule) && !rule.rule.needs_profile() && identity_matches(rule));
-        let wait_for_profile = observation.queue.is_some()
-            && rules.iter().any(|rule| {
-                active(rule)
-                    && rule.rule.needs_profile()
-                    && identity_matches(rule)
-                    && (!has_identity_match || is_holdout(rule.id, user.id))
-            });
+        let wait_for_profile = wait_for_profile && self.join_rule_enforcement_admin(chat, observation).is_some();
         let profile = self
             .observe_direct_gate(chat, user, observation, raid.is_some(), wait_for_profile)
             .await;
@@ -80,9 +135,10 @@ impl Verifier {
             Ok(rules) => rules,
             Err(error) => {
                 tracing::warn!(chat_id = chat, user_id = user.id, %error, "could not refresh join rules");
-                return None;
+                return JoinRuleOutcome::Continue;
             }
         };
+        let admin_chat = self.join_rule_enforcement_admin(chat, observation);
         for rule in rules.iter() {
             let needs_profile = rule.rule.needs_profile();
             let (matches, timely) = if needs_profile {
@@ -93,89 +149,161 @@ impl Verifier {
                 (Some(identity_matches(rule)), true)
             };
             if matches == Some(true) {
-                if can_enforce && timely {
+                if admin_chat.is_some() && timely && rule.state == LiveJoinRuleState::Active {
                     matching.push(rule.id);
-                }
-                if !active(rule) || !timely {
+                } else {
                     shadows.push(rule.id);
                 }
             }
         }
-        if let Err(error) = self
-            .db
-            .record_join_rule_hits(shadows, chat, user.id, observation.at)
-            .await
-        {
-            tracing::warn!(chat_id = chat, user_id = user.id, %error, "could not record join rule shadow hits");
-        }
-        if matching.is_empty() {
-            return None;
-        }
+        self.record_join_rule_shadows(shadows, chat, user.id, observation.at)
+            .await;
+        let Some(admin_chat) = admin_chat.filter(|_| !matching.is_empty()) else {
+            return JoinRuleOutcome::Continue;
+        };
+        let key = match self.db.join_rule_holdout_key(admin_chat, observation.at).await {
+            Ok(key) => key,
+            Err(error) => {
+                tracing::warn!(%error, "could not load the join rule holdout key");
+                self.record_join_rule_shadows(matching, chat, user.id, observation.at)
+                    .await;
+                return JoinRuleOutcome::Continue;
+            }
+        };
+        // Keep sibling evidence at the join, even if the event clock leads the bot's clock.
+        let observed_at = observation.at.min(self.clock.unix_seconds());
         let select = || {
             self.db
-                .select_join_rule_ban(&matching, sid, chat, user.id, observation.at)
+                .select_join_rule_ban(key, &matching, sid, chat, user.id, observed_at)
         };
         let mut selected = match select().await {
             Ok(id) => id,
             Err(error) => {
                 tracing::warn!(chat_id = chat, user_id = user.id, %error, "could not select an active join rule");
-                return None;
+                return JoinRuleOutcome::Continue;
             }
         };
-        while let Some(id) = selected {
+        while let Some(candidate) = selected {
+            let id = candidate.rule_id;
             let ban_guard = self.join_rule_ban_lock(id).await;
-            match select().await {
-                Ok(Some(rule)) if rule == id => {}
+            let selection = match select().await {
+                Ok(Some(rule)) if rule.rule_id == id => rule,
                 Ok(current) => {
                     selected = current;
                     continue;
                 }
                 Err(error) => {
                     tracing::warn!(id, chat_id = chat, user_id = user.id, %error, "could not recheck active join rule");
-                    return None;
+                    return JoinRuleOutcome::Continue;
                 }
+            };
+            if self.join_rule_enforcement_admin(chat, observation).is_none() {
+                self.record_join_rule_shadows(matching, chat, user.id, observation.at)
+                    .await;
+                return JoinRuleOutcome::Continue;
             }
             match self.bot.ban_chat_member(chat, user.id, None).await {
                 Ok(true) => {}
                 Ok(false) => {
                     tracing::warn!(id, chat_id = chat, user_id = user.id, "Telegram declined join rule ban");
-                    return None;
+                    return JoinRuleOutcome::Continue;
                 }
                 Err(error) => {
                     tracing::warn!(id, chat_id = chat, user_id = user.id, %error, "join rule ban failed");
-                    return None;
+                    return JoinRuleOutcome::Continue;
                 }
             }
             // A raid can open while the profile or Telegram response is pending. Settlement
             // is still held by the join handler, so an active raid cannot close mid-accounting.
             let banned_at = self.clock.unix_seconds();
             let result = {
+                let raid_chat = self.raid_chat(chat);
                 let _joins = raid_chat.joins.lock().await;
                 if let Err(error) = self.attach_new_raid(raid, chat, user.id).await {
                     tracing::warn!(id, chat_id = chat, user_id = user.id, %error, "could not attach join rule ban to raid");
                 }
-                self.db
-                    .record_join_rule_ban(
-                        id,
+                let record = || {
+                    self.db.record_join_rule_ban(
+                        &selection,
                         chat,
                         user,
                         banned_at,
                         raid.as_ref().map(|raid| raid.id),
                         self.join_rule_notice_destination(chat).is_some(),
                     )
-                    .await
+                };
+                let mut result = record().await;
+                for _ in 0..3 {
+                    if result.is_ok() {
+                        break;
+                    }
+                    result = record().await;
+                }
+                result
+            };
+            let reason = match result {
+                Ok(reason) => reason,
+                Err(error) => {
+                    tracing::error!(id, chat_id = chat, user_id = user.id, %error, "could not record accepted join rule ban after retries");
+                    return match self.bot.unban_chat_member(chat, user.id, true).await {
+                        Ok(true) => JoinRuleOutcome::RolledBack,
+                        Ok(false) => {
+                            tracing::error!(
+                                id,
+                                chat_id = chat,
+                                user_id = user.id,
+                                "Telegram declined join rule ban rollback"
+                            );
+                            JoinRuleOutcome::RollbackFailed(id)
+                        }
+                        Err(error) => {
+                            tracing::error!(id, chat_id = chat, user_id = user.id, %error, "join rule ban rollback failed");
+                            JoinRuleOutcome::RollbackFailed(id)
+                        }
+                    };
+                }
             };
             drop(ban_guard);
-            match result {
-                Ok(Some(reason)) => self.announce_join_rule_suspensions(&[id], &reason).await,
-                Ok(None) => {}
+            if let Some(reason) = reason {
+                self.announce_join_rule_suspensions(&[id], &reason).await;
+            }
+            return JoinRuleOutcome::Banned(id);
+        }
+        JoinRuleOutcome::Continue
+    }
+
+    async fn record_join_rule_shadows(&self, ids: Vec<i64>, chat: i64, user: i64, at: i64) {
+        if let Err(error) = self.db.record_join_rule_hits(ids, chat, user, at).await {
+            tracing::warn!(chat_id = chat, user_id = user, %error, "could not record join rule shadow hits");
+        }
+    }
+
+    pub(super) async fn suspend_join_rules_after_pass(
+        &self,
+        session: &Session,
+        at: i64,
+        holdouts: &[i64],
+        admin: bool,
+    ) {
+        let suspended = if admin {
+            match self
+                .db
+                .suspend_join_rules_for_member(session.chat_id, session.user_id, at, texts::JOIN_RULE_LEGIT_REASON)
+                .await
+            {
+                Ok(ids) => ids,
                 Err(error) => {
-                    tracing::error!(id, chat_id = chat, user_id = user.id, %error, "could not record accepted join rule ban");
+                    tracing::warn!(chat_id = session.chat_id, user_id = session.user_id, %error, "could not suspend join rules after admin pass");
+                    Vec::new()
                 }
             }
-            return Some(id);
-        }
-        None
+        } else {
+            Vec::new()
+        };
+        self.announce_join_rule_suspensions(holdouts, texts::JOIN_RULE_HOLDOUT_REASON)
+            .await;
+        self.announce_join_rule_suspensions(&suspended, texts::JOIN_RULE_LEGIT_REASON)
+            .await;
     }
 
     pub(super) async fn announce_join_rule_suspensions(&self, ids: &[i64], reason: &str) {
@@ -226,6 +354,16 @@ impl Verifier {
 
     fn join_rule_notice_destination(&self, source: i64) -> Option<i64> {
         self.settings.admin_chat_id.filter(|&chat| chat != 0 && chat != source)
+    }
+
+    pub(super) async fn send_join_rule_rollback_alert(&self, rule: i64, chat: i64, user: &User) {
+        if let Some(destination) = self.join_rule_notice_destination(chat) {
+            let mention = texts::mention(user.id, &user_name(user));
+            let text = texts::join_rule_rollback_failed(rule, chat, &mention, user.id);
+            if let Err(error) = self.bot.send_message(destination, &text, Default::default()).await {
+                tracing::warn!(rule, chat_id = chat, user_id = user.id, %error, "join rule rollback alert failed");
+            }
+        }
     }
 
     pub(super) async fn send_join_rule_notice(&self, rule: i64, chat: i64, user: i64) -> Result<(), DbError> {

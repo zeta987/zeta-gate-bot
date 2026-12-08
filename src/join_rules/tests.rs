@@ -2,11 +2,13 @@ use super::*;
 
 #[test]
 fn holdout_is_stable_and_selects_about_one_tenth_per_rule() {
-    let user = 8_000_000_002;
-    assert!(!is_holdout(1, user));
-    assert!(is_holdout(2, user));
+    let key = [0x42; 32];
+    let user = 8_000_000_009;
+    assert!(is_holdout(&key, 1, user));
+    assert!(!is_holdout(&key, 2, user));
+    assert!(!is_holdout(&[0x43; 32], 1, user));
     for rule in [1, 2, 42] {
-        let count = (1..=10_000).filter(|&user| is_holdout(rule, user)).count();
+        let count = (1..=10_000).filter(|&user| is_holdout(&key, rule, user)).count();
         assert!((900..=1_100).contains(&count), "rule {rule} sampled {count}");
     }
 }
@@ -24,6 +26,7 @@ fn anchor_row(user: i64, at: i64, cohort: Cohort, shared_avatar: Option<bool>) -
         user,
         at,
         cohort,
+        recent_passer: false,
         traits: derive_traits(
             JoinIdentity {
                 premium: Some(true),
@@ -552,6 +555,7 @@ fn selects_at_most_three_rules_in_evidence_priority_order() {
                 user,
                 at,
                 cohort,
+                recent_passer: false,
                 traits: derive_traits(identity, Some(profile), user, CUTOFF),
             });
         }

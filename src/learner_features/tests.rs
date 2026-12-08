@@ -897,9 +897,8 @@ async fn raid_profile_queue_samples_only_modulo_five_and_caps_each_chat_minute()
     }
     assert_eq!(requests, expected);
     let calls = f.api.calls();
-    for method in ["restrictChatMember", "banChatMember"] {
-        assert_eq!(calls.iter().filter(|(name, _)| name == method).count(), 16);
-    }
+    assert_eq!(calls.iter().filter(|(name, _)| name == "banChatMember").count(), 16);
+    assert!(calls.iter().all(|(name, _)| name != "restrictChatMember"));
     assert!(calls.iter().all(|(name, _)| name != "getChat"));
     assert_eq!(
         f.db.learner_join_profile_accounts(f.settings.clone(), NOW + 60)

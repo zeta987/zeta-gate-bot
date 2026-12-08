@@ -279,7 +279,8 @@ impl Dispatcher {
                     .or(message.caption.as_deref())
                     .is_none_or(|text| !text.trim_start().starts_with('/')) =>
             {
-                self.on_join_rule_appeal(message).await
+                self.on_join_rule_appeal(message).await?;
+                Ok(())
             }
             _ => {
                 if group && (!message.new_chat_members.is_empty() || message.left_chat_member.is_some()) {

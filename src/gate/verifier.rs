@@ -20,6 +20,7 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+use self::join_rules::JoinRuleOutcome;
 use self::raid::RaidChat;
 use super::account::account_flag_with_profile;
 use super::capd::{CapClient, CapError};
@@ -525,8 +526,8 @@ impl Verifier {
             None => false,
         };
         let own = old.as_ref().or_else(|| previous.as_ref().filter(|_| unapplied));
-        let restore = match moderation_mute {
-            Some((_, restore)) => restore,
+        let restore = match &moderation_mute {
+            Some((_, restore)) => restore.clone(),
             None => choose_restore(old.as_ref().or(previous.as_ref()), own, member),
         };
         if let Some(old) = old
@@ -539,23 +540,54 @@ impl Verifier {
             safe(self.bot.delete_message(chat.id, prompt), "delete old prompt").await;
         }
         let restrict = || self.bot.restrict_chat_member(chat.id, user.id, &NO_PERMISSIONS, None);
-        let restricted = restrict().await;
-        self.attach_new_raid(&mut raid, chat.id, user.id).await?;
-        if matches!(restricted, Ok(true))
-            && let Some(observation) = observation
-            && let Some(rule) = self
-                .apply_join_rules(chat.id, user, observation, &sid, &raid_chat, &mut raid)
-                .await
+        let mut restricted = None;
+        if raid.is_none() {
+            restricted = Some(restrict().await);
+            self.attach_new_raid(&mut raid, chat.id, user.id).await?;
+        }
+        if let Some(observation) = observation
+            && restricted.as_ref().is_none_or(|result| matches!(result, Ok(true)))
         {
-            if let (Some(raid), Some(count)) = (&raid, threshold) {
-                // The next raid sweep can publish the group-level notice.
-                self.announce_raid_start_admin(raid, Some(count)).await;
+            let wait_for_profile = self.waits_for_join_rule_profile(chat.id, user, observation).await.unwrap_or_else(
+                |error| {
+                    tracing::warn!(chat_id = chat.id, user_id = user.id, %error, "could not check join rule profile wait");
+                    false
+                },
+            );
+            if restricted.is_none() && wait_for_profile {
+                restricted = Some(restrict().await);
             }
-            drop(settlement);
-            if let Err(error) = self.send_join_rule_notice(rule, chat.id, user.id).await {
-                tracing::warn!(chat_id = chat.id, user_id = user.id, %error, "join rule ban notice failed");
+            if restricted.as_ref().is_none_or(|result| matches!(result, Ok(true))) {
+                let outcome = self
+                    .apply_join_rules(chat.id, user, observation, &sid, wait_for_profile, &mut raid)
+                    .await;
+                match outcome {
+                    JoinRuleOutcome::Continue => {}
+                    JoinRuleOutcome::RolledBack => {
+                        // A Telegram ban may have removed the original verification mute.
+                        restricted = if raid.is_none() { Some(restrict().await) } else { None };
+                    }
+                    JoinRuleOutcome::Banned(_) | JoinRuleOutcome::RollbackFailed(_) => {
+                        if let (Some(raid), Some(count)) = (&raid, threshold) {
+                            // The next raid sweep can publish the group-level notice.
+                            self.announce_raid_start_admin(raid, Some(count)).await;
+                        }
+                        drop(settlement);
+                        match outcome {
+                            JoinRuleOutcome::Banned(rule) => {
+                                if let Err(error) = self.send_join_rule_notice(rule, chat.id, user.id).await {
+                                    tracing::warn!(chat_id = chat.id, user_id = user.id, %error, "join rule ban notice failed");
+                                }
+                            }
+                            JoinRuleOutcome::RollbackFailed(rule) => {
+                                self.send_join_rule_rollback_alert(rule, chat.id, user).await;
+                            }
+                            _ => unreachable!(),
+                        }
+                        return Ok(DirectJoin::RuleBanned);
+                    }
+                }
             }
-            return Ok(DirectJoin::RuleBanned);
         }
         let joins = raid_chat.joins.lock().await;
         self.attach_new_raid(&mut raid, chat.id, user.id).await?;
@@ -575,11 +607,10 @@ impl Verifier {
         };
         if let Some(raid) = raid {
             drop(joins);
-            // A joiner Telegram will not remove stays muted under a session that the raid sweep retries.
             let remove_or_mute = async {
                 if !self.ban_raid_joiner(&raid, user.id, None).await? {
                     let persisted = self.db.create_raid_removal_session(new_session).await;
-                    if !matches!(restricted, Ok(true)) {
+                    if !matches!(restricted, Some(Ok(true))) {
                         match restrict().await {
                             Ok(true) => {}
                             Ok(false) => {
@@ -606,7 +637,7 @@ impl Verifier {
             }
             return Ok(DirectJoin::Raid);
         }
-        match restricted {
+        match restricted.expect("a join outside a raid attempts a verification mute") {
             Ok(true) => {}
             Ok(false) => {
                 tracing::error!(
@@ -1350,7 +1381,7 @@ impl Verifier {
                 activity.record_outcome(&current, now, true);
             }
             drop(activity);
-            self.announce_join_rule_suspensions(&suspended, texts::JOIN_RULE_HOLDOUT_REASON)
+            self.suspend_join_rules_after_pass(&current, now, &suspended, admin.is_some())
                 .await;
             self.apply_pending_permission(id).await?;
             self.capture_gate(session, now, Event::Verified).await;
@@ -1364,7 +1395,7 @@ impl Verifier {
         if !passed {
             return Ok(false);
         }
-        self.announce_join_rule_suspensions(&suspended, texts::JOIN_RULE_HOLDOUT_REASON)
+        self.suspend_join_rules_after_pass(session, now, &suspended, admin.is_some())
             .await;
         if let Some(query_id) = guard_query(session) {
             safe(
@@ -1403,8 +1434,15 @@ impl Verifier {
         let Some(action) = self.db.pending_permission_action(id, now).await? else {
             return Ok(());
         };
-        if matches!(action.kind.as_str(), "moderation_restore" | "moderation_expiry_restore") {
-            let outcome = self.apply_moderation_restore(&action, now).await;
+        let restoration = match action.kind.as_str() {
+            "moderation_restore" | "moderation_expiry_restore" => {
+                Some(self.apply_moderation_restore(&action, now).await)
+            }
+            // Older versions queued an unmute after removal failed.
+            "raid_restore" => Some(PermissionActionResult::Cancelled),
+            _ => None,
+        };
+        if let Some(outcome) = restoration {
             self.db.finish_permission_action(id, action.attempts, outcome).await?;
             return Ok(());
         }
@@ -1640,7 +1678,7 @@ impl Verifier {
         else {
             return retry();
         };
-        let own_mute = is_our_mute(&member) && member.is_member && member.until_date == Some(payload.muted_until);
+        let own_mute = member.is_member && is_our_mute(&member) && member.until_date == Some(payload.muted_until);
         let released = (payload.after_unban || action.kind == "moderation_expiry_restore") && member.status == "member";
         if member.user.id != action.user_id || !(own_mute || released) {
             return Cancelled;

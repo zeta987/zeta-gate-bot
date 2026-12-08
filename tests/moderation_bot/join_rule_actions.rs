@@ -3,16 +3,19 @@ use rusqlite::{Connection, params};
 use super::learner::{admin_command, wait_for};
 use super::*;
 
+pub(super) const SECOND_SOURCE: i64 = -100_456;
+
 pub(super) async fn fixture(mode: &str, join_mode: &str) -> (tempfile::TempDir, Fixture, Connection) {
     let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
     let path = dir.path().join("join-rule-actions.db");
+    let allowed_chats = format!("{CHAT},{SECOND_SOURCE},{CARD_CHAT}");
     let fixture = Fixture::open_at(
         mode,
         true,
         &[
             ("LEARNER_MODE", "on"),
             ("JOIN_RULES", join_mode),
-            ("ALLOWED_CHAT_IDS", "-100123,-100999"),
+            ("ALLOWED_CHAT_IDS", allowed_chats.as_str()),
         ],
         &path,
     )
@@ -271,6 +274,8 @@ async fn join_rule_actions_command_picker_and_native_unban_suspend_rules() {
     fixture
         .dispatch("callback_query", callback(&button, ADMIN, CHAT, fixture.last_sent_id()))
         .await;
+    native_change(&fixture, 1087968824, SENDER + 2, "kicked", "left").await;
+    assert_eq!(state(&conn, native), "shadow");
     native_change(&fixture, ADMIN, SENDER + 2, "kicked", "left").await;
     assert_eq!(fixture.calls("unbanChatMember").len(), 2);
     for rule in [command, picker, native] {
@@ -288,6 +293,10 @@ async fn join_rule_actions_native_admin_release_and_moderation_decisions_suspend
     for (rule, target) in [(release, 50), (proof, 51), (legit, 52), (undo, 53)] {
         seed_hit(&conn, rule, target, "shadow");
     }
+    fixture.api.restrict_revoked.lock().unwrap().insert(ADMIN);
+    native_change(&fixture, ADMIN, SENDER, "restricted", "member").await;
+    assert_eq!(state(&conn, release), "shadow");
+    fixture.api.restrict_revoked.lock().unwrap().remove(&ADMIN);
     for account in [SENDER, SENDER + 1] {
         native_change(&fixture, account, account, "left", "member").await;
     }

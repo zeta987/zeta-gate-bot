@@ -97,38 +97,55 @@ impl Dispatcher {
                     .await;
             }
         }
-        if chat.kind == "supergroup"
-            && event.date > 0
+        let old = &event.old_chat_member;
+        let native_unban = chat.kind == "supergroup"
+            && old.user.id == user.id
             && event.from.id != self.bot.id
-            && event.old_chat_member.status == "kicked"
-            && new.status != "kicked"
-        {
-            self.moderation
-                .record_native_learner_unban(chat.id, user.id, event.date)
-                .await;
-        }
-        if chat.kind == "supergroup"
+            && old.status == "kicked"
+            && new.status != "kicked";
+        if native_unban {
+            let now = self.clock.unix_seconds();
+            if event.date > 0 {
+                self.moderation
+                    .record_native_learner_unban(chat.id, user.id, event.date)
+                    .await;
+            }
+            let reason = texts::JOIN_RULE_UNBAN_REASON;
+            // Telegram has already authorized the unban, including actions by other bots.
+            match self
+                .db
+                .reconcile_native_join_rule_unban(chat.id, user.id, event.date, now, reason)
+                .await
+            {
+                Ok(Some(ids)) => self.announce_join_rule_suspensions(ids, reason).await,
+                Ok(None) => {
+                    if !user.is_bot
+                        && !event.from.is_bot
+                        && event.from.id > 0
+                        && event.from.id != user.id
+                        && self.has_current_moderation_rights(chat.id, event.from.id).await
+                    {
+                        self.suspend_join_rules_for_human(chat.id, user.id, now, reason).await;
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(chat_id = chat.id, user_id = user.id, %error, "could not reconcile native join rule unban");
+                }
+            }
+        } else if chat.kind == "supergroup"
             && event.date > 0
-            && event.old_chat_member.user.id == user.id
+            && old.user.id == user.id
             && event.from.id > 0
             && event.from.id != self.bot.id
             && event.from.id != user.id
+            && new.status == "kicked"
+            && (old.status != "kicked" || old.until_date != new.until_date)
+            && let Err(error) = self
+                .db
+                .attribute_native_join_rule_reban(chat.id, user.id, event.date, event.from.id)
+                .await
         {
-            let old = &event.old_chat_member;
-            let result = if new.status == "kicked" && (old.status != "kicked" || old.until_date != new.until_date) {
-                self.db
-                    .attribute_native_join_rule_reban(chat.id, user.id, event.date, event.from.id)
-                    .await
-            } else if old.status == "kicked" && new.status != "kicked" {
-                self.db
-                    .reconcile_native_join_rule_unban(chat.id, user.id, event.date)
-                    .await
-            } else {
-                Ok(())
-            };
-            if let Err(error) = result {
-                tracing::warn!(chat_id = chat.id, user_id = user.id, %error, "could not reconcile join rule ban provenance");
-            }
+            tracing::warn!(chat_id = chat.id, user_id = user.id, %error, "could not attribute native join rule reban");
         }
         let by_user = (event.from.id > 0).then_some(event.from.id);
         if was_in && now_in {
@@ -144,22 +161,14 @@ impl Dispatcher {
             && event.from.id > 0
             && event.from.id != self.bot.id
             && event.from.id != user.id
+            && was_in
+            && now_in
+            && old.status == "restricted"
+            && matches!(new.status.as_str(), "member" | "administrator" | "creator")
+            && self.has_current_moderation_rights(chat.id, event.from.id).await
         {
-            let old_status = event.old_chat_member.status.as_str();
-            let manual_unban = old_status == "kicked" && new.status != "kicked";
-            let manual_release = was_in
-                && now_in
-                && old_status == "restricted"
-                && matches!(new.status.as_str(), "member" | "administrator" | "creator");
-            if (manual_unban || manual_release) && self.has_current_moderation_rights(chat.id, event.from.id).await {
-                let reason = if manual_unban {
-                    texts::JOIN_RULE_UNBAN_REASON
-                } else {
-                    texts::JOIN_RULE_LEGIT_REASON
-                };
-                self.suspend_join_rules_for_human(chat.id, user.id, event.date, reason)
-                    .await;
-            }
+            self.suspend_join_rules_for_human(chat.id, user.id, event.date, texts::JOIN_RULE_LEGIT_REASON)
+                .await;
         }
         let removed_member = was_in && event.old_chat_member.user.id == user.id && event.date > 0;
         let native_ban = removed_member
@@ -289,6 +298,7 @@ impl Dispatcher {
         let observation = (event.date > 0).then_some(JoinObservation {
             at: event.date,
             queue: self.moderation.profile_queue.as_deref(),
+            learner: self.learner.as_ref(),
         });
         self.verifier
             .start_direct_with_outcome(chat, user, Some(new), member_language, observation)
@@ -332,7 +342,7 @@ impl Dispatcher {
                 .private_start_at(sid, user, message.chat.id, message.date)
                 .await?;
             self.send_to_message(message, &text, markup.as_ref(), false).await?;
-        } else {
+        } else if !args.is_empty() || !self.on_join_rule_appeal(message).await? {
             let locale = self.private_fallback_locale(message);
             self.send_to_message(message, texts::group(locale).help_private, None, false)
                 .await?;

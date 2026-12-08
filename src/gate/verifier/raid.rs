@@ -286,11 +286,7 @@ impl Verifier {
     }
 
     pub(super) async fn announce_raid_start_admin(&self, raid: &Raid, threshold: Option<usize>) {
-        if let Some(chat) = self
-            .settings
-            .admin_chat_id
-            .filter(|&chat| chat != raid.chat_id && chat != 0)
-        {
+        if let Some(chat) = self.settings.admin_chat_id.filter(|&chat| chat != 0) {
             let text = texts::raid_start_card(raid.chat_id, &raid.trigger, threshold);
             safe(
                 self.bot.send_message(chat, &text, SendMessageOptions::default()),

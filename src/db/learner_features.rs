@@ -143,7 +143,7 @@ fn chat_key(conn: &Connection, chat: i64) -> rusqlite::Result<Option<Vec<u8>>> {
     .optional()
 }
 
-fn ensure_chat_key(conn: &Connection, chat: i64, now: i64) -> rusqlite::Result<Vec<u8>> {
+pub(super) fn ensure_chat_key(conn: &Connection, chat: i64, now: i64) -> rusqlite::Result<Vec<u8>> {
     if let Some(key) = chat_key(conn, chat)? {
         return Ok(key);
     }

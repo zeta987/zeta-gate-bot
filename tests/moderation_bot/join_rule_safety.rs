@@ -1,12 +1,12 @@
 use rusqlite::{Connection, params};
 use zeta_gate::clock::Clock;
-use zeta_gate::tg::types::User;
 
 use super::learner::{admin_command, wait_for};
 use super::*;
 
 const ACCOUNT: i64 = 8_000_000_001;
-const HOLDOUT: i64 = ACCOUNT + 1; // Enforced by rule 1, sampled by rule 2.
+const RULE_ONE_HOLDOUT: i64 = 8_000_000_009; // Held out by rule 1, enforced by rule 2.
+const LATER_RULE_HOLDOUT: i64 = 8_000_000_019; // Enforced by rule 1, held out by rules 2 and 3.
 const IDENTITY: &str = "latin_name+new_account+premium";
 const PROFILE: &str = "bio_destination+premium";
 const OTHER_CHAT: i64 = -100_456;
@@ -40,7 +40,8 @@ fn seed_rule(conn: &Connection, traits: &str, shadow_since: i64, activated: i64)
 
 fn seed_hit(conn: &Connection, rule: i64, chat: i64, user: i64, action: &str, first: i64, last: i64) {
     conn.execute(
-        "INSERT INTO join_rule_hits(rule_id,chat_id,user_id,action,first_at,last_at) VALUES(?1,?2,?3,?4,?5,?6)",
+        "INSERT INTO join_rule_hits(rule_id,chat_id,user_id,action,first_at,last_at,last_non_raid_ban_at)
+         VALUES(?1,?2,?3,?4,?5,?6,CASE WHEN ?4='ban' THEN ?6 END)",
         params![rule, chat, user, action, first, last],
     )
     .unwrap();
@@ -71,16 +72,21 @@ async fn join(fixture: &Fixture, chat: i64, id: i64) {
 }
 
 #[tokio::test]
-async fn a_matching_holdout_overrides_other_bans_and_all_pass_paths_suspend_its_rule() {
+async fn isolated_holdout_passes_suspend_their_own_rule() {
     for pass in ["proof", "bot admin", "native"] {
-        let (_temp, fixture, conn) = setup().await;
-        let enforcing = seed_rule(&conn, IDENTITY, NOW - HOUR, NOW - 1);
-        let sampled = seed_rule(&conn, "latin_name+no_username+premium", NOW - HOUR, NOW - 1);
-        assert_eq!((enforcing, sampled), (1, 2));
+        let (_temp, mut fixture, conn) = setup().await;
+        let sampled = seed_rule(&conn, IDENTITY, NOW - HOUR, NOW - 1);
+        assert_eq!(sampled, 1);
+        fixture.start_join_rule_learner();
 
-        join(&fixture, CHAT, HOLDOUT).await;
+        join(&fixture, CHAT, RULE_ONE_HOLDOUT).await;
         assert!(fixture.calls("banChatMember").is_empty());
-        let session = fixture.db.active_session(CHAT, HOLDOUT).await.unwrap().unwrap();
+        let session = fixture
+            .db
+            .active_session(CHAT, RULE_ONE_HOLDOUT)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(session.prompt_message_id.is_some());
         let hit: (i64, String, i64, String) = conn
             .query_row(
@@ -91,6 +97,25 @@ async fn a_matching_holdout_overrides_other_bans_and_all_pass_paths_suspend_its_
             .unwrap();
         assert_eq!(hit, (sampled, "holdout".into(), NOW, session.sid.clone()));
 
+        if pass == "proof" {
+            join(&fixture, OTHER_CHAT, RULE_ONE_HOLDOUT).await;
+            assert!(fixture.calls("banChatMember").is_empty());
+            let other = fixture
+                .db
+                .active_session(OTHER_CHAT, RULE_ONE_HOLDOUT)
+                .await
+                .unwrap()
+                .unwrap();
+            let sid: String = conn
+                .query_row(
+                    "SELECT holdout_sid FROM join_rule_hits WHERE rule_id=?1 AND chat_id=?2 AND action='holdout'",
+                    [sampled, OTHER_CHAT],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(sid, other.sid);
+        }
+
         fixture.clock.advance(Duration::from_secs(1));
         if pass == "native" {
             fixture
@@ -98,27 +123,31 @@ async fn a_matching_holdout_overrides_other_bans_and_all_pass_paths_suspend_its_
                     "chat_member",
                     json!({
                         "chat":group(CHAT),"from":user(ADMIN),"date":NOW+1,
-                        "old_chat_member":{"status":"restricted","user":user(HOLDOUT),"is_member":true},
-                        "new_chat_member":{"status":"member","user":user(HOLDOUT)}
+                        "old_chat_member":{"status":"restricted","user":user(RULE_ONE_HOLDOUT),"is_member":true},
+                        "new_chat_member":{"status":"member","user":user(RULE_ONE_HOLDOUT)}
                     }),
                 )
                 .await;
+        } else if pass == "bot admin" {
+            fixture
+                .dispatch(
+                    "callback_query",
+                    callback(
+                        &format!("g:p:{}", session.sid),
+                        ADMIN,
+                        CHAT,
+                        session.prompt_message_id.unwrap(),
+                    ),
+                )
+                .await;
         } else {
-            let admin = (pass == "bot admin").then(|| serde_json::from_value::<User>(user(ADMIN)).unwrap());
-            assert!(
-                fixture
-                    .verifier
-                    .finalize_pass(&session, None, admin.as_ref())
-                    .await
-                    .unwrap()
-            );
+            assert!(fixture.verifier.finalize_pass(&session, None, None).await.unwrap());
         }
         assert_eq!(
             fixture.db.get_session(&session.sid).await.unwrap().unwrap().status,
             "passed",
             "{pass}"
         );
-        assert_eq!(state(&conn, enforcing).0, "active", "{pass}");
         assert_eq!(
             state(&conn, sampled),
             ("suspended".into(), Some(HOLDOUT_REASON.into()), NOW - HOUR)
@@ -133,36 +162,118 @@ async fn a_matching_holdout_overrides_other_bans_and_all_pass_paths_suspend_its_
 }
 
 #[tokio::test]
-async fn a_confirmed_profile_holdout_also_overrides_an_identity_ban() {
+async fn an_identity_ban_records_every_matching_holdout_from_other_identity_rules() {
     let (_temp, mut fixture, conn) = setup().await;
-    seed_rule(&conn, IDENTITY, NOW - HOUR, NOW - 1);
-    let rule = seed_rule(&conn, PROFILE, NOW - HOUR, NOW - 1);
-    let (dispatcher, worker) = fixture.bot.clone().launch_profile_worker_for_lab();
-    fixture.bot = dispatcher;
-    fixture.api.wire.push_result(
-        "getChat",
-        Ok(json!({"id":HOLDOUT,"type":"private","first_name":"Example","bio":"t.me/example_seller"})),
+    let enforcing = seed_rule(&conn, IDENTITY, NOW - HOUR, NOW - 1);
+    let sampled = seed_rule(&conn, "latin_name+no_username+premium", NOW - HOUR, NOW - 1);
+    let also_sampled = seed_rule(&conn, "new_account+no_username+premium", NOW - HOUR, NOW - 1);
+    fixture.start_join_rule_learner();
+
+    join(&fixture, CHAT, LATER_RULE_HOLDOUT).await;
+
+    assert_eq!(fixture.calls("banChatMember").len(), 1);
+    assert!(
+        fixture
+            .db
+            .last_session(CHAT, LATER_RULE_HOLDOUT)
+            .await
+            .unwrap()
+            .is_none()
     );
+    assert_eq!(
+        recorded_actions(&conn),
+        [
+            (enforcing, "ban".into()),
+            (sampled, "holdout".into()),
+            (sampled, "shadow".into()),
+            (also_sampled, "holdout".into()),
+            (also_sampled, "shadow".into()),
+        ]
+    );
+}
 
-    join(&fixture, CHAT, HOLDOUT).await;
+fn recorded_actions(conn: &Connection) -> Vec<(i64, String)> {
+    conn.prepare("SELECT rule_id,action FROM join_rule_hits ORDER BY rule_id,action")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
 
-    assert_eq!(fixture.calls("getChat").len(), 1);
-    assert!(fixture.calls("banChatMember").is_empty());
-    assert!(fixture.db.active_session(CHAT, HOLDOUT).await.unwrap().is_some());
-    let hit: (i64, String) = conn
-        .query_row("SELECT rule_id,action FROM join_rule_hits", [], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })
-        .unwrap();
-    assert_eq!(hit, (rule, "holdout".into()));
-    worker.unwrap().abort();
+#[tokio::test]
+async fn mixed_identity_and_profile_matches_wait_for_both_bans_and_holdouts() {
+    for (account, identity_action, profile_action) in [
+        (RULE_ONE_HOLDOUT, "holdout", "ban"),
+        (LATER_RULE_HOLDOUT, "ban", "holdout"),
+    ] {
+        let (_temp, mut fixture, conn) = setup().await;
+        let identity = seed_rule(&conn, IDENTITY, NOW - HOUR, NOW - 1);
+        let profile = seed_rule(&conn, PROFILE, NOW - HOUR, NOW - 1);
+        fixture.start_join_rule_learner();
+        let (dispatcher, worker) = fixture.bot.clone().launch_profile_worker_for_lab();
+        fixture.bot = dispatcher;
+        fixture.api.wire.push_result(
+            "getChat",
+            Ok(json!({"id":account,"type":"private","first_name":"Example","bio":"t.me/example_seller"})),
+        );
+
+        join(&fixture, CHAT, account).await;
+
+        assert_eq!(fixture.calls("getChat").len(), 1);
+        assert_eq!(fixture.calls("banChatMember").len(), 1);
+        assert!(fixture.db.last_session(CHAT, account).await.unwrap().is_none());
+        let mut expected = vec![(identity, identity_action.into()), (profile, profile_action.into())];
+        let sampled = if identity_action == "holdout" {
+            identity
+        } else {
+            profile
+        };
+        expected.push((sampled, "shadow".into()));
+        expected.sort_unstable();
+        assert_eq!(recorded_actions(&conn), expected);
+        worker.unwrap().abort();
+    }
+}
+
+#[tokio::test]
+async fn an_unavailable_or_malformed_holdout_key_leaves_the_match_in_shadow() {
+    for corrupt in [false, true] {
+        let (_temp, mut fixture, conn) = setup().await;
+        let rule = seed_rule(&conn, IDENTITY, NOW - HOUR, NOW - 1);
+        if corrupt {
+            conn.execute_batch("PRAGMA ignore_check_constraints = ON").unwrap();
+            conn.execute(
+                "UPDATE learner_feature_chat_keys SET secret=X'00' WHERE chat_id=?1",
+                [CARD_CHAT],
+            )
+            .unwrap();
+        } else {
+            conn.execute("DELETE FROM learner_feature_chat_keys WHERE chat_id=?1", [CARD_CHAT])
+                .unwrap();
+            conn.execute_batch(&format!(
+                "CREATE TRIGGER reject_holdout_key BEFORE INSERT ON learner_feature_chat_keys WHEN NEW.chat_id={CARD_CHAT}
+                 BEGIN SELECT RAISE(ABORT, 'fixture cannot store the holdout key'); END;"
+            ))
+            .unwrap();
+        }
+        fixture.start_join_rule_learner();
+
+        join(&fixture, CHAT, ACCOUNT).await;
+
+        assert!(fixture.calls("banChatMember").is_empty());
+        let session = fixture.db.active_session(CHAT, ACCOUNT).await.unwrap().unwrap();
+        assert!(session.prompt_message_id.is_some());
+        assert_eq!(recorded_actions(&conn), [(rule, "shadow".into())]);
+    }
 }
 
 #[tokio::test]
 async fn a_pass_for_a_different_session_cannot_suspend_a_previously_matching_rule() {
-    let (_temp, fixture, conn) = setup().await;
+    let (_temp, mut fixture, conn) = setup().await;
     let rule = seed_rule(&conn, IDENTITY, NOW - HOUR, NOW - 1);
-    let account = ACCOUNT + 4; // Rule 1 samples this account.
+    fixture.start_join_rule_learner();
+    let account = RULE_ONE_HOLDOUT;
     join(&fixture, CHAT, account).await;
     let session = fixture.db.active_session(CHAT, account).await.unwrap().unwrap();
     assert_eq!(
@@ -179,9 +290,45 @@ async fn a_pass_for_a_different_session_cannot_suspend_a_previously_matching_rul
 }
 
 #[tokio::test]
+async fn bot_admin_pass_suspends_recorded_shadow_matches_but_proof_does_not() {
+    let (_temp, fixture, conn) = setup().await;
+    let rule = seed_rule(&conn, IDENTITY, NOW - HOUR, NOW - 1);
+    conn.execute("UPDATE join_rules SET state='shadow' WHERE id=?", [rule])
+        .unwrap();
+
+    join(&fixture, CHAT, ACCOUNT).await;
+    let proof = fixture.db.active_session(CHAT, ACCOUNT).await.unwrap().unwrap();
+    assert!(fixture.verifier.finalize_pass(&proof, None, None).await.unwrap());
+    assert_eq!(state(&conn, rule).0, "shadow");
+
+    let approved = ACCOUNT + 1;
+    join(&fixture, CHAT, approved).await;
+    let session = fixture.db.active_session(CHAT, approved).await.unwrap().unwrap();
+    fixture
+        .dispatch(
+            "callback_query",
+            callback(
+                &format!("g:p:{}", session.sid),
+                ADMIN,
+                CHAT,
+                session.prompt_message_id.unwrap(),
+            ),
+        )
+        .await;
+
+    assert_eq!(
+        fixture.db.get_session(&session.sid).await.unwrap().unwrap().status,
+        "passed"
+    );
+    let (state, reason, _) = state(&conn, rule);
+    assert_eq!(state, "suspended");
+    assert_eq!(reason.as_deref(), Some("它命中的帳號後來被判定為正常"));
+}
+
+#[tokio::test]
 async fn spike_breaker_counts_recent_distinct_accounts_across_groups_and_blocks_the_next_ban() {
     for (bans, shadow, expected) in [(11, 2, true), (11, 4, false), (9, 1, false)] {
-        let (_temp, fixture, conn) = setup().await;
+        let (_temp, mut fixture, conn) = setup().await;
         let start = NOW - 2 * HOUR;
         let activated = start + HOUR;
         let rule = seed_rule(&conn, IDENTITY, start, activated);
@@ -197,6 +344,7 @@ async fn spike_breaker_counts_recent_distinct_accounts_across_groups_and_blocks_
         }
         seed_hit(&conn, rule, OTHER_CHAT, 21, "ban", NOW - 10, NOW - 10);
         seed_hit(&conn, rule, CHAT, 51, "ban", NOW - HOUR - 1, NOW - HOUR - 1);
+        fixture.start_join_rule_learner();
 
         if expected {
             tokio::join!(join(&fixture, CHAT, ACCOUNT), join(&fixture, OTHER_CHAT, ACCOUNT + 2));

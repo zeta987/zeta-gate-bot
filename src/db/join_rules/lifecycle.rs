@@ -21,6 +21,7 @@ pub(crate) struct ActivationEvidence {
     pub hits: i64,
     pub removed: i64,
     pub controls: i64,
+    // Includes recent passers, who can veto without qualifying for the control minimum.
     pub matching_controls: i64,
 }
 
@@ -121,8 +122,9 @@ fn assess(
 
 fn shadow_hits(conn: &Connection, id: i64, shadow_since: i64, end: i64) -> rusqlite::Result<i64> {
     conn.prepare_cached(
-        "SELECT count(DISTINCT user_id) FROM join_rule_hits WHERE rule_id=?1 AND action='shadow'
-         AND first_at BETWEEN ?2 AND ?3",
+        "SELECT count(DISTINCT h.user_id) FROM join_rule_hits h JOIN join_rules r ON r.id=h.rule_id
+         WHERE h.rule_id=?1 AND h.action='shadow' AND h.first_at BETWEEN ?2 AND ?3
+             AND (NOT r.owner_reobserved OR h.first_at>?2)",
     )?
     .query_row(params![id, shadow_since, end], |row| row.get(0))
 }
@@ -236,14 +238,17 @@ impl Db {
             let Some(candidate) = shadow_candidates(&tx, Some(id))?.pop() else {
                 return Ok(ActivationResult::NotShadow);
             };
+            let (owner_reobserved, recycled): (bool, bool) = tx.query_row(
+                "SELECT owner_reobserved,shadow_since>created_at FROM join_rules WHERE id=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            if owner_reobserved {
+                return Ok(ActivationResult::Reobserve);
+            }
             let snapshots = episode_snapshots(&tx, &settings, now.saturating_sub(CONTROL_WINDOW), now, true)?;
             let episodes = derive_episodes(&snapshots, candidate.1.cutoff);
             let evidence = assess(&tx, &episodes, candidate, now)?;
-            let recycled: bool = tx.query_row(
-                "SELECT shadow_since>created_at FROM join_rules WHERE id=?1",
-                [id],
-                |row| row.get(0),
-            )?;
             let result = if evidence.matching_controls != 0 {
                 ActivationResult::ControlMatched
             } else if recycled && evidence.blocking_reasons().next().is_some() {
@@ -292,6 +297,24 @@ impl Db {
                  ELSE ?2 END WHERE id=?1",
             params![id, now],
         )? != 0)
+        })
+        .await
+    }
+
+    pub(crate) async fn reobserve_join_rule(&self, id: i64, now: i64) -> Result<bool, DbError> {
+        self.change_join_rules(move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let changed = tx.execute(
+                "UPDATE join_rules SET state='shadow',shadow_since=?2,state_changed_at=?2,
+                     suspension_reason=NULL,shadow_hourly_rate=NULL,owner_reobserved=1
+                 WHERE id=?1 AND state='suspended'",
+                params![id, now],
+            )? != 0;
+            if changed {
+                tx.execute("DELETE FROM join_rule_activation_checks WHERE rule_id=?1", [id])?;
+            }
+            tx.commit()?;
+            Ok(changed)
         })
         .await
     }

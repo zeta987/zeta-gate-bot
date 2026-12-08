@@ -278,7 +278,7 @@ impl Service {
         let fingerprint = inputs.fingerprint;
         let cutoff = self.settings.learner_new_account_id_cutoff;
         let (proposals, diagnostics) = tokio::task::spawn_blocking(move || {
-            join_rules::mine(&inputs.episodes, cutoff, &inputs.existing, &inputs.live)
+            join_rules::mine(&inputs.episodes, cutoff, &inputs.existing, &inputs.stored)
         })
         .await?;
         self.db

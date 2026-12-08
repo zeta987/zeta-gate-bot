@@ -135,29 +135,49 @@ An entry becomes confirmed after one explicit admin confirmation, or after votes
 
 ## Learned join rules
 
-At a gated direct join, the bot counts the arrival in the raid windows and mutes the new member before applying
-active join rules. Admins, members added by admins, and approved members are exempt. With `JOIN_RULES=auto`,
-Enforce and Confirmed groups can permanently ban matching joiners before creating a verification session or posting
-a prompt. The permanent ban takes precedence over the temporary raid removal. The 10% holdout and accounts with a
-current exemption from the matching rule continue through the ordinary gate. Shadow and Off groups record would-be
-hits and continue through the ordinary gate. A refused ban also returns the joiner to the ordinary gate. Profile
-rules may wait up to 1.5 seconds through the learner's rate-limited join lookup.
+At a gated direct join, the bot counts the arrival in the raid windows. Admins, members added by admins, approved
+members, Veterans, members with at least three clean messages, and prior direct verification passers in the same
+group are exempt from join rules. With `JOIN_RULES=auto`, `LEARNER_MODE=on`, and a separate admin chat configured,
+Enforce and Confirmed groups can permanently ban matching joiners before creating a verification session or posting a
+prompt while the learner is running. When enforcement is unavailable, including when the admin chat is the source
+group, hits are observational. A 10% holdout can keep one rule from banning a joiner. An eligible ban from another
+matching rule still applies. Would-be matches in Shadow and Off groups continue through the ordinary gate.
+
+The bot mutes an ordinary joiner before applying join rules. During a raid it first mutes the joiner only when a
+rule needs a bounded profile lookup, which may take up to 1.5 seconds. The permanent rule ban takes precedence
+over the 60-second raid removal. Rule bans during a raid are excluded from the spike breaker's hourly rate.
+If the temporary removal fails, the bot applies or keeps the verification mute and saves a pending direct session
+without sending a prompt. The raid sweep retries removal. If raid mode ends first, the session can expire without a
+strike. A refused mute still leaves a pending session for retry. The raid start and end cards both go to the
+configured admin chat, including when it is the raid group.
+
+A refused permanent ban returns the joiner to the usual gate or raid handling. After Telegram accepts a rule ban,
+the bot retries a failed database write up to three times. If the record still cannot be saved, it tries to lift
+the ban before returning the joiner to the usual gate or raid handling. If it cannot lift the ban, it alerts the
+admin chat to use `/unban` manually.
 
 For a successful ban, the bot removes the join service message and sends the configured admin chat a notice when
 that chat is separate from the source group. A rate-limited notice is retried once after Telegram's retry delay.
 The notice's individual unban button requires current ban rights in the source group and a current ban attributed
-to the specified rule. The notice and the rule's `/learned` entry also offer bulk unban to admin-chat administrators.
-Bulk unban suspends the rule and releases its current bans whose first hit was within the previous 24 hours.
-It keeps independent moderator bans in place and reports how many bans were released and kept.
+to the specified rule. The appeal card uses the same source-group authorization. The notice and the rule's `/learned`
+entry also offer bulk unban to admin-chat administrators. Bulk unban suspends the rule and considers its current
+bans whose first hit was within the previous 24 hours. The bot checks the administrator's ban rights once per
+source group during the batch. The kept count includes independent moderator bans and bans the administrator
+lacks permission to lift. The result reports permission lookup failures separately and leaves those bans in place.
+The bot retains the ban hit while the account still has a ban record and keeps the notice record for as long as
+the hit exists, so the individual unban button remains usable after the ordinary history window.
 
-A member released from a rule ban gets a 24-hour exemption from that rule in that group. A successful unban,
-an admin release, or a human legitimate or undo moderation decision suspends matching shadow or active rules across
-groups. See [Pattern learner](pattern-learner.md#join-rules) for activation thresholds and automatic safeguards.
+A member released from a rule ban gets a 24-hour exemption from all join rules in that group. When several active
+rules match a ban, the bot records one ban hit and records shadow hits for the other matching rules. A successful
+unban, admin approval from the gate prompt, or a human legitimate or undo moderation decision suspends matching
+shadow or active rules across groups. This includes a native unban by another actor, such as an admin bot or an
+anonymous admin. See [Pattern learner](pattern-learner.md#join-rules) for activation thresholds and automatic safeguards.
 
 An account with a current join-rule ban recorded in the previous 30 days can message the bot privately to appeal.
-The bot sends one card per account and rule to the admin chat, at most one card per account per 24 hours. The card
-shows the account, group and rule criteria. A moderator with current ban rights in the source group can release the
-ban from the card, which suspends the rule and starts the rejoin exemption. The bot replies in the account's
+A private `/start` without a payload also initiates an appeal. The bot sends one card per current rule ban for each
+account and group, with a limit of one new card per account per 24 hours across groups. The card shows the account,
+group and rule criteria. A moderator with current ban rights in the source group can release that ban from the card.
+Release clears its appeal so a later ban can be appealed under the same rate limit. The bot replies in the account's
 Telegram language or the source group's default if Telegram did not supply a language.
 
 The bot's description explains the appeal route. Add the same line to your group description so someone who was

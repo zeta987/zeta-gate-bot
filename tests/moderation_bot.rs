@@ -31,10 +31,14 @@ mod body_edits;
 mod carrier_differential;
 #[path = "moderation_bot/join_rule_actions.rs"]
 mod join_rule_actions;
+#[path = "moderation_bot/join_rule_buttons.rs"]
+mod join_rule_buttons;
 #[path = "moderation_bot/join_rule_recovery.rs"]
 mod join_rule_recovery;
 #[path = "moderation_bot/join_rule_safety.rs"]
 mod join_rule_safety;
+#[path = "moderation_bot/join_rule_spike_raid.rs"]
+mod join_rule_spike_raid;
 #[path = "moderation_bot/join_rules.rs"]
 mod join_rules;
 #[path = "moderation_bot/learner.rs"]
@@ -207,6 +211,15 @@ struct Fixture {
     db: Db,
     api: Arc<FixtureTelegram>,
     clock: Arc<TestClock>,
+    join_rule_learner: Option<AbortLearner>,
+}
+
+struct AbortLearner(tokio::task::AbortHandle);
+
+impl Drop for AbortLearner {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 impl Fixture {
@@ -235,6 +248,17 @@ impl Fixture {
             .unwrap(),
         );
         let db = Db::open(path).await.unwrap();
+        if path != Path::new(":memory:")
+            && let Some(chat) = settings.admin_chat_id
+        {
+            rusqlite::Connection::open(path)
+                .unwrap()
+                .execute(
+                    "INSERT OR IGNORE INTO learner_feature_chat_keys(chat_id,secret,created_at) VALUES(?1,?2,?3)",
+                    rusqlite::params![chat, &[0x42_u8; 32][..], NOW],
+                )
+                .unwrap();
+        }
         let api = Arc::new(FixtureTelegram::default());
         let bot = Bot::new(api.clone(), BOT, "fixture_gate_bot");
         let clock = Arc::new(TestClock::new(UNIX_EPOCH + Duration::from_secs(NOW as u64)));
@@ -268,7 +292,16 @@ impl Fixture {
             db,
             api,
             clock,
+            join_rule_learner: None,
         }
+    }
+
+    fn start_join_rule_learner(&mut self) -> tokio::task::AbortHandle {
+        let (dispatcher, task) = self.bot.clone().launch_learner_for_lab("http://127.0.0.1:1");
+        let abort = task.expect("join-rule learner enabled in fixture").abort_handle();
+        self.bot = dispatcher;
+        self.join_rule_learner = Some(AbortLearner(abort.clone()));
+        abort
     }
 
     async fn dispatch(&self, kind: &str, payload: Value) {

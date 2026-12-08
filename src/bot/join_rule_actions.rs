@@ -4,7 +4,8 @@ use crate::gate::verifier::resolve_private_locale;
 use crate::tg::types::{CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, SendMessageOptions};
 
 use super::commands::{accessible_callback_message, callback_button};
-use super::dispatch::{Dispatcher, HandlerResult};
+use super::dispatch::{Dispatcher, HandlerError, HandlerResult};
+use super::unban::join_rule_appeal_unban_data;
 use super::{targets, texts};
 
 pub(crate) fn append_join_rule_buttons(rows: &mut Vec<Vec<InlineKeyboardButton>>, rule: &ListedRule) {
@@ -12,6 +13,9 @@ pub(crate) fn append_join_rule_buttons(rows: &mut Vec<Vec<InlineKeyboardButton>>
     let mut row = Vec::new();
     if rule.can_approve_early {
         row.push(callback_button(texts::JOIN_RULE_APPROVE_BUTTON, format!("jr:a:{id}")));
+    }
+    if rule.state == "suspended" {
+        row.push(callback_button(texts::JOIN_RULE_REOBSERVE_BUTTON, format!("jr:s:{id}")));
     }
     row.push(callback_button(texts::JOIN_RULE_DISABLE_BUTTON, format!("jr:d:{id}")));
     row.push(callback_button(texts::JOIN_RULE_BULK_UNBAN_BUTTON, format!("jb:{id}")));
@@ -61,6 +65,11 @@ impl Dispatcher {
                 }
             },
             "d" if self.db.disable_join_rule(rule_id, now).await? => texts::join_rule_disabled(rule_id),
+            "s" if self.db.reobserve_join_rule(rule_id, now).await? => {
+                return self
+                    .join_rule_callback(query, &texts::join_rule_reobserved(rule_id))
+                    .await;
+            }
             _ => return self.join_rule_callback(query, texts::LEARNER_STALE).await,
         };
         let answer = self.join_rule_callback(query, &response).await;
@@ -73,12 +82,12 @@ impl Dispatcher {
         Ok(())
     }
 
-    pub(super) async fn on_join_rule_appeal(&self, message: &Message) -> HandlerResult {
+    pub(super) async fn on_join_rule_appeal(&self, message: &Message) -> Result<bool, HandlerError> {
         let Some(user) = message.from.as_ref().filter(|user| user.id > 0 && !user.is_bot) else {
-            return Ok(());
+            return Ok(false);
         };
         let Some(admin_chat) = self.settings.admin_chat_id.filter(|&id| id != 0 && id != user.id) else {
-            return Ok(());
+            return Ok(false);
         };
         let now = self.clock.unix_seconds();
         for appeal in self.db.join_rule_appeals_for(user.id, now).await? {
@@ -110,7 +119,7 @@ impl Dispatcher {
                 let markup = InlineKeyboardMarkup {
                     inline_keyboard: vec![vec![callback_button(
                         texts::JOIN_RULE_APPEAL_UNBAN_BUTTON,
-                        format!("jp:{}:{}:{}", ban.rule_id, ban.chat, ban.user),
+                        join_rule_appeal_unban_data(ban.rule_id, ban.chat, ban.user, ban.banned_at),
                     )]],
                 };
                 let sent = self
@@ -138,9 +147,9 @@ impl Dispatcher {
                 self.send_to_message(message, catalog.appeal_repeat, None, false)
                     .await?;
             }
-            break;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     pub(super) async fn suspend_join_rules_for_human(&self, chat: i64, user: i64, at: i64, reason: &'static str) {

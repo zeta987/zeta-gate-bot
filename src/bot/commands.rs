@@ -9,6 +9,7 @@ use crate::db::registry::RegistrySignal;
 use crate::db::{DbError, KickPrompt};
 use crate::gate::policy::{InitiatorCheck, TargetVerdict, check_initiator, check_target};
 use crate::learner_features::Event;
+use crate::tg::TgError;
 use crate::tg::types::{
     ButtonAction, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, SendMessageOptions, User,
 };
@@ -79,10 +80,13 @@ impl Dispatcher {
     }
 
     pub(super) async fn has_current_moderation_rights(&self, chat_id: i64, actor_id: i64) -> bool {
-        self.bot.get_chat_member(chat_id, actor_id).await.is_ok_and(|member| {
-            member.user.id == actor_id
-                && (member.status == "creator" || (member.status == "administrator" && member.can_restrict_members))
-        })
+        self.current_moderation_rights(chat_id, actor_id).await.unwrap_or(false)
+    }
+
+    pub(super) async fn current_moderation_rights(&self, chat_id: i64, actor_id: i64) -> Result<bool, TgError> {
+        let member = self.bot.get_chat_member(chat_id, actor_id).await?;
+        Ok(member.user.id == actor_id
+            && (member.status == "creator" || (member.status == "administrator" && member.can_restrict_members)))
     }
 
     pub(super) async fn cmd_raid(&self, message: &Message, args: &str) -> HandlerResult {

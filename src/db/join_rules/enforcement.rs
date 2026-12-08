@@ -1,13 +1,19 @@
 use super::lifecycle::legacy_shadow_hourly_rate;
-use super::recovery::has_join_rule_exemption;
 use super::{Db, DbError, MINING_INTERVAL, decode_rule};
 use crate::bot::texts;
+use crate::db::learner_features::ensure_chat_key;
 use crate::db::members::{JOIN_RULE_VETERAN_AGE, store_ban};
 use crate::join_rules::{JoinRule, is_holdout};
 use crate::tg::types::User;
 use rusqlite::{Connection, OptionalExtension, params};
 
 const NOTICE_ATTEMPTS: i64 = 2;
+
+pub(crate) struct SelectedJoinRuleBan {
+    pub rule_id: i64,
+    siblings: Vec<i64>,
+    observed_at: i64,
+}
 
 pub(crate) struct JoinRuleNotice {
     pub rule_id: i64,
@@ -24,16 +30,14 @@ pub(super) fn join_rule_exempt(conn: &Connection, chat: i64, user: i64, at: i64)
         "SELECT EXISTS(SELECT 1 FROM member_meta WHERE chat_id=?1 AND user_id=?2
              AND (approved OR clean_msgs>=3 OR join_rule_veteran OR passed_direct))
          OR EXISTS(SELECT 1 FROM members WHERE chat_id=?1 AND user_id=?2 AND joined_at<=?3)
-         OR EXISTS(SELECT 1 FROM sessions WHERE chat_id=?1 AND user_id=?2 AND kind='direct' AND status='passed')",
-        params![chat, user, at.saturating_sub(JOIN_RULE_VETERAN_AGE)],
+         OR EXISTS(SELECT 1 FROM sessions WHERE chat_id=?1 AND user_id=?2 AND kind='direct' AND status='passed')
+         OR EXISTS(SELECT 1 FROM join_rule_exemptions WHERE (chat_id,user_id)=(?1,?2) AND until>?4)",
+        params![chat, user, at.saturating_sub(JOIN_RULE_VETERAN_AGE), at],
         |row| row.get(0),
     )
 }
 
-fn active_for_member(conn: &Connection, rule: i64, chat: i64, user: i64, at: i64) -> rusqlite::Result<bool> {
-    if has_join_rule_exemption(conn, rule, chat, user, at)? {
-        return Ok(false);
-    }
+fn active_at(conn: &Connection, rule: i64, at: i64) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM join_rules WHERE id=?1 AND state='active' AND state_changed_at<=?2)",
         params![rule, at],
@@ -45,7 +49,7 @@ fn suspend_on_spike(conn: &Connection, rule: i64, at: i64) -> rusqlite::Result<O
     let bans: i64 = conn
         .prepare_cached(
             "SELECT count(DISTINCT user_id) FROM join_rule_hits WHERE rule_id=?1 AND action='ban'
-         AND last_at>?2 AND last_at<=?3",
+             AND last_non_raid_ban_at>?2 AND last_non_raid_ban_at<=?3",
         )?
         .query_row(params![rule, at.saturating_sub(MINING_INTERVAL), at], |row| row.get(0))?;
     if bans <= 10 {
@@ -87,14 +91,46 @@ impl Db {
         self.call(move |conn| join_rule_exempt(conn, chat, user, at)).await
     }
 
+    pub(crate) async fn filter_active_join_rules(
+        &self,
+        candidates: Vec<i64>,
+        chat: i64,
+        user: i64,
+        at: i64,
+    ) -> Result<Vec<i64>, DbError> {
+        self.call(move |conn| {
+            let mut active = Vec::new();
+            if join_rule_exempt(conn, chat, user, at)? {
+                return Ok(active);
+            }
+            for rule in candidates {
+                if active_at(conn, rule, at)? {
+                    active.push(rule);
+                }
+            }
+            Ok(active)
+        })
+        .await
+    }
+
+    pub(crate) async fn join_rule_holdout_key(&self, admin_chat: i64, at: i64) -> Result<[u8; 32], DbError> {
+        self.call(move |conn| {
+            ensure_chat_key(conn, admin_chat, at)?
+                .try_into()
+                .map_err(|_| rusqlite::Error::InvalidQuery)
+        })
+        .await
+    }
+
     pub(crate) async fn select_join_rule_ban(
         &self,
+        key: [u8; 32],
         matching: &[i64],
         sid: &str,
         chat: i64,
         user: i64,
         at: i64,
-    ) -> Result<Option<i64>, DbError> {
+    ) -> Result<Option<SelectedJoinRuleBan>, DbError> {
         let matching = matching.to_vec();
         let sid = sid.to_owned();
         self.call(move |conn| {
@@ -103,12 +139,12 @@ impl Db {
                 return Ok(None);
             }
             let mut ban = None;
-            let mut holdout = false;
+            let mut siblings = Vec::new();
             for rule in matching {
-                if !active_for_member(&tx, rule, chat, user, at)? {
+                if !active_at(&tx, rule, at)? {
                     continue;
                 }
-                if is_holdout(rule, user) {
+                if is_holdout(&key, rule, user) {
                     tx.execute(
                         "INSERT INTO join_rule_hits(rule_id,chat_id,user_id,action,first_at,last_at,holdout_sid)
                          VALUES(?1,?2,?3,'holdout',?4,?4,?5) ON CONFLICT(rule_id,chat_id,user_id,action)
@@ -116,26 +152,38 @@ impl Db {
                          WHERE excluded.last_at>=last_at",
                         params![rule, chat, user, at, sid],
                     )?;
-                    holdout = true;
+                    siblings.push(rule);
                 } else if ban.is_none() {
                     ban = Some(rule);
+                } else {
+                    siblings.push(rule);
                 }
             }
             tx.commit()?;
-            Ok(if holdout { None } else { ban })
+            Ok(ban.map(|rule_id| SelectedJoinRuleBan {
+                rule_id,
+                siblings,
+                observed_at: at,
+            }))
         })
         .await
     }
 
     pub(crate) async fn record_join_rule_ban(
         &self,
-        rule_id: i64,
+        selection: &SelectedJoinRuleBan,
         chat: i64,
         user: &User,
         at: i64,
         raid: Option<i64>,
         has_notice: bool,
     ) -> Result<Option<String>, DbError> {
+        let SelectedJoinRuleBan {
+            rule_id,
+            observed_at,
+            ref siblings,
+        } = *selection;
+        let siblings = siblings.clone();
         let user_id = user.id;
         let name = match user.last_name.as_deref().filter(|last| !last.is_empty()) {
             Some(last) if user.first_name.is_empty() => last.to_owned(),
@@ -145,13 +193,23 @@ impl Db {
         let username = user.username.clone();
         self.change_join_rules(move |conn| {
             let tx = conn.transaction()?;
+            // Settlement prevents a raid from closing before an accepted ban is recorded.
+            let non_raid_at = tx.query_row(
+                "SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM gate_raids
+                     WHERE chat_id=?1 AND started_at<=?2 AND ended_at IS NULL) THEN ?2 END",
+                params![chat, at],
+                |row| row.get::<_, Option<i64>>(0),
+            )?;
             let changed = tx.execute(
-                "INSERT INTO join_rule_hits(rule_id,chat_id,user_id,action,first_at,last_at) VALUES(?1,?2,?3,'ban',?4,?4)
-                 ON CONFLICT(rule_id,chat_id,user_id,action) DO UPDATE SET last_at=excluded.last_at
+                "INSERT INTO join_rule_hits(rule_id,chat_id,user_id,action,first_at,last_at,last_non_raid_ban_at)
+                 VALUES(?1,?2,?3,'ban',?4,?4,?5)
+                 ON CONFLICT(rule_id,chat_id,user_id,action) DO UPDATE SET last_at=excluded.last_at,
+                     last_non_raid_ban_at=coalesce(excluded.last_non_raid_ban_at,last_non_raid_ban_at)
                  WHERE excluded.last_at>last_at",
-                params![rule_id, chat, user_id, at],
+                params![rule_id, chat, user_id, at, non_raid_at],
             )?;
             let suspension = if changed > 0 {
+                super::record_join_rule_shadows(&tx, siblings, chat, user_id, observed_at, true)?;
                 store_ban(&tx, chat, user_id, &name, username.as_deref(), at, None)?;
                 tx.execute(
                     "UPDATE bans SET join_rule_id=?3 WHERE (chat_id,user_id)=(?1,?2)",
@@ -171,21 +229,22 @@ impl Db {
                         params![rule_id, chat, user_id, at],
                     )?;
                 }
-                suspend_on_spike(&tx, rule_id, at)?
+                if non_raid_at.is_some() {
+                    suspend_on_spike(&tx, rule_id, at)?
+                } else {
+                    None
+                }
             } else {
                 None
             };
             tx.commit()?;
             Ok(suspension)
-        }).await
+        })
+        .await
     }
 
     pub(crate) async fn due_join_rule_notices(&self, now: i64) -> Result<Vec<(i64, i64, i64)>, DbError> {
         self.call(move |conn| {
-            conn.execute(
-                "DELETE FROM join_rule_ban_notices WHERE attempt>=?1 AND retry_at<=?2",
-                params![NOTICE_ATTEMPTS, now],
-            )?;
             conn.prepare_cached(
                 "SELECT rule_id,chat_id,user_id FROM join_rule_ban_notices WHERE attempt<?1 AND retry_at<=?2
                  ORDER BY retry_at,rule_id,chat_id,user_id",
@@ -208,11 +267,12 @@ impl Db {
         self.call(move |conn| {
             let tx = conn.transaction()?;
             tx.execute(
-                "DELETE FROM join_rule_ban_notices AS n WHERE rule_id=?1 AND chat_id=?2 AND user_id=?3
+                "UPDATE join_rule_ban_notices AS n SET attempt=?4
+                 WHERE rule_id=?1 AND chat_id=?2 AND user_id=?3 AND attempt<?4
                      AND NOT EXISTS (SELECT 1 FROM bans b WHERE (b.chat_id,b.user_id,b.banned_at) =
                          (n.chat_id,n.user_id,n.banned_at) AND b.by_id IS NULL
                          AND (b.join_rule_id IS NULL OR b.join_rule_id=n.rule_id))",
-                params![rule_id, chat, user],
+                params![rule_id, chat, user, NOTICE_ATTEMPTS],
             )?;
             let claim = tx.query_row(
                 "UPDATE join_rule_ban_notices SET attempt=attempt+1,retry_at=?5
@@ -254,19 +314,24 @@ impl Db {
             ..
         } = notice;
         self.call(move |conn| {
-            if let Some(retry_at) = retry_at && attempt < NOTICE_ATTEMPTS {
+            if let Some(retry_at) = retry_at
+                && attempt < NOTICE_ATTEMPTS
+            {
                 conn.execute(
                     "UPDATE join_rule_ban_notices SET retry_at=?6 WHERE (rule_id,chat_id,user_id,banned_at,attempt)
                          =(?1,?2,?3,?4,?5)",
                     params![rule_id, chat, user, banned_at, attempt, retry_at],
                 )?;
             } else {
+                // Keep terminal notices with their hit while excluding them from future delivery retries.
                 conn.execute(
-                    "DELETE FROM join_rule_ban_notices WHERE (rule_id,chat_id,user_id,banned_at,attempt)=(?1,?2,?3,?4,?5)",
-                    params![rule_id, chat, user, banned_at, attempt],
+                    "UPDATE join_rule_ban_notices SET attempt=?6 WHERE (rule_id,chat_id,user_id,banned_at,attempt)
+                         =(?1,?2,?3,?4,?5)",
+                    params![rule_id, chat, user, banned_at, attempt, NOTICE_ATTEMPTS],
                 )?;
             }
             Ok(())
-        }).await
+        })
+        .await
     }
 }

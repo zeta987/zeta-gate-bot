@@ -1015,6 +1015,7 @@ pub(crate) const JOIN_RULE_BULK_UNBAN_BUTTON: &str = "🔓 解封近 24 小時�
 pub(crate) const JOIN_RULE_APPEAL_UNBAN_BUTTON: &str = "🔓 解除封鎖";
 pub(crate) const JOIN_RULE_APPROVE_BUTTON: &str = "✅ 提前啟用";
 pub(crate) const JOIN_RULE_DISABLE_BUTTON: &str = "⛔ 停用";
+pub(crate) const JOIN_RULE_REOBSERVE_BUTTON: &str = "🔄 重新觀察";
 pub(crate) const JOIN_RULE_UNBAN_REASON: &str = "管理員解除了它的封鎖";
 pub(crate) const JOIN_RULE_LEGIT_REASON: &str = "它命中的帳號後來被判定為正常";
 pub(crate) const JOIN_RULE_HOLDOUT_REASON: &str = "保留對照的成員通過了驗證";
@@ -1027,8 +1028,19 @@ pub(crate) fn join_rule_idle(id: i64) -> String {
     format!("💤 入群規則 #{id} 已 14 天沒有命中，回到影子模式。")
 }
 
-pub(crate) fn join_rule_bulk_unban(id: i64, n: usize, kept: usize) -> String {
-    format!("🔓 已解除入群規則 #{id} 近 24 小時的 {n} 筆封鎖（{kept} 筆另有管理員封鎖，維持不變）。")
+pub(crate) fn join_rule_bulk_unban(id: i64, n: usize, kept: usize, failed: usize) -> String {
+    let mut text =
+        format!("🔓 已解除入群規則 #{id} 近 24 小時的 {n} 筆封鎖（{kept} 筆另有管理員封鎖或你無權解除，維持不變）。");
+    if failed > 0 {
+        let _ = write!(text, "另有 {failed} 筆暫時無法確認權限，未解除，請稍後再試。");
+    }
+    text
+}
+
+pub(crate) fn join_rule_rollback_failed(id: i64, chat_id: i64, user: &str, user_id: i64) -> String {
+    format!(
+        "⚠️ 入群規則 #{id} 在群組 <code>{chat_id}</code> 封鎖了 {user}，但無法記錄也無法自動解除，請用 /unban {user_id} 手動處理。"
+    )
 }
 
 pub(crate) fn join_rule_appeal(id: i64, user: &str, chat_id: i64, labels: &str) -> String {
@@ -1057,6 +1069,10 @@ pub(crate) fn join_rule_approved(id: i64) -> String {
 
 pub(crate) fn join_rule_disabled(id: i64) -> String {
     format!("⛔ 入群規則 #{id} 已停用。")
+}
+
+pub(crate) fn join_rule_reobserved(id: i64) -> String {
+    format!("🔄 入群規則 #{id} 已回到影子模式重新觀察。")
 }
 
 pub(crate) fn join_rule_approval_refused(id: i64) -> String {

@@ -123,14 +123,15 @@ async fn matching_raid_join_records_shadow_without_changing_raid_removal() {
         assert_eq!(removal["user_id"], id);
         assert_eq!(removal["until_date"], NOW + 60);
     }
-    assert_eq!(fixture.calls("restrictChatMember").len(), 2);
+    assert!(fixture.calls("restrictChatMember").is_empty());
 }
 
 #[tokio::test]
 async fn active_identity_rule_bans_before_prompt_and_notifies_admins() {
     for mode in ["enforce", "confirmed"] {
-        let (_temp, fixture, conn) = setup(mode, &[]).await;
+        let (_temp, mut fixture, conn) = setup(mode, &LOCAL_LEARNER).await;
         let rule = seed_rule(&conn, IDENTITY_RULE, ACCOUNT, "active");
+        fixture.start_join_rule_learner();
         join(&fixture, ACCOUNT, ACCOUNT, "member").await;
 
         let mut service = message(501, ACCOUNT, "");
@@ -183,8 +184,9 @@ async fn active_identity_rule_bans_before_prompt_and_notifies_admins() {
 
 #[tokio::test]
 async fn active_identity_rule_exempts_admin_admin_added_and_approved_members() {
-    let (_temp, fixture, conn) = setup("enforce", &[]).await;
+    let (_temp, mut fixture, conn) = setup("enforce", &LOCAL_LEARNER).await;
     seed_rule(&conn, IDENTITY_RULE, ACCOUNT, "active");
+    fixture.start_join_rule_learner();
     let added = ACCOUNT + 1;
     let approved = ACCOUNT + 2;
     fixture.db.approve_member(CHAT, approved).await.unwrap();
@@ -206,8 +208,9 @@ async fn active_identity_rule_exempts_admin_admin_added_and_approved_members() {
 #[tokio::test]
 async fn active_rule_records_a_shadow_hit_when_either_switch_prevents_enforcement() {
     for (mode, global) in [("shadow", "auto"), ("off", "auto"), ("enforce", "shadow")] {
-        let (_temp, fixture, conn) = setup(mode, &[("JOIN_RULES", global)]).await;
+        let (_temp, mut fixture, conn) = setup(mode, &[("LEARNER_MODE", "on"), ("JOIN_RULES", global)]).await;
         let rule = seed_rule(&conn, IDENTITY_RULE, ACCOUNT, "active");
+        fixture.start_join_rule_learner();
         join(&fixture, ACCOUNT, ACCOUNT, "member").await;
 
         assert_eq!(hits(&conn), [(rule, ACCOUNT, "shadow".into(), NOW, NOW)]);
@@ -224,10 +227,56 @@ async fn active_rule_records_a_shadow_hit_when_either_switch_prevents_enforcemen
 }
 
 #[tokio::test]
+async fn active_identity_rule_stays_observational_without_learner_or_separate_admin_chat() {
+    for (settings, start_worker) in [
+        (vec![("LEARNER_MODE", "off")], false),
+        (vec![("LEARNER_MODE", "on")], false),
+        (vec![("LEARNER_MODE", "on"), ("ADMIN_CHAT_ID", "0")], true),
+        (vec![("LEARNER_MODE", "on"), ("ADMIN_CHAT_ID", "-100123")], true),
+    ] {
+        let (_temp, mut fixture, conn) = setup("enforce", &settings).await;
+        let rule = seed_rule(&conn, IDENTITY_RULE, ACCOUNT, "active");
+        if start_worker {
+            fixture.start_join_rule_learner();
+        }
+
+        join(&fixture, ACCOUNT, ACCOUNT, "member").await;
+
+        assert_eq!(hits(&conn), [(rule, ACCOUNT, "shadow".into(), NOW, NOW)]);
+        assert!(fixture.calls("banChatMember").is_empty());
+        let session = fixture.db.active_session(CHAT, ACCOUNT).await.unwrap().unwrap();
+        assert!(session.prompt_message_id.is_some());
+    }
+}
+
+#[tokio::test]
+async fn raid_start_and_end_cards_reach_admin_chat_when_it_is_the_source() {
+    let (_temp, fixture, _conn) = setup("off", &[("ADMIN_CHAT_ID", "-100123")]).await;
+    fixture.verifier.raid_on(CHAT).await.unwrap();
+    assert!(fixture.verifier.raid_off(CHAT).await.unwrap());
+
+    let sends = fixture.calls("sendMessage");
+    assert_eq!(sends.len(), 3);
+    assert!(sends.iter().all(|body| body["chat_id"] == CHAT));
+    assert!(
+        sends
+            .iter()
+            .any(|body| body["text"] == texts::raid_start_card(CHAT, "manual", None))
+    );
+    assert!(
+        sends
+            .iter()
+            .any(|body| body["text"] == texts::raid_end_card(CHAT, 0, 0, 0, 0))
+    );
+}
+
+#[tokio::test]
 async fn active_rule_ban_counts_in_existing_and_new_raids_without_a_temporary_removal() {
     for (already_active, expected_admin_sends) in [(true, 1), (false, 2)] {
-        let (_temp, fixture, conn) = setup("enforce", &[("RAID_JOINS_PER_MINUTE", "1")]).await;
+        let (_temp, mut fixture, conn) =
+            setup("enforce", &[("LEARNER_MODE", "on"), ("RAID_JOINS_PER_MINUTE", "1")]).await;
         let rule = seed_rule(&conn, IDENTITY_RULE, ACCOUNT, "active");
+        fixture.start_join_rule_learner();
         if already_active {
             fixture.verifier.raid_on(CHAT).await.unwrap();
         }
@@ -243,6 +292,7 @@ async fn active_rule_ban_counts_in_existing_and_new_raids_without_a_temporary_re
         let bans = fixture.calls("banChatMember");
         assert_eq!(bans.len(), 1);
         assert!(!bans[0].as_object().unwrap().contains_key("until_date"));
+        assert!(fixture.calls("restrictChatMember").is_empty());
         let sends = fixture.calls("sendMessage");
         assert_eq!(sends.len(), calls_before_join + expected_admin_sends);
         assert!(

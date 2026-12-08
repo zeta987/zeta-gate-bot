@@ -141,7 +141,7 @@ If `LLM_MODE` is not `off` but the primary key is missing, the AI stays off and 
 | `LEARNER_PROFILE_LOOKUPS_PER_HOUR` | `180` | Shared hourly budget for join-time, ordinary and trusted sample profile lookups. `0` disables lookups. |
 | `LEARNER_TRUSTED_SAMPLE_PER_DAY` | `30` | Maximum number of trusted profiles sampled per UTC day across moderated chats. `0` disables sampling. |
 | `LEARNER_NEW_ACCOUNT_ID_CUTOFF` | `8000000000` | Positive integer. The learner derives the new-account feature at mining time for Telegram user IDs at or above the cutoff. |
-| `JOIN_RULES` | `auto` | `auto` enables activation and enforcement according to each source group's moderation mode. `shadow` records would-be hits only and refuses activation. `off` disables join rules (no mining, hits or bans). Local mining and join-time profile collection require `LEARNER_MODE=on`. Other values are startup errors. |
+| `JOIN_RULES` | `auto` | `auto` enables activation and allows enforcement in Enforce or Confirmed groups while the learner is running. `shadow` records would-be hits only and refuses activation. `off` disables join rules (no mining, hits or bans). Local mining, join-time profile collection and enforcement require `LEARNER_MODE=on`. Other values are startup errors. |
 
 Local learner capture and join-rule mining run without `OPENAI_API_KEY` when `LEARNER_MODE=on` and
 `JOIN_RULES` is `auto` or `shadow`. AI phrase and feature proposals require `ADMIN_CHAT_ID` and `OPENAI_API_KEY`.

@@ -33,7 +33,7 @@ Only the creator, or an administrator with ban permission, in the **source group
 | `LEARNER_PROFILE_LOOKUPS_PER_HOUR` | `180` | Shared hourly limit for join-time and other background member profile lookups. `0` disables lookups. |
 | `LEARNER_TRUSTED_SAMPLE_PER_DAY` | `30` | Trusted member profiles sampled across moderated chats per UTC day. `0` disables sampling. |
 | `LEARNER_NEW_ACCOUNT_ID_CUTOFF` | `8000000000` | Positive integer cutoff used to derive the new-account feature at mining time. Telegram user IDs at or above the cutoff match. |
-| `JOIN_RULES` | `auto` | `auto` enables activation and enforcement according to the source group's moderation mode. `shadow` records would-be hits and refuses activation. `off` disables join rules. Local mining and join-time profile collection require `LEARNER_MODE=on`. |
+| `JOIN_RULES` | `auto` | `auto` enables activation and allows enforcement in Enforce or Confirmed groups with a separate admin chat while the learner is running. `shadow` records would-be hits and refuses activation. `off` disables join rules. Local mining, join-time profile collection and enforcement require `LEARNER_MODE=on`. |
 | `LEARNER_PROFILE_SIGNALS` | `on` | `on` records strong profile signals for the `/learned` counters. `off` stops recording new signals. |
 | `LEARNER_TIMEOUT_MS` | `120000` | Deadline per learner call in milliseconds, clamped to 1–300000. |
 
@@ -154,9 +154,10 @@ The miner pools 30 days of controls across groups and counts each control accoun
 or mature, risk-free passer episode vetoes the candidate, even if a newer episode missed. Posting does not disqualify
 a passer. The baseline uses episodes of members who posted cleanly, excluding positive and trusted episodes.
 
-The miner prefers smaller matching trait sets, avoids subsets and supersets of shadow or active rules and of rules
-already selected in the run, and creates up to three shadow rules per run. It announces each new rule in the
-configured admin chat. Admins, members added by admins, and approved members are exempt from join-rule matching.
+The miner prefers smaller matching trait sets, avoids subsets and supersets of all stored rules, including suspended
+and disabled rules, and avoids overlap with rules already selected in the run. It creates up to three shadow rules
+per run and announces each new rule in the configured admin chat. Admins, members added by admins, and approved
+members are exempt from join-rule matching.
 Returning members follow the normal gate with no join-rule hit if they were Veterans, have at least three clean
 messages, or previously passed direct verification in the same group. The exemption keeps previously observed
 Veteran status across repeated rejoins and retains the direct-pass marker when old sessions are pruned.
@@ -166,7 +167,8 @@ hit during shadow, five distinct matching moderator-removed accounts in the last
 least 30 known passer and trusted accounts. The evidence window is fixed at 30 days. Repeated verification
 rejections, unstarted timeouts, and raid joins can support proposals. Only moderator removals count toward the
 five-account activation requirement. Join-rule bans are excluded from positive evidence. A profile rule counts only
-controls with a qualifying join-time profile, and a match in any known control episode blocks activation.
+controls with a qualifying join-time profile. A matching eligible passer blocks activation as soon as they pass.
+Passes less than 24 hours old count toward the veto only. The same veto applies when an admin approves a new rule early.
 
 `/learned` lists join rules after feature rules and shows state and distinct shadow-hit accounts. `/digest` reports
 mining counts and the conditions holding each displayed shadow rule back. An administrator of the configured admin chat
@@ -174,29 +176,36 @@ can approve a shadow rule early if no current control matches, or disable a rule
 `JOIN_RULES=shadow`, all hits are observational and activation is refused. Local join-rule mining and activation
 run independently of the phrase learner's pause switch, proposal interval, LLM credentials and LLM call budget.
 
-In Enforce or Confirmed mode, an active rule can permanently ban a matching joiner before any verification prompt.
-A deterministic 10% holdout follows the ordinary gate and records a holdout hit. The selection uses FNV-1a over
-the rule and account IDs, so reconnecting or joining a different group does not change the selection for that rule.
-A holdout verification pass, including an admin release, immediately suspends the active rule across groups.
+In Enforce or Confirmed mode, with a separate admin chat configured and the learner running, an active rule can permanently
+ban a matching joiner before any verification prompt. Active rules record shadow hits when enforcement is unavailable.
+Each rule records a deterministic 10% holdout. Selection uses HMAC-SHA-256 over a dedicated holdout label and the rule
+and account IDs, keyed with the configured admin chat's existing learner HMAC secret. An account's assignment for a
+rule stays the same across source groups and restarts while that key stays in use. A match selected for a ban by any
+active rule is banned even if another matching rule records a holdout. Every other eligible rule that matched
+records a shadow hit for recovery. A holdout that proceeds through the ordinary
+gate and passes verification, including an admin release, immediately suspends the active rule across groups.
 Shadow and Off source groups only record would-be hits. Profile-dependent enforcement uses the join lookup budget
 and respects the Telegram rate-limit pause. An unavailable profile falls back to the ordinary gate. A late result
 can record a shadow hit. Profile capture requires the learner and a mode other than Off in the source chat.
 
-Each successful rule ban checks the number of distinct accounts the rule banned across groups in the last 60 minutes.
+Each successful rule ban outside a raid checks the number of distinct accounts the rule banned outside raids across
+groups in the last 60 minutes. The raid status at the time of a ban determines whether it counts.
 The rule is suspended when the count exceeds both 10 and three times its average hourly rate of distinct matches
 during its preceding shadow period. The shadow rate uses a minimum period of one hour. A rule approved early
 without shadow matches starts with a shadow rate of zero.
 
 The hourly lifecycle pass returns an active rule to shadow after 14 days without a ban, shadow or holdout hit.
 For a rule with no hits since activation, the 14 days start at activation. The bot notifies the admin chat and
-starts a fresh shadow period. Reactivation requires another 72 hours, fresh shadow hits and the usual activation
-checks. Early approval remains available for new proposals. Idle checks also run when existing rules can enforce
-with local mining turned off.
+starts a fresh shadow period. Admins can also return a suspended rule to shadow from `/learned` to observe it again.
+Reactivation requires another 72 hours, fresh shadow hits and the usual activation checks. Early approval remains
+available for new proposals. The bot also ages existing rules while the learner is off.
 
 A human decision that an account hit by a shadow or active rule is legitimate suspends the rule across all groups.
-An admin release, a legitimate or undo decision, and a successful unban qualify. A verification pass contributes
-to the passer controls. Suspended rules stay suspended until disabled. See [Moderation](moderation.md#learned-join-rules)
-for the ban notice, bulk unban, rejoin exemption and appeal controls.
+Admin approval from the gate prompt, a legitimate or undo decision, and a successful unban qualify. A native unban
+reported by Telegram also suspends rules that banned the account, including when the actor is an admin bot or an
+anonymous admin. The bot checks rule hits against its processing time for this suspension. A released account gets
+a 24-hour exemption from all join rules in that group. A verification pass contributes to the passer controls. See
+[Moderation](moderation.md#learned-join-rules) for the ban notice, bulk unban, rejoin exemption and appeal controls.
 
 ## Member sweep
 

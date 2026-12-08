@@ -2,7 +2,9 @@
 
 use std::collections::{HashMap, HashSet};
 
+use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
+use sha2::Sha256;
 
 use crate::feature_rules::{
     Cells, Cohort, MAX_BASELINE_RATE, MIN_ACCOUNTS, MIN_BASELINE, MIN_LIFT, MIN_TRUSTED, PREDICATES, PROPOSALS,
@@ -14,15 +16,15 @@ const MODIFIER_ACCOUNTS: usize = 10;
 const MODIFIER_DAYS: usize = 3;
 const MODIFIER_LIFT: f64 = 5.0;
 
-/// FNV-1a-64 over exactly 16 bytes: signed rule ID, then signed Telegram user ID,
-/// each encoded as eight little-endian two's-complement bytes. Chat is omitted so
-/// a member's assignment is the same in every group, including after a restart.
-pub(crate) fn is_holdout(rule: i64, user: i64) -> bool {
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for byte in rule.to_le_bytes().into_iter().chain(user.to_le_bytes()) {
-        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
-    }
-    hash.is_multiple_of(10)
+/// The persisted admin-chat key keeps assignments consistent across source groups and restarts.
+pub(crate) fn is_holdout(key: &[u8; 32], rule: i64, user: i64) -> bool {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts any key size");
+    mac.update(b"zeta-gate/join-rule-holdout/v1\0");
+    mac.update(&rule.to_be_bytes());
+    mac.update(&user.to_be_bytes());
+    let digest = mac.finalize().into_bytes();
+    let bucket = u64::from_be_bytes(digest[..8].try_into().expect("SHA-256 has a fixed-size digest"));
+    bucket.is_multiple_of(10)
 }
 
 #[derive(Clone, Copy)]
@@ -213,7 +215,7 @@ impl JoinRule {
         traits.0.matches_mask(self.mask)
     }
 
-    fn overlaps(self, other: Self) -> bool {
+    pub(crate) fn overlaps(self, other: Self) -> bool {
         let left = self.mask | implied_traits(self.mask);
         let right = other.mask | implied_traits(other.mask);
         let intersection = left & right;
@@ -272,6 +274,7 @@ pub(crate) struct Episode {
     pub user: i64,
     pub at: i64,
     pub cohort: Cohort,
+    pub recent_passer: bool,
     pub traits: JoinTraits,
 }
 
@@ -343,7 +346,9 @@ fn measure<'a>(rule: JoinRule, episodes: impl IntoIterator<Item = &'a Episode>) 
             observations.baseline_known += 1;
             observations.baseline_hits += usize::from(hit);
         } else {
-            controls.insert(episode.user);
+            if !episode.recent_passer {
+                controls.insert(episode.user);
+            }
             if episode.cohort == Cohort::Trusted {
                 trusted.insert(episode.user);
             }
@@ -437,7 +442,7 @@ pub(crate) fn mine(
     episodes: &[Episode],
     cutoff: i64,
     existing: &HashSet<String>,
-    live: &[JoinRule],
+    stored: &[JoinRule],
 ) -> (Vec<Proposal>, Diagnostics) {
     let episodes = distinct_gate_episodes(episodes);
     let mut diagnostics = Diagnostics::default();
@@ -453,7 +458,7 @@ pub(crate) fn mine(
                     diagnostics.candidates += 1;
                     if let Some(proposal) = measure(rule, episodes.iter().copied()).qualify(rule, &mut diagnostics) {
                         let key = rule.key();
-                        if !existing.contains(&key) && !live.iter().any(|other| rule.overlaps(*other)) {
+                        if !existing.contains(&key) && !stored.iter().any(|other| rule.overlaps(*other)) {
                             candidates.push((key, proposal));
                         }
                     }

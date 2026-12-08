@@ -279,7 +279,7 @@ impl Dispatcher {
         if !now_in {
             return Ok(());
         }
-        if event.date > 0 && event.old_chat_member.user.id == user.id {
+        let superseded_restore = if event.date > 0 && event.old_chat_member.user.id == user.id {
             self.db
                 .discard_pending_bans_before_join(
                     chat.id,
@@ -287,8 +287,10 @@ impl Dispatcher {
                     event.date,
                     new.is_member && crate::gate::permissions::is_verification_mute(new),
                 )
-                .await?;
-        }
+                .await?
+        } else {
+            None
+        };
         self.db
             .record_join(
                 chat.id,
@@ -362,7 +364,7 @@ impl Dispatcher {
             learner: self.learner.as_ref(),
         });
         self.verifier
-            .start_direct_with_outcome(chat, user, Some(new), member_language, observation)
+            .start_direct_with_outcome(chat, user, Some(new), member_language, observation, superseded_restore)
             .await?;
         Ok(())
     }

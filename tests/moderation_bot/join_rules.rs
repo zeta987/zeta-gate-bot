@@ -292,7 +292,15 @@ async fn active_rule_ban_counts_in_existing_and_new_raids_without_a_temporary_re
         let bans = fixture.calls("banChatMember");
         assert_eq!(bans.len(), 1);
         assert!(!bans[0].as_object().unwrap().contains_key("until_date"));
-        assert!(fixture.calls("restrictChatMember").is_empty());
+        let calls = fixture.api.wire.calls();
+        let writes: Vec<_> = calls
+            .iter()
+            .filter(|(method, body)| {
+                matches!(method.as_str(), "restrictChatMember" | "banChatMember") && body["user_id"] == ACCOUNT
+            })
+            .map(|(method, _)| method.as_str())
+            .collect();
+        assert_eq!(writes, ["restrictChatMember", "banChatMember"]);
         let sends = fixture.calls("sendMessage");
         assert_eq!(sends.len(), calls_before_join + expected_admin_sends);
         assert!(

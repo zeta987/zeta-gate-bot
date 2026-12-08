@@ -4,7 +4,7 @@ use zeta_gate::clock::Clock;
 use super::join_rule_actions::{native_change, seed_rule, state};
 use super::*;
 
-const ACCOUNT: i64 = 8_000_000_001;
+const ACCOUNT: i64 = 1_000_001;
 
 async fn open(path: &Path) -> Fixture {
     Fixture::open_at("enforce", true, &[("LEARNER_MODE", "on"), ("JOIN_RULES", "auto")], path).await
@@ -49,6 +49,7 @@ fn pending_count(conn: &Connection) -> i64 {
 
 async fn join(fixture: &Fixture) {
     let mut account = user(ACCOUNT);
+    account["first_name"] = json!("alice");
     account["is_premium"] = json!(true);
     fixture
         .dispatch(
@@ -113,6 +114,61 @@ fn member_checks(fixture: &Fixture) -> usize {
         .iter()
         .filter(|body| body["chat_id"] == CHAT && body["user_id"] == ACCOUNT)
         .count()
+}
+
+#[tokio::test]
+async fn sweep_retries_a_rate_limited_permanent_ban_after_retry_after() {
+    let (_dir, fixture, conn, _) = setup().await;
+    interrupt_in_flight_ban(&fixture).await;
+    fixture.api.wire.push_result(
+        "banChatMember",
+        Err(TgError {
+            retry_after: Some(120),
+            ..TgError::new(429, "fixture flood limit")
+        }),
+    );
+
+    fixture.verifier.sweep_once().await.unwrap();
+    assert_eq!(pending_count(&conn), 1, "a 429 must retain the pending ban");
+    assert_eq!(fixture.calls("banChatMember").len(), 1);
+    assert_eq!(member_checks(&fixture), 1);
+    assert!(fixture.api.restrictions.lock().unwrap().contains_key(&ACCOUNT));
+    assert!(fixture.calls("sendMessage").is_empty());
+
+    fixture.clock.advance(Duration::from_secs(119));
+    fixture.verifier.sweep_once().await.unwrap();
+    assert_eq!(fixture.calls("banChatMember").len(), 1);
+    assert_eq!(member_checks(&fixture), 1);
+
+    fixture.clock.advance(Duration::from_secs(1));
+    fixture.verifier.sweep_once().await.unwrap();
+    assert_eq!(fixture.calls("banChatMember").len(), 2);
+    assert_eq!(member_checks(&fixture), 2);
+    assert_eq!(pending_count(&conn), 0);
+    assert!(fixture.db.ban_record(CHAT, ACCOUNT).await.unwrap().is_some());
+    assert_eq!(restore_actions(&conn), 0);
+}
+
+#[tokio::test]
+async fn sweep_dismisses_only_definite_permanent_ban_refusals() {
+    for (result, deferred) in [
+        (Ok(json!(false)), false),
+        (Err(TgError::new(403, "fixture ban denied")), false),
+        (Err(TgError::new(302, "fixture unexpected result")), true),
+    ] {
+        let (_dir, fixture, conn, _) = setup().await;
+        interrupt_in_flight_ban(&fixture).await;
+        fixture.api.wire.push_result("banChatMember", result);
+        fixture.verifier.sweep_once().await.unwrap();
+        assert_eq!(
+            pending_count(&conn),
+            i64::from(deferred),
+            "only a definite refusal may discard the pending ban on this sweep"
+        );
+        assert_eq!(fixture.calls("sendMessage").len(), usize::from(!deferred));
+        assert_eq!(restore_actions(&conn), 0);
+        assert!(fixture.api.restrictions.lock().unwrap().contains_key(&ACCOUNT));
+    }
 }
 
 #[tokio::test]
@@ -204,6 +260,196 @@ async fn stage7_unknown_join_leaves_only_the_intent_and_stops_writes() {
                 || (method == "banChatMember" && body["user_id"] == ACCOUNT)
                 || (method == "sendMessage" && body["chat_id"] == CHAT && body.get("reply_markup").is_some())
         }));
+    }
+}
+
+#[tokio::test]
+async fn raid_rule_ban_with_unknown_outcome_leaves_the_joiner_muted() {
+    let (_dir, fixture, conn, _) = setup().await;
+    fixture.verifier.raid_on(CHAT).await.unwrap();
+    fixture
+        .api
+        .wire
+        .push_result("banChatMember", Err(TgError::new(503, "fixture ban response lost")));
+    fixture
+        .api
+        .wire
+        .push_result("getChatMember", Err(TgError::new(0, "fixture status lost")));
+    join(&fixture).await;
+
+    assert_eq!(pending_count(&conn), 1);
+    assert!(fixture.db.active_session(CHAT, ACCOUNT).await.unwrap().is_none());
+    let calls = fixture.api.wire.calls();
+    let writes: Vec<_> = calls
+        .iter()
+        .filter(|(method, body)| {
+            matches!(method.as_str(), "restrictChatMember" | "banChatMember") && body["user_id"] == ACCOUNT
+        })
+        .map(|(method, _)| method.as_str())
+        .collect();
+    assert_eq!(
+        writes,
+        ["restrictChatMember", "banChatMember"],
+        "the raid joiner must be muted before the only ban attempt"
+    );
+    assert_eq!(
+        fixture.api.restrictions.lock().unwrap()[&ACCOUNT]["permissions"]["can_send_messages"],
+        false
+    );
+}
+
+fn restore_actions(conn: &Connection) -> i64 {
+    conn.query_row(
+        "SELECT count(*) FROM permission_actions WHERE (chat_id,user_id)=(?1,?2) AND kind='join_rule_restore'",
+        [CHAT, ACCOUNT],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn suspended_rule_leaves_present_joiner_muted_and_alerts_admins_once() {
+    let (_dir, fixture, conn, rule) = setup().await;
+    interrupt_in_flight_ban(&fixture).await;
+    conn.execute("UPDATE join_rules SET state='suspended' WHERE id=?1", [rule])
+        .unwrap();
+
+    fixture.verifier.sweep_once().await.unwrap();
+    fixture.verifier.sweep_once().await.unwrap();
+    assert_eq!(pending_count(&conn), 0);
+    assert_eq!(
+        restore_actions(&conn),
+        0,
+        "the sweep must never queue a verification unmute"
+    );
+    assert_eq!(
+        fixture.calls("restrictChatMember").len(),
+        1,
+        "only the initial mute is allowed"
+    );
+    assert!(fixture.api.restrictions.lock().unwrap().contains_key(&ACCOUNT));
+
+    let messages = fixture.calls("sendMessage");
+    let alerts: Vec<_> = messages.iter().filter(|body| body["chat_id"] == CARD_CHAT).collect();
+    assert_eq!(alerts.len(), 1);
+    let text = alerts[0]["text"].as_str().unwrap();
+    assert!(text.contains(&format!("tg://user?id={ACCOUNT}")));
+    assert!(text.contains(&CHAT.to_string()));
+    assert!(text.contains("仍處於驗證禁言") && text.contains("請在 Telegram"));
+}
+
+#[tokio::test]
+async fn a_restricted_rejoin_carries_prior_permissions_into_the_gate_without_queuing_restore() {
+    let (_dir, fixture, conn, rule) = setup().await;
+    interrupt_in_flight_ban(&fixture).await;
+    conn.execute("UPDATE join_rules SET state='suspended' WHERE id=?1", [rule])
+        .unwrap();
+    fixture.clock.advance(Duration::from_secs(1));
+    let account = user(ACCOUNT);
+    let mut restricted = fixture.api.restrictions.lock().unwrap()[&ACCOUNT]["permissions"].clone();
+    restricted["status"] = json!("restricted");
+    restricted["is_member"] = json!(true);
+    restricted["until_date"] = json!(0);
+    restricted["user"] = account.clone();
+    fixture
+        .dispatch(
+            "chat_member",
+            json!({
+                "chat":group(CHAT),"from":account,"date":fixture.clock.unix_seconds(),
+                "old_chat_member":{"status":"left","user":account},
+                "new_chat_member":restricted
+            }),
+        )
+        .await;
+
+    let session = fixture.db.active_session(CHAT, ACCOUNT).await.unwrap().unwrap();
+    assert!(
+        session.restore_perms.is_none(),
+        "the gate must restore the original group defaults on pass"
+    );
+    assert_eq!(pending_count(&conn), 0);
+    assert_eq!(
+        restore_actions(&conn),
+        0,
+        "a new join must not queue a verification unmute"
+    );
+}
+
+#[tokio::test]
+async fn admin_release_controls_still_queue_the_pending_verification_mute_restore() {
+    for action in ["/unban", "ju", "jb", "jp", "native unban"] {
+        let (_dir, fixture, conn, rule) = setup().await;
+        interrupt_in_flight_ban(&fixture).await;
+        fixture.api.chat_admins.lock().unwrap().insert((CHAT, CENTER_ADMIN));
+        fixture.clock.advance(Duration::from_secs(1));
+
+        match action {
+            "/unban" => {
+                fixture
+                    .dispatch("message", message(501, ADMIN, &format!("/unban {ACCOUNT}")))
+                    .await
+            }
+            "ju" => {
+                fixture
+                    .dispatch(
+                        "callback_query",
+                        callback(&format!("ju:{rule}:{CHAT}:{ACCOUNT}"), ADMIN, CARD_CHAT, 501),
+                    )
+                    .await
+            }
+            "jb" => {
+                fixture
+                    .dispatch(
+                        "callback_query",
+                        callback(&format!("jb:{rule}"), CENTER_ADMIN, CARD_CHAT, 501),
+                    )
+                    .await
+            }
+            "jp" => {
+                // Telegram initially reports a ban for the appeal. By the time
+                // an admin acts, it reports the original verification mute.
+                fixture.api.banned.lock().unwrap().insert(ACCOUNT);
+                fixture
+                    .dispatch(
+                        "message",
+                        json!({"message_id":501,"date":NOW,"chat":{"id":ACCOUNT,"type":"private"},
+                           "from":user(ACCOUNT),"text":"/start"}),
+                    )
+                    .await;
+                let messages = fixture.calls("sendMessage");
+                let (index, button) = messages
+                    .iter()
+                    .enumerate()
+                    .find_map(|(index, body)| {
+                        body["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+                            .as_str()
+                            .filter(|data| data.starts_with("jp:"))
+                            .map(|data| (index, data))
+                    })
+                    .expect("the pending ban must be appealable");
+                fixture.api.banned.lock().unwrap().remove(&ACCOUNT);
+                fixture
+                    .dispatch(
+                        "callback_query",
+                        callback(button, ADMIN, CARD_CHAT, FIXTURE_SENT_ID_BASE + index as i64 + 1),
+                    )
+                    .await;
+            }
+            "native unban" => native_change(&fixture, ADMIN, ACCOUNT, "kicked", "left").await,
+            _ => unreachable!(),
+        }
+
+        assert_eq!(pending_count(&conn), 0, "{action}");
+        assert_eq!(
+            restore_actions(&conn),
+            1,
+            "{action} must queue the bot mute's restoration"
+        );
+        fixture.verifier.sweep_once().await.unwrap();
+        assert!(
+            !fixture.api.restrictions.lock().unwrap().contains_key(&ACCOUNT),
+            "{action}"
+        );
     }
 }
 
@@ -365,7 +611,7 @@ async fn stage7_pending_row_owns_member_actions_and_sweep() {
                 .any(|(method, body)| method == "banChatMember" && body.get("until_date").is_some()),
             "{action}"
         );
-        if matches!(action, "/unban" | "sweep released" | "sweep lost retry") {
+        if action == "/unban" {
             let restored = calls[before..].iter().any(|(method, body)| {
                 method == "restrictChatMember" && body["permissions"]["can_send_messages"] == true
             });
@@ -504,6 +750,18 @@ async fn exhausted_pending_bans_are_retained_for_thirty_days() {
         0,
         "exhausted pending rows must be pruned after the retention window"
     );
+    assert_eq!(
+        restore_actions(&conn),
+        0,
+        "pruning must never queue a verification unmute"
+    );
+    fixture.verifier.sweep_once().await.unwrap();
+    assert_eq!(
+        fixture.calls("restrictChatMember").len(),
+        1,
+        "only the initial mute is allowed"
+    );
+    assert!(fixture.api.restrictions.lock().unwrap().contains_key(&ACCOUNT));
 }
 
 #[tokio::test]
@@ -516,6 +774,62 @@ async fn same_second_duplicate_keeps_an_exhausted_pending_intent() {
     assert!(fixture.db.ban_record(CHAT, ACCOUNT).await.unwrap().is_none());
     assert_eq!(pending_count(&conn), 1);
     assert!(fixture.db.active_session(CHAT, ACCOUNT).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn rejoin_with_a_pending_ban_mutes_the_member_and_saves_prior_permissions() {
+    let (_dir, fixture, conn, _) = setup().await;
+    interrupt_in_flight_ban(&fixture).await;
+    conn.execute("UPDATE join_rule_pending_bans SET gate_restore=NULL", [])
+        .unwrap();
+    fixture.api.restrictions.lock().unwrap().remove(&ACCOUNT);
+
+    // The join event is no newer than the intent. The member had a separate
+    // restriction before the bot took ownership of the verification mute.
+    let account = user(ACCOUNT);
+    let mut event = json!({
+        "chat":group(CHAT),"from":account,"date":NOW,
+        "old_chat_member":{"status":"left","user":account},
+        "new_chat_member":{"status":"restricted","is_member":true,"user":account,
+            "until_date": NOW + 600, "can_send_messages":true, "can_send_photos":false}
+    });
+    fixture.dispatch("chat_member", event.clone()).await;
+    assert_eq!(
+        fixture.calls("restrictChatMember").len(),
+        2,
+        "a rejoin with no verification mute needs a new restriction before returning"
+    );
+    assert_eq!(
+        fixture.api.restrictions.lock().unwrap()[&ACCOUNT]["permissions"]["can_send_messages"],
+        false
+    );
+    assert_eq!(pending_count(&conn), 1);
+    assert!(fixture.db.active_session(CHAT, ACCOUNT).await.unwrap().is_none());
+    assert!(fixture.calls("banChatMember").is_empty());
+    assert!(fixture.calls("sendMessage").is_empty());
+
+    let mut muted = fixture.api.restrictions.lock().unwrap()[&ACCOUNT]["permissions"].clone();
+    muted["status"] = json!("restricted");
+    muted["is_member"] = json!(true);
+    muted["until_date"] = json!(0);
+    muted["user"] = account;
+    event["new_chat_member"] = muted;
+    fixture.dispatch("chat_member", event).await;
+    assert_eq!(
+        fixture.calls("restrictChatMember").len(),
+        2,
+        "a muted rejoiner needs no restriction"
+    );
+
+    fixture
+        .dispatch("message", message(501, ADMIN, &format!("/unban {ACCOUNT}")))
+        .await;
+    assert_eq!(restore_actions(&conn), 1);
+    fixture.verifier.sweep_once().await.unwrap();
+    let restored = &fixture.api.restrictions.lock().unwrap()[&ACCOUNT];
+    assert_eq!(restored["permissions"]["can_send_messages"], true);
+    assert_eq!(restored["permissions"]["can_send_photos"], false);
+    assert_eq!(restored["until_date"], NOW + 600);
 }
 
 #[tokio::test]
@@ -747,7 +1061,7 @@ async fn an_older_rule_bulk_action_cannot_release_a_newer_pending_ban() {
     interrupt_in_flight_ban(&fixture).await;
     drop(fixture);
     let fixture = reopen(&dir, true).await;
-    let old_rule = seed_rule(&conn, "suspended", ACCOUNT - 1);
+    let old_rule = seed_rule(&conn, "suspended", 1_000_002);
     conn.execute(
         "INSERT INTO join_rule_hits(rule_id,chat_id,user_id,action,first_at,last_at) VALUES(?1,?2,?3,'ban',?4,?4)",
         rusqlite::params![old_rule, CHAT, ACCOUNT, NOW - 1],
@@ -790,15 +1104,23 @@ async fn stage7_exhausted_status_lookups_alert_once() {
         fixture.verifier.sweep_once().await.unwrap();
         fixture.clock.advance(Duration::from_secs(60));
     }
+    fixture.clock.advance(Duration::from_secs(31 * 86_400));
+    fixture.verifier.sweep_once().await.unwrap();
+    fixture.db.prune(fixture.clock.unix_seconds()).await.unwrap();
     fixture.verifier.sweep_once().await.unwrap();
     assert_eq!(member_checks(&fixture), 6);
-    assert_eq!(pending_count(&conn), 1);
-    let alerts = fixture
-        .calls("sendMessage")
-        .iter()
-        .filter(|body| body["chat_id"] == CARD_CHAT)
-        .count();
-    assert_eq!(alerts, 1, "six failed status lookups must send one administrator alert");
+    assert_eq!(pending_count(&conn), 0);
+    let messages = fixture.calls("sendMessage");
+    let alerts: Vec<_> = messages.iter().filter(|body| body["chat_id"] == CARD_CHAT).collect();
+    assert_eq!(
+        alerts.len(),
+        1,
+        "exhausting lookups and later pruning must send one administrator alert"
+    );
+    let text = alerts[0]["text"].as_str().unwrap();
+    assert!(text.contains(&format!("tg://user?id={ACCOUNT}")));
+    assert!(text.contains(&CHAT.to_string()));
+    assert!(text.contains("仍處於驗證禁言") && text.contains("請在 Telegram"));
 }
 
 #[tokio::test]

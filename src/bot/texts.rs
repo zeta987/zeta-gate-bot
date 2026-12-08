@@ -1082,15 +1082,19 @@ pub(crate) fn join_rule_rollback_failed(id: i64, chat_id: i64, user: &str, user_
 
 pub(crate) fn join_rule_recovery_exhausted(id: i64, chat_id: i64, user_id: i64) -> String {
     format!(
-        "⚠️ 群組 <code>{chat_id}</code> 的入群規則 #{id} 已用盡封鎖確認次數。請確認 {} 的成員狀態。",
+        "⚠️ 群組 <code>{chat_id}</code> 的入群規則 #{id} 已用盡封鎖確認次數。請確認 {} 的成員狀態。\n\
+         若成員仍在群組且仍處於驗證禁言，請在 Telegram 手動解除禁言或移除成員。機器人會保留現有禁言。",
         mention(user_id, &user_id.to_string())
     )
 }
 
-pub(crate) fn join_rule_recovery_released(id: i64, chat_id: i64, user: &str) -> String {
-    format!(
-        "群組 <code>{chat_id}</code> 的入群規則 #{id} 已結束對 {user} 的封鎖確認。若仍有機器人套用的驗證禁言，將恢復原權限。"
-    )
+pub(crate) fn join_rule_recovery_dismissed(id: i64, chat_id: i64, user: &str, muted: bool) -> String {
+    let instruction = if muted {
+        "成員仍處於驗證禁言，請在 Telegram 手動解除禁言或移除成員。"
+    } else {
+        "成員仍在群組，請在 Telegram 確認是否應允許成員留下。"
+    };
+    format!("⚠️ 群組 <code>{chat_id}</code> 的入群規則 #{id} 已結束對 {user} 的封鎖確認。{instruction}")
 }
 
 pub(crate) fn join_rule_appeal(id: i64, user: &str, chat_id: i64, labels: &str) -> String {

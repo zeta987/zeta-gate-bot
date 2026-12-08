@@ -51,8 +51,10 @@ The joiner who crossed the threshold and later gated joiners are subject to a 60
 
 If Telegram refuses a raid removal, the gate keeps the joiner muted while the sweep retries. After the raid ends, opening the bot conversation or verification page clears the raid-pending state so the session continues normally and a later pass or explicit rejection counts like any other resolved outcome. If the raid-pending session instead ends by timeout (including a pre-raid prompted session), the gate applies a 60-second removal with neither a failure nor a strike, and leaving before removal adds no failure either. The group receives a public verification-timeout notice only if that removal succeeds; if Telegram still refuses it, the gate stays quiet in the group, lifts the mute through the permission-action retry queue (restoring saved permissions or keeping any active moderation mute), and sends one notice to the configured admin chat.
 
-If Telegram cannot confirm a permanent join-rule ban, the pending-ban sweep handles the joiner. It creates no
-verification or raid-removal session and can retry the permanent ban once or restore a mute applied by the bot.
+If Telegram cannot confirm a permanent join-rule ban, the pending-ban sweep handles the joiner. A direct join
+event that still has a pending ban gets a verification mute if needed and creates no verification or raid-removal
+session. The sweep can make one follow-up ban request that may take effect. A 429 defers it until the retry is due.
+If the sweep stops trying to ban a member who is still muted, an admin must decide whether to unmute or remove them.
 
 A single bilingual notice stays in the group for the raid. If sending it fails, the next eligible sweep makes one more attempt after Telegram's `retry_after` delay, if given. The bot deletes the notice when the raid ends.
 

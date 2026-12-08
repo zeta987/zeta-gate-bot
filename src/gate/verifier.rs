@@ -473,7 +473,7 @@ impl Verifier {
         member: Option<&ChatMember>,
         member_language: Option<&str>,
     ) -> Result<(), VerifierError> {
-        self.start_direct_with_outcome(chat, user, member, member_language, None)
+        self.start_direct_with_outcome(chat, user, member, member_language, None, None)
             .await
             .map(|_| ())
     }
@@ -485,8 +485,35 @@ impl Verifier {
         member: Option<&ChatMember>,
         member_language: Option<&str>,
         observation: Option<JoinObservation<'_>>,
+        superseded_restore: Option<String>,
     ) -> Result<DirectJoin, VerifierError> {
+        let restrict = || self.bot.restrict_chat_member(chat.id, user.id, &NO_PERMISSIONS, None);
         if self.db.has_pending_join_rule_ban(chat.id, user.id).await? {
+            if member.is_none_or(|member| !is_verification_mute(member)) {
+                let now = self.clock.unix_seconds();
+                let restore = match self
+                    .db
+                    .moderation_mute(chat.id, user.id)
+                    .await?
+                    .filter(|(until, _)| *until > now)
+                {
+                    Some((_, restore)) => restore,
+                    None => member.and_then(restriction_snapshot),
+                };
+                match restrict().await {
+                    Ok(true) => {
+                        self.db
+                            .remember_pending_gate_mute(chat.id, user.id, restore.as_deref())
+                            .await?
+                    }
+                    result => tracing::warn!(
+                        chat_id = chat.id,
+                        user_id = user.id,
+                        ?result,
+                        "could not mute rejoiner with a pending rule ban"
+                    ),
+                }
+            }
             return Ok(DirectJoin::RuleBanUnknown);
         }
         let sid = random_token::<18>()?;
@@ -538,7 +565,7 @@ impl Verifier {
         let own = old.as_ref().or_else(|| previous.as_ref().filter(|_| unapplied));
         let restore = match &moderation_mute {
             Some((_, restore)) => restore.clone(),
-            None => match queued_restore {
+            None => match superseded_restore.or(queued_restore) {
                 Some(restore) => (restore != "null").then_some(restore),
                 None => choose_restore(old.as_ref().or(previous.as_ref()), own, member),
             },
@@ -552,7 +579,6 @@ impl Verifier {
         {
             safe(self.bot.delete_message(chat.id, prompt), "delete old prompt").await;
         }
-        let restrict = || self.bot.restrict_chat_member(chat.id, user.id, &NO_PERMISSIONS, None);
         let mut restricted = None;
         if raid.is_none() {
             restricted = Some(restrict().await);
@@ -579,7 +605,8 @@ impl Verifier {
                         JoinRuleGate {
                             sid: &sid,
                             wait_for_profile,
-                            muted_restore: matches!(&restricted, Some(Ok(true))).then_some(restore.as_deref()),
+                            restricted: &mut restricted,
+                            restore: restore.as_deref(),
                         },
                         &mut raid,
                     )

@@ -173,23 +173,30 @@ number of additional rules. An open manual raid with rule bans gets an interim c
 24 hours thereafter. Both cards can lift bans still attributed to that raid, including bans made more than
 24 hours ago. The ordinary `/learned` buttons and private appeals remain available.
 
-The bot saves a pending ban in SQLite before asking Telegram to apply it. A refusal, including a 429
-rate limit, clears the record and resumes normal gate or raid handling. If the ban request times out or
-returns a server error, the bot checks membership once. It records a confirmed permanent ban or resumes
-normal join handling after a confirmed refusal. If the status is still unknown, the pending record is
+The bot applies the verification mute before a permanent rule ban, including during a raid. If it
+cannot apply the mute, it skips the rule ban. It saves a pending ban in SQLite before asking Telegram
+to apply it. A refusal on the initial request, including a 429 rate limit, clears the record and resumes normal gate or raid
+handling. If the ban request times out or returns a server error, the bot checks membership once.
+It records a confirmed permanent ban or resumes normal join handling after a confirmed refusal.
+If the status is still unknown, the pending record is
 the only state for that join. The bot creates no gate or raid-removal session, sends no prompt, and makes
 no further permission or ban changes for that joiner. The same applies when a rollback response leaves
 the outcome unknown.
 
 The pending-ban sweep continues after restart. For members still in the group, it checks that the rule
-can still enforce, including exemptions, holdout assignment and any administrator release. It makes at
-most one additional permanent ban request. When the rule can no longer ban the member or that request
-is refused, the bot clears the record, queues restoration only for a mute it applied, and alerts the
-admin chat. There is no late gate prompt. The sweep clears the record for a member who left. Inconclusive
-lookups are retried up to six times, spaced at least 60 seconds apart. The bot alerts administrators when
-the attempts are exhausted. After 30 days an exhausted record can be pruned. Any remaining bot mute is
-handed to the permission queue, which checks the member's current Telegram status before restoring it.
-A newer join or an independently confirmed ban supersedes an older intent.
+can still enforce, including exemptions, holdout assignment and any administrator release. It can send
+one additional permanent ban request that may take effect. If that request gets a 429, the bot keeps
+the intent and can try again after Telegram's `retry_after` delay, with a minimum wait of 60 seconds.
+Other uncertain results defer the membership check. When the rule can no longer ban the member or the
+request gets a definite refusal, the bot clears the record and sends one alert to the admin chat. A member still under the
+verification mute stays muted. The alert asks an admin to unmute or remove that member in Telegram.
+There is no late gate prompt. The sweep clears the record for a member who left. The sweep allows up
+to six unresolved attempts, including 429 deferrals, spaced at least 60 seconds apart. When attempts run out, the bot sends one
+alert asking admins to check the member's status and decide what to do. After 30 days an exhausted
+record can be pruned. Any remaining verification mute stays in place. The permission queue restores a
+pending ban's bot-applied mute only after an administrator authorizes release. A newer join or an
+independently confirmed ban supersedes an older intent. If a direct join event still has a pending
+intent, the bot applies any missing verification mute and stores the prior permissions on that intent.
 
 During join handling, a successful ban removes the join service message. Confirmed bans count toward
 the raid summary if their raid is still active. The bot sends individual notices for bans outside raids

@@ -35,7 +35,8 @@ pub(super) enum JoinRuleOutcome {
 pub(super) struct JoinRuleGate<'a> {
     pub sid: &'a str,
     pub wait_for_profile: bool,
-    pub muted_restore: Option<Option<&'a str>>,
+    pub restricted: &'a mut Option<Result<bool, TgError>>,
+    pub restore: Option<&'a str>,
 }
 
 impl Verifier {
@@ -243,9 +244,27 @@ impl Verifier {
                     return JoinRuleOutcome::Continue;
                 }
             }
+            if gate.restricted.is_none() {
+                // A lost ban response can leave a present member without a gate session.
+                let result = self
+                    .bot
+                    .restrict_chat_member(chat, user.id, &super::NO_PERMISSIONS, None)
+                    .await;
+                if !matches!(result, Ok(true)) {
+                    tracing::warn!(
+                        id,
+                        chat_id = chat,
+                        user_id = user.id,
+                        ?result,
+                        "could not mute joiner before rule ban"
+                    );
+                    return JoinRuleOutcome::Continue;
+                }
+                *gate.restricted = Some(result);
+            }
             let intent = match self
                 .db
-                .begin_join_rule_ban(&selection, chat, user.id, self.clock.unix_seconds(), gate.muted_restore)
+                .begin_join_rule_ban(&selection, chat, user.id, self.clock.unix_seconds(), gate.restore)
                 .await
             {
                 Ok(Some(intent)) => intent,
@@ -362,12 +381,16 @@ impl Verifier {
         ban: JoinRuleBan,
         delay: i64,
         reason: impl std::fmt::Display,
+        before_rate_limited_reban: Option<&PendingJoinRuleBan>,
     ) -> Result<(), DbError> {
         let retry_at = self
             .clock
             .unix_seconds()
             .saturating_add(delay.max(PENDING_RETRY_SECONDS));
-        let exhausted = self.db.retry_pending_join_rule_ban(ban, retry_at).await?;
+        let exhausted = self
+            .db
+            .retry_pending_join_rule_ban(ban, retry_at, before_rate_limited_reban)
+            .await?;
         tracing::warn!(rule_id = ban.rule_id, chat_id = ban.chat, user_id = ban.user, %reason, exhausted,
             "pending join rule ban could not be reconciled");
         if exhausted && let Some(destination) = self.join_rule_notice_destination(ban.chat) {
@@ -432,10 +455,12 @@ impl Verifier {
                 match self.bot.ban_chat_member(ban.chat, ban.user, None).await {
                     Ok(true) => return self.record_recovered_join_rule_ban(&claimed, &member.user).await,
                     Ok(false) => {}
-                    Err(error) if !ambiguous_ban_error(&error) => {}
+                    Err(error) if (400..500).contains(&error.code) && error.code != 429 => {}
                     Err(error) => {
+                        // A 429 did not apply the ban, so a later sweep may safely try again.
+                        let before_rate_limited_reban = (error.code == 429).then_some(pending);
                         return self
-                            .defer_pending_ban(ban, retry_delay_from_telegram(&error), error)
+                            .defer_pending_ban(ban, retry_delay_from_telegram(&error), error, before_rate_limited_reban)
                             .await;
                     }
                 }
@@ -443,14 +468,18 @@ impl Verifier {
                 return Ok(());
             }
         }
-        let restore = pending.gate_restore.is_some() && member.is_member && super::is_verification_mute(member);
-        self.db.release_pending_join_rule_ban(ban, now, restore).await?;
+        self.db.discard_pending_join_rule_ban(ban).await?;
         if let Some(destination) = self.join_rule_notice_destination(ban.chat) {
             let mention = texts::mention(ban.user, &user_name(&member.user));
-            let text = texts::join_rule_recovery_released(ban.rule_id, ban.chat, &mention);
+            let text = texts::join_rule_recovery_dismissed(
+                ban.rule_id,
+                ban.chat,
+                &mention,
+                super::is_verification_mute(member),
+            );
             super::safe(
                 self.bot.send_message(destination, &text, Default::default()),
-                "alert released joiner",
+                "alert unresolved joiner",
             )
             .await;
         }
@@ -522,12 +551,12 @@ impl Verifier {
             let member = match self.bot.get_chat_member(ban.chat, ban.user).await {
                 Ok(member) if member.user.id == ban.user => member,
                 Ok(_) => {
-                    self.defer_pending_ban(ban, 0, "Telegram returned a different member")
+                    self.defer_pending_ban(ban, 0, "Telegram returned a different member", None)
                         .await?;
                     continue;
                 }
                 Err(error) => {
-                    self.defer_pending_ban(ban, retry_delay_from_telegram(&error), error)
+                    self.defer_pending_ban(ban, retry_delay_from_telegram(&error), error, None)
                         .await?;
                     continue;
                 }
@@ -537,14 +566,15 @@ impl Verifier {
                     self.record_recovered_join_rule_ban(&pending, &member.user).await
                 }
                 "kicked" if member.until_date.is_none() => {
-                    self.defer_pending_ban(ban, 0, "Telegram omitted the ban expiry").await
+                    self.defer_pending_ban(ban, 0, "Telegram omitted the ban expiry", None)
+                        .await
                 }
                 "member" => self.recover_present_joiner(&pending, &member).await,
                 "restricted" if member.is_member => self.recover_present_joiner(&pending, &member).await,
                 _ => self.db.discard_pending_join_rule_ban(ban).await,
             };
             if let Err(error) = result {
-                self.defer_pending_ban(ban, 0, error).await?;
+                self.defer_pending_ban(ban, 0, error, None).await?;
             }
         }
         Ok(())

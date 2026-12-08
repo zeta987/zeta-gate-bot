@@ -99,10 +99,18 @@ impl Dispatcher {
             }
         }
         let old = &event.old_chat_member;
+        let event_at = if event.date > 0 {
+            event.date
+        } else {
+            self.clock.unix_seconds()
+        };
+        // A member cannot lift their own ban, and an expired temporary ban was never a rule's permanent ban.
         let native_unban = chat.kind == "supergroup"
             && old.user.id == user.id
             && event.from.id != self.bot.id
+            && event.from.id != user.id
             && old.status == "kicked"
+            && !old.until_date.is_some_and(|until| until > 0 && until <= event_at)
             && new.status != "kicked";
         if native_unban {
             let now = self.clock.unix_seconds();

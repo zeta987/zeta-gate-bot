@@ -89,6 +89,51 @@ async fn join_rule_native_unban_suspends_on_processing_time_without_checking_act
 }
 
 #[tokio::test]
+async fn join_rule_native_unban_ignores_the_member_and_expired_temporary_bans() {
+    let (_dir, fixture, conn) = fixture("enforce", "auto").await;
+    let now = NOW + 600;
+    fixture.clock.advance(Duration::from_secs(600));
+    let mut third_party_bot = user(SENDER + 9);
+    third_party_bot["is_bot"] = json!(true);
+    for (offset, actor, old_until) in [
+        // A member never lifts their own ban.
+        (0, None, None),
+        (1, None, Some(now - 30)),
+        // An expired temporary ban is not the rule's permanent ban being lifted.
+        (2, Some(third_party_bot.clone()), Some(now - 30)),
+    ] {
+        let account = SENDER + offset;
+        let rule = seed_rule(&conn, "active", account);
+        rule_ban(&fixture, &conn, rule, CHAT, account, NOW, NOW).await;
+        let mut old = json!({"status":"kicked","user":user(account)});
+        if let Some(until) = old_until {
+            old["until_date"] = json!(until);
+        }
+        fixture
+            .dispatch(
+                "chat_member",
+                json!({
+                    "chat":group(CHAT),"from":actor.unwrap_or_else(|| user(account)),"date":now,
+                    "old_chat_member":old,
+                    "new_chat_member":{"status":"member","user":user(account)},
+                }),
+            )
+            .await;
+
+        assert_eq!(
+            state(&conn, rule),
+            "active",
+            "case {offset} must not count as a human release"
+        );
+        assert_eq!(
+            exemption(&conn, rule, account),
+            None,
+            "case {offset} must not exempt the member"
+        );
+    }
+}
+
+#[tokio::test]
 async fn join_rule_notice_can_release_a_disabled_rules_ban_after_100_days() {
     let (_dir, fixture, conn) = fixture("enforce", "auto").await;
     let rule = seed_rule(&conn, "disabled", SENDER);

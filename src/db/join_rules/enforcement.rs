@@ -1,6 +1,6 @@
 use super::lifecycle::legacy_shadow_hourly_rate;
 use super::pending::{PendingJoinRuleBan, current_pending_ban, remove_pending_ban};
-use super::{Db, DbError, MINING_INTERVAL, decode_rule};
+use super::{Db, DbError, JoinRuleBan, MINING_INTERVAL, decode_rule};
 use crate::bot::texts;
 use crate::db::learner_features::ensure_chat_key;
 use crate::db::members::{JOIN_RULE_VETERAN_AGE, store_ban};
@@ -53,12 +53,12 @@ pub(crate) struct SelectedJoinRuleBan {
 
 enum BanOrigin {
     Accepted {
-        chat: i64,
-        at: i64,
+        ban: JoinRuleBan,
+        applied_at: i64,
     },
     Recovered {
-        ban: super::JoinRuleBan,
-        at: i64,
+        ban: JoinRuleBan,
+        applied_at: i64,
         raid_id: Option<i64>,
         raid_key: Option<String>,
         now: i64,
@@ -281,16 +281,16 @@ impl Db {
     pub(crate) async fn record_join_rule_ban(
         &self,
         selection: &SelectedJoinRuleBan,
-        chat: i64,
+        ban: JoinRuleBan,
         user: &User,
-        at: i64,
+        applied_at: i64,
         raid_ceiling: i64,
         has_notice: bool,
     ) -> Result<Option<String>, DbError> {
         self.write_join_rule_ban(
             selection,
             user,
-            BanOrigin::Accepted { chat, at },
+            BanOrigin::Accepted { ban, applied_at },
             raid_ceiling,
             has_notice,
         )
@@ -310,7 +310,7 @@ impl Db {
             user,
             BanOrigin::Recovered {
                 ban: pending.ban,
-                at: pending.reban_at.unwrap_or(pending.ban.banned_at),
+                applied_at: pending.reban_at.unwrap_or(pending.ban.banned_at),
                 raid_id: pending.raid_id,
                 raid_key: pending.raid_key.clone(),
                 now,
@@ -344,14 +344,14 @@ impl Db {
         let username = user.username.clone();
         self.change_join_rules(move |conn| {
             let tx = conn.transaction()?;
-            let (chat, at, now, raid, raid_key) = match origin {
-                BanOrigin::Accepted { chat, at } => {
-                    let (raid, key) = active_raid_at(&tx, chat, at)?.unzip();
-                    (chat, at, at, raid, key)
+            let (ban, applied_at, now, raid, raid_key, gate_restore) = match origin {
+                BanOrigin::Accepted { ban, applied_at } => {
+                    let (raid, key) = active_raid_at(&tx, ban.chat, applied_at)?.unzip();
+                    (ban, applied_at, applied_at, raid, key, None)
                 }
                 BanOrigin::Recovered {
                     ban,
-                    at,
+                    applied_at,
                     raid_id,
                     raid_key,
                     now,
@@ -361,31 +361,38 @@ impl Db {
                         tx.commit()?;
                         return Ok(None);
                     }
-                    (ban.chat, at, now, raid_id, raid_key)
+                    let restore = tx.query_row(
+                        "SELECT gate_restore FROM join_rule_pending_bans WHERE (chat_id,user_id)=(?1,?2)",
+                        [ban.chat, ban.user],
+                        |row| row.get::<_, Option<String>>(0),
+                    )?;
+                    (ban, applied_at, now, raid_id, raid_key, restore)
                 }
             };
+            let JoinRuleBan { chat, banned_at, .. } = ban;
             let changed = tx.execute(
                 "INSERT INTO join_rule_hits(rule_id,chat_id,user_id,action,first_at,last_at,
-                     last_non_raid_ban_at,last_raid_ban_at,last_ban_raid_key)
-                 VALUES(?1,?2,?3,'ban',?4,?4,?5,?6,?7)
+                     last_non_raid_ban_at,last_raid_ban_at,last_ban_raid_key,gate_restore)
+                 VALUES(?1,?2,?3,'ban',?4,?4,?5,?6,?7,?8)
                  ON CONFLICT(rule_id,chat_id,user_id,action) DO UPDATE SET last_at=excluded.last_at,
                      last_non_raid_ban_at=coalesce(excluded.last_non_raid_ban_at,last_non_raid_ban_at),
                      last_raid_ban_at=coalesce(excluded.last_raid_ban_at,last_raid_ban_at),
-                     last_ban_raid_key=excluded.last_ban_raid_key
+                     last_ban_raid_key=excluded.last_ban_raid_key,gate_restore=excluded.gate_restore
                  WHERE excluded.last_at>last_at",
                 params![
                     rule_id,
                     chat,
                     user_id,
-                    at,
-                    raid.is_none().then_some(at),
-                    raid.map(|_| at),
-                    raid_key
+                    banned_at,
+                    raid.is_none().then_some(applied_at),
+                    raid.map(|_| applied_at),
+                    raid_key,
+                    gate_restore
                 ],
             )?;
             let suspension = if changed > 0 {
                 super::record_join_rule_shadows(&tx, siblings, chat, user_id, observed_at, true)?;
-                store_ban(&tx, chat, user_id, &name, username.as_deref(), at, None)?;
+                store_ban(&tx, chat, user_id, &name, username.as_deref(), banned_at, None)?;
                 tx.execute(
                     "UPDATE bans SET join_rule_id=?3 WHERE (chat_id,user_id)=(?1,?2)",
                     params![chat, user_id, rule_id],
@@ -396,7 +403,7 @@ impl Db {
                     in_live_raid = tx.execute(
                         "UPDATE gate_raids SET rule_bans=rule_bans+1 WHERE id=?1 AND chat_id=?2
                              AND started_at<=?3 AND ended_at IS NULL AND id || ':' || started_at=?4",
-                        params![raid, chat, at, raid_key],
+                        params![raid, chat, applied_at, raid_key],
                     )? != 0;
                     if in_live_raid {
                         tx.execute(
@@ -411,7 +418,7 @@ impl Db {
                         "DELETE FROM join_rule_ban_notices WHERE (rule_id,chat_id,user_id)=(?1,?2,?3)",
                         params![rule_id, chat, user_id],
                     )?;
-                    if at > now.saturating_sub(MINING_INTERVAL) {
+                    if applied_at > now.saturating_sub(MINING_INTERVAL) {
                         suspend_at_raid_ceiling(&tx, rule_id, now, raid_ceiling)?
                     } else {
                         None
@@ -422,10 +429,10 @@ impl Db {
                             "INSERT INTO join_rule_ban_notices(rule_id,chat_id,user_id,banned_at,retry_at)
                              VALUES(?1,?2,?3,?4,?5) ON CONFLICT(rule_id,chat_id,user_id)
                          DO UPDATE SET banned_at=excluded.banned_at,retry_at=excluded.retry_at,attempt=0",
-                            params![rule_id, chat, user_id, at, now],
+                            params![rule_id, chat, user_id, banned_at, now],
                         )?;
                     }
-                    if raid.is_none() && at > now.saturating_sub(MINING_INTERVAL) {
+                    if raid.is_none() && applied_at > now.saturating_sub(MINING_INTERVAL) {
                         suspend_on_spike(&tx, rule_id, now)?
                     } else {
                         None
@@ -434,11 +441,7 @@ impl Db {
             } else {
                 None
             };
-            tx.execute(
-                "DELETE FROM join_rule_pending_bans
-                 WHERE (chat_id,user_id,rule_id)=(?1,?2,?3) AND requested_at<=?4",
-                params![chat, user_id, rule_id, at],
-            )?;
+            remove_pending_ban(&tx, ban)?;
             tx.commit()?;
             Ok(suspension)
         })

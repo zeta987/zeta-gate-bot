@@ -48,6 +48,10 @@ fn pending_count(conn: &Connection) -> i64 {
 }
 
 async fn join(fixture: &Fixture) {
+    join_at(fixture, fixture.clock.unix_seconds()).await;
+}
+
+async fn join_at(fixture: &Fixture, date: i64) {
     let mut account = user(ACCOUNT);
     account["first_name"] = json!("alice");
     account["is_premium"] = json!(true);
@@ -55,7 +59,7 @@ async fn join(fixture: &Fixture) {
         .dispatch(
             "chat_member",
             json!({
-                "chat":group(CHAT),"from":account,"date":fixture.clock.unix_seconds(),
+                "chat":group(CHAT),"from":account,"date":date,
                 "old_chat_member":{"status":"left","user":account},
                 "new_chat_member":{"status":"member","user":account}
             }),
@@ -71,10 +75,14 @@ fn pause_ban(fixture: &Fixture) -> (tokio::sync::oneshot::Receiver<()>, tokio::s
 }
 
 async fn interrupt_in_flight_ban(fixture: &Fixture) {
+    interrupt_in_flight_ban_at(fixture, fixture.clock.unix_seconds()).await;
+}
+
+async fn interrupt_in_flight_ban_at(fixture: &Fixture, date: i64) {
     let (started, _release) = pause_ban(fixture);
     // Cancel the join while the Telegram response is outstanding.
     tokio::select! {
-        () = join(fixture) => panic!("the join finished before the permanent ban request"),
+        () = join_at(fixture, date) => panic!("the join finished before the permanent ban request"),
         reached = tokio::time::timeout(Duration::from_secs(5), started) => {
             reached.expect("the join never reached the permanent ban request").unwrap();
         }
@@ -776,13 +784,79 @@ async fn same_second_duplicate_keeps_an_exhausted_pending_intent() {
     assert!(fixture.db.active_session(CHAT, ACCOUNT).await.unwrap().is_none());
 }
 
+async fn assert_replay_keeps_pending_without_writes(fixture: &Fixture, conn: &Connection, date: i64) {
+    join_at(fixture, date).await;
+    assert_eq!(pending_count(conn), 1, "a replay must keep the original pending intent");
+    assert_eq!(
+        fixture.calls("restrictChatMember").len(),
+        0,
+        "a replay must not mute this member"
+    );
+    assert!(fixture.calls("banChatMember").is_empty());
+    assert!(fixture.calls("sendMessage").is_empty());
+    assert!(fixture.db.active_session(CHAT, ACCOUNT).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn replay_of_pending_join_does_not_mute_a_kicked_member() {
+    let (dir, fixture, conn, _) = setup().await;
+    interrupt_in_flight_ban(&fixture).await;
+    drop(fixture);
+    let fixture = reopen(&dir, true).await;
+    assert_replay_keeps_pending_without_writes(&fixture, &conn, NOW).await;
+}
+
+#[tokio::test]
+async fn replay_of_pending_join_does_not_mute_when_membership_lookup_fails() {
+    let (dir, fixture, conn, _) = setup().await;
+    interrupt_in_flight_ban(&fixture).await;
+    drop(fixture);
+    let fixture = reopen(&dir, false).await;
+    fixture
+        .api
+        .wire
+        .push_result("getChatMember", Err(TgError::new(0, "fixture lookup failed")));
+    assert_replay_keeps_pending_without_writes(&fixture, &conn, NOW).await;
+}
+
+#[tokio::test]
+async fn replay_of_pending_join_survives_a_telegram_clock_ahead_of_the_bot() {
+    let (dir, fixture, conn, _) = setup().await;
+    let date = NOW + 120;
+    interrupt_in_flight_ban_at(&fixture, date).await;
+    drop(fixture);
+    let fixture = reopen(&dir, true).await;
+    assert_replay_keeps_pending_without_writes(&fixture, &conn, date).await;
+}
+
+#[tokio::test]
+async fn unban_clears_a_pending_intent_when_the_telegram_clock_is_ahead() {
+    let (dir, fixture, conn, rule) = setup().await;
+    interrupt_in_flight_ban_at(&fixture, NOW + 120).await;
+    drop(fixture);
+    let fixture = reopen(&dir, true).await;
+    fixture
+        .dispatch("message", message(501, ADMIN, &format!("/unban {ACCOUNT}")))
+        .await;
+    assert_released(&fixture, &conn, rule);
+
+    fixture.verifier.sweep_once().await.unwrap();
+    assert!(fixture.calls("banChatMember").is_empty());
+}
+
 #[tokio::test]
 async fn rejoin_with_a_pending_ban_mutes_the_member_and_saves_prior_permissions() {
     let (_dir, fixture, conn, _) = setup().await;
     interrupt_in_flight_ban(&fixture).await;
     conn.execute("UPDATE join_rule_pending_bans SET gate_restore=NULL", [])
         .unwrap();
-    fixture.api.restrictions.lock().unwrap().remove(&ACCOUNT);
+    fixture.api.restrictions.lock().unwrap().insert(
+        ACCOUNT,
+        json!({
+            "permissions":{"can_send_messages":true,"can_send_photos":false},
+            "until_date":NOW + 600
+        }),
+    );
 
     // The join event is no newer than the intent. The member had a separate
     // restriction before the bot took ownership of the verification mute.
@@ -791,7 +865,7 @@ async fn rejoin_with_a_pending_ban_mutes_the_member_and_saves_prior_permissions(
         "chat":group(CHAT),"from":account,"date":NOW,
         "old_chat_member":{"status":"left","user":account},
         "new_chat_member":{"status":"restricted","is_member":true,"user":account,
-            "until_date": NOW + 600, "can_send_messages":true, "can_send_photos":false}
+            "until_date": NOW + 300, "can_send_messages":true, "can_send_photos":false}
     });
     fixture.dispatch("chat_member", event.clone()).await;
     assert_eq!(
@@ -889,11 +963,19 @@ async fn private_start_can_appeal_a_pending_ban_after_restart() {
     accept_unrecordable_ban(&fixture, &conn).await;
     drop(fixture);
     let fixture = reopen(&dir, true).await;
+    let (button, card_id) = appeal_card(&fixture).await;
+    fixture
+        .dispatch("callback_query", callback(&button, ADMIN, CARD_CHAT, card_id))
+        .await;
+    assert_released(&fixture, &conn, rule);
+}
+
+async fn appeal_card(fixture: &Fixture) -> (String, i64) {
     fixture
         .dispatch(
             "message",
             json!({
-                "message_id":501,"date":NOW,"chat":{"id":ACCOUNT,"type":"private"},
+                "message_id":501,"date":fixture.clock.unix_seconds(),"chat":{"id":ACCOUNT,"type":"private"},
                 "from":user(ACCOUNT),"text":"/start"
             }),
         )
@@ -912,10 +994,125 @@ async fn private_start_can_appeal_a_pending_ban_after_restart() {
         })
         .expect("a private /start must send an actionable pending-ban appeal to the admin chat");
     let card_id = FIXTURE_SENT_ID_BASE + i64::try_from(index).unwrap() + 1;
+    (button.to_owned(), card_id)
+}
+
+fn simulate_reban_claim(conn: &Connection, at: i64) {
+    assert_eq!(
+        conn.execute(
+            "UPDATE join_rule_pending_bans SET reban_at=?3 WHERE (chat_id,user_id)=(?1,?2) AND reban_at IS NULL",
+            [CHAT, ACCOUNT, at],
+        )
+        .unwrap(),
+        1
+    );
+}
+
+fn assert_recovered_release(fixture: &Fixture, conn: &Connection, rule: i64) {
+    assert_released(fixture, conn, rule);
+    assert_eq!(
+        restore_actions(conn),
+        1,
+        "releasing the recovered ban must queue the saved permission restore"
+    );
+    let restore: (String, String) = conn.query_row(
+        "SELECT status,payload FROM permission_actions WHERE (chat_id,user_id)=(?1,?2) AND kind='join_rule_restore'",
+        [CHAT, ACCOUNT],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert_eq!(restore, ("pending".into(), "null".into()));
+}
+
+async fn release_recovered_ban_from_appeal(claim_first: bool) {
+    let (dir, fixture, conn, rule) = setup().await;
+    interrupt_in_flight_ban(&fixture).await;
+    drop(fixture);
+    let fixture = reopen(&dir, true).await;
+    let delay = Duration::from_secs(60);
+    if claim_first {
+        fixture.clock.advance(delay);
+        simulate_reban_claim(&conn, fixture.clock.unix_seconds());
+    }
+    let (button, card_id) = appeal_card(&fixture).await;
+    if !claim_first {
+        fixture.clock.advance(delay);
+        simulate_reban_claim(&conn, fixture.clock.unix_seconds());
+    }
+    fixture.verifier.sweep_once().await.unwrap();
+    assert_eq!(pending_count(&conn), 0);
+    assert!(fixture.db.ban_record(CHAT, ACCOUNT).await.unwrap().is_some());
     fixture
-        .dispatch("callback_query", callback(button, ADMIN, CARD_CHAT, card_id))
+        .dispatch("callback_query", callback(&button, ADMIN, CARD_CHAT, card_id))
         .await;
-    assert_released(&fixture, &conn, rule);
+    assert_recovered_release(&fixture, &conn, rule);
+}
+
+#[tokio::test]
+async fn appeal_after_reban_claim_releases_the_recovered_ban() {
+    release_recovered_ban_from_appeal(true).await;
+}
+
+#[tokio::test]
+async fn appeal_before_reban_claim_releases_the_recovered_ban() {
+    release_recovered_ban_from_appeal(false).await;
+}
+
+#[tokio::test]
+async fn bulk_unban_keeps_a_candidate_recovered_after_preparation() {
+    let (dir, fixture, conn, rule) = setup().await;
+    interrupt_in_flight_ban(&fixture).await;
+    drop(fixture);
+    let fixture = reopen(&dir, false).await;
+    fixture.api.chat_admins.lock().unwrap().insert((CHAT, CENTER_ADMIN));
+    let (entered, prepared) = tokio::sync::oneshot::channel();
+    let (resume, wait) = tokio::sync::oneshot::channel();
+    *fixture.api.pause_send.lock().unwrap() = Some((entered, wait));
+    let ((), ()) = tokio::join!(
+        fixture.dispatch(
+            "callback_query",
+            callback(&format!("jb:{rule}"), CENTER_ADMIN, CARD_CHAT, 501)
+        ),
+        async {
+            tokio::time::timeout(Duration::from_secs(5), prepared)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(state(&conn, rule), "suspended");
+            // The suspension notice pauses the callback after candidate selection and before its release loop.
+            fixture.clock.advance(Duration::from_secs(60));
+            simulate_reban_claim(&conn, fixture.clock.unix_seconds());
+            fixture.api.banned.lock().unwrap().insert(ACCOUNT);
+            fixture.verifier.sweep_once().await.unwrap();
+            assert_eq!(pending_count(&conn), 0);
+            assert!(fixture.db.ban_record(CHAT, ACCOUNT).await.unwrap().is_some());
+            resume.send(()).unwrap();
+        }
+    );
+    assert_recovered_release(&fixture, &conn, rule);
+}
+
+#[tokio::test]
+async fn bulk_unban_includes_a_recent_reban_of_a_stale_intent() {
+    let (dir, fixture, conn, rule) = setup().await;
+    interrupt_in_flight_ban(&fixture).await;
+    drop(fixture);
+    let fixture = reopen(&dir, false).await;
+    fixture.clock.advance(Duration::from_secs(86_401));
+    fixture.verifier.sweep_once().await.unwrap();
+    assert_eq!(
+        fixture.calls("banChatMember").len(),
+        1,
+        "the sweep must re-ban the present member"
+    );
+    assert_eq!(pending_count(&conn), 0);
+    fixture.api.chat_admins.lock().unwrap().insert((CHAT, CENTER_ADMIN));
+    fixture
+        .dispatch(
+            "callback_query",
+            callback(&format!("jb:{rule}"), CENTER_ADMIN, CARD_CHAT, 501),
+        )
+        .await;
+    assert_recovered_release(&fixture, &conn, rule);
 }
 
 #[tokio::test]

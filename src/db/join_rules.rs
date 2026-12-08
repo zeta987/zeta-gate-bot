@@ -156,6 +156,9 @@ pub(super) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
              ) WHERE action='ban' AND last_at=last_raid_ban_at;",
         )?;
     }
+    if !super::migrate::has_column(conn, "join_rule_hits", "gate_restore")? {
+        conn.execute_batch("ALTER TABLE join_rule_hits ADD COLUMN gate_restore TEXT")?;
+    }
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS join_rule_non_raid_bans ON join_rule_hits(rule_id,last_non_raid_ban_at,user_id)
          WHERE action='ban' AND last_non_raid_ban_at IS NOT NULL;

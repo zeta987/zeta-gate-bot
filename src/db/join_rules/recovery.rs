@@ -23,6 +23,10 @@ const OWNED_BY_HIT: &str = "b.banned_at=h.last_at AND b.by_id IS NULL AND (
     ))
 )";
 
+// The request identifies the ban. A successful retry can make it recent again.
+const LAST_BAN_APPLIED_AT: &str =
+    "max(h.last_at,coalesce(h.last_raid_ban_at,h.last_at),coalesce(h.last_non_raid_ban_at,h.last_at))";
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct JoinRuleBan {
     pub rule_id: i64,
@@ -302,7 +306,7 @@ impl Db {
                     "SELECT chat_id,user_id,last_at FROM (
                      SELECT h.chat_id,h.user_id,h.last_at FROM join_rule_hits h LEFT JOIN bans b USING(chat_id,user_id)
                      WHERE h.rule_id=?1 AND h.action='ban' AND (
-                         (?4 IS NULL AND h.last_at BETWEEN ?2 AND ?3)
+                         (?4 IS NULL AND {LAST_BAN_APPLIED_AT} BETWEEN ?2 AND ?3)
                          OR (h.last_ban_raid_key=?4 AND {OWNED_BY_HIT} AND NOT {INDEPENDENT_CASE}
                              AND NOT EXISTS (SELECT 1 FROM join_rule_pending_candidates current
                                              WHERE (current.chat_id,current.user_id)=(h.chat_id,h.user_id)))
@@ -423,6 +427,14 @@ impl Db {
                 tx.commit()?;
                 return Ok(None);
             };
+            if pending.is_none() {
+                tx.execute(
+                    "INSERT INTO permission_actions(chat_id,user_id,kind,payload,due_at,created_at)
+                     SELECT chat_id,user_id,'join_rule_restore',gate_restore,?5,?5 FROM join_rule_hits
+                     WHERE (chat_id,user_id,rule_id,last_at)=(?1,?2,?3,?4) AND action='ban' AND gate_restore IS NOT NULL",
+                    params![chat, user, ban.rule_id, ban.banned_at, at],
+                )?;
+            }
             settle_rule_release(&tx, ban.rule_id, chat, user, at)?;
             let suspended = suspend_released_member_rules(&tx, ban, at, reason)?;
             tx.commit()?;
@@ -514,7 +526,7 @@ impl Db {
             let mut stmt = conn.prepare_cached(&format!(
                 "WITH candidates(rule_id,chat_id,user_id,banned_at) AS (
                      SELECT h.rule_id,h.chat_id,h.user_id,h.last_at FROM join_rule_hits h JOIN bans b USING(chat_id,user_id)
-                     WHERE h.user_id=?1 AND h.action='ban' AND h.last_at BETWEEN ?2 AND ?3
+                     WHERE h.user_id=?1 AND h.action='ban' AND {LAST_BAN_APPLIED_AT} BETWEEN ?2 AND ?3
                          AND {OWNED_BY_HIT} AND NOT {INDEPENDENT_CASE}
                      UNION
                      SELECT rule_id,chat_id,user_id,requested_at FROM join_rule_pending_candidates

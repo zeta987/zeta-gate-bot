@@ -274,7 +274,19 @@ async fn the_raid_ceiling_suspends_a_rule_paused_for_holdout_while_the_ban_was_i
     .await
     .unwrap();
     let reason = db
-        .record_join_rule_ban(&selection, CHAT, &user, NOW, 1, true)
+        .record_join_rule_ban(
+            &selection,
+            JoinRuleBan {
+                rule_id: rule,
+                chat: CHAT,
+                user: user.id,
+                banned_at: NOW,
+            },
+            &user,
+            NOW,
+            1,
+            true,
+        )
         .await
         .unwrap();
     assert!(
@@ -315,13 +327,29 @@ async fn a_later_raid_ban_preserves_the_previous_non_raid_ban_time() {
         .await
         .unwrap()
         .unwrap();
-    db.record_join_rule_ban(&selection, CHAT, &user, NOW, 50, false)
+    let ban = JoinRuleBan {
+        rule_id: id,
+        chat: CHAT,
+        user: user.id,
+        banned_at: NOW,
+    };
+    db.record_join_rule_ban(&selection, ban, &user, NOW, 50, false)
         .await
         .unwrap();
     db.open_raid(CHAT, NOW + 1, "manual", None).await.unwrap();
-    db.record_join_rule_ban(&selection, CHAT, &user, NOW + 2, 50, false)
-        .await
-        .unwrap();
+    db.record_join_rule_ban(
+        &selection,
+        JoinRuleBan {
+            banned_at: NOW + 2,
+            ..ban
+        },
+        &user,
+        NOW + 2,
+        50,
+        false,
+    )
+    .await
+    .unwrap();
     let timestamps = db
         .call(move |conn| {
             conn.query_row(
@@ -468,9 +496,21 @@ async fn an_accepted_ban_records_sibling_hits_in_their_original_shadow_period() 
     .await
     .unwrap();
     db.record_join_rule_hits(vec![3], CHAT, user.id, NOW + 2).await.unwrap();
-    db.record_join_rule_ban(&selection, CHAT, &user, NOW + 3, 50, false)
-        .await
-        .unwrap();
+    db.record_join_rule_ban(
+        &selection,
+        JoinRuleBan {
+            rule_id: selection.rule_id,
+            chat: CHAT,
+            user: user.id,
+            banned_at: NOW + 3,
+        },
+        &user,
+        NOW + 3,
+        50,
+        false,
+    )
+    .await
+    .unwrap();
 
     let hits: Vec<(i64, String, i64, i64)> = db
         .call(move |conn| {

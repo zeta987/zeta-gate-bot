@@ -69,6 +69,9 @@ pub(super) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     if !crate::db::migrate::has_column(conn, "join_rule_pending_bans", "reban_at")? {
         conn.execute_batch("ALTER TABLE join_rule_pending_bans ADD COLUMN reban_at INTEGER")?;
     }
+    if !crate::db::migrate::has_column(conn, "join_rule_pending_bans", "join_event_at")? {
+        conn.execute_batch("ALTER TABLE join_rule_pending_bans ADD COLUMN join_event_at INTEGER")?;
+    }
     Ok(())
 }
 
@@ -173,6 +176,7 @@ impl Db {
         chat: i64,
         user: i64,
         now: i64,
+        join_event_at: i64,
         restore: Option<&str>,
     ) -> Result<Option<JoinRuleBan>, DbError> {
         let rule_id = selection.rule_id;
@@ -183,8 +187,8 @@ impl Db {
             let (raid_id, raid_key) = active_raid_at(conn, chat, now)?.unzip();
             let inserted = conn.execute(
                 "INSERT INTO join_rule_pending_bans
-                     (chat_id,user_id,rule_id,requested_at,observed_at,siblings,raid_id,raid_key,retry_at,gate_restore)
-                 SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?4,?9 FROM join_rules WHERE id=?3 AND state='active'
+                     (chat_id,user_id,rule_id,requested_at,observed_at,siblings,raid_id,raid_key,retry_at,gate_restore,join_event_at)
+                 SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?4,?9,?10 FROM join_rules WHERE id=?3 AND state='active'
                      AND state_changed_at<=?5
                  ON CONFLICT(chat_id,user_id) DO NOTHING",
                 params![
@@ -196,7 +200,8 @@ impl Db {
                     siblings,
                     raid_id,
                     raid_key,
-                    gate_restore
+                    gate_restore,
+                    join_event_at
                 ],
             )?;
             Ok((inserted != 0).then_some(JoinRuleBan {
@@ -257,18 +262,28 @@ impl Db {
     ) -> Result<Option<String>, DbError> {
         self.call(move |conn| {
             let tx = conn.transaction()?;
-            let restore = if keep_restore
-                && let Some(ban) = current_pending_ban(&tx, chat, user)?.filter(|ban| ban.banned_at < joined_at)
-            {
+            if !pending_ready(&tx)? {
+                return Ok(None);
+            }
+            // Compare Telegram dates for duplicate detection. Legacy intents only have local request times.
+            let restore = if keep_restore {
                 tx.query_row(
-                    "SELECT gate_restore FROM join_rule_pending_bans WHERE (chat_id,user_id)=(?1,?2)",
-                    [ban.chat, ban.user],
+                    "SELECT q.gate_restore FROM join_rule_pending_candidates p
+                     JOIN join_rule_pending_bans q USING(chat_id,user_id)
+                     WHERE (p.chat_id,p.user_id)=(?1,?2) AND coalesce(q.join_event_at,q.requested_at)<?3",
+                    [chat, user, joined_at],
                     |row| row.get(0),
-                )?
+                )
+                .optional()?
+                .flatten()
             } else {
                 None
             };
-            remove_member_pending_bans(&tx, chat, user, joined_at.saturating_sub(1))?;
+            tx.execute(
+                "DELETE FROM join_rule_pending_bans WHERE (chat_id,user_id)=(?1,?2)
+                 AND coalesce(join_event_at,requested_at)<?3",
+                [chat, user, joined_at],
+            )?;
             tx.commit()?;
             Ok(restore)
         })

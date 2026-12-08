@@ -194,9 +194,10 @@ There is no late gate prompt. The sweep clears the record for a member who left.
 to six unresolved attempts, including 429 deferrals, spaced at least 60 seconds apart. When attempts run out, the bot sends one
 alert asking admins to check the member's status and decide what to do. After 30 days an exhausted
 record can be pruned. Any remaining verification mute stays in place. The permission queue restores a
-pending ban's bot-applied mute only after an administrator authorizes release. A newer join or an
-independently confirmed ban supersedes an older intent. If a direct join event still has a pending
-intent, the bot applies any missing verification mute and stores the prior permissions on that intent.
+pending or recovered ban's bot-applied mute only after an administrator authorizes release. A newer join or an
+independently confirmed ban supersedes an older intent. A replay of the original join keeps its intent even if
+Telegram's clock is ahead. For a direct join with a pending intent, the bot checks live membership first. It only
+applies a missing verification mute to a member Telegram confirms is still in the group, saving their live permissions.
 
 During join handling, a successful ban removes the join service message. Confirmed bans count toward
 the raid summary if their raid is still active. The bot sends individual notices for bans outside raids
@@ -206,8 +207,9 @@ that raid still has a recorded or pending ban attributable to the rule.
 The notice's individual unban button requires current ban rights in the source group and a current ban attributed
 to the specified rule. The appeal card uses the same source-group authorization. The notice and the rule's `/learned`
 entry also offer bulk unban to admin-chat administrators. Bulk unban suspends the rule and considers its current
-bans whose latest ban time was within the previous 24 hours. The bot checks the administrator's ban rights once per
-source group during the batch. The kept count includes independent moderator bans and bans the administrator
+bans whose latest ban time was within the previous 24 hours, including a recent re-ban of an older intent.
+The bot checks the administrator's ban rights once per source group during the batch. The kept count includes
+independent moderator bans and bans the administrator
 lacks permission to lift. The result reports permission lookup failures separately and leaves those bans in place.
 The bot retains the ban hit while the account still has a ban record and keeps the notice record for as long as
 the hit exists, so the individual unban button remains usable after the ordinary history window.
@@ -226,6 +228,7 @@ An account with a current join-rule ban recorded in the previous 30 days can mes
 A private `/start` without a payload also initiates an appeal. The bot sends one card per current rule ban for each
 account and group, with a limit of one new card per account per 24 hours across groups. The card shows the account,
 group and rule criteria. A moderator with current ban rights in the source group can release that ban from the card.
+The card remains valid if the sweep records the same ban after the card was issued.
 Release clears its appeal so a later ban can be appealed under the same rate limit. The bot replies in the account's
 Telegram language or the source group's default if Telegram did not supply a language.
 

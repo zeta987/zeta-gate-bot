@@ -489,7 +489,11 @@ impl Verifier {
     ) -> Result<DirectJoin, VerifierError> {
         let restrict = || self.bot.restrict_chat_member(chat.id, user.id, &NO_PERMISSIONS, None);
         if self.db.has_pending_join_rule_ban(chat.id, user.id).await? {
-            if member.is_none_or(|member| !is_verification_mute(member)) {
+            if let Some(live) = safe(self.bot.get_chat_member(chat.id, user.id), "read pending joiner").await
+                && live.user.id == user.id
+                && (live.status == "member" || live.status == "restricted" && live.is_member)
+                && !is_verification_mute(&live)
+            {
                 let now = self.clock.unix_seconds();
                 let restore = match self
                     .db
@@ -498,7 +502,7 @@ impl Verifier {
                     .filter(|(until, _)| *until > now)
                 {
                     Some((_, restore)) => restore,
-                    None => member.and_then(restriction_snapshot),
+                    None => restriction_snapshot(&live),
                 };
                 match restrict().await {
                     Ok(true) => {

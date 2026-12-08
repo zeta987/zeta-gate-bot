@@ -264,7 +264,14 @@ impl Verifier {
             }
             let intent = match self
                 .db
-                .begin_join_rule_ban(&selection, chat, user.id, self.clock.unix_seconds(), gate.restore)
+                .begin_join_rule_ban(
+                    &selection,
+                    chat,
+                    user.id,
+                    self.clock.unix_seconds(),
+                    observation.at,
+                    gate.restore,
+                )
                 .await
             {
                 Ok(Some(intent)) => intent,
@@ -301,7 +308,7 @@ impl Verifier {
             }
             // A raid can open while the profile or Telegram response is pending. Settlement
             // is still held by the join handler, so an active raid cannot close mid-accounting.
-            let banned_at = self.clock.unix_seconds().max(intent.banned_at);
+            let applied_at = self.clock.unix_seconds().max(intent.banned_at);
             let result = {
                 let raid_chat = self.raid_chat(chat);
                 let _joins = raid_chat.joins.lock().await;
@@ -311,9 +318,9 @@ impl Verifier {
                 let record = || {
                     self.db.record_join_rule_ban(
                         &selection,
-                        chat,
+                        intent,
                         user,
-                        banned_at,
+                        applied_at,
                         self.settings.join_rule_raid_ban_ceiling,
                         self.join_rule_notice_destination(chat).is_some(),
                     )

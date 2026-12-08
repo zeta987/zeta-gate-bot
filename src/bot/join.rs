@@ -191,7 +191,7 @@ impl Dispatcher {
             && matches!(new.status.as_str(), "member" | "administrator" | "creator")
             && self.has_current_moderation_rights(chat.id, event.from.id).await;
         let by_user = (event.from.id > 0).then_some(event.from.id);
-        let settled = if was_in && now_in {
+        let handled = if was_in && now_in {
             let native_release = (event.date > 0).then_some(NativeHoldoutRelease {
                 at: event.date,
                 update_id,
@@ -203,9 +203,18 @@ impl Dispatcher {
         } else {
             false
         };
-        if human_release && !settled {
-            self.suspend_join_rules_for_human(chat.id, user.id, event.date, texts::JOIN_RULE_LEGIT_REASON)
-                .await;
+        if human_release && !handled {
+            let reason = texts::JOIN_RULE_LEGIT_REASON;
+            if let Some(suspended) = self
+                .db
+                .release_pending_gate_mute(chat.id, user.id, event.date, reason)
+                .await?
+            {
+                self.announce_join_rule_suspensions(suspended, reason).await;
+            } else {
+                self.suspend_join_rules_for_human(chat.id, user.id, event.date, reason)
+                    .await;
+            }
         }
         let removed_member = was_in && event.old_chat_member.user.id == user.id && event.date > 0;
         let native_ban = removed_member
@@ -251,6 +260,11 @@ impl Dispatcher {
                 }
             } else {
                 self.db.record_leave(chat.id, user.id).await?;
+                if new.status == "left" && event.date > 0 && old.user.id == user.id {
+                    self.db
+                        .discard_pending_bans_after_leave(chat.id, user.id, event.date)
+                        .await?;
+                }
                 self.verifier.cancel_for_departure(chat.id, user.id).await?;
                 let voluntary = event.from.id == user.id
                     && matches!(event.old_chat_member.status.as_str(), "member" | "restricted")
@@ -267,7 +281,12 @@ impl Dispatcher {
         }
         if event.date > 0 && event.old_chat_member.user.id == user.id {
             self.db
-                .discard_pending_bans_before_join(chat.id, user.id, event.date)
+                .discard_pending_bans_before_join(
+                    chat.id,
+                    user.id,
+                    event.date,
+                    new.is_member && crate::gate::permissions::is_verification_mute(new),
+                )
                 .await?;
         }
         self.db

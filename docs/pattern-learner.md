@@ -233,7 +233,8 @@ A human decision that an account hit by a shadow or active rule is legitimate su
 Admin approval from the gate prompt or a native release by a human moderator, a legitimate or undo decision,
 and a successful unban qualify. Human approval of a held-out joiner suspends every matching rule immediately.
 A native unban reported by Telegram also suspends the rule that owns the current ban and rules with matching
-hits from their current shadow period. This can include an unban by an admin bot or an anonymous admin when
+hits from their current shadow period. If the owner re-observed a rule, hits in the exact second that observation
+started are excluded. This can include an unban by an admin bot or an anonymous admin when
 the bot identifies the ban as a pending or recorded rule ban. Other native unbans require a human with current
 ban rights to suspend matching rules. A same-moderator kick grants no exemption and leaves rules under
 observation. An account released from a rule ban gets

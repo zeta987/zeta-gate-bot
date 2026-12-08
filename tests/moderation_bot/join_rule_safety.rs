@@ -263,10 +263,11 @@ async fn replayed_native_admin_release_does_not_resuspend_an_owner_reobserved_ru
 
     conn.execute(
         "UPDATE join_rule_hits SET last_at=?2 WHERE rule_id=?1 AND action='holdout'",
-        [rule, NOW + 2],
+        [rule, NOW + 3],
     )
     .unwrap();
-    native_holdout_release(&fixture, 402, NOW + 2, true).await;
+    fixture.clock.advance(Duration::from_secs(1));
+    native_holdout_release(&fixture, 402, NOW + 3, true).await;
     assert_eq!(state(&conn, rule).0, "suspended");
 }
 

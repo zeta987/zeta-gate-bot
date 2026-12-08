@@ -6,7 +6,9 @@ use crate::config::ModerationMode;
 use crate::db::join_rules::JoinRuleBanSource;
 use crate::db::{BanRecord, DbError};
 use crate::learner_features::Event;
-use crate::tg::types::{ButtonAction, CallbackQuery, Chat, InlineKeyboardButton, InlineKeyboardMarkup, Message};
+use crate::tg::types::{
+    ButtonAction, CallbackQuery, Chat, ChatMember, InlineKeyboardButton, InlineKeyboardMarkup, Message,
+};
 
 use super::commands::{REPLY_TTL, accessible_callback_message, callback_button};
 use super::dispatch::{Dispatcher, HandlerResult};
@@ -180,15 +182,14 @@ impl Dispatcher {
         let Some(ban) = self.db.join_rule_ban(rule_id, chat_id, user_id).await? else {
             return self.reject_join_rule_unban(query).await;
         };
-        let owned = match self.db.join_rule_ban_source(ban).await? {
-            JoinRuleBanSource::Rule => true,
-            JoinRuleBanSource::Pending => self.verify_pending_rule_ban(ban).await,
-            JoinRuleBanSource::Independent | JoinRuleBanSource::Missing => false,
-        };
+        let source = self.db.join_rule_ban_source(ban).await?;
+        let owned = matches!(source, JoinRuleBanSource::Rule | JoinRuleBanSource::Pending);
         if !owned || (prefix == "jp:" && !self.db.has_join_rule_appeal(ban, card_banned_at).await?) {
             return self.reject_join_rule_unban(query).await;
         }
-        let (status, target) = self.release_ban(chat_id, user_id).await?;
+        let (status, target) = self
+            .release_ban(chat_id, user_id, source == JoinRuleBanSource::Pending)
+            .await?;
         drop(guard);
         if matches!(status, UnbanStatus::Failed) {
             self.bot
@@ -230,14 +231,9 @@ impl Dispatcher {
         };
         let guard = self.verifier.join_rule_ban_lock(rule).await;
         let now = self.clock.unix_seconds();
-        let candidates = self.db.recent_join_rule_bans(rule, now, scope.as_deref()).await?;
-        if scope.is_some() && candidates.is_empty() {
-            drop(guard);
-            return self.join_rule_callback(query, texts::LEARNER_STALE).await;
-        }
-        let Some(suspended) = self
+        let Some((candidates, suspended)) = self
             .db
-            .suspend_join_rule_for_bulk_unban(rule, now, texts::JOIN_RULE_UNBAN_REASON)
+            .prepare_join_rule_bulk_unban(rule, now, scope.as_deref(), texts::JOIN_RULE_UNBAN_REASON)
             .await?
         else {
             return self.join_rule_callback(query, texts::LEARNER_STALE).await;
@@ -288,10 +284,11 @@ impl Dispatcher {
                 JoinRuleBanSource::Missing => continue,
             };
             if can_release {
-                if source == JoinRuleBanSource::Pending && !self.verify_pending_rule_ban(ban).await {
-                    continue;
-                }
-                match self.release_ban(ban.chat, ban.user).await?.0 {
+                match self
+                    .release_ban(ban.chat, ban.user, source == JoinRuleBanSource::Pending)
+                    .await?
+                    .0
+                {
                     UnbanStatus::Released => released += 1,
                     UnbanStatus::Failed => action_failed = true,
                     UnbanStatus::AlreadyReleased => {}
@@ -351,7 +348,7 @@ impl Dispatcher {
     async fn unban(&self, chat: &Chat, user_id: i64, actor: &str) -> Result<String, DbError> {
         let chat_id = chat.id;
         let guard = self.verifier.user_lock(chat_id, user_id).await;
-        let (status, label) = self.release_ban(chat_id, user_id).await?;
+        let (status, label) = self.release_ban(chat_id, user_id, false).await?;
         drop(guard);
         Ok(match status {
             UnbanStatus::Failed => texts::unban_failed(&label),
@@ -366,7 +363,12 @@ impl Dispatcher {
     }
 
     // Caller holds the per-member lock across authorization, Telegram and local state changes.
-    async fn release_ban(&self, chat_id: i64, user_id: i64) -> Result<(UnbanStatus, String), DbError> {
+    async fn release_ban(
+        &self,
+        chat_id: i64,
+        user_id: i64,
+        pending_rule: bool,
+    ) -> Result<(UnbanStatus, String), DbError> {
         let ban = self.db.ban_record(chat_id, user_id).await?;
         let label = ban
             .as_ref()
@@ -376,10 +378,17 @@ impl Dispatcher {
                 || format!("<code>{user_id}</code>"),
                 |name| texts::mention(user_id, name),
             );
-        let banned = if user_id < 0 {
-            true
-        } else if let Some(banned) = self.target_is_banned(chat_id, user_id).await {
-            banned
+        let (banned, verification_mute) = if user_id < 0 {
+            (true, false)
+        } else if let Some(member) = self.release_target_member(chat_id, user_id).await {
+            let banned = member.status == "kicked";
+            if pending_rule && banned && member.until_date != Some(0) {
+                return Ok((UnbanStatus::Failed, label));
+            }
+            (
+                banned,
+                member.is_member && crate::gate::permissions::is_verification_mute(&member),
+            )
         } else {
             return Ok((UnbanStatus::Failed, label));
         };
@@ -395,7 +404,7 @@ impl Dispatcher {
             return Ok((UnbanStatus::Failed, label));
         }
         if !banned {
-            self.settle_unban(chat_id, user_id).await?;
+            self.settle_unban(chat_id, user_id, verification_mute).await?;
         }
         self.db
             .undo_user_registry_evidence(chat_id, user_id, self.clock.unix_seconds())
@@ -441,7 +450,7 @@ impl Dispatcher {
         {
             return Ok(false);
         }
-        self.settle_unban(chat_id, user_id).await?;
+        self.settle_unban(chat_id, user_id, false).await?;
         self.relabel_unbanned_kicks(chat_id, user_id).await;
         self.capture_feature(
             chat_id,
@@ -456,8 +465,14 @@ impl Dispatcher {
     }
 
     pub(super) async fn target_is_banned(&self, chat_id: i64, user_id: i64) -> Option<bool> {
+        self.release_target_member(chat_id, user_id)
+            .await
+            .map(|member| member.status == "kicked")
+    }
+
+    async fn release_target_member(&self, chat_id: i64, user_id: i64) -> Option<ChatMember> {
         match self.bot.get_chat_member(chat_id, user_id).await {
-            Ok(member) if member.user.id == user_id && membership(&member).is_some() => Some(member.status == "kicked"),
+            Ok(member) if member.user.id == user_id && membership(&member).is_some() => Some(member),
             Ok(_) => None,
             Err(error) => {
                 tracing::warn!(chat_id, user_id, code = error.code, "could not verify ban status");
@@ -476,11 +491,11 @@ impl Dispatcher {
         }
     }
 
-    async fn settle_unban(&self, chat: i64, user: i64) -> Result<(), DbError> {
+    async fn settle_unban(&self, chat: i64, user: i64, restore: bool) -> Result<(), DbError> {
         let now = self.clock.unix_seconds();
         let reason = texts::JOIN_RULE_UNBAN_REASON;
         if user > 0
-            && let Some(suspended) = self.db.finish_join_rule_unban(chat, user, now, reason).await?
+            && let Some(suspended) = self.db.finish_join_rule_unban(chat, user, now, reason, restore).await?
         {
             self.announce_join_rule_suspensions(suspended, reason).await;
         } else {

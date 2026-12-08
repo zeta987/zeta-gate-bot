@@ -8,6 +8,7 @@ mod recovery;
 pub(crate) use enforcement::RaidRuleBans;
 pub(crate) use lifecycle::ActivationResult;
 pub(super) use lifecycle::settle_pass_join_rules;
+pub(crate) use pending::PendingJoinRuleBan;
 pub(super) use pending::remove_member_pending_bans;
 pub(crate) use recovery::{JoinRuleBan, JoinRuleBanSource};
 
@@ -164,7 +165,7 @@ pub(super) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     recovery::migrate(conn)
 }
 
-pub(super) fn prune(conn: &Connection, now: i64) -> rusqlite::Result<()> {
+pub(super) fn prune(conn: &mut Connection, now: i64) -> rusqlite::Result<()> {
     conn.execute(
         "DELETE FROM join_rule_hits AS h WHERE (last_at<?1 OR (last_at<?2 AND rule_id IN (
             SELECT id FROM join_rules WHERE state='disabled'

@@ -58,6 +58,7 @@ enum BanOrigin {
     },
     Recovered {
         ban: super::JoinRuleBan,
+        at: i64,
         raid_id: Option<i64>,
         raid_key: Option<String>,
         now: i64,
@@ -294,7 +295,6 @@ impl Db {
             has_notice,
         )
         .await
-        .map(|(reason, _)| reason)
     }
 
     pub(crate) async fn recover_pending_join_rule_ban(
@@ -304,12 +304,13 @@ impl Db {
         now: i64,
         raid_ceiling: i64,
         has_notice: bool,
-    ) -> Result<(Option<String>, Vec<i64>), DbError> {
+    ) -> Result<Option<String>, DbError> {
         self.write_join_rule_ban(
             &pending.selection,
             user,
             BanOrigin::Recovered {
                 ban: pending.ban,
+                at: pending.reban_at.unwrap_or(pending.ban.banned_at),
                 raid_id: pending.raid_id,
                 raid_key: pending.raid_key.clone(),
                 now,
@@ -327,7 +328,7 @@ impl Db {
         origin: BanOrigin,
         raid_ceiling: i64,
         has_notice: bool,
-    ) -> Result<(Option<String>, Vec<i64>), DbError> {
+    ) -> Result<Option<String>, DbError> {
         let SelectedJoinRuleBan {
             rule_id,
             observed_at,
@@ -343,7 +344,6 @@ impl Db {
         let username = user.username.clone();
         self.change_join_rules(move |conn| {
             let tx = conn.transaction()?;
-            let recovered = matches!(origin, BanOrigin::Recovered { .. });
             let (chat, at, now, raid, raid_key) = match origin {
                 BanOrigin::Accepted { chat, at } => {
                     let (raid, key) = active_raid_at(&tx, chat, at)?.unzip();
@@ -351,6 +351,7 @@ impl Db {
                 }
                 BanOrigin::Recovered {
                     ban,
+                    at,
                     raid_id,
                     raid_key,
                     now,
@@ -358,9 +359,9 @@ impl Db {
                     if current_pending_ban(&tx, ban.chat, ban.user)? != Some(ban) {
                         remove_pending_ban(&tx, ban)?;
                         tx.commit()?;
-                        return Ok((None, Vec::new()));
+                        return Ok(None);
                     }
-                    (ban.chat, ban.banned_at, now, raid_id, raid_key)
+                    (ban.chat, at, now, raid_id, raid_key)
                 }
             };
             let changed = tx.execute(
@@ -389,21 +390,23 @@ impl Db {
                     "UPDATE bans SET join_rule_id=?3 WHERE (chat_id,user_id)=(?1,?2)",
                     params![chat, user_id, rule_id],
                 )?;
+                let mut in_live_raid = false;
                 if let Some(raid) = raid {
-                    // A recovered intent can outlive its raid, whose SQLite ID may then be reused.
-                    if tx.execute(
+                    // An already sent end card cannot expose a subsequently recovered ban.
+                    in_live_raid = tx.execute(
                         "UPDATE gate_raids SET rule_bans=rule_bans+1 WHERE id=?1 AND chat_id=?2
-                             AND started_at<=?3 AND (ended_at IS NULL OR ended_at>=?3)
-                             AND (?4 IS NULL OR id || ':' || started_at=?4)",
+                             AND started_at<=?3 AND ended_at IS NULL AND id || ':' || started_at=?4",
                         params![raid, chat, at, raid_key],
-                    )? != 0
-                    {
+                    )? != 0;
+                    if in_live_raid {
                         tx.execute(
                             "INSERT INTO join_rule_raid_counts(raid_id,rule_id,bans) VALUES(?1,?2,1)
                              ON CONFLICT(raid_id,rule_id) DO UPDATE SET bans=bans+1",
                             params![raid, rule_id],
                         )?;
                     }
+                }
+                if in_live_raid {
                     tx.execute(
                         "DELETE FROM join_rule_ban_notices WHERE (rule_id,chat_id,user_id)=(?1,?2,?3)",
                         params![rule_id, chat, user_id],
@@ -417,12 +420,12 @@ impl Db {
                     if has_notice {
                         tx.execute(
                             "INSERT INTO join_rule_ban_notices(rule_id,chat_id,user_id,banned_at,retry_at)
-                         VALUES(?1,?2,?3,?4,?4) ON CONFLICT(rule_id,chat_id,user_id)
+                             VALUES(?1,?2,?3,?4,?5) ON CONFLICT(rule_id,chat_id,user_id)
                          DO UPDATE SET banned_at=excluded.banned_at,retry_at=excluded.retry_at,attempt=0",
-                            params![rule_id, chat, user_id, at],
+                            params![rule_id, chat, user_id, at, now],
                         )?;
                     }
-                    if at > now.saturating_sub(MINING_INTERVAL) {
+                    if raid.is_none() && at > now.saturating_sub(MINING_INTERVAL) {
                         suspend_on_spike(&tx, rule_id, now)?
                     } else {
                         None
@@ -436,23 +439,8 @@ impl Db {
                  WHERE (chat_id,user_id,rule_id)=(?1,?2,?3) AND requested_at<=?4",
                 params![chat, user_id, rule_id, at],
             )?;
-            let prompts = if recovered {
-                tx.prepare_cached(
-                    "UPDATE sessions SET status='cancelled',decided_at=?3,reason='join_rule_ban'
-                     WHERE (chat_id,user_id)=(?1,?2) AND kind='direct' AND status IN ('pending','review')
-                     RETURNING prompt_message_id",
-                )?
-                .query_map(params![chat, user_id, now], |row| row.get::<_, Option<i64>>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-                .into_iter()
-                .flatten()
-                .filter(|&id| id != 0)
-                .collect()
-            } else {
-                Vec::new()
-            };
             tx.commit()?;
-            Ok((suspension, prompts))
+            Ok(suspension)
         })
         .await
     }

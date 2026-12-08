@@ -893,6 +893,45 @@ async fn refused_raid_join_is_muted_until_sweep_records_removal() {
 }
 
 #[tokio::test]
+async fn stage7_prompted_raid_removal_can_pass_after_raid_ends() {
+    let server = mock_cap().await;
+    let (fx, _dir) = timeout_fixture(&server).await;
+    let session = fx.direct(None).await;
+    assert!(session.prompt_message_id.is_some());
+    fx.clock.advance(Duration::from_secs(1));
+    fx.verifier.raid_on(CHAT_ID).await.unwrap();
+    fx.fake.push_result("banChatMember", Ok(json!(false)));
+    fx.verifier.sweep_once().await.unwrap();
+    assert_eq!(pending_raid_removal(&fx, USER_ID).await.sid, session.sid);
+    assert!(fx.verifier.raid_off(CHAT_ID).await.unwrap());
+    Mock::given(method("POST"))
+        .and(path("/example-site/siteverify"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"success":true})))
+        .mount(&server)
+        .await;
+    let bucket = "192.0.2.4";
+    let token = "example-raid-proof";
+    let page = fx
+        .verifier
+        .open_page(&session.sid, SIGNED_USER, bucket, "example", None)
+        .await
+        .unwrap();
+    fx.db
+        .bind(&digest(token), "token", &session.sid, fx.clock.unix_seconds())
+        .await
+        .unwrap();
+    let result = fx
+        .verifier
+        .complete(page["pt"].as_str().unwrap(), token, bucket)
+        .await
+        .unwrap();
+    assert_eq!(
+        result["status"], "passed",
+        "a pre-raid verification can pass after raid removal was refused"
+    );
+}
+
+#[tokio::test]
 async fn refused_raid_sweep_keeps_preexisting_session_past_deadline_until_manual_end() {
     let server = mock_cap().await;
     let (fx, directory) = timeout_fixture(&server).await;

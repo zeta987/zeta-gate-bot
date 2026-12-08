@@ -142,16 +142,258 @@ async fn declined_ban_clears_intent_and_continues_verification() {
     for refusal in [
         Ok(json!(false)),
         Err(TgError::new(400, "fixture could not ban the member")),
+        Err(TgError::new(429, "fixture Telegram refused by rate limit")),
     ] {
         let (_dir, fixture, conn, _rule) = setup().await;
+        let is_rate_limited = matches!(&refusal, Err(error) if error.code == 429);
         fixture.api.wire.push_result("banChatMember", refusal);
+        if is_rate_limited {
+            fixture.api.wire.push_result(
+                "getChatMember",
+                Err(TgError::new(0, "a refused 429 should not look up status")),
+            );
+        }
         join(&fixture).await;
 
         assert_eq!(fixture.calls("banChatMember").len(), 1);
         assert!(fixture.db.ban_record(CHAT, ACCOUNT).await.unwrap().is_none());
         let session = fixture.db.active_session(CHAT, ACCOUNT).await.unwrap().unwrap();
         assert!(session.prompt_message_id.is_some());
-        assert_eq!(pending_count(&conn), 0);
+        assert_eq!(pending_count(&conn), 0, "a refused 429 must discard the intent");
+    }
+}
+
+#[tokio::test]
+async fn stage7_unknown_join_leaves_only_the_intent_and_stops_writes() {
+    for (raid, rollback) in [(false, false), (true, false), (true, true)] {
+        let (_dir, fixture, conn, _) = setup().await;
+        if raid {
+            fixture.verifier.raid_on(CHAT).await.unwrap();
+        }
+        if rollback {
+            conn.execute_batch(
+                "CREATE TRIGGER reject_rule_ban BEFORE INSERT ON bans
+                 BEGIN SELECT RAISE(ABORT, 'fixture missed recording'); END;",
+            )
+            .unwrap();
+            fixture.api.wire.push_result(
+                "unbanChatMember",
+                Err(TgError::new(0, "fixture rollback response lost")),
+            );
+        } else {
+            fixture
+                .api
+                .wire
+                .push_result("banChatMember", Err(TgError::new(503, "fixture ban response lost")));
+            fixture
+                .api
+                .wire
+                .push_result("getChatMember", Err(TgError::new(0, "fixture status lost")));
+        }
+        let before = fixture.api.wire.calls().len();
+        join(&fixture).await;
+        let calls = fixture.api.wire.calls();
+        let first_ban = calls[before..].iter().position(|(m, _)| m == "banChatMember").unwrap() + before;
+        assert_eq!(pending_count(&conn), 1);
+        assert!(
+            fixture.db.active_session(CHAT, ACCOUNT).await.unwrap().is_none(),
+            "unknown outcomes have no gate or raid session (raid={raid}, rollback={rollback})"
+        );
+        assert!(!calls[first_ban + 1..].iter().any(|(method, body)| {
+            (method == "restrictChatMember" && body["user_id"] == ACCOUNT)
+                || (method == "banChatMember" && body["user_id"] == ACCOUNT)
+                || (method == "sendMessage" && body["chat_id"] == CHAT && body.get("reply_markup").is_some())
+        }));
+    }
+}
+
+#[tokio::test]
+async fn stage7_pending_row_owns_member_actions_and_sweep() {
+    for action in [
+        "/unban",
+        "ju",
+        "jb",
+        "jp",
+        "native unban",
+        "native release",
+        "native ban",
+        "/kick",
+        "leave",
+        "rejoin",
+        "sweep banned",
+        "sweep member",
+        "sweep restricted",
+        "sweep lost retry",
+        "sweep released",
+        "sweep left",
+        "sweep other",
+        "sweep failed",
+    ] {
+        let (_dir, fixture, conn, rule) = setup().await;
+        interrupt_in_flight_ban(&fixture).await;
+        assert!(fixture.db.active_session(CHAT, ACCOUNT).await.unwrap().is_none());
+        assert_eq!(pending_count(&conn), 1);
+        fixture.api.chat_admins.lock().unwrap().insert((CHAT, CENTER_ADMIN));
+        if matches!(action, "ju" | "jb" | "jp" | "sweep banned") {
+            fixture.api.banned.lock().unwrap().insert(ACCOUNT);
+        }
+        if matches!(
+            action,
+            "sweep member" | "sweep left" | "sweep other" | "native release" | "native unban" | "leave"
+        ) {
+            fixture.api.restrictions.lock().unwrap().remove(&ACCOUNT);
+        }
+        if action == "sweep left" {
+            fixture.api.left.lock().unwrap().insert(ACCOUNT);
+        }
+        if action == "sweep other" {
+            fixture.api.admins.lock().unwrap().insert(ACCOUNT);
+        }
+        fixture.clock.advance(Duration::from_secs(1));
+        let before = fixture.api.wire.calls().len();
+        match action {
+            "/unban" => {
+                fixture
+                    .dispatch("message", message(501, ADMIN, &format!("/unban {ACCOUNT}")))
+                    .await;
+            }
+            "/kick" => {
+                fixture
+                    .dispatch("message", message(501, ADMIN, &format!("/kick {ACCOUNT}")))
+                    .await
+            }
+            "ju" | "jb" => {
+                let button = if action == "ju" {
+                    format!("ju:{rule}:{CHAT}:{ACCOUNT}")
+                } else {
+                    format!("jb:{rule}")
+                };
+                fixture
+                    .dispatch(
+                        "callback_query",
+                        callback(
+                            &button,
+                            if action == "jb" { CENTER_ADMIN } else { ADMIN },
+                            CARD_CHAT,
+                            501,
+                        ),
+                    )
+                    .await;
+            }
+            "jp" => {
+                fixture
+                    .dispatch(
+                        "message",
+                        json!({"message_id":501,"date":NOW,"chat":{"id":ACCOUNT,"type":"private"},
+                    "from":user(ACCOUNT),"text":"/start"}),
+                    )
+                    .await;
+                let messages = fixture.calls("sendMessage");
+                let (index, button) = messages
+                    .iter()
+                    .enumerate()
+                    .find_map(|(index, body)| {
+                        body["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+                            .as_str()
+                            .filter(|text| text.starts_with("jp:"))
+                            .map(|text| (index, text))
+                    })
+                    .expect("the outstanding ban is appealable");
+                fixture
+                    .dispatch(
+                        "callback_query",
+                        callback(button, ADMIN, CARD_CHAT, FIXTURE_SENT_ID_BASE + index as i64 + 1),
+                    )
+                    .await;
+            }
+            "native unban" => native_change(&fixture, ADMIN, ACCOUNT, "kicked", "left").await,
+            "native release" => native_change(&fixture, ADMIN, ACCOUNT, "restricted", "member").await,
+            "native ban" => {
+                fixture.api.banned.lock().unwrap().insert(ACCOUNT);
+                native_change(&fixture, ADMIN, ACCOUNT, "left", "kicked").await;
+            }
+            "leave" => native_change(&fixture, ACCOUNT, ACCOUNT, "member", "left").await,
+            "rejoin" => {
+                conn.execute("UPDATE join_rules SET state='suspended' WHERE id=?1", [rule])
+                    .unwrap();
+                join(&fixture).await;
+            }
+            _ => {
+                if action == "sweep released" {
+                    conn.execute("UPDATE join_rules SET state='suspended' WHERE id=?1", [rule])
+                        .unwrap();
+                }
+                if action == "sweep failed" {
+                    fixture
+                        .api
+                        .wire
+                        .push_result("getChatMember", Err(TgError::new(0, "fixture status unavailable")));
+                }
+                if action == "sweep lost retry" {
+                    fixture
+                        .api
+                        .wire
+                        .push_result("banChatMember", Err(TgError::new(0, "fixture retry response lost")));
+                }
+                fixture.verifier.sweep_once().await.unwrap();
+                if action == "sweep lost retry" {
+                    assert_eq!(
+                        pending_count(&conn),
+                        1,
+                        "a lost retry response still needs a status check"
+                    );
+                    fixture.clock.advance(Duration::from_secs(60));
+                    fixture.verifier.sweep_once().await.unwrap();
+                    assert_eq!(
+                        fixture.calls("banChatMember").len(),
+                        1,
+                        "the durable intent permits only one extra permanent request"
+                    );
+                }
+            }
+        }
+        assert_eq!(pending_count(&conn), i64::from(action == "sweep failed"), "{action}");
+        assert_eq!(
+            fixture.db.active_session(CHAT, ACCOUNT).await.unwrap().is_some(),
+            action == "rejoin",
+            "{action}"
+        );
+        let calls = fixture.api.wire.calls();
+        assert!(
+            !calls[before..]
+                .iter()
+                .any(|(method, body)| method == "banChatMember" && body.get("until_date").is_some()),
+            "{action}"
+        );
+        if matches!(action, "/unban" | "sweep released" | "sweep lost retry") {
+            let restored = calls[before..].iter().any(|(method, body)| {
+                method == "restrictChatMember" && body["permissions"]["can_send_messages"] == true
+            });
+            let queued: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM permission_actions WHERE (chat_id,user_id)=(?1,?2) AND status='pending'",
+                    [CHAT, ACCOUNT],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(
+                restored || queued > 0,
+                "{action}: the bot's prior mute needs an unmute or a durable action"
+            );
+        } else if action != "rejoin" {
+            assert!(
+                !calls[before..]
+                    .iter()
+                    .any(|(method, body)| method == "restrictChatMember" && body["user_id"] == ACCOUNT),
+                "{action}"
+            );
+        }
+        if matches!(action, "sweep banned" | "sweep member" | "sweep restricted") {
+            assert!(
+                fixture.db.ban_record(CHAT, ACCOUNT).await.unwrap().is_some(),
+                "{action}: a confirmed eligible ban is recorded"
+            );
+        }
     }
 }
 
@@ -178,8 +420,8 @@ async fn ambiguous_ban_can_be_confirmed_immediately_without_opening_the_gate() {
 }
 
 #[tokio::test]
-async fn ambiguous_ban_survives_until_swept_then_gate_quietly_closes_and_ban_is_actionable() {
-    for appeal in [false, true] {
+async fn ambiguous_ban_survives_without_a_session_and_sweep_makes_it_actionable() {
+    for action in ["bulk", "appeal", "/unban"] {
         let (_dir, fixture, conn, rule) = setup().await;
         lose_ban_response(&fixture);
         fixture.api.wire.push_result(
@@ -192,10 +434,8 @@ async fn ambiguous_ban_survives_until_swept_then_gate_quietly_closes_and_ban_is_
             1,
             "an ambiguous ban and unavailable membership must retain its intent"
         );
-        let session = fixture.db.active_session(CHAT, ACCOUNT).await.unwrap().unwrap();
-        fixture
-            .clock
-            .advance(Duration::from_secs((session.expires_at - NOW) as u64));
+        assert!(fixture.db.active_session(CHAT, ACCOUNT).await.unwrap().is_none());
+        fixture.clock.advance(Duration::from_secs(600));
         fixture.verifier.sweep_once().await.unwrap();
         assert!(fixture.db.ban_record(CHAT, ACCOUNT).await.unwrap().is_some());
         assert_eq!(pending_count(&conn), 0);
@@ -205,15 +445,8 @@ async fn ambiguous_ban_survives_until_swept_then_gate_quietly_closes_and_ban_is_
             1,
             "gate timeout must not remove an already banned member"
         );
-        assert!(
-            fixture
-                .calls("deleteMessage")
-                .iter()
-                .any(|body| body["message_id"].as_i64() == session.prompt_message_id)
-        );
-
         fixture.api.chat_admins.lock().unwrap().insert((CHAT, CENTER_ADMIN));
-        if appeal {
+        if action == "appeal" {
             fixture
                 .dispatch(
                     "message",
@@ -240,44 +473,20 @@ async fn ambiguous_ban_survives_until_swept_then_gate_quietly_closes_and_ban_is_
                     callback(button, ADMIN, CARD_CHAT, FIXTURE_SENT_ID_BASE + index as i64 + 1),
                 )
                 .await;
-        } else {
+        } else if action == "bulk" {
             fixture
                 .dispatch(
                     "callback_query",
                     callback(&format!("jb:{rule}"), CENTER_ADMIN, CARD_CHAT, 501),
                 )
                 .await;
+        } else {
+            fixture
+                .dispatch("message", message(501, ADMIN, &format!("/unban {ACCOUNT}")))
+                .await;
         }
         assert_released(&fixture, &conn, rule);
     }
-}
-
-#[tokio::test]
-async fn gate_rejection_cannot_replace_a_permanent_ban_awaiting_confirmation() {
-    let (_dir, fixture, conn, _rule) = setup().await;
-    lose_ban_response(&fixture);
-    fixture.api.wire.push_result(
-        "getChatMember",
-        Err(TgError::new(0, "fixture membership response lost")),
-    );
-    join(&fixture).await;
-    let session = fixture.db.active_session(CHAT, ACCOUNT).await.unwrap().unwrap();
-
-    fixture
-        .verifier
-        .finalize_fail(&session, "rejected", None, false, None)
-        .await
-        .unwrap();
-
-    assert_eq!(
-        fixture.calls("banChatMember").len(),
-        1,
-        "gate rejection must not replace the pending rule ban"
-    );
-    assert_eq!(pending_count(&conn), 1);
-    assert!(fixture.db.active_session(CHAT, ACCOUNT).await.unwrap().is_none());
-    fixture.verifier.sweep_once().await.unwrap();
-    assert!(fixture.db.ban_record(CHAT, ACCOUNT).await.unwrap().is_some());
 }
 
 #[tokio::test]
@@ -298,17 +507,15 @@ async fn exhausted_pending_bans_are_retained_for_thirty_days() {
 }
 
 #[tokio::test]
-async fn exhausted_pending_row_does_not_block_a_new_ban_intent() {
+async fn same_second_duplicate_keeps_an_exhausted_pending_intent() {
     let (_dir, fixture, conn, _rule) = setup().await;
     interrupt_in_flight_ban(&fixture).await;
     conn.execute("UPDATE join_rule_pending_bans SET attempts=6", [])
         .unwrap();
     join(&fixture).await;
-    assert!(
-        fixture.db.ban_record(CHAT, ACCOUNT).await.unwrap().is_some(),
-        "an exhausted intent must not block a new ban for that group and account"
-    );
-    assert_eq!(pending_count(&conn), 0);
+    assert!(fixture.db.ban_record(CHAT, ACCOUNT).await.unwrap().is_none());
+    assert_eq!(pending_count(&conn), 1);
+    assert!(fixture.db.active_session(CHAT, ACCOUNT).await.unwrap().is_none());
 }
 
 #[tokio::test]
@@ -418,11 +625,12 @@ async fn first_sweep_after_restart_completes_a_confirmed_ban() {
 }
 
 #[tokio::test]
-async fn first_sweep_drops_an_intent_for_a_member_telegram_did_not_ban() {
+async fn first_sweep_drops_an_intent_for_a_member_who_left() {
     let (dir, fixture, conn, _rule) = setup().await;
     interrupt_in_flight_ban(&fixture).await;
     drop(fixture);
     let fixture = reopen(&dir, false).await;
+    fixture.api.left.lock().unwrap().insert(ACCOUNT);
     fixture.verifier.sweep_once().await.unwrap();
 
     assert_eq!(
@@ -571,7 +779,30 @@ async fn an_older_rule_bulk_action_cannot_release_a_newer_pending_ban() {
 }
 
 #[tokio::test]
-async fn recovering_an_old_ban_preserves_its_time_without_sending_a_late_notice() {
+async fn stage7_exhausted_status_lookups_alert_once() {
+    let (_dir, fixture, conn, _) = setup().await;
+    interrupt_in_flight_ban(&fixture).await;
+    for _ in 0..6 {
+        fixture
+            .api
+            .wire
+            .push_result("getChatMember", Err(TgError::new(0, "fixture lookup failed")));
+        fixture.verifier.sweep_once().await.unwrap();
+        fixture.clock.advance(Duration::from_secs(60));
+    }
+    fixture.verifier.sweep_once().await.unwrap();
+    assert_eq!(member_checks(&fixture), 6);
+    assert_eq!(pending_count(&conn), 1);
+    let alerts = fixture
+        .calls("sendMessage")
+        .iter()
+        .filter(|body| body["chat_id"] == CARD_CHAT)
+        .count();
+    assert_eq!(alerts, 1, "six failed status lookups must send one administrator alert");
+}
+
+#[tokio::test]
+async fn stage7_recovering_an_old_ban_preserves_its_time_and_sends_notice() {
     let (dir, fixture, conn, _rule) = setup().await;
     interrupt_in_flight_ban(&fixture).await;
     drop(fixture);
@@ -586,6 +817,12 @@ async fn recovering_an_old_ban_preserves_its_time_without_sending_a_late_notice(
         .unwrap()
         .expect("an older Telegram ban must still be recorded");
     assert_eq!(record.banned_at, NOW);
-    assert!(fixture.calls("sendMessage").is_empty());
+    assert!(
+        fixture
+            .calls("sendMessage")
+            .iter()
+            .any(|body| body["chat_id"] == CARD_CHAT),
+        "late recovery must remain reachable through a new admin notice"
+    );
     assert_eq!(pending_count(&conn), 0);
 }

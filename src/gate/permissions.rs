@@ -99,7 +99,7 @@ pub fn is_our_mute(member: &ChatMember) -> bool {
     member.status == "restricted" && member_permissions(member) == NO_PERMISSIONS
 }
 
-pub(super) fn is_verification_mute(member: &ChatMember) -> bool {
+pub(crate) fn is_verification_mute(member: &ChatMember) -> bool {
     is_our_mute(member) && member.until_date.unwrap_or_default() == 0
 }
 

@@ -116,6 +116,24 @@ fn assert_bans(fixture: &Fixture, expected: &[(i64, i64, Option<i64>)], context:
     assert_eq!(actual, expected, "{context}");
 }
 
+fn fail_rule_ban_lookup(fixture: &Fixture) {
+    fixture.api.wire.push_result(
+        "getChatMember",
+        Err(TgError::new(0, "fixture membership response lost")),
+    );
+}
+
+async fn join_with_ambiguous_raid_rule_ban(fixture: &Fixture, account: i64) {
+    fixture.verifier.raid_on(CHAT).await.unwrap();
+    fixture.clock.advance(Duration::from_secs(1));
+    fixture
+        .api
+        .wire
+        .push_result("banChatMember", Err(TgError::new(0, "fixture ban response lost")));
+    fail_rule_ban_lookup(fixture);
+    join(fixture, account).await;
+}
+
 #[tokio::test]
 async fn raid_rule_ceiling_is_global_per_rule_and_counts_distinct_accounts() {
     let (_dir, fixture, conn) = raid_fixture("2", "50").await;
@@ -490,6 +508,53 @@ async fn old_raid_end_control_releases_only_current_bans_attributed_to_that_raid
     assert_eq!(
         *fixture.api.banned.lock().unwrap(),
         HashSet::from([rebanned, overridden, ordinary, other_raid])
+    );
+}
+
+#[tokio::test]
+async fn stage7_recovered_ban_from_ended_raid_gets_its_own_notice() {
+    let (_dir, fixture, _conn) = raid_fixture("10", "50").await;
+    let account = ACCOUNTS[0];
+    *fixture.api.apply_ban_before_error.lock().unwrap() = Some(account);
+    join_with_ambiguous_raid_rule_ban(&fixture, account).await;
+    assert!(fixture.verifier.raid_off(CHAT).await.unwrap());
+    fixture.clock.advance(Duration::from_secs(10 * 60));
+    fixture.verifier.sweep_once().await.unwrap();
+    assert!(fixture.db.ban_record(CHAT, account).await.unwrap().is_some());
+    assert!(
+        fixture
+            .calls("sendMessage")
+            .iter()
+            .any(|body| body["chat_id"] == CARD_CHAT && !buttons_with_prefix(body, "ju:").is_empty()),
+        "a confirmed permanent ban must be reachable after the raid card was sent"
+    );
+}
+
+#[tokio::test]
+async fn stage7_raid_reclick_cannot_suspend_a_rule_without_live_bans() {
+    let (_dir, fixture, conn) = raid_fixture("10", "50").await;
+    fixture.api.chat_admins.lock().unwrap().insert((CHAT, CENTER_ADMIN));
+    fixture.verifier.raid_on(CHAT).await.unwrap();
+    join(&fixture, ACCOUNTS[0]).await;
+    assert!(fixture.verifier.raid_off(CHAT).await.unwrap());
+    let summary = fixture.card();
+    let summary_id = fixture.last_sent_id();
+    let buttons = buttons_with_prefix(&summary, "jb:");
+    let data = buttons[0]["callback_data"].as_str().unwrap();
+    fixture
+        .dispatch("callback_query", callback(data, CENTER_ADMIN, CARD_CHAT, summary_id))
+        .await;
+    assert_eq!(fixture.calls("unbanChatMember").len(), 1);
+    assert!(fixture.db.ban_record(CHAT, ACCOUNTS[0]).await.unwrap().is_none());
+    conn.execute("UPDATE join_rules SET state='shadow' WHERE id=1", [])
+        .unwrap();
+    fixture
+        .dispatch("callback_query", callback(data, CENTER_ADMIN, CARD_CHAT, summary_id))
+        .await;
+    assert_eq!(
+        state_and_counts(&conn).0,
+        "shadow",
+        "a raid reclick with no live bans must not suspend the rule"
     );
 }
 

@@ -1080,6 +1080,19 @@ pub(crate) fn join_rule_rollback_failed(id: i64, chat_id: i64, user: &str, user_
     )
 }
 
+pub(crate) fn join_rule_recovery_exhausted(id: i64, chat_id: i64, user_id: i64) -> String {
+    format!(
+        "⚠️ 群組 <code>{chat_id}</code> 的入群規則 #{id} 已用盡封鎖確認次數。請確認 {} 的成員狀態。",
+        mention(user_id, &user_id.to_string())
+    )
+}
+
+pub(crate) fn join_rule_recovery_released(id: i64, chat_id: i64, user: &str) -> String {
+    format!(
+        "群組 <code>{chat_id}</code> 的入群規則 #{id} 已結束對 {user} 的封鎖確認。若仍有機器人套用的驗證禁言，將恢復原權限。"
+    )
+}
+
 pub(crate) fn join_rule_appeal(id: i64, user: &str, chat_id: i64, labels: &str) -> String {
     format!("📨 入群規則 #{id} 封鎖的帳號提出申訴\n對象 {user}｜群組 <code>{chat_id}</code>\n條件：{labels}")
 }

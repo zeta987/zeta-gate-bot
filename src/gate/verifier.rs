@@ -20,7 +20,7 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use self::join_rules::JoinRuleOutcome;
+use self::join_rules::{JoinRuleGate, JoinRuleOutcome};
 use self::raid::RaidChat;
 use super::account::account_flag_with_profile;
 use super::capd::{CapClient, CapError};
@@ -97,6 +97,7 @@ pub(crate) enum DirectJoin {
     Gate,
     Raid,
     RuleBanned,
+    RuleBanUnknown,
     RestrictionFailed,
 }
 
@@ -485,6 +486,9 @@ impl Verifier {
         member_language: Option<&str>,
         observation: Option<JoinObservation<'_>>,
     ) -> Result<DirectJoin, VerifierError> {
+        if self.db.has_pending_join_rule_ban(chat.id, user.id).await? {
+            return Ok(DirectJoin::RuleBanUnknown);
+        }
         let sid = random_token::<18>()?;
         let member_language = normalize_language_code(member_language);
         let key = (chat.id, user.id);
@@ -506,6 +510,11 @@ impl Verifier {
             .moderation_mute(chat.id, user.id)
             .await?
             .filter(|(until, _)| *until > now);
+        let queued_restore = if member.is_some_and(is_verification_mute) {
+            self.db.queued_join_rule_restore(chat.id, user.id).await?
+        } else {
+            None
+        };
         // The old verification's action must never release this new membership episode.
         self.cancel_pending_permissions(chat.id, user.id, i64::MAX).await?;
         let old = self.db.active_session(chat.id, user.id).await?;
@@ -529,7 +538,10 @@ impl Verifier {
         let own = old.as_ref().or_else(|| previous.as_ref().filter(|_| unapplied));
         let restore = match &moderation_mute {
             Some((_, restore)) => restore.clone(),
-            None => choose_restore(old.as_ref().or(previous.as_ref()), own, member),
+            None => match queued_restore {
+                Some(restore) => (restore != "null").then_some(restore),
+                None => choose_restore(old.as_ref().or(previous.as_ref()), own, member),
+            },
         };
         if let Some(old) = old
             && self
@@ -542,7 +554,6 @@ impl Verifier {
         }
         let restrict = || self.bot.restrict_chat_member(chat.id, user.id, &NO_PERMISSIONS, None);
         let mut restricted = None;
-        let mut awaiting_rule_ban = false;
         if raid.is_none() {
             restricted = Some(restrict().await);
             self.attach_new_raid(&mut raid, chat.id, user.id).await?;
@@ -561,19 +572,29 @@ impl Verifier {
             }
             if restricted.as_ref().is_none_or(|result| matches!(result, Ok(true))) {
                 let outcome = self
-                    .apply_join_rules(chat.id, user, observation, &sid, wait_for_profile, &mut raid)
+                    .apply_join_rules(
+                        chat.id,
+                        user,
+                        observation,
+                        JoinRuleGate {
+                            sid: &sid,
+                            wait_for_profile,
+                            muted_restore: matches!(&restricted, Some(Ok(true))).then_some(restore.as_deref()),
+                        },
+                        &mut raid,
+                    )
                     .await;
                 match outcome {
                     JoinRuleOutcome::Continue => {}
-                    JoinRuleOutcome::Pending => {
-                        awaiting_rule_ban = true;
-                        if restricted.is_none() {
-                            restricted = Some(restrict().await);
-                        }
-                    }
                     JoinRuleOutcome::RolledBack => {
                         // A Telegram ban may have removed the original verification mute.
                         restricted = if raid.is_none() { Some(restrict().await) } else { None };
+                    }
+                    JoinRuleOutcome::Unknown => {
+                        if let (Some(raid), Some(count)) = (&raid, threshold) {
+                            self.announce_raid_start_admin(raid, Some(count)).await;
+                        }
+                        return Ok(DirectJoin::RuleBanUnknown);
                     }
                     JoinRuleOutcome::Banned(_) | JoinRuleOutcome::RollbackFailed(_) => {
                         if let (Some(raid), Some(count)) = (&raid, threshold) {
@@ -613,7 +634,7 @@ impl Verifier {
             user_chat_id: None,
             restore_perms: restore.as_deref(),
         };
-        if let Some(raid) = raid.as_ref().filter(|_| !awaiting_rule_ban) {
+        if let Some(raid) = &raid {
             drop(joins);
             let remove_or_mute = async {
                 if !self.ban_raid_joiner(raid, user.id, None).await? {
@@ -662,11 +683,6 @@ impl Verifier {
         self.db.create_session(new_session).await?;
         drop(joins);
         drop(settlement);
-        if let (Some(raid), Some(count)) = (&raid, threshold)
-            && let Err(error) = self.announce_raid_start(raid, Some(count)).await
-        {
-            tracing::warn!(chat_id = chat.id, %error, "could not record raid announcement");
-        }
         if starts_in_baseline_second {
             self.cap_health
                 .lock()
@@ -822,6 +838,9 @@ impl Verifier {
                 .await?;
             if !left && !joined {
                 self.db
+                    .disown_pending_gate_mute(event.chat.id, new.user.id, event.date)
+                    .await?;
+                self.db
                     .forget_moderation_mute(event.chat.id, new.user.id, event.date)
                     .await?;
             }
@@ -884,6 +903,9 @@ impl Verifier {
         };
         match member.status.as_str() {
             "member" | "administrator" | "creator" => {
+                if native_release.is_some_and(|release| release.at < session.created_at) {
+                    return Ok(false);
+                }
                 let actor = by_user_id.map_or_else(|| "None".to_owned(), |id| id.to_string());
                 let reason = format!("admin_ui:{actor}");
                 let raid_chat = self.raid_chat(chat_id);
@@ -893,9 +915,6 @@ impl Verifier {
                     at: release.at.min(now),
                     ..release
                 });
-                if native_release.is_some_and(|release| release.at < session.created_at) {
-                    return Ok(false);
-                }
                 let human = native_release.is_some_and(|release| release.human);
                 let (passed, reviews) = self
                     .db
@@ -1477,6 +1496,7 @@ impl Verifier {
             "moderation_restore" | "moderation_expiry_restore" => {
                 Some(self.apply_moderation_restore(&action, now).await)
             }
+            "join_rule_restore" => Some(self.apply_join_rule_restore(&action, now).await?),
             // Older versions queued an unmute after removal failed.
             "raid_restore" => Some(PermissionActionResult::Cancelled),
             _ => None,
@@ -1616,7 +1636,9 @@ impl Verifier {
         user_id: i64,
         seconds: i64,
     ) -> Result<bool, DbError> {
-        if self.db.active_session(chat_id, user_id).await?.is_some() {
+        if self.db.active_session(chat_id, user_id).await?.is_some()
+            || self.db.has_pending_join_rule_ban(chat_id, user_id).await?
+        {
             return Ok(false);
         }
         let Some(member) = safe(self.bot.get_chat_member(chat_id, user_id), "read moderation member").await else {
@@ -1847,22 +1869,6 @@ impl Verifier {
         deliberate_rejection: bool,
     ) -> Result<i64, DbError> {
         let now = self.clock.unix_seconds();
-        if session.kind == "direct"
-            && self
-                .db
-                .has_pending_join_rule_ban(session.chat_id, session.user_id)
-                .await?
-        {
-            // Verification rejection or timeout must never replace an unresolved permanent ban.
-            if self
-                .db
-                .transition(&session.sid, transition_at("cancelled", now, "pending_join_rule_ban"))
-                .await?
-            {
-                self.delete_prompt(session).await;
-            }
-            return Ok(0);
-        }
         let status = if expired { "expired" } else { "failed" };
         let transition = Transition {
             flags,
@@ -2202,7 +2208,7 @@ impl Verifier {
                 .transition(&session.sid, transition_at("cancelled", now, "left"))
                 .await?
             {
-                if !session.raid_removal_pending() && !self.db.has_pending_join_rule_ban(chat_id, user_id).await? {
+                if !session.raid_removal_pending() {
                     self.db.add_failure(chat_id, user_id, now).await?;
                 }
                 self.delete_prompt(&session).await;

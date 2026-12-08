@@ -93,6 +93,57 @@ async fn immediate_same_actor_native_kick_keeps_the_shadow_rule_and_learner_evid
 }
 
 #[tokio::test]
+async fn stage7_poll_batch_preserves_native_kick_under_current_thread_runtime() {
+    for preceding in [0, 32, 80] {
+        let (_dir, fixture, conn) = fixture("enforce", "auto").await;
+        let rule = seed_rule(&conn, "shadow", SENDER);
+        hit(&conn, rule, SENDER, "shadow", NOW);
+        fixture.clock.advance(Duration::from_secs(2));
+        let event = |id, from: &str, to: &str, at| {
+            json!({
+                "update_id":id,"chat_member": {
+                    "chat":group(CHAT),"from":user(ADMIN),"date":at,
+                    "old_chat_member":{"status":from,"until_date":0,"user":user(SENDER)},
+                    "new_chat_member":{"status":to,"until_date":0,"user":user(SENDER)}
+                }
+            })
+        };
+        let mut batch = (1..=preceding).map(|id| json!({"update_id":id})).collect::<Vec<_>>();
+        batch.push(event(preceding + 1, "member", "kicked", NOW + 1));
+        batch.push(event(preceding + 2, "kicked", "left", NOW + 2));
+        fixture.api.wire.push_result("getUpdates", Ok(json!(batch)));
+        fixture
+            .api
+            .wire
+            .push_result("getUpdates", Err(TgError::new(503, "fixture batch drained")));
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let bot = Bot::new(fixture.api.clone(), BOT, "fixture_gate_bot");
+        let dispatcher = fixture.bot.clone();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            zeta_gate::tg::poll::run(&bot, 30, shutdown, move |update| {
+                let dispatcher = dispatcher.clone();
+                let stop = stop.clone();
+                async move {
+                    let is_unban = update.update_id == Some(preceding + 2);
+                    dispatcher.dispatch(update).await;
+                    if is_unban {
+                        let _ = stop.send(true);
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            state(&conn, rule),
+            "shadow",
+            "poll dispatch must recognize the ban-then-unban kick"
+        );
+    }
+}
+
+#[tokio::test]
 async fn native_release_after_five_seconds_still_suspends_a_current_match() {
     let (_dir, fixture, conn) = fixture("enforce", "auto").await;
     let rule = seed_rule(&conn, "shadow", SENDER);
@@ -237,6 +288,40 @@ async fn verified_native_unban_suspends_the_current_hit_after_owner_reobservatio
         "suspended",
         "a verified human unban must still suspend a current match"
     );
+}
+
+#[tokio::test]
+async fn stage7_reobserve_excludes_same_second_from_both_release_checks() {
+    let (_dir, fixture, conn) = fixture("enforce", "auto").await;
+    let recorded = seed_rule(&conn, "shadow", SENDER);
+    let sibling = seed_rule(&conn, "shadow", SENDER + 1);
+    let pending = seed_rule(&conn, "shadow", SENDER + 2);
+    conn.execute("UPDATE join_rules SET shadow_since=?1, owner_reobserved=1", [NOW])
+        .unwrap();
+    hit(&conn, recorded, SENDER, "ban", NOW);
+    hit(&conn, sibling, SENDER, "shadow", NOW);
+    conn.execute(
+        "INSERT INTO bans(chat_id,user_id,banned_at,join_rule_id) VALUES(?1,?2,?3,?4)",
+        params![CHAT, SENDER, NOW, recorded],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO join_rule_pending_bans(chat_id,user_id,rule_id,requested_at,observed_at,siblings,retry_at)
+         VALUES(?1,?2,?3,?4,?4,'[]',?4)",
+        params![CHAT, SENDER + 2, pending, NOW],
+    )
+    .unwrap();
+    fixture.clock.advance(Duration::from_secs(1));
+    for account in [SENDER, SENDER + 2] {
+        native_change(&fixture, ADMIN, account, "kicked", "left", NOW + 1).await;
+    }
+    for rule in [recorded, sibling, pending] {
+        assert_eq!(
+            state(&conn, rule),
+            "shadow",
+            "re-observation excludes evidence in its first second for rule {rule}"
+        );
+    }
 }
 
 #[tokio::test]

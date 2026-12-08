@@ -400,10 +400,6 @@ impl Verifier {
                     .get_session(&candidate.sid)
                     .await?
                     .filter(|session| raid_can_remove(session, &raid))
-                    && !self
-                        .db
-                        .has_pending_join_rule_ban(candidate.chat_id, candidate.user_id)
-                        .await?
                 {
                     self.remove_raid_session(&raid, &session).await?;
                 }

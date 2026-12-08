@@ -3,7 +3,7 @@ use crate::bot::texts;
 use crate::config::{JoinRulesMode, Settings};
 use crate::join_rules::{Episode, JoinRule, activation_support};
 use crate::learner_features::DAY;
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -54,35 +54,127 @@ pub(crate) struct LifecycleChanges {
     pub idle: Vec<i64>,
 }
 
-pub(in crate::db) fn suspend_holdout_rules_for_session(
+#[derive(Default)]
+pub(crate) struct HoldoutChanges {
+    pub resumed: Vec<i64>,
+    pub suspended: Vec<i64>,
+}
+
+fn holdout_reviews_ready(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='join_rule_holdout_reviews')",
+        [],
+        |row| row.get(0),
+    )
+}
+
+pub(in crate::db) fn begin_holdout_reviews(
     conn: &Connection,
     sid: &str,
-    at: Option<i64>,
+    native_release: Option<super::NativeHoldoutRelease>,
 ) -> rusqlite::Result<Vec<i64>> {
-    // Learner migrations are optional for the core gate. Without this column,
-    // this version cannot have recorded an enforcing holdout.
-    if !crate::db::migrate::has_column(conn, "join_rules", "suspension_reason")? {
+    // The core gate can run without the optional learner migration.
+    if !holdout_reviews_ready(conn)? {
         return Ok(Vec::new());
     }
     let mut ids = conn
         .prepare_cached(
-            "UPDATE join_rules SET state='suspended',state_changed_at=coalesce(?2,state_changed_at),suspension_reason=?3
-             WHERE state='active' AND id IN (
-                 SELECT h.rule_id FROM sessions s JOIN join_rule_hits h USING(chat_id,user_id)
-                 WHERE s.sid=?1 AND h.action='holdout' AND h.holdout_sid=s.sid
-                     AND h.last_at BETWEEN state_changed_at AND coalesce(?2,h.last_at)
-             ) RETURNING id",
+            "INSERT INTO join_rule_holdout_reviews(rule_id,session_id,chat_id,user_id,passed_at,active_since)
+             SELECT r.id,s.sid,s.chat_id,s.user_id,coalesce(?2,s.decided_at),
+                    coalesce(q.active_since,r.holdout_active_since,r.state_changed_at)
+             FROM sessions s JOIN join_rule_hits h USING(chat_id,user_id)
+             JOIN join_rules r ON r.id=h.rule_id
+             LEFT JOIN (
+                 SELECT rule_id,min(active_since) AS active_since FROM join_rule_holdout_reviews GROUP BY rule_id
+             ) q ON q.rule_id=r.id
+             WHERE s.sid=?1 AND s.kind='direct' AND s.status='passed'
+               AND h.action='holdout' AND h.holdout_sid=s.sid AND h.last_at<=coalesce(?2,s.decided_at)
+               AND (r.state='active' AND h.last_at>=coalesce(r.holdout_active_since,r.state_changed_at) OR
+                    r.state='shadow' AND h.last_at BETWEEN q.active_since AND r.state_changed_at)
+             ON CONFLICT DO NOTHING RETURNING rule_id",
         )?
-        .query_map(params![sid, at, texts::JOIN_RULE_HOLDOUT_REASON], |row| row.get(0))?
+        .query_map(params![sid, native_release.map(|release| release.at)], |row| row.get(0))?
         .collect::<rusqlite::Result<Vec<i64>>>()?;
+    for &id in &ids {
+        // A pause keeps the original shadow evidence and the rate from the activation being reviewed.
+        let previous = conn
+            .query_row(
+                "SELECT shadow_since,state_changed_at,shadow_hourly_rate FROM join_rules WHERE id=?1 AND state='active'",
+                [id],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, Option<f64>>(2)?)),
+            )
+            .optional()?;
+        if let Some((shadow_since, activated, rate)) = previous {
+            let rate = rate.map_or_else(|| legacy_shadow_hourly_rate(conn, id, shadow_since, activated), Ok)?;
+            conn.execute(
+                "UPDATE join_rules SET state='shadow',state_changed_at=(SELECT decided_at FROM sessions WHERE sid=?2),
+                     shadow_hourly_rate=?3 WHERE id=?1",
+                params![id, sid, rate],
+            )?;
+            conn.execute("DELETE FROM join_rule_activation_checks WHERE rule_id=?1", [id])?;
+        }
+    }
     ids.sort_unstable();
+    if let Some(update_id) = native_release.and_then(|release| release.update_id)
+        && !ids.is_empty()
+    {
+        conn.execute(
+            "UPDATE sessions SET native_holdout_release=json_object('update_id',?2,'rules',json(?3)) WHERE sid=?1",
+            params![sid, update_id, serde_json::json!(ids).to_string()],
+        )?;
+    }
     Ok(ids)
+}
+
+struct HoldoutCandidate {
+    id: i64,
+    expired: bool,
+    activation: Option<(i64, JoinRule, i64)>,
+}
+
+fn ready_holdout_rules(conn: &Connection, now: i64, can_resume: bool) -> rusqlite::Result<Vec<HoldoutCandidate>> {
+    if !holdout_reviews_ready(conn)? {
+        return Ok(Vec::new());
+    }
+    // Each review's deadline is independent. A confirmed review can wait for a later review,
+    // but the last deadline also ends a review batch whose activation support never returned.
+    conn.prepare_cached(
+        "WITH confirmations AS (
+             SELECT q.rule_id,q.passed_at+?2 AS deadline,EXISTS (
+                 SELECT 1 FROM learner_feature_removals e WHERE (e.chat_id,e.user_id)=(q.chat_id,q.user_id)
+                   AND e.at>q.passed_at AND e.at<q.passed_at+?2 AND e.at<=?1
+                   AND NOT EXISTS (
+                       SELECT 1 FROM learner_feature_reversals v
+                       WHERE (v.chat_id,v.user_id)=(q.chat_id,q.user_id) AND v.at BETWEEN q.passed_at AND ?1
+                   )
+             ) AS confirmed
+             FROM join_rule_holdout_reviews q
+         ), decisions AS (
+             SELECT rule_id,max(deadline)<=?1 OR max(deadline<=?1 AND NOT confirmed) AS expired,
+                    min(confirmed) AS all_confirmed
+             FROM confirmations GROUP BY rule_id
+         )
+         SELECT r.id,r.traits,r.cutoff,r.state,r.shadow_since,d.expired
+         FROM decisions d JOIN join_rules r ON r.id=d.rule_id
+         WHERE r.state='shadow' AND (d.expired OR (?3 AND d.all_confirmed)) ORDER BY r.id",
+    )?
+    .query_map(params![now, DAY, can_resume], |row| {
+        let shadow_since = row.get(4)?;
+        Ok(HoldoutCandidate {
+            id: row.get(0)?,
+            expired: row.get(5)?,
+            activation: decode_rule(row).1.map(|rule| (rule.id, rule.rule, shadow_since)),
+        })
+    })?
+    .collect()
 }
 
 fn shadow_candidates(conn: &Connection, only: Option<i64>) -> rusqlite::Result<Vec<(i64, JoinRule, i64)>> {
     let mut stmt = conn.prepare_cached(
         "SELECT id,traits,cutoff,state,shadow_since FROM join_rules
-         WHERE state='shadow' AND (?1 IS NULL OR id=?1) ORDER BY id",
+         WHERE state='shadow' AND (?1 IS NULL OR id=?1) AND NOT EXISTS (
+             SELECT 1 FROM join_rule_holdout_reviews q WHERE q.rule_id=join_rules.id
+         ) ORDER BY id",
     )?;
     let mut rows = stmt.query([only])?;
     let mut shadow = Vec::new();
@@ -147,7 +239,8 @@ pub(super) fn legacy_shadow_hourly_rate(
 fn activate(conn: &Connection, evidence: &ActivationEvidence, now: i64) -> rusqlite::Result<()> {
     let rate = shadow_hourly_rate(evidence.hits, evidence.shadow_age);
     conn.execute(
-        "UPDATE join_rules SET state='active',state_changed_at=?2,shadow_hourly_rate=?3,suspension_reason=NULL
+        "UPDATE join_rules SET state='active',state_changed_at=?2,shadow_hourly_rate=?3,suspension_reason=NULL,
+             holdout_active_since=NULL
          WHERE id=?1 AND state='shadow'",
         params![evidence.id, now, rate],
     )?;
@@ -155,6 +248,77 @@ fn activate(conn: &Connection, evidence: &ActivationEvidence, now: i64) -> rusql
 }
 
 impl Db {
+    pub(crate) async fn native_holdout_review_rules(
+        &self,
+        chat: i64,
+        user: i64,
+        update: i64,
+    ) -> Result<Vec<i64>, DbError> {
+        self.call(move |conn| {
+            if !holdout_reviews_ready(conn)? {
+                return Ok(Vec::new());
+            }
+            conn.prepare_cached(
+                "SELECT rule.value FROM sessions s, json_each(json_extract(s.native_holdout_release,'$.rules')) rule
+                 WHERE s.chat_id=?1 AND s.user_id=?2 AND s.status='passed'
+                   AND json_extract(s.native_holdout_release,'$.update_id')=?3",
+            )?
+            .query_map(params![chat, user, update], |row| row.get(0))?
+            .collect()
+        })
+        .await
+    }
+
+    pub(crate) async fn advance_holdout_reviews(
+        &self,
+        settings: Arc<Settings>,
+        now: i64,
+    ) -> Result<HoldoutChanges, DbError> {
+        let can_resume = settings.learner_on && settings.join_rules == JoinRulesMode::Auto;
+        if self
+            .call(move |conn| Ok(ready_holdout_rules(conn, now, can_resume)?.is_empty()))
+            .await?
+        {
+            return Ok(HoldoutChanges::default());
+        }
+        self.change_join_rules(move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut changes = HoldoutChanges::default();
+            let mut candidates = Vec::new();
+            for candidate in ready_holdout_rules(&tx, now, can_resume)? {
+                if candidate.expired {
+                    tx.execute(
+                        "UPDATE join_rules SET state='suspended',state_changed_at=?2,suspension_reason=?3 WHERE id=?1",
+                        params![candidate.id, now, texts::JOIN_RULE_HOLDOUT_REASON],
+                    )?;
+                    changes.suspended.push(candidate.id);
+                } else if let Some(activation) = candidate.activation {
+                    candidates.push(activation);
+                }
+            }
+            if !candidates.is_empty() {
+                let snapshots = episode_snapshots(&tx, &settings, now.saturating_sub(CONTROL_WINDOW), now, true)?;
+                let mut by_cutoff = HashMap::new();
+                for candidate in candidates {
+                    let episodes = by_cutoff.entry(candidate.1.cutoff)
+                        .or_insert_with(|| derive_episodes(&snapshots, candidate.1.cutoff));
+                    let evidence = assess(&tx, episodes, candidate, now)?;
+                    if evidence.blocking_reasons().all(|reason| reason == "shadow_time") {
+                        tx.execute(
+                            "UPDATE join_rules SET state='active',state_changed_at=?2,suspension_reason=NULL,
+                                 holdout_active_since=(SELECT min(active_since) FROM join_rule_holdout_reviews WHERE rule_id=?1)
+                             WHERE id=?1",
+                            params![evidence.id, now],
+                        )?;
+                        changes.resumed.push(evidence.id);
+                    }
+                }
+            }
+            tx.commit()?;
+            Ok(changes)
+        }).await
+    }
+
     pub(crate) async fn advance_join_rule_lifecycle(
         &self,
         settings: Arc<Settings>,
@@ -307,11 +471,14 @@ impl Db {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let changed = tx.execute(
                 "UPDATE join_rules SET state='shadow',shadow_since=?2,state_changed_at=?2,
-                     suspension_reason=NULL,shadow_hourly_rate=NULL,owner_reobserved=1
-                 WHERE id=?1 AND state='suspended'",
+                     suspension_reason=NULL,shadow_hourly_rate=NULL,owner_reobserved=1,holdout_active_since=NULL
+                 WHERE id=?1 AND (state='suspended' OR state='shadow' AND EXISTS (
+                     SELECT 1 FROM join_rule_holdout_reviews q WHERE q.rule_id=join_rules.id
+                 ))",
                 params![id, now],
             )? != 0;
             if changed {
+                tx.execute("DELETE FROM join_rule_holdout_reviews WHERE rule_id=?1", [id])?;
                 tx.execute("DELETE FROM join_rule_activation_checks WHERE rule_id=?1", [id])?;
             }
             tx.commit()?;
@@ -326,9 +493,13 @@ impl Db {
         user: i64,
         at: i64,
         reason: &'static str,
+        except: &[i64],
     ) -> Result<Vec<i64>, DbError> {
-        self.change_join_rules(move |conn| super::recovery::suspend_rules_for_member(conn, chat, user, at, reason))
-            .await
+        let except = except.to_vec();
+        self.change_join_rules(move |conn| {
+            super::recovery::suspend_rules_for_member(conn, chat, user, at, reason, &except)
+        })
+        .await
     }
 
     pub(in crate::db) async fn change_join_rules<T, F>(&self, change: F) -> Result<T, DbError>

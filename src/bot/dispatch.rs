@@ -161,7 +161,7 @@ impl Dispatcher {
                 }
                 _ => Ok(()),
             },
-            UpdateKind::ChatMember(event) => self.on_chat_member(&event).await,
+            UpdateKind::ChatMember(event) => self.on_chat_member(&event, update.update_id).await,
             UpdateKind::MyChatMember(event) => self.on_my_chat_member(&event).await,
             UpdateKind::ChatJoinRequest(event) => self.on_join_request(&event).await,
             UpdateKind::Other => Ok(()),

@@ -1083,6 +1083,17 @@ pub(crate) fn join_rule_suspended(id: i64, reason: &str) -> String {
     format!("⏸️ 入群規則 #{id} 已暫停：{reason}")
 }
 
+pub(crate) fn join_rule_holdout_review(id: i64) -> String {
+    format!(
+        "🧪 入群規則 #{id} 回到影子模式：{JOIN_RULE_HOLDOUT_REASON}。\n\
+         若真人管理員在通過後 24 小時內從同一群組移出該成員，系統會重新檢查啟用條件。所有待複查的通過紀錄都獲得確認，且規則仍符合啟用條件時，才會自動恢復。到期仍無法恢復時，規則會暫停。"
+    )
+}
+
+pub(crate) fn join_rule_holdout_resumed(id: i64) -> String {
+    format!("✅ 入群規則 #{id} 已恢復啟用：保留對照複查均已確認，且規則仍符合啟用條件。")
+}
+
 pub(crate) fn join_rule_announcement(id: i64, proposal: &crate::join_rules::Proposal) -> String {
     format!(
         "🧪 入群規則 #{id} 進入影子模式\n條件：{labels}\n證據：{group}｜{accounts} 個帳號、{days} 天｜相對一般組 {lift:.2} 倍\n特徵已知的對照 {controls} 人（可信任成員、驗證滿 24 小時且無風險旗標的通過者）｜所有對照命中 0｜一般 {baseline_hits}/{baseline_known}\n影子模式只記錄可能命中的入群，不會封鎖任何人。",

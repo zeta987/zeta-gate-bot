@@ -140,8 +140,15 @@ members, Veterans, members with at least three clean messages, and prior direct 
 group are exempt from join rules. With `JOIN_RULES=auto`, `LEARNER_MODE=on`, and a separate admin chat configured,
 Enforce and Confirmed groups can permanently ban matching joiners before creating a verification session or posting a
 prompt while the learner is running. When enforcement is unavailable, including when the admin chat is the source
-group, hits are observational. A 10% holdout can keep one rule from banning a joiner. An eligible ban from another
-matching rule still applies. Would-be matches in Shadow and Off groups continue through the ordinary gate.
+group, hits are observational. The 10% holdout is assigned by group and account and shared by all rules. Held-out
+joiners continue through the ordinary gate. Every matching active rule records the holdout against that session.
+Would-be matches in Shadow and Off groups continue through the ordinary gate.
+
+A holdout pass moves the matching rules back to shadow and alerts the admin chat. A rule can resume within the
+review window when each holdout has been removed by a human moderator in the same group within 24 hours of passing
+and the rule still passes its activation checks for support and zero control hits. The bot suspends the rule when an
+unconfirmed review expires or when the last deadline passes without reactivation. A later human release, suspension
+or disable ends the review. An administrator can also start a fresh shadow period from `/learned`.
 
 Automatic activation requires at least 30 distinct accounts with an eligible verification pass at least 24 hours old,
 no session risk flags, and known values for all rule traits. A matching trusted member or eligible passer vetoes
@@ -177,7 +184,8 @@ the hit exists, so the individual unban button remains usable after the ordinary
 A member released from a rule ban gets a 24-hour exemption from all join rules in that group. When several active
 rules match a ban, the bot records one ban hit and records shadow hits for the other matching rules. A successful
 unban, admin approval from the gate prompt, or a human legitimate or undo moderation decision suspends matching
-shadow or active rules across groups. This includes a native unban by another actor, such as an admin bot or an
+shadow or active rules across groups. If the release is itself a holdout pass, the matching holdout rules start the
+review described above. Suspension includes a native unban by another actor, such as an admin bot or an
 anonymous admin. See [Pattern learner](pattern-learner.md#join-rules) for activation thresholds and automatic safeguards.
 
 An account with a current join-rule ban recorded in the previous 30 days can message the bot privately to appeal.

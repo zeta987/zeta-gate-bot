@@ -5,12 +5,12 @@ use super::learner::{admin_command, wait_for};
 use super::*;
 
 const ACCOUNT: i64 = 8_000_000_001;
-const RULE_ONE_HOLDOUT: i64 = 8_000_000_009; // Held out by rule 1, enforced by rule 2.
-const LATER_RULE_HOLDOUT: i64 = 8_000_000_019; // Enforced by rule 1, held out by rules 2 and 3.
+const HOLDOUT: i64 = 8_000_000_004; // v2 fixture: held out in CHAT, enforced in OTHER_CHAT.
 const IDENTITY: &str = "latin_name+new_account+premium";
 const PROFILE: &str = "bio_destination+premium";
 const OTHER_CHAT: i64 = -100_456;
 const HOUR: i64 = 3_600;
+const REVIEW: u64 = 24 * HOUR as u64;
 const IDLE: i64 = 14 * 24 * HOUR;
 const HOLDOUT_REASON: &str = "保留對照的成員通過了驗證";
 
@@ -72,121 +72,513 @@ async fn join(fixture: &Fixture, chat: i64, id: i64) {
 }
 
 #[tokio::test]
-async fn isolated_holdout_passes_suspend_their_own_rule() {
-    for pass in ["proof", "bot admin", "native"] {
-        let (_temp, mut fixture, conn) = setup().await;
-        let sampled = seed_rule(&conn, IDENTITY, NOW - HOUR, NOW - 1);
-        assert_eq!(sampled, 1);
-        fixture.start_join_rule_learner();
+async fn shared_holdout_records_both_active_matches_and_sends_a_verification_prompt() {
+    let (_temp, mut fixture, conn) = setup().await;
+    let first = seed_rule(&conn, IDENTITY, NOW - HOUR, NOW - 1);
+    let second = seed_rule(&conn, "latin_name+no_username+premium", NOW - HOUR, NOW - 1);
+    fixture.start_join_rule_learner();
 
-        join(&fixture, CHAT, RULE_ONE_HOLDOUT).await;
-        assert!(fixture.calls("banChatMember").is_empty());
-        let session = fixture
-            .db
-            .active_session(CHAT, RULE_ONE_HOLDOUT)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(session.prompt_message_id.is_some());
-        let hit: (i64, String, i64, String) = conn
-            .query_row(
-                "SELECT rule_id,action,last_at,holdout_sid FROM join_rule_hits",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )
-            .unwrap();
-        assert_eq!(hit, (sampled, "holdout".into(), NOW, session.sid.clone()));
+    join(&fixture, CHAT, HOLDOUT).await;
+    assert!(
+        fixture.calls("banChatMember").is_empty(),
+        "neither matching rule can ban the shared holdout"
+    );
+    let session = fixture.db.active_session(CHAT, HOLDOUT).await.unwrap().unwrap();
+    assert!(
+        session.prompt_message_id.is_some(),
+        "the shared holdout must receive the ordinary gate prompt"
+    );
+    let hits = conn
+        .prepare(
+            "SELECT rule_id,holdout_sid FROM join_rule_hits WHERE chat_id=?1 AND action='holdout' ORDER BY rule_id",
+        )
+        .unwrap()
+        .query_map([CHAT], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(hits, [(first, session.sid.clone()), (second, session.sid)]);
 
-        if pass == "proof" {
-            join(&fixture, OTHER_CHAT, RULE_ONE_HOLDOUT).await;
-            assert!(fixture.calls("banChatMember").is_empty());
-            let other = fixture
-                .db
-                .active_session(OTHER_CHAT, RULE_ONE_HOLDOUT)
-                .await
-                .unwrap()
-                .unwrap();
-            let sid: String = conn
-                .query_row(
-                    "SELECT holdout_sid FROM join_rule_hits WHERE rule_id=?1 AND chat_id=?2 AND action='holdout'",
-                    [sampled, OTHER_CHAT],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert_eq!(sid, other.sid);
-        }
+    join(&fixture, OTHER_CHAT, HOLDOUT).await;
+    assert_eq!(fixture.calls("banChatMember").len(), 1);
+    assert_eq!(fixture.calls("banChatMember")[0]["chat_id"], OTHER_CHAT);
+}
 
-        fixture.clock.advance(Duration::from_secs(1));
-        if pass == "native" {
-            fixture
-                .dispatch(
-                    "chat_member",
-                    json!({
-                        "chat":group(CHAT),"from":user(ADMIN),"date":NOW+1,
-                        "old_chat_member":{"status":"restricted","user":user(RULE_ONE_HOLDOUT),"is_member":true},
-                        "new_chat_member":{"status":"member","user":user(RULE_ONE_HOLDOUT)}
-                    }),
-                )
-                .await;
-        } else if pass == "bot admin" {
-            fixture
-                .dispatch(
-                    "callback_query",
-                    callback(
-                        &format!("g:p:{}", session.sid),
-                        ADMIN,
-                        CHAT,
-                        session.prompt_message_id.unwrap(),
-                    ),
-                )
-                .await;
-        } else {
-            assert!(fixture.verifier.finalize_pass(&session, None, None).await.unwrap());
-        }
-        assert_eq!(
-            fixture.db.get_session(&session.sid).await.unwrap().unwrap().status,
-            "passed",
-            "{pass}"
-        );
-        assert_eq!(
-            state(&conn, sampled),
-            ("suspended".into(), Some(HOLDOUT_REASON.into()), NOW - HOUR)
-        );
-        assert!(
-            fixture.calls("sendMessage").iter().any(|body| {
-                body["chat_id"] == CARD_CHAT && body["text"].as_str().is_some_and(|text| text.contains(HOLDOUT_REASON))
+fn seed_activation_support(conn: &Connection, rule: i64) {
+    let joined = NOW - 4 * HOUR * 24;
+    for user in 100..110 {
+        seed_hit(conn, rule, CHAT, user, "shadow", NOW - 12 * HOUR, NOW - 12 * HOUR);
+    }
+    for user in ACCOUNT + 100..ACCOUNT + 105 {
+        conn.execute(
+            "INSERT INTO learner_member_features
+                 (chat_id,user_id,episode,joined_at,join_is_premium,join_name_script,join_has_username,
+                  actioned_at,outcome,outcome_at,updated_at,expires_at)
+             VALUES(?1,?2,1,?3,1,'latin_only',0,?3+1,'admin_kick',?3+1,?3+1,?4)",
+            params![CHAT, user, joined, NOW + IDLE],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO learner_feature_removals VALUES(?1,?2,1,?3+1)",
+            params![CHAT, user, joined],
+        )
+        .unwrap();
+    }
+    for user in 200..230 {
+        conn.execute(
+            "INSERT INTO learner_member_features
+                 (chat_id,user_id,episode,joined_at,join_is_premium,join_name_script,join_has_username,updated_at,expires_at)
+             VALUES(?1,?2,1,?3,0,'latin_only',0,?3,?4)",
+            params![CHAT, user, joined, NOW + IDLE],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO learner_passer_history(chat_id,user_id,created_at,decided_at,has_session_risk)
+             VALUES(?1,?2,?3,?3+1,0)",
+            params![CHAT, user, joined],
+        )
+        .unwrap();
+    }
+}
+
+fn active_rule_with_support(conn: &Connection) -> i64 {
+    let rule = seed_rule(conn, IDENTITY, NOW - 24 * HOUR, NOW - HOUR);
+    seed_activation_support(conn, rule);
+    rule
+}
+
+async fn held_session(fixture: &Fixture, conn: &Connection, rules: &[i64], account: i64) -> zeta_gate::db::Session {
+    // Seed the exact session hits to exercise review handling independently of the holdout assignment.
+    join(fixture, CHAT, account).await;
+    let session = fixture.db.active_session(CHAT, account).await.unwrap().unwrap();
+    let at = fixture.clock.unix_seconds();
+    for &rule in rules {
+        conn.execute(
+            "INSERT INTO join_rule_hits(rule_id,chat_id,user_id,action,first_at,last_at,holdout_sid)
+             VALUES(?1,?2,?3,'holdout',?4,?4,?5)",
+            params![rule, CHAT, account, at, session.sid],
+        )
+        .unwrap();
+    }
+    session
+}
+
+async fn pass(fixture: &Fixture, session: &zeta_gate::db::Session) {
+    assert!(fixture.verifier.finalize_pass(session, None, None).await.unwrap());
+}
+
+async fn moderation_transition(fixture: &Fixture, chat: i64, account: i64, from: &str, to: &str) {
+    fixture
+        .dispatch(
+            "chat_member",
+            json!({
+                "chat":group(chat),"from":user(ADMIN),"date":fixture.clock.unix_seconds(),
+                "old_chat_member":{"status":from,"is_member":true,"user":user(account)},
+                "new_chat_member":{"status":to,"user":user(account)}
             }),
-            "{pass}"
-        );
+        )
+        .await;
+}
+
+fn holdout_notice(fixture: &Fixture, rule: i64, expected: &str) -> bool {
+    fixture.calls("sendMessage").iter().any(|body| {
+        body["chat_id"] == CARD_CHAT
+            && body["text"].as_str().is_some_and(|text| {
+                text.contains(&format!("#{rule} ")) && text.contains(HOLDOUT_REASON) && text.contains(expected)
+            })
+    })
+}
+
+#[tokio::test]
+async fn holdout_pass_moves_both_matched_rules_to_shadow_and_notifies() {
+    for entry in ["proof", "bot admin", "native"] {
+        let (_temp, fixture, conn) = setup().await;
+        let first = seed_rule(&conn, IDENTITY, NOW - HOUR, NOW - 1);
+        let second = seed_rule(&conn, "latin_name+no_username+premium", NOW - HOUR, NOW - 1);
+        let session = held_session(&fixture, &conn, &[first, second], HOLDOUT).await;
+        fixture.clock.advance(Duration::from_secs(1));
+        match entry {
+            "proof" => pass(&fixture, &session).await,
+            "bot admin" => {
+                fixture
+                    .dispatch(
+                        "callback_query",
+                        callback(
+                            &format!("g:p:{}", session.sid),
+                            ADMIN,
+                            CHAT,
+                            session.prompt_message_id.unwrap(),
+                        ),
+                    )
+                    .await;
+            }
+            _ => moderation_transition(&fixture, CHAT, HOLDOUT, "restricted", "member").await,
+        }
+        for rule in [first, second] {
+            assert_eq!(
+                state(&conn, rule).0,
+                "shadow",
+                "a holdout pass must send every matched rule to shadow ({entry})"
+            );
+            assert!(
+                holdout_notice(&fixture, rule, "24 小時"),
+                "the admin notice must describe the review deadline"
+            );
+        }
     }
 }
 
 #[tokio::test]
-async fn an_identity_ban_records_every_matching_holdout_from_other_identity_rules() {
+async fn audited_removal_of_the_same_group_and_account_resumes_a_holdout_rule() {
+    let (temp, fixture, conn) = setup().await;
+    let rule = active_rule_with_support(&conn);
+    let session = held_session(&fixture, &conn, &[rule], HOLDOUT).await;
+    pass(&fixture, &session).await;
+    fixture.clock.advance(Duration::from_secs(1));
+    moderation_transition(&fixture, CHAT, HOLDOUT, "member", "kicked").await;
+
+    let restarted = Fixture::open_at(
+        "enforce",
+        true,
+        &[("LEARNER_MODE", "on"), ("ALLOWED_CHAT_IDS", "-100123,-100999,-100456")],
+        &temp.path().join("join-rule-safety.db"),
+    )
+    .await;
+    restarted.clock.advance(Duration::from_secs(2));
+    restarted.verifier.sweep_once().await.unwrap();
+    assert_eq!(
+        state(&conn, rule).0,
+        "active",
+        "the same-account moderator removal must let the rule resume after restart"
+    );
+}
+
+#[tokio::test]
+async fn other_group_or_other_account_removal_does_not_confirm_a_holdout() {
+    for (chat, account) in [(OTHER_CHAT, HOLDOUT), (CHAT, ACCOUNT + 202)] {
+        let (_temp, fixture, conn) = setup().await;
+        let rule = active_rule_with_support(&conn);
+        let session = held_session(&fixture, &conn, &[rule], HOLDOUT).await;
+        pass(&fixture, &session).await;
+        fixture.clock.advance(Duration::from_secs(1));
+        if chat == CHAT {
+            // An outside-group removal eliminates the held account's control veto.
+            // The later removal in the source group still has to belong to the held account.
+            moderation_transition(&fixture, OTHER_CHAT, HOLDOUT, "member", "kicked").await;
+        }
+        moderation_transition(&fixture, chat, account, "member", "kicked").await;
+        fixture.verifier.sweep_once().await.unwrap();
+        assert_eq!(
+            state(&conn, rule).0,
+            "shadow",
+            "unrelated moderator removals must leave the review open"
+        );
+        fixture.clock.advance(Duration::from_secs(REVIEW - 1));
+        fixture.verifier.sweep_once().await.unwrap();
+        assert_eq!(state(&conn, rule).0, "suspended");
+    }
+}
+
+#[tokio::test]
+async fn holdout_confirmation_still_requires_zero_control_hits_and_activation_support() {
+    for blocked in ["matching control", "lost support"] {
+        let (_temp, fixture, conn) = setup().await;
+        let rule = active_rule_with_support(&conn);
+        let session = held_session(&fixture, &conn, &[rule], HOLDOUT).await;
+        pass(&fixture, &session).await;
+        if blocked == "matching control" {
+            let control = ACCOUNT + 200;
+            conn.execute(
+                "INSERT INTO learner_member_features
+                    (chat_id,user_id,episode,joined_at,join_is_premium,join_name_script,join_has_username,expires_at,updated_at)
+                 VALUES(?1,?2,1,?3,1,'latin_only',0,?4,?3)", params![CHAT, control, NOW-100, NOW+IDLE],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO member_meta(chat_id,user_id,approved) VALUES(?1,?2,1)",
+                params![CHAT, control],
+            )
+            .unwrap();
+        } else {
+            conn.execute(
+                "DELETE FROM join_rule_hits WHERE rule_id=?1 AND action='shadow'",
+                [rule],
+            )
+            .unwrap();
+        }
+        fixture.clock.advance(Duration::from_secs(1));
+        moderation_transition(&fixture, CHAT, HOLDOUT, "member", "kicked").await;
+        fixture.verifier.sweep_once().await.unwrap();
+        assert_eq!(
+            state(&conn, rule).0,
+            "shadow",
+            "confirmed removal with {blocked} must leave the rule in shadow"
+        );
+        fixture.clock.advance(Duration::from_secs(REVIEW - 1));
+        fixture.verifier.sweep_once().await.unwrap();
+        assert_eq!(state(&conn, rule).0, "suspended");
+        assert!(holdout_notice(&fixture, rule, "已暫停"));
+    }
+}
+
+#[tokio::test]
+async fn unconfirmed_holdout_expires_at_twenty_four_hours() {
+    let (_temp, fixture, conn) = setup().await;
+    let rule = active_rule_with_support(&conn);
+    let session = held_session(&fixture, &conn, &[rule], HOLDOUT).await;
+    pass(&fixture, &session).await;
+    fixture.clock.advance(Duration::from_secs(REVIEW - 1));
+    fixture.verifier.sweep_once().await.unwrap();
+    assert_eq!(
+        state(&conn, rule).0,
+        "shadow",
+        "an unconfirmed holdout must remain under observation before the deadline"
+    );
+    fixture.clock.advance(Duration::from_secs(1));
+    fixture.verifier.sweep_once().await.unwrap();
+    let (state, reason, _) = state(&conn, rule);
+    assert_eq!((state.as_str(), reason.as_deref()), ("suspended", Some(HOLDOUT_REASON)));
+    assert!(holdout_notice(&fixture, rule, "已暫停"));
+}
+
+#[tokio::test]
+async fn human_unban_or_disable_cancels_open_holdout_reviews() {
+    for cancel in ["unban", "disable"] {
+        let (_temp, fixture, conn) = setup().await;
+        let rule = active_rule_with_support(&conn);
+        let session = held_session(&fixture, &conn, &[rule], HOLDOUT).await;
+        pass(&fixture, &session).await;
+        assert_eq!(
+            state(&conn, rule).0,
+            "shadow",
+            "the pending review must still be open before {cancel}"
+        );
+        fixture.clock.advance(Duration::from_secs(1));
+        moderation_transition(&fixture, CHAT, HOLDOUT, "member", "kicked").await;
+        fixture.clock.advance(Duration::from_secs(10));
+        let expected = if cancel == "unban" {
+            moderation_transition(&fixture, CHAT, HOLDOUT, "kicked", "left").await;
+            "suspended"
+        } else {
+            fixture
+                .dispatch(
+                    "callback_query",
+                    callback(&format!("jr:d:{rule}"), CENTER_ADMIN, CARD_CHAT, 501),
+                )
+                .await;
+            "disabled"
+        };
+        fixture.verifier.sweep_once().await.unwrap();
+        assert_eq!(state(&conn, rule).0, expected);
+        let reviews: i64 = conn
+            .query_row("SELECT count(*) FROM join_rule_holdout_reviews", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(reviews, 0);
+    }
+}
+
+#[tokio::test]
+async fn early_approval_cannot_bypass_review_and_owner_reobserve_discards_it() {
+    let (_temp, fixture, conn) = setup().await;
+    let rule = active_rule_with_support(&conn);
+    let session = held_session(&fixture, &conn, &[rule], HOLDOUT).await;
+    pass(&fixture, &session).await;
+    fixture.clock.advance(Duration::from_secs(1));
+    moderation_transition(&fixture, CHAT, HOLDOUT, "member", "kicked").await;
+    fixture
+        .dispatch(
+            "callback_query",
+            callback(&format!("jr:a:{rule}"), CENTER_ADMIN, CARD_CHAT, 501),
+        )
+        .await;
+    assert_eq!(
+        state(&conn, rule).0,
+        "shadow",
+        "an early-approval callback cannot end a pending holdout review"
+    );
+    fixture
+        .dispatch(
+            "callback_query",
+            callback(&format!("jr:s:{rule}"), CENTER_ADMIN, CARD_CHAT, 501),
+        )
+        .await;
+    assert_eq!(state(&conn, rule), ("shadow".into(), None, NOW + 1));
+    fixture.clock.advance(Duration::from_secs(REVIEW));
+    fixture.verifier.sweep_once().await.unwrap();
+    assert_eq!(state(&conn, rule).0, "shadow");
+    let reviews: i64 = conn
+        .query_row("SELECT count(*) FROM join_rule_holdout_reviews", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(reviews, 0);
+}
+
+#[tokio::test]
+async fn overlapping_holdout_reviews_require_both_removals_and_honor_the_first_unconfirmed_deadline() {
+    for confirm_first in [true, false] {
+        let (_temp, fixture, conn) = setup().await;
+        let rule = active_rule_with_support(&conn);
+        let first = held_session(&fixture, &conn, &[rule], HOLDOUT).await;
+        let second_account = HOLDOUT + 23;
+        let second = held_session(&fixture, &conn, &[rule], second_account).await;
+        pass(&fixture, &first).await;
+        fixture.clock.advance(Duration::from_secs(10));
+        pass(&fixture, &second).await;
+        fixture.clock.advance(Duration::from_secs(1));
+        let confirmed_account = if confirm_first { HOLDOUT } else { second_account };
+        moderation_transition(&fixture, CHAT, confirmed_account, "member", "kicked").await;
+        fixture.verifier.sweep_once().await.unwrap();
+        assert_eq!(
+            state(&conn, rule).0,
+            "shadow",
+            "one verified removal cannot close two holdout reviews"
+        );
+        fixture.clock.advance(Duration::from_secs(REVIEW - 11));
+        fixture.verifier.sweep_once().await.unwrap();
+        if confirm_first {
+            assert_eq!(state(&conn, rule).0, "shadow", "the second review still has time");
+            moderation_transition(&fixture, CHAT, second_account, "member", "kicked").await;
+            fixture.verifier.sweep_once().await.unwrap();
+            assert_eq!(
+                state(&conn, rule).0,
+                "active",
+                "both reviews now have timely confirmations"
+            );
+        } else {
+            assert_eq!(
+                state(&conn, rule).0,
+                "suspended",
+                "the first unconfirmed review expired before the second deadline"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_holdout_session_can_pass_after_a_different_holdout_review_resumes_the_rule() {
+    let (_temp, fixture, conn) = setup().await;
+    let rule = active_rule_with_support(&conn);
+    let first = held_session(&fixture, &conn, &[rule], HOLDOUT).await;
+    let second = held_session(&fixture, &conn, &[rule], HOLDOUT + 23).await;
+    pass(&fixture, &first).await;
+    fixture.clock.advance(Duration::from_secs(1));
+    moderation_transition(&fixture, CHAT, HOLDOUT, "member", "kicked").await;
+    fixture.verifier.sweep_once().await.unwrap();
+    assert_eq!(state(&conn, rule).0, "active");
+
+    fixture.clock.advance(Duration::from_secs(1));
+    pass(&fixture, &second).await;
+    assert_eq!(
+        state(&conn, rule).0,
+        "shadow",
+        "a review pause must not invalidate a different session that was held out before the pause"
+    );
+}
+
+#[tokio::test]
+async fn native_release_from_before_the_join_cannot_pass_the_new_session() {
+    let (_temp, fixture, conn) = setup().await;
+    let rule = active_rule_with_support(&conn);
+    let session = held_session(&fixture, &conn, &[rule], HOLDOUT).await;
+    native_holdout_release(&fixture, 401, NOW - 1).await;
+    assert_eq!(
+        fixture.db.get_session(&session.sid).await.unwrap().unwrap().status,
+        "pending",
+        "a native release from before this session cannot pass the new join"
+    );
+    assert_eq!(state(&conn, rule).0, "active");
+    let reviews: i64 = conn
+        .query_row("SELECT count(*) FROM join_rule_holdout_reviews", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(reviews, 0);
+}
+
+#[tokio::test]
+async fn native_release_review_uses_the_event_time_when_updates_arrive_late() {
+    let (_temp, fixture, conn) = setup().await;
+    let rule = active_rule_with_support(&conn);
+    let _session = held_session(&fixture, &conn, &[rule], HOLDOUT).await;
+    fixture.clock.advance(Duration::from_secs(120));
+    native_holdout_release(&fixture, 401, NOW + 1).await;
+    fixture
+        .bot
+        .dispatch(Update::from_raw(json!({
+            "update_id":402,"chat_member":{
+                "chat":group(CHAT),"from":user(ADMIN),"date":NOW+2,
+                "old_chat_member":{"status":"member","user":user(HOLDOUT)},
+                "new_chat_member":{"status":"kicked","user":user(HOLDOUT)}
+            }
+        })))
+        .await;
+    fixture.verifier.sweep_once().await.unwrap();
+    assert_eq!(
+        state(&conn, rule).0,
+        "active",
+        "a delayed release and removal must be ordered by their event times"
+    );
+}
+
+async fn native_holdout_release(fixture: &Fixture, update_id: i64, at: i64) {
+    fixture
+        .bot
+        .dispatch(Update::from_raw(json!({
+            "update_id":update_id,"chat_member":{
+                "chat":group(CHAT),"from":user(ADMIN),"date":at,
+                "old_chat_member":{"status":"restricted","is_member":true,"user":user(HOLDOUT)},
+                "new_chat_member":{"status":"member","user":user(HOLDOUT)}
+            }
+        })))
+        .await;
+}
+
+#[tokio::test]
+async fn native_release_redelivery_does_not_cancel_its_own_holdout_review() {
+    let (_temp, fixture, conn) = setup().await;
+    let rule = active_rule_with_support(&conn);
+    let _session = held_session(&fixture, &conn, &[rule], HOLDOUT).await;
+    fixture.clock.advance(Duration::from_secs(1));
+    native_holdout_release(&fixture, 401, NOW + 1).await;
+    native_holdout_release(&fixture, 401, NOW + 1).await;
+    assert_eq!(
+        state(&conn, rule).0,
+        "shadow",
+        "a redelivered release must not cancel the review it originally opened"
+    );
+    fixture.clock.advance(Duration::from_secs(1));
+    native_holdout_release(&fixture, 402, NOW + 2).await;
+    assert_eq!(
+        state(&conn, rule).0,
+        "suspended",
+        "a separate later human release still cancels the review"
+    );
+}
+
+#[tokio::test]
+async fn holdout_from_a_real_join_opens_a_review() {
+    let (_temp, mut fixture, conn) = setup().await;
+    let rule = seed_rule(&conn, IDENTITY, NOW - HOUR, NOW - 1);
+    fixture.start_join_rule_learner();
+    join(&fixture, CHAT, HOLDOUT).await;
+    let session = fixture.db.active_session(CHAT, HOLDOUT).await.unwrap().unwrap();
+    pass(&fixture, &session).await;
+    assert_eq!(state(&conn, rule), ("shadow".into(), None, NOW - HOUR));
+    assert!(holdout_notice(&fixture, rule, "24 小時"));
+}
+
+#[tokio::test]
+async fn an_identity_ban_records_shadow_hits_for_other_matching_rules() {
     let (_temp, mut fixture, conn) = setup().await;
     let enforcing = seed_rule(&conn, IDENTITY, NOW - HOUR, NOW - 1);
     let sampled = seed_rule(&conn, "latin_name+no_username+premium", NOW - HOUR, NOW - 1);
     let also_sampled = seed_rule(&conn, "new_account+no_username+premium", NOW - HOUR, NOW - 1);
     fixture.start_join_rule_learner();
 
-    join(&fixture, CHAT, LATER_RULE_HOLDOUT).await;
+    join(&fixture, CHAT, ACCOUNT).await;
 
     assert_eq!(fixture.calls("banChatMember").len(), 1);
-    assert!(
-        fixture
-            .db
-            .last_session(CHAT, LATER_RULE_HOLDOUT)
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(fixture.db.last_session(CHAT, ACCOUNT).await.unwrap().is_none());
     assert_eq!(
         recorded_actions(&conn),
         [
             (enforcing, "ban".into()),
-            (sampled, "holdout".into()),
             (sampled, "shadow".into()),
-            (also_sampled, "holdout".into()),
             (also_sampled, "shadow".into()),
         ]
     );
@@ -202,11 +594,8 @@ fn recorded_actions(conn: &Connection) -> Vec<(i64, String)> {
 }
 
 #[tokio::test]
-async fn mixed_identity_and_profile_matches_wait_for_both_bans_and_holdouts() {
-    for (account, identity_action, profile_action) in [
-        (RULE_ONE_HOLDOUT, "holdout", "ban"),
-        (LATER_RULE_HOLDOUT, "ban", "holdout"),
-    ] {
+async fn mixed_identity_and_profile_matches_check_the_profile_for_a_shared_holdout() {
+    for (account, held) in [(HOLDOUT, true), (ACCOUNT, false)] {
         let (_temp, mut fixture, conn) = setup().await;
         let identity = seed_rule(&conn, IDENTITY, NOW - HOUR, NOW - 1);
         let profile = seed_rule(&conn, PROFILE, NOW - HOUR, NOW - 1);
@@ -220,18 +609,22 @@ async fn mixed_identity_and_profile_matches_wait_for_both_bans_and_holdouts() {
 
         join(&fixture, CHAT, account).await;
 
-        assert_eq!(fixture.calls("getChat").len(), 1);
-        assert_eq!(fixture.calls("banChatMember").len(), 1);
-        assert!(fixture.db.last_session(CHAT, account).await.unwrap().is_none());
-        let mut expected = vec![(identity, identity_action.into()), (profile, profile_action.into())];
-        let sampled = if identity_action == "holdout" {
-            identity
+        if held {
+            assert_eq!(fixture.calls("getChat").len(), 1);
+            assert!(fixture.calls("banChatMember").is_empty());
+            let session = fixture.db.active_session(CHAT, account).await.unwrap().unwrap();
+            assert!(session.prompt_message_id.is_some());
+            assert_eq!(
+                recorded_actions(&conn),
+                [(identity, "holdout".into()), (profile, "holdout".into())]
+            );
         } else {
-            profile
-        };
-        expected.push((sampled, "shadow".into()));
-        expected.sort_unstable();
-        assert_eq!(recorded_actions(&conn), expected);
+            assert_eq!(fixture.calls("banChatMember").len(), 1);
+            assert!(fixture.db.last_session(CHAT, account).await.unwrap().is_none());
+            let actions = recorded_actions(&conn);
+            assert!(actions.contains(&(identity, "ban".into())));
+            assert!(actions.iter().all(|(_, action)| action != "holdout"));
+        }
         worker.unwrap().abort();
     }
 }
@@ -269,11 +662,11 @@ async fn an_unavailable_or_malformed_holdout_key_leaves_the_match_in_shadow() {
 }
 
 #[tokio::test]
-async fn a_pass_for_a_different_session_cannot_suspend_a_previously_matching_rule() {
+async fn a_pass_for_a_different_session_cannot_open_a_holdout_review() {
     let (_temp, mut fixture, conn) = setup().await;
     let rule = seed_rule(&conn, IDENTITY, NOW - HOUR, NOW - 1);
     fixture.start_join_rule_learner();
-    let account = RULE_ONE_HOLDOUT;
+    let account = HOLDOUT;
     join(&fixture, CHAT, account).await;
     let session = fixture.db.active_session(CHAT, account).await.unwrap().unwrap();
     assert_eq!(
@@ -347,7 +740,7 @@ async fn spike_breaker_counts_recent_distinct_accounts_across_groups_and_blocks_
         fixture.start_join_rule_learner();
 
         if expected {
-            tokio::join!(join(&fixture, CHAT, ACCOUNT), join(&fixture, OTHER_CHAT, ACCOUNT + 2));
+            tokio::join!(join(&fixture, CHAT, ACCOUNT), join(&fixture, OTHER_CHAT, ACCOUNT + 1));
             let sends = fixture.calls("sendMessage");
             let reason = "封鎖速度異常（每小時 11 個，影子期間平均 2.0 個）";
             assert_eq!(state(&conn, rule), ("suspended".into(), Some(reason.into()), start));

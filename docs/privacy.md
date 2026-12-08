@@ -24,6 +24,8 @@ Everything is stored in the SQLite file at `DB_PATH`. Pruning runs at most every
 | Learned patterns, rule states and global pause flag | Kept across restarts |
 | Join rules (`join_rules`): trait keys, account-ID cutoff, evidence group, rule ID and state, timestamps, aggregate proposal counts, hourly shadow rate and suspension reason | Kept across restarts |
 | Join-rule hits (`join_rule_hits`): rule, chat, and account IDs, action key, first/last hit timestamps, latest non-raid ban time, and the verification session ID for holdouts | 30 days since last hit for disabled rules, 90 days for other rules. Ban hits and their notices stay while the corresponding ban record exists. |
+| Open holdout reviews (`join_rule_holdout_reviews`): rule, verification session, group and account IDs, pass time and the start of the reviewed activation | Cleared when the rule resumes, is suspended or disabled, or starts a fresh shadow period. Each pass has a 24-hour deadline checked by the verification sweep. A confirmed review can remain open until any later outstanding reviews are settled. |
+| Native holdout release replay marker (`sessions.native_holdout_release`): Telegram update ID and IDs of the rules whose reviews it opened | Same retention as the verification session. Used to recognize a replay of that release. |
 | Join-rule exemptions (`join_rule_exemptions`): originating rule, chat, and account IDs and expiry | 24 hours after release, then eligible for pruning. Covers all rules in that chat. |
 | Join-rule appeals (`join_rule_appeals`): account, rule, and chat IDs, with ban and submission timestamps | Until the ban is released or superseded |
 | Join-rule appeal rate limit (`join_rule_appeal_rate`): account ID and most recent submission timestamp | 24 hours, then eligible for pruning |
@@ -39,8 +41,8 @@ Join-rule mining and shadow checks run locally. Mining uses captured flags and c
 tables. The rule and hit tables store neither those HMACs nor names, bios or message text. The admin announcement
 contains trait labels and aggregate counts. The learner state keeps the last input check time, last successful
 mining time, input fingerprint, and aggregate gate diagnostics across restarts. Holdout selection reuses the admin
-chat's server-side learner HMAC key from SQLite with a separate holdout label. The bot computes the holdout digest
-in memory and stores the resulting hit when applicable.
+chat's server-side learner HMAC key from SQLite with a versioned holdout label and the group and account IDs.
+The bot computes the holdout digest in memory and stores the resulting hit when applicable.
 
 The bot does not store or forward an appeal message's contents. It looks up the current ban and sends the admin chat
 the account, group and rule criteria. The appeal record is tied to the current rule ban in that group and is cleared

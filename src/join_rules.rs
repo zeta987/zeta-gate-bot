@@ -16,11 +16,11 @@ const MODIFIER_ACCOUNTS: usize = 10;
 const MODIFIER_DAYS: usize = 3;
 const MODIFIER_LIFT: f64 = 5.0;
 
-/// The persisted admin-chat key keeps assignments consistent across source groups and restarts.
-pub(crate) fn is_holdout(key: &[u8; 32], rule: i64, user: i64) -> bool {
+/// The persisted admin-chat key keeps each group/account assignment stable across rules and restarts.
+pub(crate) fn is_holdout(key: &[u8; 32], chat: i64, user: i64) -> bool {
     let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts any key size");
-    mac.update(b"zeta-gate/join-rule-holdout/v1\0");
-    mac.update(&rule.to_be_bytes());
+    mac.update(b"zeta-gate/join-rule-holdout/v2\0");
+    mac.update(&chat.to_be_bytes());
     mac.update(&user.to_be_bytes());
     let digest = mac.finalize().into_bytes();
     let bucket = u64::from_be_bytes(digest[..8].try_into().expect("SHA-256 has a fixed-size digest"));

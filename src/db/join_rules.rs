@@ -5,7 +5,7 @@ mod lifecycle;
 mod recovery;
 
 pub(crate) use lifecycle::ActivationResult;
-pub(super) use lifecycle::suspend_holdout_rules_for_session;
+pub(super) use lifecycle::begin_holdout_reviews;
 pub(crate) use recovery::JoinRuleBanSource;
 
 use std::collections::{HashSet, hash_map::DefaultHasher};
@@ -55,6 +55,16 @@ CREATE TABLE IF NOT EXISTS join_rule_ban_notices (
     banned_at INTEGER NOT NULL, attempt INTEGER NOT NULL DEFAULT 0, retry_at INTEGER NOT NULL,
     PRIMARY KEY(rule_id,chat_id,user_id)
 );
+CREATE TABLE IF NOT EXISTS join_rule_holdout_reviews (
+    rule_id INTEGER NOT NULL REFERENCES join_rules(id) ON DELETE CASCADE,
+    session_id TEXT NOT NULL, chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+    passed_at INTEGER NOT NULL, active_since INTEGER NOT NULL,
+    PRIMARY KEY(rule_id,session_id)
+) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS join_rule_close_holdout_reviews AFTER UPDATE OF state ON join_rules
+WHEN NEW.state<>'shadow' BEGIN
+    DELETE FROM join_rule_holdout_reviews WHERE rule_id=NEW.id;
+END;
 ";
 
 pub(super) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
@@ -93,6 +103,12 @@ pub(super) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         conn.execute_batch(
             "ALTER TABLE join_rules ADD COLUMN owner_reobserved INTEGER NOT NULL DEFAULT 0 CHECK(owner_reobserved IN (0,1));",
         )?;
+    }
+    if !super::migrate::has_column(conn, "join_rules", "holdout_active_since")? {
+        conn.execute_batch("ALTER TABLE join_rules ADD COLUMN holdout_active_since INTEGER;")?;
+    }
+    if !super::migrate::has_column(conn, "sessions", "native_holdout_release")? {
+        conn.execute_batch("ALTER TABLE sessions ADD COLUMN native_holdout_release TEXT;")?;
     }
     if !super::migrate::has_column(conn, "join_rule_activation_checks", "mature_passers")? {
         // The legacy total included trusted accounts. A fresh assessment must supply the new count.
@@ -173,6 +189,13 @@ pub(crate) struct ListedRule {
     pub state: String,
     pub shadow_accounts: i64,
     pub can_approve_early: bool,
+    pub can_reobserve: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct NativeHoldoutRelease {
+    pub at: i64,
+    pub update_id: Option<i64>,
 }
 
 pub(crate) struct Inputs {
@@ -765,7 +788,11 @@ impl Db {
             let mut stmt = conn.prepare_cached(
                 "SELECT id,traits,cutoff,state,(
                     SELECT count(DISTINCT user_id) FROM join_rule_hits h WHERE h.rule_id=join_rules.id AND h.action='shadow'
-                 ), state='shadow' AND shadow_since=created_at AND NOT owner_reobserved FROM join_rules ORDER BY id DESC",
+                 ), state='shadow' AND shadow_since=created_at AND NOT owner_reobserved AND NOT EXISTS (
+                    SELECT 1 FROM join_rule_holdout_reviews q WHERE q.rule_id=join_rules.id
+                 ), state='suspended' OR EXISTS (
+                    SELECT 1 FROM join_rule_holdout_reviews q WHERE q.rule_id=join_rules.id
+                 ) FROM join_rules ORDER BY id DESC",
             )?;
             let mut rows = stmt.query([])?;
             let mut page = Vec::new();
@@ -782,6 +809,7 @@ impl Db {
                     state: state.to_owned(),
                     shadow_accounts: row.get(4)?,
                     can_approve_early: row.get(5)?,
+                    can_reobserve: row.get(6)?,
                 });
             }
             Ok(page)

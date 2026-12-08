@@ -138,13 +138,14 @@ impl Db {
             if join_rule_exempt(&tx, chat, user, at)? {
                 return Ok(None);
             }
+            let holdout = is_holdout(&key, chat, user);
             let mut ban = None;
             let mut siblings = Vec::new();
             for rule in matching {
                 if !active_at(&tx, rule, at)? {
                     continue;
                 }
-                if is_holdout(&key, rule, user) {
+                if holdout {
                     tx.execute(
                         "INSERT INTO join_rule_hits(rule_id,chat_id,user_id,action,first_at,last_at,holdout_sid)
                          VALUES(?1,?2,?3,'holdout',?4,?4,?5) ON CONFLICT(rule_id,chat_id,user_id,action)
@@ -152,7 +153,6 @@ impl Db {
                          WHERE excluded.last_at>=last_at",
                         params![rule, chat, user, at, sid],
                     )?;
-                    siblings.push(rule);
                 } else if ban.is_none() {
                     ban = Some(rule);
                 } else {

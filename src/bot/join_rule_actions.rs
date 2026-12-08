@@ -14,7 +14,7 @@ pub(crate) fn append_join_rule_buttons(rows: &mut Vec<Vec<InlineKeyboardButton>>
     if rule.can_approve_early {
         row.push(callback_button(texts::JOIN_RULE_APPROVE_BUTTON, format!("jr:a:{id}")));
     }
-    if rule.state == "suspended" {
+    if rule.can_reobserve {
         row.push(callback_button(texts::JOIN_RULE_REOBSERVE_BUTTON, format!("jr:s:{id}")));
     }
     row.push(callback_button(texts::JOIN_RULE_DISABLE_BUTTON, format!("jr:d:{id}")));
@@ -153,10 +153,26 @@ impl Dispatcher {
     }
 
     pub(super) async fn suspend_join_rules_for_human(&self, chat: i64, user: i64, at: i64, reason: &'static str) {
+        self.suspend_join_rules_for_human_except(chat, user, at, reason, &[])
+            .await;
+    }
+
+    pub(super) async fn suspend_join_rules_for_human_except(
+        &self,
+        chat: i64,
+        user: i64,
+        at: i64,
+        reason: &'static str,
+        except: &[i64],
+    ) {
         if user <= 0 {
             return;
         }
-        let ids = match self.db.suspend_join_rules_for_member(chat, user, at, reason).await {
+        let ids = match self
+            .db
+            .suspend_join_rules_for_member(chat, user, at, reason, except)
+            .await
+        {
             Ok(ids) => ids,
             Err(error) => {
                 tracing::warn!(chat, user, %error, "could not suspend join rules after human decision");

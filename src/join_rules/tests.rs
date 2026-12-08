@@ -1,15 +1,28 @@
 use super::*;
 
 #[test]
-fn holdout_is_stable_and_selects_about_one_tenth_per_rule() {
+fn holdout_assignment_depends_on_group_and_account() {
     let key = [0x42; 32];
-    let user = 8_000_000_009;
-    assert!(is_holdout(&key, 1, user));
-    assert!(!is_holdout(&key, 2, user));
-    assert!(!is_holdout(&[0x43; 32], 1, user));
-    for rule in [1, 2, 42] {
-        let count = (1..=10_000).filter(|&user| is_holdout(&key, rule, user)).count();
-        assert!((900..=1_100).contains(&count), "rule {rule} sampled {count}");
+    let user = 8_000_000_037;
+    assert!(
+        is_holdout(&key, CHAT, user),
+        "the v2 group/account fixture must be held out"
+    );
+    assert!(
+        !is_holdout(&key, OTHER_CHAT, user),
+        "the same account can be enforced in another group"
+    );
+    assert!(
+        !is_holdout(&key, CHAT, user - 1),
+        "another account can be enforced in the same group"
+    );
+}
+
+#[test]
+fn holdout_rate_stays_close_to_ten_percent_per_group() {
+    for chat in [CHAT, OTHER_CHAT] {
+        let count = (1..=10_000).filter(|&user| is_holdout(&[0x42; 32], chat, user)).count();
+        assert!((900..=1_100).contains(&count), "group sampled {count} accounts");
     }
 }
 

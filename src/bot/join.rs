@@ -1,4 +1,5 @@
 use crate::config::ModerationMode;
+use crate::db::join_rules::NativeHoldoutRelease;
 use crate::db::registry::RegistrySignal;
 use crate::gate::verifier::{JoinObservation, normalize_language_code};
 use crate::learner_features::{self, Event};
@@ -32,7 +33,7 @@ pub fn missing_rights(member: &ChatMember) -> Vec<&'static str> {
 }
 
 impl Dispatcher {
-    pub(super) async fn on_chat_member(&self, event: &ChatMemberUpdated) -> HandlerResult {
+    pub(super) async fn on_chat_member(&self, event: &ChatMemberUpdated, update_id: Option<i64>) -> HandlerResult {
         let chat = &event.chat;
         let new = &event.new_chat_member;
         let user = &new.user;
@@ -148,11 +149,18 @@ impl Dispatcher {
             tracing::warn!(chat_id = chat.id, user_id = user.id, %error, "could not attribute native join rule reban");
         }
         let by_user = (event.from.id > 0).then_some(event.from.id);
-        if was_in && now_in {
-            // Settle a pending gate before generic human-outcome suspension so
-            // a holdout pass keeps its own suspension reason.
-            self.verifier.on_member_changed(chat.id, new, by_user).await?;
-        }
+        let reviews = if was_in && now_in {
+            // This release can itself be the pass that opened a holdout review.
+            let native_release = (event.date > 0).then_some(NativeHoldoutRelease {
+                at: event.date,
+                update_id,
+            });
+            self.verifier
+                .on_member_changed_with_holdout_reviews(chat.id, new, by_user, native_release)
+                .await?
+        } else {
+            Vec::new()
+        };
         if chat.kind == "supergroup"
             && event.date > 0
             && event.old_chat_member.user.id == user.id
@@ -167,8 +175,14 @@ impl Dispatcher {
             && matches!(new.status.as_str(), "member" | "administrator" | "creator")
             && self.has_current_moderation_rights(chat.id, event.from.id).await
         {
-            self.suspend_join_rules_for_human(chat.id, user.id, event.date, texts::JOIN_RULE_LEGIT_REASON)
-                .await;
+            self.suspend_join_rules_for_human_except(
+                chat.id,
+                user.id,
+                event.date,
+                texts::JOIN_RULE_LEGIT_REASON,
+                &reviews,
+            )
+            .await;
         }
         let removed_member = was_in && event.old_chat_member.user.id == user.id && event.date > 0;
         let native_ban = removed_member

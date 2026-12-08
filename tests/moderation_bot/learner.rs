@@ -937,8 +937,13 @@ pub(super) fn table_snapshot(db: &Connection) -> BTreeMap<String, Vec<Vec<SqlVal
             } else {
                 ""
             };
+            let order = if name == "join_rule_holdout_reviews" {
+                "rule_id, session_id"
+            } else {
+                "rowid"
+            };
             let mut statement = db
-                .prepare(&format!("SELECT * FROM \"{name}\"{filter} ORDER BY rowid"))
+                .prepare(&format!("SELECT * FROM \"{name}\"{filter} ORDER BY {order}"))
                 .unwrap();
             let columns = statement.column_count();
             let snapshot_column = (name == "revisions").then(|| statement.column_index("snapshot").unwrap());

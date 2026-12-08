@@ -157,6 +157,7 @@ async fn adopts_python_fixture_in_place_with_additive_columns_and_preserves_lega
             "ALTER TABLE bans ADD COLUMN join_rule_id INTEGER;
          ALTER TABLE sessions ADD COLUMN prompt_at INTEGER;
          ALTER TABLE sessions ADD COLUMN unstarted_timeout_at INTEGER;
+         ALTER TABLE sessions ADD COLUMN native_holdout_release TEXT;
          CREATE INDEX IF NOT EXISTS sessions_unstarted_timeout ON sessions(unstarted_timeout_at)
             WHERE unstarted_timeout_at IS NOT NULL;",
         )

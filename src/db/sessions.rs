@@ -1,6 +1,6 @@
 use rusqlite::{Connection, OptionalExtension, Row, ToSql, params, params_from_iter};
 
-use super::join_rules::suspend_holdout_rules_for_session;
+use super::join_rules::{NativeHoldoutRelease, begin_holdout_reviews};
 use super::{Db, DbError};
 
 pub const ACTIVE: [&str; 2] = ["pending", "review"];
@@ -331,13 +331,14 @@ impl Db {
 
     /// Move a session only if its current state is allowed. Returns whether a row was updated.
     pub async fn transition(&self, sid: &str, transition: Transition<'_>) -> Result<bool, DbError> {
-        Ok(self.transition_with_holdouts(sid, transition).await?.0)
+        Ok(self.transition_with_holdouts(sid, transition, None).await?.0)
     }
 
     pub(crate) async fn transition_with_holdouts(
         &self,
         sid: &str,
         transition: Transition<'_>,
+        native_release: Option<NativeHoldoutRelease>,
     ) -> Result<(bool, Vec<i64>), DbError> {
         if transition.allowed_from.is_empty() {
             return Ok((false, Vec::new()));
@@ -374,14 +375,14 @@ impl Db {
             }
             let tx = conn.transaction()?;
             let changed = update(&tx)?;
-            let suspended = if changed {
+            let reviews = if changed {
                 remember_direct_pass(&tx, &sid)?;
-                suspend_holdout_rules_for_session(&tx, &sid, decided_at)?
+                begin_holdout_reviews(&tx, &sid, native_release)?
             } else {
                 Vec::new()
             };
             tx.commit()?;
-            Ok((changed, suspended))
+            Ok((changed, reviews))
         };
         if passed {
             self.change_join_rules(transition).await

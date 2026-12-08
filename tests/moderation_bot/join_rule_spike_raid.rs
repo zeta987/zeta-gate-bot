@@ -3,23 +3,23 @@ use zeta_gate::clock::Clock;
 
 use super::*;
 
-// These synthetic accounts all select a ban under rule 1 and the fixture's learner key.
+// These synthetic accounts fall outside the holdout for CHAT and the fixture's learner key.
 const ACCOUNTS: [i64; 15] = [
-    8_000_000_100,
     8_000_000_102,
     8_000_000_103,
     8_000_000_104,
     8_000_000_105,
-    8_000_000_107,
     8_000_000_108,
     8_000_000_109,
     8_000_000_110,
     8_000_000_111,
-    8_000_000_112,
     8_000_000_114,
     8_000_000_116,
     8_000_000_117,
     8_000_000_118,
+    8_000_000_120,
+    8_000_000_121,
+    8_000_000_122,
 ];
 
 async fn join(fixture: &Fixture, user_id: i64) {

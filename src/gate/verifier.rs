@@ -35,6 +35,7 @@ use super::tgauth::validate_init_data;
 use crate::bot::texts;
 use crate::clock::Clock;
 use crate::config::{AttestMode, Settings};
+use crate::db::join_rules::NativeHoldoutRelease;
 use crate::db::{
     Db, DbError, NewSession, PermissionAction, PermissionActionResult, ReviewClaim, ReviewRequest, Session, Transition,
 };
@@ -837,17 +838,37 @@ impl Verifier {
         member: &ChatMember,
         by_user_id: Option<i64>,
     ) -> Result<(), DbError> {
+        self.on_member_changed_with_holdout_reviews(chat_id, member, by_user_id, None)
+            .await
+            .map(|_| ())
+    }
+
+    pub(crate) async fn on_member_changed_with_holdout_reviews(
+        &self,
+        chat_id: i64,
+        member: &ChatMember,
+        by_user_id: Option<i64>,
+        native_release: Option<NativeHoldoutRelease>,
+    ) -> Result<Vec<i64>, DbError> {
         if by_user_id == Some(self.bot.id) {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let user_id = member.user.id;
+        if let Some(update_id) = native_release.and_then(|release| release.update_id)
+            && matches!(member.status.as_str(), "member" | "administrator" | "creator")
+        {
+            let reviews = self.db.native_holdout_review_rules(chat_id, user_id, update_id).await?;
+            if !reviews.is_empty() {
+                return Ok(reviews);
+            }
+        }
         let Some(session) = self
             .db
             .active_session(chat_id, user_id)
             .await?
             .filter(|session| session.kind == "direct")
         else {
-            return Ok(());
+            return Ok(Vec::new());
         };
         match member.status.as_str() {
             "member" | "administrator" | "creator" => {
@@ -856,14 +877,21 @@ impl Verifier {
                 let raid_chat = self.raid_chat(chat_id);
                 let mut activity = raid_chat.joins.lock().await;
                 let now = self.clock.unix_seconds();
-                let (passed, suspended) = self
+                let native_release = native_release.map(|release| NativeHoldoutRelease {
+                    at: release.at.min(now),
+                    ..release
+                });
+                if native_release.is_some_and(|release| release.at < session.created_at) {
+                    return Ok(Vec::new());
+                }
+                let (passed, reviews) = self
                     .db
-                    .transition_with_holdouts(&session.sid, transition_at("passed", now, &reason))
+                    .transition_with_holdouts(&session.sid, transition_at("passed", now, &reason), native_release)
                     .await?;
                 if passed {
                     activity.record_outcome(&session, now, true);
                     drop(activity);
-                    self.announce_join_rule_suspensions(&suspended, texts::JOIN_RULE_HOLDOUT_REASON)
+                    self.announce_holdout_change(&reviews, texts::join_rule_holdout_review)
                         .await;
                     self.delete_prompt(&session).await;
                     self.db.clear_failures(chat_id, user_id).await?;
@@ -876,6 +904,7 @@ impl Verifier {
                         ?by_user_id,
                         "pending verification released in Telegram"
                     );
+                    return Ok(reviews);
                 }
             }
             "restricted" if !is_our_mute(member) => {
@@ -885,7 +914,7 @@ impl Verifier {
             }
             _ => {}
         }
-        Ok(())
+        Ok(Vec::new())
     }
 
     pub async fn private_start(
@@ -1370,7 +1399,7 @@ impl Verifier {
             let payload = serde_json::to_string(&payload).expect("permission payload consists of primitive types");
             let raid_chat = self.raid_chat(current.chat_id);
             let mut activity = raid_chat.joins.lock().await;
-            let (permission, suspended) = self
+            let (permission, reviews) = self
                 .db
                 .pass_and_enqueue_permission_with_holdouts(&current.sid, now, &reason, flags, kind, &payload)
                 .await?;
@@ -1381,7 +1410,7 @@ impl Verifier {
                 activity.record_outcome(&current, now, true);
             }
             drop(activity);
-            self.suspend_join_rules_after_pass(&current, now, &suspended, admin.is_some())
+            self.handle_join_rules_after_pass(&current, now, &reviews, admin.is_some())
                 .await;
             self.apply_pending_permission(id).await?;
             self.capture_gate(session, now, Event::Verified).await;
@@ -1391,11 +1420,11 @@ impl Verifier {
             flags,
             ..transition_at("passed", now, &reason)
         };
-        let (passed, suspended) = self.db.transition_with_holdouts(&session.sid, transition).await?;
+        let (passed, reviews) = self.db.transition_with_holdouts(&session.sid, transition, None).await?;
         if !passed {
             return Ok(false);
         }
-        self.suspend_join_rules_after_pass(session, now, &suspended, admin.is_some())
+        self.handle_join_rules_after_pass(session, now, &reviews, admin.is_some())
             .await;
         if let Some(query_id) = guard_query(session) {
             safe(
@@ -2171,6 +2200,7 @@ impl Verifier {
                 tracing::error!(id = action.id, %error, "permission retry could not be recorded");
             }
         }
+        self.sweep_join_rule_holdout_reviews().await?;
         self.sweep_join_rule_notices().await?;
         Ok(due.len())
     }

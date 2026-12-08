@@ -1,6 +1,6 @@
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
-use super::join_rules::suspend_holdout_rules_for_session;
+use super::join_rules::begin_holdout_reviews;
 use super::sessions::{encode_flags, remember_direct_pass};
 use super::{Db, DbError};
 
@@ -220,7 +220,7 @@ impl Db {
                 return Ok((None, Vec::new()));
             };
             remember_direct_pass(&tx, &sid)?;
-            let suspended = suspend_holdout_rules_for_session(&tx, &sid, Some(now))?;
+            let reviews = begin_holdout_reviews(&tx, &sid, None)?;
             let action_id = tx.query_one(
                 "INSERT INTO permission_actions (chat_id, user_id, kind, payload, due_at, created_at) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?5) RETURNING id",
@@ -233,7 +233,7 @@ impl Db {
             tx.execute("DELETE FROM failures WHERE chat_id=? AND user_id=?", [chat_id, user_id])?;
             super::gate::clear_gate_strikes(&tx, chat_id, user_id)?;
             tx.commit()?;
-            Ok((Some(action_id), suspended))
+            Ok((Some(action_id), reviews))
         })
         .await
     }

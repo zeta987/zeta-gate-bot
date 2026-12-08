@@ -181,21 +181,30 @@ rule early.
 
 `/learned` lists join rules after feature rules and shows state and distinct shadow-hit accounts. `/digest` reports
 mining counts and the conditions holding each displayed shadow rule back. An administrator of the configured admin chat
-can approve a shadow rule early if no current control matches, or disable a rule, from either command. With
+can approve a new shadow rule early if no current control matches, or disable a rule, from either command. With
 `JOIN_RULES=shadow`, all hits are observational and activation is refused. Local join-rule mining and activation
 run independently of the phrase learner's pause switch, proposal interval, LLM credentials and LLM call budget.
 
 In Enforce or Confirmed mode, with a separate admin chat configured and the learner running, an active rule can permanently
 ban a matching joiner before any verification prompt. Active rules record shadow hits when enforcement is unavailable.
-Each rule records a deterministic 10% holdout. Selection uses HMAC-SHA-256 over a dedicated holdout label and the rule
-and account IDs, keyed with the configured admin chat's existing learner HMAC secret. An account's assignment for a
-rule stays the same across source groups and restarts while that key stays in use. A match selected for a ban by any
-active rule is banned even if another matching rule records a holdout. Every other eligible rule that matched
-records a shadow hit for recovery. A holdout that proceeds through the ordinary
-gate and passes verification, including an admin release, immediately suspends the active rule across groups.
+The deterministic 10% holdout uses HMAC-SHA-256 over a versioned holdout label and the group and account IDs,
+keyed with the configured admin chat's existing learner HMAC secret. Every rule uses the same assignment for
+that group and account across restarts. A held-out member goes through the ordinary gate, and every matching
+active rule records the verification session on its holdout hit. When a ban applies, every other eligible rule
+that matched records a shadow hit for recovery.
 Shadow and Off source groups only record would-be hits. Profile-dependent enforcement uses the join lookup budget
 and respects the Telegram rate-limit pause. An unavailable profile falls back to the ordinary gate. A late result
 can record a shadow hit. Profile capture requires the learner and a mode other than Off in the source chat.
+
+A holdout pass, including an admin release, immediately returns the rules that recorded that session's holdout
+to shadow across groups and sends a notice to the admin chat for each rule. A review opens for each matching rule
+and pass. The verification sweep checks these reviews without waiting for new joins. Each review needs a recorded
+human moderator removal of the same account in the same group, after the pass and before its 24-hour deadline.
+A rule resumes when every open review is confirmed, activation support still holds, and no control matches. The
+rule keeps its earlier shadow evidence and skips the 72-hour waiting period for this check. Any unconfirmed review
+that reaches its deadline suspends the rule. The rule is also suspended at the last deadline if it still cannot
+resume. The bot announces the suspension. A later human release, disable or other suspension clears the reviews.
+An administrator can use Re-observe to discard the reviews and start a fresh shadow period.
 
 Each successful rule ban outside a raid checks the number of distinct accounts the rule banned outside raids across
 groups in the last 60 minutes. The raid status at the time of a ban determines whether it counts.
@@ -210,7 +219,8 @@ Reactivation requires another 72 hours, fresh shadow hits and the usual activati
 available for new proposals. The bot also ages existing rules while the learner is off.
 
 A human decision that an account hit by a shadow or active rule is legitimate suspends the rule across all groups.
-Admin approval from the gate prompt, a legitimate or undo decision, and a successful unban qualify. A native unban
+Admin approval from the gate prompt, a legitimate or undo decision, and a successful unban qualify. An approval
+that is itself a holdout pass opens the holdout review for the rules that matched that session. A native unban
 reported by Telegram also suspends rules that banned the account, including when the actor is an admin bot or an
 anonymous admin. The bot checks rule hits against its processing time for this suspension. A released account gets
 a 24-hour exemption from all join rules in that group. A verification pass contributes to the passer controls. See

@@ -86,16 +86,21 @@ impl Verifier {
                 observation.at,
             )
             .await?;
-        let key = self.db.join_rule_holdout_key(admin_chat, observation.at).await?;
-        let has_identity_ban = candidates
+        if self.join_rule_enforcement_admin(chat, observation).is_none()
+            || !candidates
+                .iter()
+                .any(|rule| rule.rule.needs_profile() && active.contains(&rule.id))
+        {
+            return Ok(false);
+        }
+        if candidates
             .iter()
-            .any(|rule| !rule.rule.needs_profile() && active.contains(&rule.id) && !is_holdout(&key, rule.id, user.id));
-        Ok(self.join_rule_enforcement_admin(chat, observation).is_some()
-            && candidates.iter().any(|rule| {
-                rule.rule.needs_profile()
-                    && active.contains(&rule.id)
-                    && (!has_identity_ban || is_holdout(&key, rule.id, user.id))
-            }))
+            .any(|rule| !rule.rule.needs_profile() && active.contains(&rule.id))
+        {
+            let key = self.db.join_rule_holdout_key(admin_chat, observation.at).await?;
+            return Ok(is_holdout(&key, chat, user.id));
+        }
+        Ok(true)
     }
 
     pub(super) async fn apply_join_rules(
@@ -278,17 +283,17 @@ impl Verifier {
         }
     }
 
-    pub(super) async fn suspend_join_rules_after_pass(
-        &self,
-        session: &Session,
-        at: i64,
-        holdouts: &[i64],
-        admin: bool,
-    ) {
+    pub(super) async fn handle_join_rules_after_pass(&self, session: &Session, at: i64, holdouts: &[i64], admin: bool) {
         let suspended = if admin {
             match self
                 .db
-                .suspend_join_rules_for_member(session.chat_id, session.user_id, at, texts::JOIN_RULE_LEGIT_REASON)
+                .suspend_join_rules_for_member(
+                    session.chat_id,
+                    session.user_id,
+                    at,
+                    texts::JOIN_RULE_LEGIT_REASON,
+                    holdouts,
+                )
                 .await
             {
                 Ok(ids) => ids,
@@ -300,10 +305,34 @@ impl Verifier {
         } else {
             Vec::new()
         };
-        self.announce_join_rule_suspensions(holdouts, texts::JOIN_RULE_HOLDOUT_REASON)
+        self.announce_holdout_change(holdouts, texts::join_rule_holdout_review)
             .await;
         self.announce_join_rule_suspensions(&suspended, texts::JOIN_RULE_LEGIT_REASON)
             .await;
+    }
+
+    pub(super) async fn announce_holdout_change(&self, ids: &[i64], notice: impl Fn(i64) -> String) {
+        if let Some(chat) = self.settings.admin_chat_id.filter(|&chat| chat != 0) {
+            for &id in ids {
+                if let Err(error) = self.bot.send_message(chat, &notice(id), Default::default()).await {
+                    tracing::warn!(id, chat_id = chat, %error, "could not announce holdout review change");
+                }
+            }
+        }
+    }
+
+    pub(super) async fn sweep_join_rule_holdout_reviews(&self) -> Result<(), DbError> {
+        let changes = self
+            .db
+            .advance_holdout_reviews(self.settings.clone(), self.clock.unix_seconds())
+            .await?;
+        self.announce_holdout_change(&changes.resumed, texts::join_rule_holdout_resumed)
+            .await;
+        self.announce_holdout_change(&changes.suspended, |id| {
+            texts::join_rule_suspended(id, texts::JOIN_RULE_HOLDOUT_REASON)
+        })
+        .await;
+        Ok(())
     }
 
     pub(super) async fn announce_join_rule_suspensions(&self, ids: &[i64], reason: &str) {

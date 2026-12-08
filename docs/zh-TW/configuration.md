@@ -126,7 +126,7 @@ Bot API 不會提供成員入群日期，因此機器人只能從自身觀測到
 | `LLM_FALLBACK_PROVIDER` | 無 | `openai` 或 `gemini`；必須與 `LLM_PROVIDER` 不同。 |
 | `LLM_DELETE_THRESHOLD` | `0.72`（openai）、`0.92`（gemini） | 主要供應商的刪除門檻，範圍為 0 至 1。 |
 | `LLM_REVIEW_THRESHOLD` | `0.60` | 主要供應商的審核門檻；不得高於刪除門檻。備援供應商一律使用各自預設值。 |
-| `OPENAI_API_KEY` | 未設定 | 使用 OpenAI 作為主要或備援供應商，或啟用廣告模式學習時必填。 |
+| `OPENAI_API_KEY` | 未設定 | 使用 OpenAI 作為主要或備援供應商，或需要廣告模式學習的詞句與特徵提案時必填。 |
 | `GEMINI_API_KEY` | 未設定 | 當 Gemini 為主要或備援供應商時必填。透過標頭傳送，絕不出現在網址中。 |
 | `LLM_DAILY_CALLS` | `300` | 每個 UTC 日的對外呼叫上限（所有供應商合計）。快取命中不計入額度。設為 `0` 以下則不發出任何呼叫。 |
 | `LLM_TIMEOUT_MS` | `1500` | 單次呼叫的毫秒時限，限制在 1 至 60000 之間。審核層對 AI 的總等待時間最多為 1.5 s，因此設超過 1500 不會有額外效果。 |
@@ -141,6 +141,9 @@ Bot API 不會提供成員入群日期，因此機器人只能從自身觀測到
 | `LEARNER_PROFILE_LOOKUPS_PER_HOUR` | `180` | 入群時查詢、一般查詢與可信任成員抽樣共用的每小時個人檔案查詢額度。設為 `0` 時停用查詢。 |
 | `LEARNER_TRUSTED_SAMPLE_PER_DAY` | `30` | 每個 UTC 日跨所有開啟審核聊天室抽樣查詢可信任成員個人檔案的上限。設為 `0` 時停用抽樣。 |
 | `LEARNER_NEW_ACCOUNT_ID_CUTOFF` | `8000000000` | 正整數。學習器在挖掘時，會把 Telegram 使用者 ID 大於或等於此值的帳號視為「新帳號」特徵。 |
+| `JOIN_RULES` | `auto` | `auto` 與 `shadow` 會為需驗證的直接入群記錄只用身分特徵的影子命中。搭配 `LEARNER_MODE=on` 時，也會啟用本機挖掘，並允許在開啟審核的群組記錄需要個人檔案特徵的影子命中。`off` 會停止入群規則的挖掘與命中記錄。其他值會導致啟動中止。 |
+
+`LEARNER_MODE=on` 且 `JOIN_RULES` 為 `auto` 或 `shadow` 時，即使沒有 `OPENAI_API_KEY`，本機的學習擷取與入群規則挖掘仍會執行。AI 詞句與特徵提案則需要 `ADMIN_CHAT_ID` 和 `OPENAI_API_KEY`。
 
 每小時額度至少為 2 且啟用抽樣時，可信任成員抽樣至少保留一個名額。保留比例的計算方式與個人檔案查詢的優先順序，請見[廣告模式學習設定](pattern-learner.md)。
 

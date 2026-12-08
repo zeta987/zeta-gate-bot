@@ -1,0 +1,506 @@
+use super::*;
+use crate::join_rules::{Counts, EvidenceGroup};
+use crate::learner_features::{BIO_DEST, Behaviour, Bio, Event, HAS_BIO, Identity, Profile};
+
+const NOW: i64 = 1_800_000_000;
+const CHAT: i64 = -100111;
+const OTHER_CHAT: i64 = -1001234567891;
+const CUTOFF: i64 = 8_000_000_000;
+
+fn proposal() -> Proposal {
+    Proposal {
+        rule: JoinRule::parse("bio_destination+premium", CUTOFF).unwrap(),
+        group: EvidenceGroup::Moderator,
+        counts: Counts {
+            accounts: 5,
+            days: 2,
+            lift: 30.0,
+            evidence_known: 5,
+            controls: 5,
+            trusted_known: 5,
+            baseline_hits: 0,
+            baseline_known: 20,
+        },
+    }
+}
+
+fn settings() -> Arc<Settings> {
+    Arc::new(
+        Settings::from_pairs([
+            ("BOT_TOKEN", "123456:replace-me"),
+            ("CAP_ADMIN_KEY", "replace-me-with-a-long-random-key"),
+            ("PUBLIC_BASE_URL", "https://example.com"),
+            ("MODERATION_MODE", "shadow"),
+            ("LEARNER_MODE", "on"),
+        ])
+        .unwrap(),
+    )
+}
+
+fn identity(premium: bool) -> Identity {
+    Identity {
+        premium,
+        script: "latin_only",
+        styled: false,
+        username: true,
+    }
+}
+
+async fn capture(db: &Db, chat: i64, user: i64, at: i64, event: Event) {
+    db.capture_join_rule_event(chat, user, at, event, CUTOFF).await.unwrap();
+}
+
+async fn join(db: &Db, chat: i64, user: i64, at: i64, profile: Option<Profile>) {
+    capture(
+        db,
+        chat,
+        user,
+        at,
+        Event::Join {
+            identity: identity(true),
+            admin: false,
+        },
+    )
+    .await;
+    if let Some(profile) = profile {
+        let request = db
+            .record_direct_gate(chat, user, at, false, Some(at))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(db.claim_profile(request, at, true).await.unwrap().is_some());
+        db.store_join_rule_evidence_profile(request, at, at, profile, CUTOFF)
+            .await
+            .unwrap();
+    }
+}
+
+#[test]
+fn migration_is_additive_and_idempotent() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    super::super::migrate::apply(&mut conn).unwrap();
+    conn.execute_batch(super::super::learner_features::V7).unwrap();
+    conn.execute_batch(super::super::feature_rules::V8).unwrap();
+    let feature_schema = |conn: &Connection| -> Vec<String> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT sql FROM sqlite_schema WHERE name LIKE 'learner_feature_%'
+               AND tbl_name IN ('learner_feature_rules','learner_feature_hits','learner_feature_candidates')
+             ORDER BY name",
+            )
+            .unwrap();
+        stmt.query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    let original = feature_schema(&conn);
+    conn.execute(
+        "INSERT INTO learner_feature_rules(predicates,state,created_at) VALUES('sample','shadow',1)",
+        [],
+    )
+    .unwrap();
+    super::super::learner::migrate(&mut conn).unwrap();
+    conn.execute(
+        "INSERT INTO join_rules VALUES(1,'bio_destination+premium',?,'moderator_removal','active',1,1,1,'{}')",
+        [CUTOFF],
+    )
+    .unwrap();
+    super::super::learner::migrate(&mut conn).unwrap();
+    assert_eq!(feature_schema(&conn), original);
+    let state = |table| {
+        conn.query_row(&format!("SELECT state FROM {table} WHERE id=1"), [], |row| {
+            row.get::<_, String>(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(state("learner_feature_rules"), "shadow");
+    assert_eq!(state("join_rules"), "active");
+    assert!(
+        conn.execute("UPDATE learner_feature_rules SET state='active' WHERE id=1", [])
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn successful_run_refreshes_cache_counts_distinct_accounts_and_prunes_hits() {
+    let db = Db::open(":memory:").await.unwrap();
+    assert!(db.shadow_join_rules().await.unwrap().is_empty());
+    let start = NOW - 100 * DAY;
+    let created = db
+        .finish_join_rule_mining(vec![proposal()], start, 1, Diagnostics::default())
+        .await
+        .unwrap();
+    let id = created[0].id;
+    assert_eq!(db.shadow_join_rules().await.unwrap()[0].rule.cutoff, CUTOFF);
+    assert!(
+        db.finish_join_rule_mining(Vec::new(), start + MINING_INTERVAL - 1, 2, Diagnostics::default())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(db.join_rule_mining_state().await.unwrap().unwrap().fingerprint, 1);
+    for (chat, user, at) in [
+        (CHAT, 42, NOW - 95 * DAY),
+        (CHAT, 42, NOW - 35 * DAY),
+        (OTHER_CHAT, 42, NOW - 20 * DAY),
+        (CHAT, 1000001, NOW - 91 * DAY),
+    ] {
+        db.record_join_rule_hits(vec![id], chat, user, at).await.unwrap();
+    }
+    assert_eq!(db.learner_rule_page(0).await.unwrap().joins[0].shadow_accounts, 2);
+    let dates = db
+        .call(move |conn| {
+            conn.query_row(
+                "SELECT first_at,last_at FROM join_rule_hits WHERE rule_id=? AND chat_id=? AND user_id=42",
+                [id, CHAT],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(dates, (NOW - 95 * DAY, NOW - 35 * DAY));
+    db.prune(NOW).await.unwrap();
+    assert_eq!(db.learner_rule_page(0).await.unwrap().joins[0].shadow_accounts, 1);
+    db.call(move |conn| conn.execute("UPDATE join_rules SET state='disabled' WHERE id=?", [id]))
+        .await
+        .unwrap();
+    db.prune(NOW).await.unwrap();
+    let count = db
+        .call(move |conn| conn.query_row("SELECT count(*) FROM join_rule_hits", [], |row| row.get::<_, i64>(0)))
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+    assert!(
+        db.finish_join_rule_mining(vec![proposal()], NOW, 2, Diagnostics::default())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(db.learner_rule_page(0).await.unwrap().joins[0].state, "disabled");
+}
+
+#[tokio::test]
+async fn invalid_stored_join_rules_do_not_break_matching_mining_or_pagination() {
+    let db = Db::open(":memory:").await.unwrap();
+    db.call(|conn| {
+        conn.execute_batch(
+            "INSERT INTO join_rules VALUES
+             (-1,'bio_confirmed+latin_name',8000000000,'moderator_removal','shadow',1,1,1,'{}'),
+             (2,'premium+bio_destination',8000000000,'moderator_removal','shadow',1,1,1,'{}'),
+             (3,'bio_ad+premium',8000000000,'moderator_removal','disabled',1,1,1,'{}'),
+             (4,'unknown_trait+premium',8000000000,'moderator_removal','shadow',1,1,1,'{}'),
+             (5,'bio_confirmed+premium',8000000000,'moderator_removal','active',1,1,1,'{}'),
+             (6,'channel_destination+premium',8000000000,'moderator_removal','suspended',1,1,1,'{}'),
+             (7,'premium+shared_avatar',8000000000,'moderator_removal','shadow',1,1,1,'{}'),
+             (8,CAST('bio_destination+styled_name' AS BLOB),8000000000,'moderator_removal','shadow',1,1,1,'{}'),
+             (9,'bio_confirmed+styled_name','fake-cutoff','moderator_removal','active',1,1,1,'{}'),
+             (10,'bio_ad+latin_name',8000000000,'moderator_removal','shadow',1,1,1,'{}'),
+             (11,'no_avatar+premium+shared_avatar',8000000000,'moderator_removal','shadow',1,1,1,'{}'),
+             (12,'bio_destination+latin_name',8000000000,'moderator_removal','disabled',1,1,1,'{}'),
+             (13,'latin_name+shared_avatar',0,'moderator_removal','shadow',1,1,1,'{}');",
+        )
+    })
+    .await
+    .unwrap();
+
+    let ids = |rules: &[ShadowRule]| rules.iter().map(|rule| rule.id).collect::<Vec<_>>();
+    assert_eq!(ids(&db.shadow_join_rules().await.unwrap()), [2, 7, 10]);
+
+    let inputs = db.join_rule_inputs(settings(), NOW - 7 * DAY, NOW).await.unwrap();
+    let mut live_keys: Vec<_> = inputs.live.iter().map(|rule| rule.key()).collect();
+    live_keys.sort_unstable();
+    assert_eq!(
+        live_keys,
+        [
+            "bio_ad+latin_name",
+            "bio_confirmed+premium",
+            "bio_destination+premium",
+            "premium+shared_avatar"
+        ]
+    );
+    assert!(inputs.existing.contains("bio_destination+premium"));
+    assert!(inputs.existing.contains("latin_name+shared_avatar"));
+    assert!(!inputs.existing.contains("bio_destination+styled_name"));
+
+    let first = db.learner_rule_page(0).await.unwrap();
+    assert_eq!((first.page, first.pages), (0, 2));
+    assert_eq!(
+        first.joins.iter().map(|rule| rule.id).collect::<Vec<_>>(),
+        [12, 10, 7, 6, 5]
+    );
+    let last = db.learner_rule_page(1).await.unwrap();
+    assert_eq!((last.page, last.pages), (1, 2));
+    assert_eq!(last.joins.iter().map(|rule| rule.id).collect::<Vec<_>>(), [3, 2]);
+
+    let mut new = proposal();
+    new.rule = JoinRule::parse("bio_ad+no_username", CUTOFF).unwrap();
+    let created = db
+        .finish_join_rule_mining(vec![new], NOW, inputs.fingerprint, Diagnostics::default())
+        .await
+        .unwrap();
+    assert_eq!(ids(&db.shadow_join_rules().await.unwrap()), [2, 7, 10, created[0].id]);
+}
+
+#[tokio::test]
+async fn capture_snapshots_keep_posting_passers_and_exclude_join_bans_globally() {
+    let db = Db::open(":memory:").await.unwrap();
+    let at = NOW - 3 * DAY;
+    let removed = 1000001;
+    let passer = 1000002;
+    let partial = 1000003;
+    let profile = |complete| Profile {
+        bio: Some(Bio {
+            flags: HAS_BIO | BIO_DEST,
+            hmac: None,
+        }),
+        complete,
+        ..Profile::default()
+    };
+    for (user, complete) in [(removed, true), (passer, true), (partial, false)] {
+        join(&db, CHAT, user, at, Some(profile(complete))).await;
+    }
+    capture(&db, CHAT, removed, at + DAY, Event::Outcome("admin_kick")).await;
+    capture(&db, CHAT, passer, at + 60, Event::Verified).await;
+    capture(
+        &db,
+        CHAT,
+        passer,
+        at + 1800,
+        Event::Post {
+            identity: identity(false),
+            behaviour: Behaviour {
+                post_at: at + 1800,
+                edit_age: None,
+                flags: 0,
+                pointer: false,
+                flagged: false,
+                silent: false,
+            },
+        },
+    )
+    .await;
+    capture(
+        &db,
+        CHAT,
+        partial,
+        at + 1800,
+        Event::Refresh {
+            identity: identity(false),
+            profile: Some(profile(true)),
+        },
+    )
+    .await;
+    capture(&db, CHAT, partial, at + DAY, Event::Outcome("admin_kick")).await;
+    db.call(move |conn| {
+        conn.execute(
+            "INSERT INTO sessions(sid,kind,chat_id,user_id,status,created_at,expires_at,decided_at)
+         VALUES('example','direct',?1,?2,'passed',?3,?3+120,?3+60)",
+            params![CHAT, passer, at],
+        )
+    })
+    .await
+    .unwrap();
+
+    let rule = proposal().rule;
+    let inputs = db.join_rule_inputs(settings(), NOW - 7 * DAY, NOW).await.unwrap();
+    assert!(
+        inputs
+            .episodes
+            .iter()
+            .any(|row| row.user == removed && matches!(row.cohort, Cohort::Positive))
+    );
+    let passer = inputs
+        .episodes
+        .iter()
+        .find(|row| row.user == passer && matches!(row.cohort, Cohort::Passer))
+        .unwrap();
+    assert_eq!(rule.matches(&passer.traits), Some(true));
+    let partial = inputs
+        .episodes
+        .iter()
+        .find(|row| row.user == partial && matches!(row.cohort, Cohort::Positive))
+        .unwrap();
+    assert_eq!(rule.matches(&partial.traits), None);
+    let check_time = db
+        .join_rule_inputs(settings(), NOW - 7 * DAY + 60, NOW + 60)
+        .await
+        .unwrap();
+    assert_eq!(inputs.fingerprint, check_time.fingerprint);
+
+    let id = db
+        .finish_join_rule_mining(vec![proposal()], NOW, inputs.fingerprint, Diagnostics::default())
+        .await
+        .unwrap()[0]
+        .id;
+    db.call(move |conn| {
+        conn.execute(
+            "INSERT INTO join_rule_hits VALUES(?1,?2,?3,'ban',?4,?4)",
+            params![id, OTHER_CHAT, removed, NOW],
+        )
+    })
+    .await
+    .unwrap();
+    let inputs_without_ban = db.join_rule_inputs(settings(), NOW - 7 * DAY, NOW).await.unwrap();
+    assert!(!inputs_without_ban.episodes.iter().any(|row| row.user == removed));
+    assert_ne!(inputs.fingerprint, inputs_without_ban.fingerprint);
+}
+
+#[tokio::test]
+async fn shared_avatar_uses_two_distinct_prior_same_chat_removals_and_observations() {
+    let db = Db::open(":memory:").await.unwrap();
+    let at = NOW - 3 * DAY;
+    let peer = 1000001;
+    let rule = JoinRule::parse("premium+shared_avatar", CUTOFF).unwrap();
+    let runtime_match = async |user, checked_at| {
+        db.join_rule_profile(CHAT, user, 1, checked_at)
+            .await
+            .unwrap()
+            .and_then(|facts| rule.matches(&facts.traits(user, CUTOFF)))
+    };
+    let avatar = |name| Profile {
+        photo_bucket: Some("1"),
+        avatar: Some(crate::learner_features::hashed(&[0; 32], b"avatar", name)),
+        complete: true,
+        ..Profile::default()
+    };
+    join(&db, CHAT, 42, at - 200, Some(avatar("first"))).await;
+    db.call(|conn| {
+        conn.execute(
+            "UPDATE learner_member_features SET join_profile_fetched_at=direct_gate_at+181 WHERE user_id=42",
+            [],
+        )
+    })
+    .await
+    .unwrap();
+    capture(&db, CHAT, 42, at - 10, Event::Outcome("admin_kick")).await;
+    for (chat, user, joined, name) in [
+        (CHAT, peer, at, "first"),
+        (CHAT, peer, at + 20, "first"),
+        (CHAT, peer, at + 40, "second"),
+        (OTHER_CHAT, 1000002, at + 40, "first"),
+    ] {
+        join(&db, chat, user, joined, Some(avatar(name))).await;
+        capture(&db, chat, user, joined + 10, Event::Outcome("admin_kick")).await;
+    }
+    let second = 1000003;
+    join(&db, CHAT, second, at + 60, Some(avatar("first"))).await;
+    join(&db, CHAT, 1000008, at + 60, None).await;
+    join(&db, CHAT, 1000004, at + 90, Some(avatar("first"))).await;
+    assert_eq!(runtime_match(1000004, at + 90).await, Some(false));
+    capture(&db, CHAT, second, at + 120, Event::Outcome("admin_kick")).await;
+    join(&db, CHAT, 1000005, at + 120, Some(avatar("first"))).await;
+    assert_eq!(runtime_match(1000005, at + 120).await, Some(false));
+    let request = db
+        .capture_join_rule_event(CHAT, 1000008, at + 121, Event::Outcome("admin_kick"), CUTOFF)
+        .await
+        .unwrap()
+        .unwrap();
+    join(&db, CHAT, 1000009, at + 125, Some(avatar("first"))).await;
+    assert_eq!(runtime_match(1000009, at + 125).await, Some(true));
+    join(&db, CHAT, 1000006, at + 125, Some(avatar("second"))).await;
+    assert_eq!(runtime_match(1000006, at + 125).await, Some(false));
+    assert!(db.claim_profile(request, at + 130, true).await.unwrap().is_some());
+    db.store_join_rule_evidence_profile(request, at + 130, at + 130, avatar("second"), CUTOFF)
+        .await
+        .unwrap();
+    join(&db, CHAT, 1000007, at + 140, Some(avatar("second"))).await;
+    assert_eq!(runtime_match(1000007, at + 140).await, Some(true));
+
+    let subjects = [
+        (1000004, 200, false),
+        (1000005, 220, false),
+        (1000006, 240, false),
+        (1000007, 260, true),
+        (1000009, 280, true),
+    ];
+    for (user, removed_at, _) in subjects {
+        capture(&db, CHAT, user, at + removed_at, Event::Outcome("admin_kick")).await;
+    }
+    let inputs = db.join_rule_inputs(settings(), NOW - 7 * DAY, NOW).await.unwrap();
+    for (user, _, expected) in subjects {
+        let mined = inputs.episodes.iter().find(|row| row.user == user).unwrap();
+        assert_eq!(runtime_match(user, NOW).await, Some(expected), "{user}");
+        assert_eq!(rule.matches(&mined.traits), Some(expected), "{user}");
+    }
+}
+
+#[tokio::test]
+async fn join_profile_age_uses_direct_gate_time_for_runtime_and_mining() {
+    let db = Db::open(":memory:").await.unwrap();
+    let joined = NOW - 2 * DAY;
+    let rule = proposal().rule;
+    for (user, age) in [(1000001, 180), (1000002, 181), (1000003, 180)] {
+        join(&db, CHAT, user, joined, None).await;
+        let request = db
+            .record_direct_gate(CHAT, user, joined, false, Some(joined))
+            .await
+            .unwrap()
+            .unwrap();
+        let fetched = joined + age;
+        assert!(db.claim_profile(request, joined, true).await.unwrap().is_some());
+        let profile = Profile {
+            bio: Some(Bio {
+                flags: HAS_BIO | BIO_DEST,
+                hmac: None,
+            }),
+            complete: true,
+            ..Profile::default()
+        };
+        db.store_join_rule_evidence_profile(request, joined, fetched, profile, CUTOFF)
+            .await
+            .unwrap();
+        capture(&db, CHAT, user, joined + 200, Event::Outcome("admin_kick")).await;
+    }
+    db.call(|conn| {
+        conn.execute(
+            "UPDATE learner_member_features SET direct_gate_at=NULL WHERE user_id=1000003",
+            [],
+        )
+    })
+    .await
+    .unwrap();
+
+    let inputs = db.join_rule_inputs(settings(), NOW - 7 * DAY, NOW).await.unwrap();
+    for (user, expected) in [(1000001, Some(true)), (1000002, None), (1000003, None)] {
+        let snapshot = db.join_rule_profile(CHAT, user, 1, NOW).await.unwrap();
+        let mined = inputs.episodes.iter().find(|row| row.user == user).unwrap();
+        assert_eq!(
+            snapshot.and_then(|facts| rule.matches(&facts.traits(user, CUTOFF))),
+            expected,
+            "{user}"
+        );
+        assert_eq!(rule.matches(&mined.traits), expected, "{user}");
+    }
+}
+
+#[tokio::test]
+async fn legacy_identity_has_a_ten_minute_cutoff_and_profile_traits_stay_unknown() {
+    let db = Db::open(":memory:").await.unwrap();
+    let joined = NOW - 2 * DAY;
+    for user in [1000001, 1000002] {
+        join(&db, CHAT, user, joined, None).await;
+        capture(&db, CHAT, user, joined + 1200, Event::Outcome("admin_kick")).await;
+    }
+    db.call(move |conn| {
+        conn.execute(
+            "UPDATE learner_member_features SET
+               join_is_premium=NULL,join_name_script=NULL,join_name_styled=NULL,join_has_username=NULL,
+               identity_at=CASE user_id WHEN 1000001 THEN joined_at+600 ELSE joined_at+601 END,
+               has_username=0,bio_flags=?1
+             WHERE chat_id=?2",
+            params![HAS_BIO | BIO_DEST, CHAT],
+        )
+    })
+    .await
+    .unwrap();
+    let inputs = db.join_rule_inputs(settings(), NOW - 7 * DAY, NOW).await.unwrap();
+    let identity = JoinRule::parse("latin_name+no_username+premium", CUTOFF).unwrap();
+    let profile = JoinRule::parse("bio_destination+premium", CUTOFF).unwrap();
+    assert_eq!(inputs.episodes.len(), 2);
+    for row in inputs.episodes {
+        let expected = (row.user == 1000001).then_some(true);
+        assert_eq!(identity.matches(&row.traits), expected);
+        assert_eq!(profile.matches(&row.traits), None);
+    }
+}

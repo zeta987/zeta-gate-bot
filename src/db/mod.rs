@@ -3,6 +3,7 @@
 mod account;
 pub(crate) mod feature_rules;
 mod gate;
+pub(crate) mod join_rules;
 pub mod judge;
 pub(crate) mod learner;
 pub(crate) mod learner_features;
@@ -51,6 +52,7 @@ pub struct Db {
     connection: Connection,
     feature_work: tokio::sync::mpsc::UnboundedSender<feature_rules::Work>,
     learner_matcher: std::sync::Arc<tokio::sync::Mutex<learner::MatcherCache>>,
+    join_rule_matcher: std::sync::Arc<tokio::sync::Mutex<Option<std::sync::Arc<[join_rules::ShadowRule]>>>>,
     pub(crate) learner_delivery: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -66,6 +68,7 @@ impl Db {
             connection: Connection::open(path).await?,
             feature_work,
             learner_matcher: Default::default(),
+            join_rule_matcher: Default::default(),
             learner_delivery: Default::default(),
         };
         db.call(migrate::apply).await?;

@@ -210,7 +210,11 @@ impl Dispatcher {
         query: &CallbackQuery,
         data: &str,
     ) -> Result<Option<&'static str>, super::dispatch::HandlerError> {
-        let Some((admin_chat, _)) = self.settings.learner_credentials().filter(|_| self.learner.is_some()) else {
+        let Some(admin_chat) = self
+            .settings
+            .admin_chat_id
+            .filter(|&id| id != 0 && self.learner.is_some())
+        else {
             return Ok(Some(texts::LEARNER_OFF));
         };
         if query.from.id <= 0 || query.from.is_bot || !self.learner_admin(admin_chat, query.from.id).await {

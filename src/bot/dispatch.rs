@@ -121,6 +121,20 @@ impl Dispatcher {
         }
     }
 
+    #[cfg(feature = "lab")]
+    pub fn launch_profile_worker_for_lab(self) -> (Self, Option<tokio::task::JoinHandle<()>>) {
+        match learner_features::launch(
+            self.settings.clone(),
+            self.db.clone(),
+            self.bot.clone(),
+            self.verifier.clone(),
+            self.clock.clone(),
+        ) {
+            Some((queue, task)) => (self.with_profile_queue(queue), Some(task)),
+            None => (self, None),
+        }
+    }
+
     pub async fn dispatch(&self, update: Update) {
         let result = match update.kind {
             UpdateKind::Message(message) => self.on_message(&message, false).await,

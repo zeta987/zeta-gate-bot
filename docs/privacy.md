@@ -22,6 +22,8 @@ Everything is stored in the SQLite file at `DB_PATH`. Pruning runs at most every
 | Pattern learner examples (including normalised text), hits (without text), runs, proposals and call counts | 30 days |
 | Learner review excerpts and revision snapshots | 48 hours after the last hit |
 | Learned patterns, rule states and global pause flag | Kept across restarts |
+| Join rules (`join_rules`): trait keys, account-ID cutoff, evidence group, rule ID and state, timestamps, and aggregate proposal counts | Kept across restarts |
+| Join-rule hits (`join_rule_hits`): rule, chat, and account IDs, action key, and first/last hit timestamps | 30 days since last hit for disabled rules, 90 days for all rules |
 | Members: observed join time, username, display name, first seen, clean-message count, approved flag | **Not pruned** (needed for tenure and `@username` lookup) |
 | Bans made through the bot (name, username, time, actor) | Until unbanned |
 | Chat ids and titles | **Not pruned** |
@@ -29,5 +31,11 @@ Everything is stored in the SQLite file at `DB_PATH`. Pruning runs at most every
 Unflagged revisions keep only a digest, destinations, the score and a category list, never their text. capd keeps its own analytics for 30 days and anonymises them after 7 days (set by the bot). The decision AI receives message text only when it is enabled.
 
 A member's Telegram `language_code` — including the `language_code` carried in signed Mini App `initData` — is used only in memory to pick display text for gate prompts, private replies and the initial Mini App language; it is never written to SQLite, logs or pattern-learner features. An in-memory counter tracks how many gated join updates carried a `language_code` out of total gated joins since process start and is shown to admins in `/digest`; it never records which language was reported. If a member changes language with the Mini App's in-page switch, the choice is kept only in browser `sessionStorage` for that verification session and sent in the `X-Gate-Lang` header without any server-side storage.
+
+Join-rule mining and shadow checks run locally. The two join-rule tables contain aggregate counts, identifiers,
+timestamps and keys. Mining uses captured flags and chat-keyed HMACs from the learner tables. Neither join-rule
+table stores HMACs, names, bios or message text. The admin announcement contains trait labels and aggregate counts.
+The learner state keeps the last input check time, last successful mining time, input fingerprint, and aggregate gate
+diagnostics across restarts.
 
 The verification page footer tells members: 「由 Cap 工作量證明驗證，不使用 Cookie、不追蹤。為防止濫用，會暫時記錄你的 Telegram ID、IP 與瀏覽器資訊，最多保留 30 天。」 It describes the verification data. The member, username and chat records above are kept without a time limit, and flagged message text stays with a moderation case for 30 days. Make sure what you tell your members matches this.

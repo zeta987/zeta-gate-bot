@@ -1,5 +1,7 @@
-//! A single background proposer. Only an administrator can add its literal suggestions to shadow.
+//! Background mining for literal, episode feature, and join rules.
 
+#[cfg(test)]
+mod join_tests;
 mod responses;
 #[cfg(test)]
 mod tests;
@@ -9,7 +11,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex, mpsc};
 
 use crate::bot::texts;
 use crate::clock::Clock;
@@ -18,6 +20,7 @@ use crate::db::learner::{Example, Proposal};
 use crate::db::{Db, DbError};
 use crate::feature_rules;
 use crate::gate::verifier::JoinLanguageCounter;
+use crate::join_rules;
 use crate::learner_features::{self, ProfileQueue};
 use crate::spam::learned::{Matcher, Pattern, PatternError, ad_categories, canonical, lexicon_terms};
 use crate::tg::Bot;
@@ -69,7 +72,7 @@ struct Service {
     db: Db,
     clock: Arc<dyn Clock>,
     bot: Bot,
-    api: Responses,
+    api: Option<Responses>,
     chat: i64,
     profile_queue: Option<Arc<ProfileQueue>>,
     join_language: Arc<JoinLanguageCounter>,
@@ -84,15 +87,16 @@ pub(crate) fn launch(
     profile_queue: Option<Arc<ProfileQueue>>,
     join_language: Arc<JoinLanguageCounter>,
 ) -> Option<(mpsc::Sender<Trigger>, tokio::task::JoinHandle<()>)> {
-    let Some((chat, key)) = settings.learner_credentials() else {
-        if settings.learner_on {
-            tracing::warn!(
-                "LEARNER_MODE is on but ADMIN_CHAT_ID or OPENAI_API_KEY is missing or invalid; learner disabled"
-            );
-        }
+    let api = settings
+        .learner_credentials()
+        .and_then(|(_, key)| Responses::connect(base_url, key));
+    if settings.learner_on && api.is_none() {
+        tracing::warn!("learner phrase and feature proposals disabled: missing or invalid provider configuration");
+    }
+    if !settings.learner_on {
         return None;
-    };
-    let api = Responses::connect(base_url, key)?;
+    }
+    let chat = settings.admin_chat_id.unwrap_or_default();
     let service = Service {
         settings,
         db,
@@ -140,57 +144,129 @@ fn counts(examples: &[Example]) -> (usize, usize) {
 
 impl Service {
     async fn run(self, sender: mpsc::Sender<Trigger>, mut receive: mpsc::Receiver<Trigger>) {
-        if let Err(error) = self.db.learner_recover().await {
+        if self.api.is_some()
+            && let Err(error) = self.db.learner_recover().await
+        {
             tracing::warn!(%error,"could not recover learner runs");
         }
+        let mining = Mutex::new(());
+        tokio::join!(self.tick(&sender, &mining), self.receive(&mut receive, &mining));
+    }
+
+    async fn tick(&self, sender: &mpsc::Sender<Trigger>, mining: &Mutex<()>) {
         let mut tick = tokio::time::interval(Duration::from_secs(60));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut reported_join_drops = 0;
         loop {
-            tokio::select! {
-                _ = tick.tick() => {
-                    if let Some(queue) = &self.profile_queue {
-                        let join_dropped = queue.join_dropped();
-                        if join_dropped != reported_join_drops {
-                            tracing::debug!(join_dropped, "learner join profile lookups dropped");
-                            reported_join_drops = join_dropped;
-                        }
-                        if queue.sample(&self.db, self.settings.clone(), self.clock.unix_seconds()).await.is_err() {
-                            tracing::warn!(code = "db", "could not select trusted learner profile sample");
-                        }
-                    }
-                    let _ = sender.try_send(Trigger::Scheduled);
+            tick.tick().await;
+            self.try_mine_join_rules(mining).await;
+            if let Some(queue) = &self.profile_queue {
+                let join_dropped = queue.join_dropped();
+                if join_dropped != reported_join_drops {
+                    tracing::debug!(join_dropped, "learner join profile lookups dropped");
+                    reported_join_drops = join_dropped;
                 }
-                Some(trigger) = receive.recv() => {
-                    let reply = match trigger {
-                        Trigger::Scheduled => None,
-                        Trigger::Manual(reply) => Some(reply),
-                    };
-                    let mut diagnostics = Diagnostics::default();
-                    if let Err(error) = self.propose(reply.is_some(),&mut diagnostics).await {
-                        diagnostics.api = "error（學習作業失敗）".into();
-                        tracing::warn!(%error,"learner run failed");
-                    }
-                    if let Some(reply) = reply {
-                        let now = self.clock.unix_seconds();
-                        diagnostics.profile_queue_dropped = self.profile_queue.as_ref().map_or(0, |queue| queue.dropped());
-                        let mut text = texts::learner_diagnostics(self.settings.learner_min_senders, &diagnostics);
-                        insert_join_language_line(&mut text, self.join_language.snapshot());
-                        learner_features::append_lookup_counts(&self.db, self.clock.unix_seconds(), &mut text).await;
-                        if let Some(features) = &diagnostics.features {
-                            features.append(&mut text);
-                        }
-                        append_diagnostics_stats(&self.db, &self.settings, now, &mut text, diagnostics.offered == 0)
-                            .await;
-                        send_diagnostics(&self.bot, self.chat, reply, &text).await;
-                    }
+                if let Err(error) = queue
+                    .sample(&self.db, self.settings.clone(), self.clock.unix_seconds())
+                    .await
+                {
+                    tracing::warn!(%error, "could not select trusted learner profile sample");
                 }
+            }
+            if self.api.is_some() {
+                let _ = sender.try_send(Trigger::Scheduled);
             }
         }
     }
 
+    async fn receive(&self, receive: &mut mpsc::Receiver<Trigger>, mining: &Mutex<()>) {
+        while let Some(trigger) = receive.recv().await {
+            let reply = match trigger {
+                Trigger::Scheduled => None,
+                Trigger::Manual(reply) => {
+                    self.try_mine_join_rules(mining).await;
+                    Some(reply)
+                }
+            };
+            let mut diagnostics = Diagnostics::default();
+            if let Err(error) = self.propose(reply.is_some(), &mut diagnostics).await {
+                diagnostics.api = "error（學習作業失敗）".into();
+                tracing::warn!(%error, "learner run failed");
+            }
+            if let Some(reply) = reply {
+                let now = self.clock.unix_seconds();
+                diagnostics.profile_queue_dropped = self.profile_queue.as_ref().map_or(0, |queue| queue.dropped());
+                let mut text = texts::learner_diagnostics(self.settings.learner_min_senders, &diagnostics);
+                insert_join_language_line(&mut text, self.join_language.snapshot());
+                learner_features::append_lookup_counts(&self.db, now, &mut text).await;
+                if let Some(features) = &diagnostics.features {
+                    features.append(&mut text);
+                }
+                append_diagnostics_stats(&self.db, &self.settings, now, &mut text, diagnostics.offered == 0).await;
+                send_diagnostics(&self.bot, self.chat, reply, &text).await;
+            }
+        }
+    }
+
+    async fn try_mine_join_rules(&self, mining: &Mutex<()>) {
+        if self.settings.join_rule_learning() {
+            let result = {
+                let _guard = mining.lock().await;
+                self.mine_join_rules().await
+            };
+            match result {
+                Ok(created) if self.chat != 0 => {
+                    for rule in created {
+                        let text = texts::join_rule_announcement(rule.id, &rule.proposal);
+                        if let Err(error) = self.bot.send_plain_message(self.chat, &text, Default::default()).await {
+                            tracing::warn!(
+                                rule_id = rule.id,
+                                code = error.code,
+                                "could not announce shadow join rule"
+                            );
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => tracing::warn!(%error, "could not mine join rules"),
+            }
+        }
+    }
+
+    async fn mine_join_rules(&self) -> Result<Vec<crate::db::join_rules::NewRule>, DbError> {
+        let now = self.clock.unix_seconds();
+        if !self.db.claim_join_rule_check(now).await? {
+            return Ok(Vec::new());
+        }
+        let state = self.db.join_rule_mining_state().await?;
+        let inputs = self
+            .db
+            .join_rule_inputs(self.settings.clone(), since(&self.settings, now), now)
+            .await?;
+        if state.is_some_and(|state| inputs.fingerprint == state.fingerprint) {
+            return Ok(Vec::new());
+        }
+        let fingerprint = inputs.fingerprint;
+        let cutoff = self.settings.learner_new_account_id_cutoff;
+        let (proposals, diagnostics) = tokio::task::spawn_blocking(move || {
+            join_rules::mine(&inputs.episodes, cutoff, &inputs.existing, &inputs.live)
+        })
+        .await?;
+        self.db
+            .finish_join_rule_mining(proposals, now, fingerprint, diagnostics)
+            .await
+    }
+
     async fn propose(&self, manual: bool, diagnostics: &mut Diagnostics) -> Result<(), DbError> {
         let now = self.clock.unix_seconds();
+        if self.api.is_none() {
+            if manual {
+                diagnostics.api = "—".into();
+                let (_, examples) = self.db.learner_examples(since(&self.settings, now)).await?;
+                (diagnostics.positives, diagnostics.senders) = counts(&examples);
+            }
+            return Ok(());
+        }
         let interval = (!manual).then_some(self.settings.learner_interval_hours * 3600);
         let Some((run, last_positive)) = self.db.learner_begin_run(self.chat, now, interval).await? else {
             if manual {
@@ -302,6 +378,8 @@ impl Service {
         let timeout = Duration::from_millis(self.settings.learner_timeout_ms as u64);
         let result = self
             .api
+            .as_ref()
+            .expect("configured phrase proposer")
             .ask(
                 &self.db,
                 self.clock.as_ref(),
@@ -356,6 +434,8 @@ impl Service {
         } else {
             match self
                 .api
+                .as_ref()
+                .expect("configured feature proposer")
                 .ask_features(
                     &self.db,
                     self.clock.as_ref(),
@@ -570,6 +650,20 @@ async fn append_diagnostics_stats(db: &Db, settings: &Arc<Settings>, now: i64, t
     texts::append_learner_evidence(text, accounts.evidence);
     texts::append_learner_control_accounts(text, accounts.controls);
     texts::append_learner_join_profiles(text, accounts.join_profiles);
+    if settings.join_rule_learning() {
+        let (shadow, state) = tokio::join!(db.shadow_join_rule_count(), db.join_rule_mining_state());
+        let shadow = shadow.unwrap_or_else(|error| {
+            tracing::warn!(%error, "could not count shadow join rules");
+            0
+        });
+        let diagnostics = state
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "could not read join-rule diagnostics");
+                None
+            })
+            .map_or_else(join_rules::Diagnostics::default, |state| state.diagnostics);
+        text.push_str(&texts::join_rules_diagnostics(shadow, &diagnostics));
+    }
     if include_chats {
         learner_features::append_stats(db, settings, now, text, 4096).await;
     }

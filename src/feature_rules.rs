@@ -8,8 +8,8 @@ use serde::Serialize;
 pub(crate) const MIN_ACCOUNTS: usize = 5;
 pub(crate) const MIN_BASELINE: usize = 20;
 pub(crate) const MIN_TRUSTED: usize = 5;
-const MIN_LIFT: f64 = 3.0;
-const MAX_BASELINE_RATE: f64 = 0.02;
+pub(crate) const MIN_LIFT: f64 = 3.0;
+pub(crate) const MAX_BASELINE_RATE: f64 = 0.02;
 pub(crate) const PROPOSALS: usize = 3;
 pub(crate) const DEFAULT_NEW_ACCOUNT_ID_CUTOFF: i64 = 8_000_000_000;
 
@@ -26,8 +26,8 @@ enum Kind {
 
 #[derive(Serialize)]
 pub(crate) struct Predicate {
-    id: &'static str,
-    label: &'static str,
+    pub(crate) id: &'static str,
+    pub(crate) label: &'static str,
     kind: Kind,
     #[serde(skip)]
     weak: bool,
@@ -201,7 +201,7 @@ impl Conjunction {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub(crate) struct Cells {
     known: u32,
     yes: u32,
@@ -216,7 +216,7 @@ impl Cells {
         }
     }
 
-    fn set(&mut self, i: usize, value: Option<bool>) {
+    pub(crate) fn set(&mut self, i: usize, value: Option<bool>) {
         if let Some(value) = value {
             self.known |= 1 << i;
             if value {
@@ -224,9 +224,13 @@ impl Cells {
             }
         }
     }
+
+    pub(crate) fn matches_mask(&self, mask: u32) -> Option<bool> {
+        (self.known & mask == mask).then_some(self.yes & mask == mask)
+    }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(PartialEq, Eq, Hash)]
 pub(crate) enum Cohort {
     Positive,
     VerificationRejected { at: i64 },
@@ -432,10 +436,9 @@ fn measure(rule: Conjunction, episodes: &[Episode]) -> Counts {
     counts.verification.days = verification_days.len();
     counts.unstarted_timeout.days = unstarted_days.len();
     counts.raid_join.days = raid_days.len();
-    let frequency = |hits, known| (hits as f64 + 0.5) / (known as f64 + 1.0);
-    let baseline_frequency = frequency(counts.baseline_hits, counts.baseline_known);
+    let baseline_frequency = smoothed_frequency(counts.baseline_hits, counts.baseline_known);
     if counts.positive_known > 0 {
-        counts.lift = frequency(counts.positive_hits, counts.positive_known) / baseline_frequency;
+        counts.lift = smoothed_frequency(counts.positive_hits, counts.positive_known) / baseline_frequency;
     }
     for evidence in [
         &mut counts.verification,
@@ -443,10 +446,14 @@ fn measure(rule: Conjunction, episodes: &[Episode]) -> Counts {
         &mut counts.raid_join,
     ] {
         if !evidence.is_empty() {
-            evidence.lift = frequency(evidence.hits, evidence.known) / baseline_frequency;
+            evidence.lift = smoothed_frequency(evidence.hits, evidence.known) / baseline_frequency;
         }
     }
     counts
+}
+
+pub(crate) fn smoothed_frequency(hits: usize, known: usize) -> f64 {
+    (hits as f64 + 0.5) / (known as f64 + 1.0)
 }
 
 pub(crate) fn dedup_gate_evidence(episodes: Vec<Episode>) -> Vec<Episode> {

@@ -126,7 +126,7 @@ The verification Mini App chooses its initial language from the signed `initData
 | `LLM_FALLBACK_PROVIDER` | none | `openai` or `gemini`; must differ from `LLM_PROVIDER`. |
 | `LLM_DELETE_THRESHOLD` | `0.72` (openai), `0.92` (gemini) | Delete cut from 0 to 1 for the primary provider. |
 | `LLM_REVIEW_THRESHOLD` | `0.60` | Review cut for the primary provider; must not exceed the delete cut. The fallback always uses its own defaults. |
-| `OPENAI_API_KEY` | unset | Needed when OpenAI is the primary or the fallback, or when the pattern learner is enabled. |
+| `OPENAI_API_KEY` | unset | Needed when OpenAI is the primary or the fallback, or for phrase and feature proposals from the pattern learner. |
 | `GEMINI_API_KEY` | unset | Needed when Gemini is the primary or the fallback. Sent in a header, never in the URL. |
 | `LLM_DAILY_CALLS` | `300` | Outbound calls per UTC day, all providers together. Cache hits are free. `0` or less makes no calls. |
 | `LLM_TIMEOUT_MS` | `1500` | Per-call deadline in milliseconds, clamped to 1 to 60000. The moderation layer waits at most 1.5 s in total for the AI, so values above 1500 gain nothing. |
@@ -141,6 +141,10 @@ If `LLM_MODE` is not `off` but the primary key is missing, the AI stays off and 
 | `LEARNER_PROFILE_LOOKUPS_PER_HOUR` | `180` | Shared hourly budget for join-time, ordinary and trusted sample profile lookups. `0` disables lookups. |
 | `LEARNER_TRUSTED_SAMPLE_PER_DAY` | `30` | Maximum number of trusted profiles sampled per UTC day across moderated chats. `0` disables sampling. |
 | `LEARNER_NEW_ACCOUNT_ID_CUTOFF` | `8000000000` | Positive integer. The learner derives the new-account feature at mining time for Telegram user IDs at or above the cutoff. |
+| `JOIN_RULES` | `auto` | `auto` and `shadow` record identity-only shadow hits for gated direct joins. With `LEARNER_MODE=on`, they also enable local mining and allow profile-based shadow hits in groups with moderation enabled. `off` stops join-rule mining and hit recording. Other values are startup errors. |
+
+Local learner capture and join-rule mining run without `OPENAI_API_KEY` when `LEARNER_MODE=on` and
+`JOIN_RULES` is `auto` or `shadow`. AI phrase and feature proposals require `ADMIN_CHAT_ID` and `OPENAI_API_KEY`.
 
 At an hourly rate of two or more, enabled trusted sampling reserves at least one slot. See the
 [pattern learner settings](pattern-learner.md) for the reserve formula and profile lookup priorities.

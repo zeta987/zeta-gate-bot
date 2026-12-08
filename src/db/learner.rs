@@ -154,6 +154,7 @@ pub(super) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
     }
     super::passer_history::migrate(&tx)?;
     tx.execute_batch(super::feature_rules::PASSER_INDEXES)?;
+    super::join_rules::migrate(&tx)?;
     if version < 10 {
         tx.pragma_update(None, "user_version", 10)?;
     }
@@ -280,6 +281,7 @@ pub(crate) struct RulePage {
     pub pages: i64,
     pub rules: Vec<Rule>,
     pub features: Vec<super::feature_rules::Rule>,
+    pub joins: Vec<super::join_rules::ListedRule>,
 }
 
 pub(crate) struct Metrics {
@@ -1271,9 +1273,18 @@ impl Db {
         }
         let phrase_pages = pages;
         let feature_pages = (self.feature_rule_count().await? + PAGE_SIZE as i64 - 1) / PAGE_SIZE as i64;
-        let pages = (phrase_pages + feature_pages).max(1);
+        let join_start = phrase_pages + feature_pages;
+        let join_pages = (self.join_rule_count().await? + PAGE_SIZE as i64 - 1) / PAGE_SIZE as i64;
+        let pages = (join_start + join_pages).max(1);
         let page = requested.min(pages - 1);
-        let features = if page >= phrase_pages && feature_pages > 0 {
+        let joins = if page >= join_start && join_pages > 0 {
+            ids.clear();
+            self.join_rule_page((page - join_start) * PAGE_SIZE as i64, PAGE_SIZE as i64)
+                .await?
+        } else {
+            Vec::new()
+        };
+        let features = if page >= phrase_pages && page < join_start {
             ids.clear();
             self.feature_rule_page((page - phrase_pages) * PAGE_SIZE as i64, PAGE_SIZE as i64)
                 .await?
@@ -1354,6 +1365,7 @@ impl Db {
             pages,
             rules,
             features,
+            joins,
         })
     }
 
@@ -1492,6 +1504,9 @@ impl Db {
         let cutoff = now.saturating_sub(RETENTION);
         if let Err(error) = self.prune_feature_hits(cutoff).await {
             tracing::warn!(%error, "could not prune learner feature hits");
+        }
+        if let Err(error) = self.call(move |conn| super::join_rules::prune(conn, now)).await {
+            tracing::warn!(%error, "could not prune join rule hits");
         }
         if let Err(error) = self.call(move |conn| reviews::prune(conn, now)).await {
             tracing::warn!(%error, "could not expire learner reviews");

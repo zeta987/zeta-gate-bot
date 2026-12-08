@@ -91,6 +91,7 @@ pub enum VerifierError {
 pub(crate) enum DirectJoin {
     Gate,
     Raid,
+    RestrictionFailed,
 }
 
 fn web_error(status: StatusCode, code: &'static str, message: impl Into<String>) -> VerifierError {
@@ -578,7 +579,7 @@ impl Verifier {
         }
         if let Err(error) = restricted.expect("a join outside a raid attempts a verification mute") {
             tracing::error!(chat_id = chat.id, user_id = user.id, %error, "cannot restrict new member");
-            return Ok(DirectJoin::Gate);
+            return Ok(DirectJoin::RestrictionFailed);
         }
         self.db.create_session(new_session).await?;
         drop(joins);

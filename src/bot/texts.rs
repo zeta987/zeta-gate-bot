@@ -955,7 +955,7 @@ pub(super) fn learner_rule_list(page: &crate::db::learner::RulePage) -> String {
         page.pages,
         if page.paused { "已暫停" } else { "已開啟" }
     );
-    if page.rules.is_empty() && page.features.is_empty() {
+    if page.rules.is_empty() && page.features.is_empty() && page.joins.is_empty() {
         text.push_str("\n目前沒有規則。");
     }
     for rule in &page.features {
@@ -993,7 +993,44 @@ pub(super) fn learner_rule_list(page: &crate::db::learner::RulePage) -> String {
             text.push_str("\n常見於一般成員，未自動啟用");
         }
     }
+    for rule in &page.joins {
+        let _ = write!(
+            text,
+            "\n\n入群規則 #{} {}（{}）\n影子命中 {} 個帳號",
+            rule.id,
+            rule.rule.label(),
+            learner_rule_state(&rule.state),
+            rule.shadow_accounts,
+        );
+    }
     text
+}
+
+pub(crate) fn join_rule_announcement(id: i64, proposal: &crate::join_rules::Proposal) -> String {
+    format!(
+        "🧪 入群規則 #{id} 進入影子模式\n條件：{labels}\n證據：{group}｜{accounts} 個帳號、{days} 天｜相對一般組 {lift:.2} 倍\n對照：通過驗證與可信任 {controls} 人命中 0｜一般 {baseline_hits}/{baseline_known}\n影子模式只記錄可能命中的入群，不會封鎖任何人。",
+        labels = proposal.rule.label(),
+        group = proposal.group.label(),
+        accounts = proposal.counts.accounts,
+        days = proposal.counts.days,
+        lift = proposal.counts.lift,
+        controls = proposal.counts.controls,
+        baseline_hits = proposal.counts.baseline_hits,
+        baseline_known = proposal.counts.baseline_known,
+    )
+}
+
+pub(crate) fn join_rules_diagnostics(shadow: i64, diagnostics: &crate::join_rules::Diagnostics) -> String {
+    format!(
+        "\n\n入群規則：影子 {shadow} 條｜候選 {candidates} 組，通過全部門檻 {passed} 組\n未通過：對照命中 {g_control}、證據不足 {g_support}、提升倍數 {g_lift}、一般組 {g_baseline}、可信任不足 {g_trusted}",
+        candidates = diagnostics.candidates,
+        passed = diagnostics.passed,
+        g_control = diagnostics.g_control,
+        g_support = diagnostics.g_support,
+        g_lift = diagnostics.g_lift,
+        g_baseline = diagnostics.g_baseline,
+        g_trusted = diagnostics.g_trusted,
+    )
 }
 
 pub(crate) fn learner_review_card(

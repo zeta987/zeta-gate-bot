@@ -23,7 +23,7 @@ Only the creator, or an administrator with ban permission, in the **source group
 
 | Name | Default | Meaning |
 |---|---|---|
-| `LEARNER_MODE` | `off` | `off` or `on`. Requires `ADMIN_CHAT_ID` and `OPENAI_API_KEY`. If either is missing, the learner logs a warning and stays off. |
+| `LEARNER_MODE` | `off` | `off` or `on`. With `on` and `JOIN_RULES` enabled, local capture and join-rule mining work without `OPENAI_API_KEY`. AI phrase and feature proposals require `ADMIN_CHAT_ID` and `OPENAI_API_KEY`. |
 | `LEARNER_INTERVAL_HOURS` | `6` | Hours between scheduled runs. The last scheduled run time survives restarts. |
 | `LEARNER_SHADOW_HOURS` | `72` | Hours of shadow observation before a literal rule is eligible for automatic activation. |
 | `LEARNER_MIN_SENDERS` | `3` | Minimum number of distinct senders whose confirmed ads a proposal must match. |
@@ -33,6 +33,7 @@ Only the creator, or an administrator with ban permission, in the **source group
 | `LEARNER_PROFILE_LOOKUPS_PER_HOUR` | `180` | Shared hourly limit for join-time and other background member profile lookups. `0` disables lookups. |
 | `LEARNER_TRUSTED_SAMPLE_PER_DAY` | `30` | Trusted member profiles sampled across moderated chats per UTC day. `0` disables sampling. |
 | `LEARNER_NEW_ACCOUNT_ID_CUTOFF` | `8000000000` | Positive integer cutoff used to derive the new-account feature at mining time. Telegram user IDs at or above the cutoff match. |
+| `JOIN_RULES` | `auto` | `auto` and `shadow` record identity-only shadow hits for gated direct joins. With `LEARNER_MODE=on`, they also enable local mining and allow profile-based shadow hits in groups with moderation enabled. `off` stops join-rule mining and hit recording. |
 | `LEARNER_PROFILE_SIGNALS` | `on` | `on` records strong profile signals for the `/learned` counters. `off` stops recording new signals. |
 | `LEARNER_TIMEOUT_MS` | `120000` | Deadline per learner call in milliseconds, clamped to 1–300000. |
 
@@ -46,8 +47,8 @@ Only the creator, or an administrator with ban permission, in the **source group
 The kicked-account section in the learner digest uses episode timestamps and outcomes, plus only flags,
 coarse buckets and chat-keyed HMACs for profile and message features. Episode data expires after 30 days,
 measured from the latest leave, outcome or reversal, or from the last activity for active episodes.
-Background `getChat` and `getUserProfilePhotos` (limit 1) lookups run only in chats with moderation and the
-learner enabled. Admins and channel senders are excluded. Five events can trigger a lookup.
+Background `getChat` and `getUserProfilePhotos` (limit 1) lookups collect learner evidence in chats with moderation
+and the learner enabled. Admins and channel senders are excluded. Five events can trigger a lookup.
 
 - **Direct gated join.** The learner queues an asynchronous lookup for the joiner's avatar, bio and personal channel. In raid mode it samples joiners whose Telegram user ID is divisible by five, up to 12 per chat in any 60-second period, including across restarts. The gate proceeds independently of the lookup.
 - **Recent observed join.** A first post or a profile pointer within seven days of an observed join can trigger a lookup for an unapproved member with fewer than three clean messages.
@@ -123,6 +124,46 @@ The evidence table distinguishes a provider's explicit invalid-solution response
 `/learned` also counts episodes where background profile capture found a confirmed registry destination in a
 bio or personal channel after applying member exemptions, or found the same avatar HMAC in at least two
 other unreversed positive episodes in the same chat. These signals only contribute to counters.
+
+## Join rules in shadow
+
+Join rules combine two or three traits from the time of the join. The eight modifiers are Premium, a Latin-only
+name, a styled name, no username, no avatar, a bio, a personal channel, and a Telegram user ID at or above the
+configured new-account cutoff. The five anchors are a bio destination, a confirmed bio destination, bio ad
+words, a personal-channel destination, and an avatar shared with at least two other moderator-removed accounts
+in the same group. Each peer's removal must predate the direct join, and its matching avatar must already have been
+observed by the time of that join. Each rule retains its creation-time cutoff. Profile traits count only when a full
+join-time lookup completes within 180 seconds of the direct gate, including at exactly 180 seconds. Unknown traits
+exclude the episode from both the hit count and the denominator for that rule.
+
+A rule needs at least two independent traits if it has an anchor, or three modifiers otherwise. An implied trait
+such as having a bio adds no independent support to a confirmed bio destination. The miner skips proposals with
+implied traits or contradictory pairs such as no avatar and a shared avatar.
+
+The scheduled miner and `/digest` share an hourly check. The miner compares the current inputs' fingerprint with
+the last recorded one and runs only when it changes. It counts moderator removals, repeated verification rejections,
+unstarted timeouts, and raid joiners separately. It excludes accounts with a join-rule ban from every evidence group.
+Each candidate needs five distinct matching accounts over at least two days from one group, Laplace-smoothed lift of
+at least 3, at least 20 known baseline episodes with a hit rate below 2%, and five distinct trusted accounts with
+known traits. A modifier-only candidate needs three traits, lift of at least 5, and ten distinct matching accounts
+over three days in one group.
+
+The miner pools 30 days of controls across groups and counts each control account once. A hit in any known trusted
+or mature, risk-free passer episode vetoes the candidate, even if a newer episode missed. Posting does not disqualify
+a passer. The baseline uses episodes of members who posted cleanly, excluding positive and trusted episodes.
+
+The miner prefers smaller matching trait sets, avoids subsets and supersets of shadow or active rules and of rules
+already selected in the run, and creates up to three shadow rules per run. It announces each new rule in the
+configured admin chat. Direct joins, including raid joiners, record shadow hits after gate start for identity-only
+rules. A profile-based hit also needs a qualifying join-time lookup. With `LEARNER_MODE=off` or moderation off
+for the group, only identity-only rules can record shadow hits. The join creates no learner episode and queues no
+profile lookup in either case. Admins, members added by admins, and approved members are exempt. Hits never
+trigger bans, restrictions, deletions or review cards.
+
+`/learned` lists join rules after feature rules and shows state and distinct shadow-hit accounts. `/digest` reports
+the number of shadow rules and the latest candidate and gate-rejection counts while join-rule mining is enabled.
+Local join-rule mining runs independently of the phrase learner's pause switch, proposal interval, LLM credentials,
+and LLM call budget.
 
 ## Member sweep
 

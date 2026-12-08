@@ -47,6 +47,17 @@ pub(crate) struct Identity {
     pub premium: bool,
 }
 
+impl Identity {
+    pub(crate) fn join_snapshot(&self) -> crate::join_rules::JoinIdentity<'static> {
+        crate::join_rules::JoinIdentity {
+            premium: Some(self.premium),
+            script: Some(self.script),
+            styled: Some(self.styled),
+            username: Some(self.username),
+        }
+    }
+}
+
 impl From<&User> for Identity {
     fn from(user: &User) -> Self {
         static LATIN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\p{Latin}$").unwrap());
@@ -241,7 +252,7 @@ pub(crate) fn enabled(settings: &Settings, chat: i64) -> bool {
     }
     settings.chat_allowed(chat)
         && settings.moderation_mode_for(chat) != ModerationMode::Off
-        && settings.learner_credentials().is_some()
+        && (settings.learner_credentials().is_some() || settings.join_rule_learning())
 }
 
 pub(crate) async fn capture(
@@ -256,8 +267,8 @@ pub(crate) async fn capture(
     if at <= 0 || user <= 0 || !enabled(settings, chat) {
         return;
     }
-    match db
-        .feature_event(
+    let result = if settings.learner_credentials().is_some() {
+        db.feature_event(
             chat,
             user,
             at,
@@ -266,7 +277,11 @@ pub(crate) async fn capture(
             settings.learner_new_account_id_cutoff,
         )
         .await
-    {
+    } else {
+        db.capture_join_rule_event(chat, user, at, event, settings.learner_new_account_id_cutoff)
+            .await
+    };
+    match result {
         Ok(request) => {
             if let (Some(queue), Some(request)) = (queue, request) {
                 queue.push(request);
@@ -772,7 +787,9 @@ pub(crate) fn launch(
     verifier: Arc<Verifier>,
     clock: Arc<dyn Clock>,
 ) -> Option<(Arc<ProfileQueue>, tokio::task::JoinHandle<()>)> {
-    settings.learner_credentials()?;
+    if settings.learner_credentials().is_none() && !settings.join_rule_learning() {
+        return None;
+    }
     if settings.learner_profile_lookups_per_hour == 0 {
         return None;
     }
@@ -954,26 +971,67 @@ impl Worker {
         .await;
         values.identity = identity;
         values.complete = profile.is_some() && photos.is_some();
-        if self
-            .db
-            .store_profile(
-                request,
-                claimed_at,
-                at,
-                values,
-                self.settings.learner_profile_signals,
-                self.settings.learner_new_account_id_cutoff,
-            )
-            .await
-            .is_err()
-        {
+        let evaluate_join = values.complete
+            && request.kind == LookupKind::Join
+            && self.settings.join_rules != crate::config::JoinRulesMode::Off;
+        let result = if self.settings.learner_credentials().is_some() {
+            self.db
+                .store_profile(
+                    request,
+                    claimed_at,
+                    at,
+                    values,
+                    self.settings.learner_profile_signals,
+                    self.settings.learner_new_account_id_cutoff,
+                )
+                .await
+        } else {
+            self.db
+                .store_join_rule_evidence_profile(
+                    request,
+                    claimed_at,
+                    at,
+                    values,
+                    self.settings.learner_new_account_id_cutoff,
+                )
+                .await
+        };
+        if result.is_err() {
             tracing::warn!(
                 chat_id = chat,
                 user_id = user,
                 code = "store",
                 "could not store learner profile features"
             );
+        } else if evaluate_join {
+            let _guard = self.verifier.user_lock(chat, user).await;
+            if let Err(error) = self.record_join_profile_hits(request, at).await {
+                tracing::warn!(%error, "could not record join profile shadow hits");
+            }
         }
+    }
+
+    async fn record_join_profile_hits(&self, request: Request, at: i64) -> Result<(), crate::db::DbError> {
+        let rules = self.db.shadow_join_rules().await?;
+        if rules.iter().any(|rule| rule.rule.needs_profile())
+            && let Some(snapshot) = self
+                .db
+                .join_rule_profile(request.chat, request.user, request.episode, at)
+                .await?
+        {
+            let hits = rules
+                .iter()
+                .filter(|rule| {
+                    rule.rule.needs_profile()
+                        && rule.rule.matches(&snapshot.traits(request.user, rule.rule.cutoff)) == Some(true)
+                })
+                .map(|rule| rule.id)
+                .collect();
+            self.db
+                .record_join_rule_hits(hits, request.chat, request.user, at)
+                .await?;
+        }
+        Ok(())
     }
 
     async fn call<T>(&mut self, request: Request, future: impl Future<Output = Result<T, TgError>>) -> Option<T> {

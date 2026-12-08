@@ -29,6 +29,8 @@ use zeta_gate::tg::{Bot, DatedTelegramResponse, TelegramApi, TgError};
 mod body_edits;
 #[path = "moderation_bot/carrier_differential.rs"]
 mod carrier_differential;
+#[path = "moderation_bot/join_rules.rs"]
+mod join_rules;
 #[path = "moderation_bot/learner.rs"]
 mod learner;
 #[path = "moderation_bot/learner_reviews.rs"]
@@ -74,6 +76,7 @@ struct FixtureTelegram {
     pause_ban: Mutex<Option<PausedCall>>,
     pause_bulk_delete: Mutex<Option<PausedCall>>,
     pause_member_check: Mutex<Option<PausedCall>>,
+    pause_profile_photos: Mutex<Option<PausedCall>>,
     member_lookup_delays: Mutex<HashMap<i64, Duration>>,
     pause_send: Mutex<Option<PausedCall>>,
     dated_member_lookups: Mutex<HashMap<i64, SystemTime>>,
@@ -123,6 +126,7 @@ impl TelegramApi for FixtureTelegram {
                 "banChatMember" => self.pause_ban.lock().unwrap().take(),
                 "deleteMessages" => self.pause_bulk_delete.lock().unwrap().take(),
                 "getChatMember" => self.pause_member_check.lock().unwrap().take(),
+                "getUserProfilePhotos" => self.pause_profile_photos.lock().unwrap().take(),
                 "sendMessage" => self.pause_send.lock().unwrap().take(),
                 _ => None,
             };

@@ -71,7 +71,7 @@ WHERE f.outcome='confirmed_ad' OR (f.outcome IN ('admin_ban','admin_kick') AND (
 ";
 
 const ROW: &str = "chat_id=?1 AND user_id=?2 AND episode=?3";
-const LATEST: &str =
+pub(super) const LATEST: &str =
     "ORDER BY coalesce(joined_at,requested_at,first_post_at,left_at,updated_at) DESC, episode DESC LIMIT 1";
 
 const V9: &str = "
@@ -389,7 +389,33 @@ impl Db {
         signals: bool,
         new_account_cutoff: i64,
     ) -> Result<Option<Request>, DbError> {
-        let work = self.feature_work.clone();
+        self.capture_event(chat, user, at, event, Some(signals), new_account_cutoff)
+            .await
+    }
+
+    pub(crate) async fn capture_join_rule_event(
+        &self,
+        chat: i64,
+        user: i64,
+        at: i64,
+        event: Event,
+        new_account_cutoff: i64,
+    ) -> Result<Option<Request>, DbError> {
+        self.capture_event(chat, user, at, event, None, new_account_cutoff)
+            .await
+    }
+
+    // None keeps episode evidence available to the local join miner without evaluating feature rules.
+    async fn capture_event(
+        &self,
+        chat: i64,
+        user: i64,
+        at: i64,
+        event: Event,
+        signals: Option<bool>,
+        new_account_cutoff: i64,
+    ) -> Result<Option<Request>, DbError> {
+        let work = signals.map(|_| self.feature_work.clone());
         self.call(move |conn| {
             let tx = conn.transaction()?;
             let event_at = match &event {
@@ -397,13 +423,14 @@ impl Db {
                 _ => at,
             };
             let mut change = Change {
-                chat, user, snapshot: None, at, signals, new_account_cutoff, confirmed: false, compare_avatar_peers: false,
+                chat, user, snapshot: None, at, signals: signals.unwrap_or_default(), new_account_cutoff,
+                confirmed: false, compare_avatar_peers: false,
                 outcome: matches!(event, Event::Legit | Event::NotAd).then_some(Outcome::Cleared),
             };
             if let Event::Reverse { min_age } = &event {
                 let cleared = record_reversal(&tx, chat, user, at, *min_age)?;
                 tx.commit()?;
-                if cleared {
+                if cleared && let Some(work) = work {
                     change.outcome = Some(Outcome::Cleared);
                     let _ = work.send(Work::Changed(change));
                 }
@@ -414,7 +441,7 @@ impl Db {
                 | Event::Refresh { .. } | Event::Leave { .. } | Event::Outcome(_));
             let Some(episode) = episode else {
                 tx.commit()?;
-                if change.outcome.is_some() {
+                if change.outcome.is_some() && let Some(work) = work {
                     let _ = work.send(Work::Changed(change));
                 }
                 return Ok(None)
@@ -546,11 +573,11 @@ impl Db {
                 }
             }
             times(&tx, chat, user, episode, at)?;
-            if changed_inputs && !matches!(change.outcome, Some(Outcome::Cleared)) {
+            if work.is_some() && changed_inputs && !matches!(change.outcome, Some(Outcome::Cleared)) {
                 change.snapshot = snapshot(&tx, chat, user, episode, at);
             }
             tx.commit()?;
-            if change.snapshot.is_some() || change.outcome.is_some() {
+            if (change.snapshot.is_some() || change.outcome.is_some()) && let Some(work) = work {
                 let _ = work.send(Work::Changed(change));
             }
             Ok(kind.map(|kind| Request { chat, user, episode, kind }))
@@ -843,10 +870,35 @@ impl Db {
         signals: bool,
         new_account_cutoff: i64,
     ) -> Result<(), DbError> {
+        self.write_profile(request, claimed, at, profile, Some(signals), new_account_cutoff)
+            .await
+    }
+
+    pub(crate) async fn store_join_rule_evidence_profile(
+        &self,
+        request: Request,
+        claimed: i64,
+        at: i64,
+        profile: Profile,
+        new_account_cutoff: i64,
+    ) -> Result<(), DbError> {
+        self.write_profile(request, claimed, at, profile, None, new_account_cutoff)
+            .await
+    }
+
+    async fn write_profile(
+        &self,
+        request: Request,
+        claimed: i64,
+        at: i64,
+        profile: Profile,
+        signals: Option<bool>,
+        new_account_cutoff: i64,
+    ) -> Result<(), DbError> {
         let Request {
             chat, user, episode, ..
         } = request;
-        let work = self.feature_work.clone();
+        let work = signals.map(|_| self.feature_work.clone());
         self.call(move |conn| {
             if request.kind == LookupKind::Join {
                 conn.execute(&format!("UPDATE learner_member_features SET
@@ -881,7 +933,7 @@ impl Db {
                 if let Some(identity) = profile.identity {
                     set_identity(&tx, (chat,user,episode), at, &identity, new_account_cutoff, claimed)?;
                 }
-                Some(Change {
+                signals.map(|signals| Change {
                     chat, user, snapshot: snapshot(&tx, chat, user, episode, at), at, outcome: None, signals, new_account_cutoff,
                     compare_avatar_peers: profile.avatar.is_some(), confirmed: profile.confirmed_signal,
                 })
@@ -889,7 +941,7 @@ impl Db {
                 None
             };
             tx.commit()?;
-            if let Some(change) = change {
+            if let (Some(work), Some(change)) = (work, change) {
                 let _ = work.send(Work::Changed(change));
             }
             Ok(())

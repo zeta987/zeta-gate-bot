@@ -50,10 +50,11 @@ CREATE INDEX IF NOT EXISTS learner_passer_review_hits ON learner_hits(review_id,
 
 const DAY: i64 = 86400;
 const CONTROL_WINDOW: i64 = 30 * DAY;
-const POSITIVE: &str = "f.actioned_at IS NOT NULL AND f.reversed_at IS NULL
+pub(super) const POSITIVE: &str = "f.actioned_at IS NOT NULL AND f.reversed_at IS NULL
     AND EXISTS (SELECT 1 FROM learner_feature_positive_evidence e
                 WHERE (e.chat_id,e.user_id,e.episode)=(f.chat_id,f.user_id,f.episode))";
-const VETERAN: &str = "coalesce(f.joined_at,member.joined_at)<=?2-2592000";
+pub(super) const TRUSTED: &str = "(coalesce(m.approved,0) OR coalesce(m.clean_msgs,0)>=3
+    OR coalesce(f.joined_at,member.joined_at)<=?2-2592000) IS TRUE";
 
 // Gate evidence shares episode matching and exclusions, while each group counts its own evidence.
 // The timeout marker outlives the strike used for the seven-day ban decision.
@@ -414,7 +415,7 @@ pub(crate) struct Rule {
     pub cleared: i64,
 }
 
-const PASS_EPISODE: &str = "(
+pub(super) const PASS_EPISODE: &str = "(
     SELECT n.episode FROM learner_member_features n WHERE (n.chat_id,n.user_id)=(s.chat_id,s.user_id)
       AND n.joined_at<=s.created_at AND (n.left_at IS NULL OR n.left_at>=s.created_at)
       ORDER BY n.joined_at DESC,n.episode DESC LIMIT 1
@@ -449,32 +450,10 @@ const PASSER_FEATURE_RISK: &str = "EXISTS (
     )
 )";
 
-fn query_passers(conn: &Connection, now: i64, cutoff: i64) -> rusqlite::Result<Vec<Episode>> {
-    let mut stmt = conn.prepare_cached(&format!(
-        "SELECT s.chat_id,s.user_id,s.decided_at,
-            f.join_is_premium,f.join_name_script,f.join_name_styled,f.join_has_username,
-            f.join_photo_bucket,f.join_bio_flags,f.join_pchat_flags,f.join_bio_has_confirmed_destination,
-            CASE WHEN f.join_photo_bucket='0' THEN 0 WHEN f.join_avatar_hmac IS NOT NULL THEN (
-                SELECT count(*)=2 FROM (
-                    SELECT 1 FROM learner_member_features p WHERE p.chat_id=f.chat_id AND p.avatar_hmac=f.join_avatar_hmac
-                      AND (p.user_id,p.episode)<>(f.user_id,f.episode) AND {AVATAR_PEERS} LIMIT 2
-                )
-            ) END,coalesce(m.approved,0),coalesce(f.joined_at,member.joined_at),coalesce(m.clean_msgs,0)
-        FROM learner_passer_sessions s
-        LEFT JOIN learner_member_features f ON (f.chat_id,f.user_id)=(s.chat_id,s.user_id) AND f.episode={PASS_EPISODE}
-        LEFT JOIN member_meta m ON (m.chat_id,m.user_id)=(s.chat_id,s.user_id)
-        LEFT JOIN members member ON (member.chat_id,member.user_id)=(s.chat_id,s.user_id)
-        WHERE s.decided_at BETWEEN ?1 AND ?2-{DAY} AND NOT s.has_session_risk
+pub(super) fn passer_eligibility() -> String {
+    format!(
+        "s.decided_at BETWEEN ?1 AND ?2-{DAY} AND NOT s.has_session_risk
           AND coalesce(f.is_admin,0)=0 AND coalesce(f.direct_gate_raid,0)=0
-          AND f.first_post_at IS NULL
-          AND (f.episode IS NOT NULL OR NOT EXISTS (
-              SELECT 1 FROM learner_member_features n WHERE (n.chat_id,n.user_id)=(s.chat_id,s.user_id)
-                AND n.joined_at IS NULL AND n.requested_at IS NULL AND n.first_post_at BETWEEN s.created_at AND ?2
-                AND NOT EXISTS (
-                    SELECT 1 FROM learner_member_features newer WHERE (newer.chat_id,newer.user_id)=(n.chat_id,n.user_id)
-                      AND newer.joined_at>s.created_at AND newer.joined_at<=n.first_post_at
-                )
-          ))
           AND (f.left_at IS NULL OR f.left_at>=s.decided_at)
           AND NOT {PASSER_FEATURE_RISK}
           AND NOT EXISTS (
@@ -506,6 +485,34 @@ fn query_passers(conn: &Connection, now: i64, cutoff: i64) -> rusqlite::Result<V
                       AND (h.chat_id,h.message_id)=(v.chat_id,v.message_id)
                       AND h.created_at BETWEEN s.decided_at AND ?2))
           )"
+    )
+}
+
+fn query_passers(conn: &Connection, now: i64, cutoff: i64) -> rusqlite::Result<Vec<Episode>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT s.chat_id,s.user_id,s.decided_at,
+            f.join_is_premium,f.join_name_script,f.join_name_styled,f.join_has_username,
+            f.join_photo_bucket,f.join_bio_flags,f.join_pchat_flags,f.join_bio_has_confirmed_destination,
+            CASE WHEN f.join_photo_bucket='0' THEN 0 WHEN f.join_avatar_hmac IS NOT NULL THEN (
+                SELECT count(*)=2 FROM (
+                    SELECT 1 FROM learner_member_features p WHERE p.chat_id=f.chat_id AND p.avatar_hmac=f.join_avatar_hmac
+                      AND (p.user_id,p.episode)<>(f.user_id,f.episode) AND {AVATAR_PEERS} LIMIT 2
+                )
+            ) END,coalesce(m.approved,0),coalesce(f.joined_at,member.joined_at),coalesce(m.clean_msgs,0)
+        FROM learner_passer_sessions s
+        LEFT JOIN learner_member_features f ON (f.chat_id,f.user_id)=(s.chat_id,s.user_id) AND f.episode={PASS_EPISODE}
+        LEFT JOIN member_meta m ON (m.chat_id,m.user_id)=(s.chat_id,s.user_id)
+        LEFT JOIN members member ON (member.chat_id,member.user_id)=(s.chat_id,s.user_id)
+        WHERE {} AND f.first_post_at IS NULL
+          AND (f.episode IS NOT NULL OR NOT EXISTS (
+              SELECT 1 FROM learner_member_features n WHERE (n.chat_id,n.user_id)=(s.chat_id,s.user_id)
+                AND n.joined_at IS NULL AND n.requested_at IS NULL AND n.first_post_at BETWEEN s.created_at AND ?2
+                AND NOT EXISTS (
+                    SELECT 1 FROM learner_member_features newer WHERE (newer.chat_id,newer.user_id)=(n.chat_id,n.user_id)
+                      AND newer.joined_at>s.created_at AND newer.joined_at<=n.first_post_at
+                )
+          ))",
+        passer_eligibility()
     ))?;
     stmt.query_map([now.saturating_sub(CONTROL_WINDOW), now], |row| {
         let user = row.get(1)?;
@@ -547,7 +554,7 @@ fn query_episodes(
     served: impl Fn(i64) -> bool,
 ) -> rusqlite::Result<Vec<Episode>> {
     let moderator = format!("{POSITIVE} AND f.outcome_at BETWEEN ?1 AND ?2");
-    let trusted = format!("(coalesce(m.approved,0) OR coalesce(m.clean_msgs,0)>=3 OR {VETERAN}) IS TRUE");
+    let trusted = TRUSTED;
     let filter = format!(
         "f.profile_sampled_at BETWEEN ?3 AND ?2 OR f.profile_sampled_at IS NULL AND (
             {moderator} OR f.outcome='none' AND (

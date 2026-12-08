@@ -207,7 +207,7 @@ async fn feature_responses_send_only_aggregates_ignore_unknown_ids_and_skip_empt
         db: db.clone(),
         clock: Arc::new(clock),
         bot: Bot::new(telegram.clone(), 1, "fixture_gate_bot"),
-        api,
+        api: Some(api),
         chat: -100999,
         profile_queue: None,
         join_language: Arc::default(),
@@ -302,7 +302,7 @@ async fn scheduled_digest_offers_verification_evidence_without_moderator_example
         db,
         clock: clock.clone(),
         bot: Bot::new(telegram.clone(), 1, "fixture_gate_bot"),
-        api: Responses::connect(&server.uri(), "fake").unwrap(),
+        api: Responses::connect(&server.uri(), "fake"),
         chat: -100999,
         profile_queue: None,
         join_language: Arc::default(),
@@ -816,7 +816,7 @@ async fn learner_schedule_survives_restart_and_manual_runs_ignore_the_positive_w
         profile_queue: None,
         join_language: Arc::default(),
         bot: Bot::new(Arc::new(crate::tg::testing::FakeTelegram::default()), 42, "fake"),
-        api: Responses::new(reqwest::Client::new(), &server.uri(), "test-only").unwrap(),
+        api: Responses::new(reqwest::Client::new(), &server.uri(), "test-only"),
     };
     let mut diagnostics = Diagnostics::default();
     service.propose(false, &mut diagnostics).await.unwrap();

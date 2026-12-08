@@ -1,0 +1,555 @@
+//! Evidence snapshots and shadow-only storage for join rules.
+
+use std::collections::{HashSet, hash_map::DefaultHasher};
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, types::Type};
+
+use super::feature_rules::{PASS_EPISODE, POSITIVE, TRUSTED, VERIFICATION_EPISODES, passer_eligibility};
+use super::{Db, DbError};
+use crate::config::{ModerationMode, Settings};
+use crate::feature_rules::Cohort;
+use crate::join_rules::{
+    Diagnostics, Episode, JoinIdentity, JoinProfile, JoinRule, JoinTraits, Proposal, derive_traits,
+};
+use crate::learner_features::DAY;
+
+pub(crate) const MINING_INTERVAL: i64 = 3600;
+const CONTROL_WINDOW: i64 = 30 * DAY;
+const JOIN_PROFILE_MAX_AGE: i64 = 180;
+
+const TABLES: &str = "
+CREATE TABLE IF NOT EXISTS join_rules (
+    id INTEGER PRIMARY KEY, traits TEXT NOT NULL UNIQUE, cutoff INTEGER NOT NULL, evidence_group TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('shadow','active','suspended','disabled')),
+    created_at INTEGER NOT NULL, shadow_since INTEGER NOT NULL, state_changed_at INTEGER NOT NULL,
+    proposal TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS join_rule_hits (
+    rule_id INTEGER NOT NULL REFERENCES join_rules(id),
+    chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+    action TEXT NOT NULL CHECK(action IN ('shadow','ban','holdout')),
+    first_at INTEGER NOT NULL, last_at INTEGER NOT NULL,
+    PRIMARY KEY(rule_id,chat_id,user_id,action)
+);
+CREATE INDEX IF NOT EXISTS join_rule_hits_member ON join_rule_hits(chat_id,user_id);
+CREATE INDEX IF NOT EXISTS join_rule_bans_user ON join_rule_hits(user_id) WHERE action='ban';
+CREATE INDEX IF NOT EXISTS learner_features_join_avatar ON learner_member_features(chat_id,join_avatar_hmac)
+    WHERE join_avatar_hmac IS NOT NULL;
+";
+
+pub(super) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(TABLES)?;
+    if !super::migrate::has_column(conn, "learner_state", "join_rules_mined_at")? {
+        conn.execute_batch(
+            "ALTER TABLE learner_state ADD COLUMN join_rules_mined_at INTEGER;
+             ALTER TABLE learner_state ADD COLUMN join_rules_fingerprint TEXT;
+             ALTER TABLE learner_state ADD COLUMN join_rules_diagnostics TEXT;",
+        )?;
+    }
+    if !super::migrate::has_column(conn, "learner_state", "join_rules_checked_at")? {
+        conn.execute_batch("ALTER TABLE learner_state ADD COLUMN join_rules_checked_at INTEGER;")?;
+    }
+    Ok(())
+}
+
+pub(super) fn prune(conn: &Connection, now: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM join_rule_hits WHERE last_at<?1 OR (last_at<?2 AND rule_id IN (
+            SELECT id FROM join_rules WHERE state='disabled'
+        ))",
+        params![now.saturating_sub(90 * DAY), now.saturating_sub(30 * DAY)],
+    )?;
+    Ok(())
+}
+
+#[derive(Debug)]
+pub(crate) struct ShadowRule {
+    pub id: i64,
+    pub rule: JoinRule,
+}
+
+pub(crate) struct NewRule {
+    pub id: i64,
+    pub proposal: Proposal,
+}
+
+#[derive(Debug)]
+pub(crate) struct ListedRule {
+    pub id: i64,
+    pub rule: JoinRule,
+    pub state: String,
+    pub shadow_accounts: i64,
+}
+
+pub(crate) struct Inputs {
+    pub episodes: Vec<Episode>,
+    pub existing: HashSet<String>,
+    pub live: Vec<JoinRule>,
+    pub fingerprint: u64,
+}
+
+pub(crate) struct MiningState {
+    pub fingerprint: u64,
+    pub diagnostics: Diagnostics,
+}
+
+#[derive(Default)]
+pub(crate) struct JoinSnapshot {
+    premium: Option<bool>,
+    script: Option<String>,
+    styled: Option<bool>,
+    username: Option<bool>,
+    complete: bool,
+    photo_bucket: Option<String>,
+    bio: Option<u8>,
+    channel: Option<u8>,
+    bio_confirmed: Option<bool>,
+    shared_avatar: Option<bool>,
+}
+
+impl JoinSnapshot {
+    fn from_row(row: &Row<'_>, start: usize) -> rusqlite::Result<Self> {
+        Ok(Self {
+            premium: row.get(start)?,
+            script: row.get(start + 1)?,
+            styled: row.get(start + 2)?,
+            username: row.get(start + 3)?,
+            complete: row.get(start + 4)?,
+            photo_bucket: row.get(start + 5)?,
+            bio: row.get(start + 6)?,
+            channel: row.get(start + 7)?,
+            bio_confirmed: row.get(start + 8)?,
+            shared_avatar: row.get(start + 9)?,
+        })
+    }
+
+    pub(crate) fn traits(&self, user: i64, cutoff: i64) -> JoinTraits {
+        let identity = JoinIdentity {
+            premium: self.premium,
+            script: self.script.as_deref(),
+            styled: self.styled,
+            username: self.username,
+        };
+        let profile = self.complete.then_some(JoinProfile {
+            photo_bucket: self.photo_bucket.as_deref(),
+            bio: self.bio,
+            channel: self.channel,
+            bio_confirmed: self.bio_confirmed,
+            shared_avatar: self.shared_avatar,
+        });
+        derive_traits(identity, profile, user, cutoff)
+    }
+}
+
+fn timely_join_profile(alias: &str) -> String {
+    format!(
+        "{alias}.join_profile_fetched_at BETWEEN {alias}.direct_gate_at AND {alias}.direct_gate_at+{JOIN_PROFILE_MAX_AGE}"
+    )
+}
+
+fn snapshot_fields() -> String {
+    let legacy_identity = "f.join_is_premium IS NULL AND f.join_name_script IS NULL AND f.join_name_styled IS NULL
+        AND f.join_has_username IS NULL AND f.identity_at<=f.joined_at+600";
+    let fields = ["is_premium", "name_script", "name_styled", "has_username"]
+        .map(|name| format!("coalesce(f.join_{name},CASE WHEN {legacy_identity} THEN f.{name} END)"))
+        .join(",");
+    let usable_profile = format!("{} AND f.join_profile_fetched_at<=?2", timely_join_profile("f"));
+    let peer_join_profile = timely_join_profile("p");
+    let joined = "coalesce(f.direct_gate_at,f.joined_at)";
+    format!(
+        "{fields},coalesce({usable_profile},0),
+            f.join_photo_bucket,f.join_bio_flags,f.join_pchat_flags,f.join_bio_has_confirmed_destination,
+            CASE WHEN {usable_profile} AND f.join_photo_bucket='0' THEN 0
+                 WHEN {usable_profile} AND f.join_avatar_hmac IS NOT NULL THEN (
+                     SELECT count(*)=2 FROM (
+                         SELECT DISTINCT p.user_id FROM learner_member_features p
+                         JOIN learner_feature_positive_evidence e USING(chat_id,user_id,episode)
+                         WHERE p.chat_id=f.chat_id AND p.user_id<>f.user_id
+                           AND ((p.avatar_hmac=f.join_avatar_hmac AND p.profile_fetched_at<={joined})
+                                OR (p.join_avatar_hmac=f.join_avatar_hmac AND {peer_join_profile}
+                                    AND p.join_profile_fetched_at<={joined}))
+                           AND p.actioned_at IS NOT NULL AND p.reversed_at IS NULL
+                           AND coalesce(p.is_admin,0)=0 AND p.outcome_at<{joined}
+                           AND p.expires_at>?2 AND p.profile_sampled_at IS NULL
+                           AND NOT EXISTS (SELECT 1 FROM join_rule_hits h WHERE h.user_id=p.user_id AND h.action='ban')
+                         LIMIT 2
+                     )
+                 ) END"
+    )
+}
+
+fn episodes(conn: &Connection, settings: &Settings, since: i64, now: i64) -> rusqlite::Result<Vec<Episode>> {
+    let fields = snapshot_fields();
+    let mut query = conn.prepare_cached(&format!(
+        "{VERIFICATION_EPISODES}, cohort_episodes AS (
+            SELECT f.chat_id,f.user_id,f.episode,
+                coalesce(f.joined_at,f.requested_at,f.profile_sampled_at,f.first_post_at) AS at,4 AS kind
+            FROM learner_member_features f LEFT JOIN member_meta m USING(chat_id,user_id)
+            LEFT JOIN members member USING(chat_id,user_id)
+            WHERE f.profile_sampled_at BETWEEN ?3 AND ?2 OR
+                f.profile_sampled_at IS NULL AND f.outcome='none' AND ({TRUSTED}) AND (
+                    f.joined_at BETWEEN ?3 AND ?2 OR coalesce(f.last_post_at,f.first_post_at) BETWEEN ?3 AND ?2
+                )
+            UNION ALL
+            SELECT f.chat_id,f.user_id,f.episode,f.first_post_at,5
+            FROM learner_member_features f LEFT JOIN member_meta m USING(chat_id,user_id)
+            LEFT JOIN members member USING(chat_id,user_id)
+            WHERE f.profile_sampled_at IS NULL AND f.outcome='none' AND NOT ({TRUSTED})
+                AND f.first_post_at BETWEEN ?1 AND ?2 AND f.verified AND f.flagged_at IS NULL AND f.actioned_at IS NULL
+            UNION ALL
+            SELECT f.chat_id,f.user_id,f.episode,f.outcome_at,0
+            FROM learner_member_features f
+            WHERE f.profile_sampled_at IS NULL AND {POSITIVE} AND f.outcome_at BETWEEN ?1 AND ?2
+            UNION ALL SELECT chat_id,user_id,episode,at,1 FROM verification_episodes
+            UNION ALL SELECT chat_id,user_id,episode,at,2 FROM unstarted_episodes
+            UNION ALL SELECT chat_id,user_id,episode,at,3 FROM raid_episodes
+         )
+         SELECT f.chat_id,f.user_id,c.at,c.kind,{fields}
+         FROM cohort_episodes c JOIN learner_member_features f USING(chat_id,user_id,episode)
+         LEFT JOIN member_meta m USING(chat_id,user_id) LEFT JOIN members member USING(chat_id,user_id)
+         WHERE coalesce(f.is_admin,0)=0 AND f.expires_at>?2
+           AND (c.kind NOT BETWEEN 1 AND 3 OR NOT ({TRUSTED}))
+           AND (c.kind>=4 OR NOT EXISTS (
+               SELECT 1 FROM join_rule_hits h WHERE h.user_id=f.user_id AND h.action='ban'
+           ))
+         ORDER BY f.chat_id,f.user_id,f.episode DESC"
+    ))?;
+    let mut rows = query.query(params![since, now, now.saturating_sub(CONTROL_WINDOW)])?;
+    let mut episodes = Vec::new();
+    let cutoff = settings.learner_new_account_id_cutoff;
+    while let Some(row) = rows.next()? {
+        let chat = row.get(0)?;
+        let kind = row.get::<_, i64>(3)?;
+        if !settings.chat_allowed(chat) || (kind != 4 && settings.moderation_mode_for(chat) == ModerationMode::Off) {
+            continue;
+        }
+        let user = row.get(1)?;
+        let at = row.get(2)?;
+        let cohort = match kind {
+            0 => Cohort::Positive,
+            1 => Cohort::VerificationRejected { at },
+            2 => Cohort::UnstartedTimeout { at },
+            3 => Cohort::RaidJoin { at },
+            4 => Cohort::Trusted,
+            _ => Cohort::Baseline,
+        };
+        let traits = JoinSnapshot::from_row(row, 4)?.traits(user, cutoff);
+        episodes.push(Episode {
+            chat,
+            user,
+            at,
+            cohort,
+            traits,
+        });
+    }
+    let mut passers = conn.prepare_cached(&format!(
+        "SELECT s.chat_id,s.user_id,coalesce(f.joined_at,s.created_at),{fields}
+         FROM learner_passer_sessions s
+         LEFT JOIN learner_member_features f ON (f.chat_id,f.user_id)=(s.chat_id,s.user_id) AND f.episode={PASS_EPISODE}
+             AND f.expires_at>?2
+         WHERE {} ORDER BY s.created_at DESC",
+        passer_eligibility()
+    ))?;
+    let mut rows = passers.query(params![now.saturating_sub(CONTROL_WINDOW), now])?;
+    while let Some(row) = rows.next()? {
+        let chat = row.get(0)?;
+        if settings.chat_allowed(chat) {
+            let user = row.get(1)?;
+            let traits = JoinSnapshot::from_row(row, 3)?.traits(user, cutoff);
+            episodes.push(Episode {
+                chat,
+                user,
+                at: row.get(2)?,
+                cohort: Cohort::Passer,
+                traits,
+            });
+        }
+    }
+    Ok(episodes)
+}
+
+struct StoredRule<'a> {
+    id: i64,
+    rule: JoinRule,
+    state: &'a str,
+}
+
+fn decode_rule<'a>(row: &'a Row<'_>) -> (Option<&'a str>, Option<StoredRule<'a>>) {
+    let id = row.get::<_, i64>(0).ok().filter(|&id| id > 0);
+    let key = row.get_ref(1).ok().and_then(|value| value.as_str().ok());
+    let decoded = (|| {
+        let cutoff = row.get::<_, i64>(2).ok().filter(|&cutoff| cutoff > 0)?;
+        let state = row.get_ref(3).ok()?.as_str().ok()?;
+        if !matches!(state, "shadow" | "active" | "suspended" | "disabled") {
+            return None;
+        }
+        Some(StoredRule {
+            id: id?,
+            rule: JoinRule::parse(key?, cutoff)?,
+            state,
+        })
+    })();
+    if decoded.is_none() {
+        tracing::warn!(rule_id = ?id, "skipping invalid stored join rule");
+    }
+    (key, decoded)
+}
+
+fn shadow_rules(conn: &Connection) -> rusqlite::Result<Arc<[ShadowRule]>> {
+    let mut stmt =
+        conn.prepare_cached("SELECT id,traits,cutoff,state FROM join_rules WHERE state='shadow' ORDER BY id")?;
+    let mut rows = stmt.query([])?;
+    let mut rules = Vec::new();
+    while let Some(row) = rows.next()? {
+        if let Some(StoredRule { id, rule, .. }) = decode_rule(row).1 {
+            rules.push(ShadowRule { id, rule });
+        }
+    }
+    Ok(rules.into())
+}
+
+fn inputs_fingerprint(episodes: &[Episode], cutoff: i64) -> u64 {
+    let mut episode_hashes = episodes
+        .iter()
+        .map(|episode| {
+            let mut hasher = DefaultHasher::new();
+            episode.hash(&mut hasher);
+            hasher.finish()
+        })
+        .collect::<Vec<_>>();
+    episode_hashes.sort_unstable();
+    let mut hasher = DefaultHasher::new();
+    // Recompute after the join trait, time window and control veto changes in ticket #9.
+    "join-rule-inputs/v2".hash(&mut hasher);
+    cutoff.hash(&mut hasher);
+    episode_hashes.hash(&mut hasher);
+    hasher.finish()
+}
+
+impl Db {
+    pub(crate) async fn claim_join_rule_check(&self, now: i64) -> Result<bool, DbError> {
+        self.call(move |conn| {
+            let cutoff = now.saturating_sub(MINING_INTERVAL);
+            Ok(conn.execute(
+                "UPDATE learner_state SET join_rules_checked_at=?1 WHERE id=1
+                   AND max(coalesce(join_rules_checked_at,?2),coalesce(join_rules_mined_at,?2))<=?2",
+                params![now, cutoff],
+            )? != 0)
+        })
+        .await
+    }
+
+    pub(crate) async fn join_rule_inputs(
+        &self,
+        settings: Arc<Settings>,
+        since: i64,
+        now: i64,
+    ) -> Result<Inputs, DbError> {
+        self.call(move |conn| {
+            let episodes = episodes(conn, &settings, since, now)?;
+            let fingerprint = inputs_fingerprint(&episodes, settings.learner_new_account_id_cutoff);
+            let mut stmt = conn.prepare_cached("SELECT id,traits,cutoff,state FROM join_rules")?;
+            let mut rows = stmt.query([])?;
+            let mut existing = HashSet::new();
+            let mut live = Vec::new();
+            while let Some(row) = rows.next()? {
+                let (key, decoded) = decode_rule(row);
+                // Even a malformed record can occupy its exact key in SQLite's unique index.
+                if let Some(key) = key {
+                    existing.insert(key.to_owned());
+                }
+                if let Some(StoredRule { rule, state, .. }) = decoded {
+                    existing.insert(rule.key());
+                    if matches!(state, "shadow" | "active") {
+                        live.push(rule);
+                    }
+                }
+            }
+            Ok(Inputs {
+                episodes,
+                existing,
+                live,
+                fingerprint,
+            })
+        })
+        .await
+    }
+
+    pub(crate) async fn join_rule_mining_state(&self) -> Result<Option<MiningState>, DbError> {
+        self.call(|conn| {
+            conn.query_row(
+                "SELECT join_rules_fingerprint,join_rules_diagnostics FROM learner_state
+                 WHERE id=1 AND join_rules_mined_at IS NOT NULL",
+                [],
+                |row| {
+                    Ok(MiningState {
+                        fingerprint: row.get::<_, String>(0)?.parse().map_err(|error| {
+                            rusqlite::Error::FromSqlConversionFailure(0, Type::Text, Box::new(error))
+                        })?,
+                        diagnostics: serde_json::from_str(&row.get::<_, String>(1)?).map_err(|error| {
+                            rusqlite::Error::FromSqlConversionFailure(1, Type::Text, Box::new(error))
+                        })?,
+                    })
+                },
+            )
+            .optional()
+        })
+        .await
+    }
+
+    pub(crate) async fn finish_join_rule_mining(
+        &self,
+        proposals: Vec<Proposal>,
+        now: i64,
+        fingerprint: u64,
+        diagnostics: Diagnostics,
+    ) -> Result<Vec<NewRule>, DbError> {
+        let mut cache = self.join_rule_matcher.lock().await;
+        let (created, snapshot) = self.call(move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let fingerprint = fingerprint.to_string();
+            let diagnostics = serde_json::to_string(&diagnostics)
+                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+            let changed = tx.execute(
+                "UPDATE learner_state SET join_rules_mined_at=?1,join_rules_fingerprint=?2,join_rules_diagnostics=?3
+                 WHERE id=1 AND (join_rules_mined_at IS NULL OR
+                     join_rules_mined_at<=?4 AND join_rules_fingerprint<>?2)",
+                params![now, fingerprint, diagnostics, now.saturating_sub(MINING_INTERVAL)],
+            )?;
+            let mut created = Vec::new();
+            if changed != 0 {
+                let mut insert = tx.prepare_cached(
+                    "INSERT INTO join_rules(traits,cutoff,evidence_group,state,created_at,shadow_since,state_changed_at,proposal)
+                     VALUES(?1,?2,?3,'shadow',?4,?4,?4,?5) ON CONFLICT(traits) DO NOTHING RETURNING id",
+                )?;
+                for proposal in proposals {
+                    let counts = serde_json::to_string(&proposal.counts)
+                        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+                    let id = insert.query_row(
+                        params![proposal.rule.key(), proposal.rule.cutoff, proposal.group.key(), now, counts],
+                        |row| row.get(0),
+                    ).optional()?;
+                    if let Some(id) = id {
+                        created.push(NewRule { id, proposal });
+                    }
+                }
+            }
+            let snapshot = (!created.is_empty()).then(|| shadow_rules(&tx)).transpose()?;
+            tx.commit()?;
+            Ok((created, snapshot))
+        }).await?;
+        if let Some(snapshot) = snapshot {
+            *cache = Some(snapshot);
+        }
+        Ok(created)
+    }
+
+    pub(crate) async fn shadow_join_rules(&self) -> Result<Arc<[ShadowRule]>, DbError> {
+        let mut cache = self.join_rule_matcher.lock().await;
+        if let Some(loaded) = cache.as_ref() {
+            return Ok(loaded.clone());
+        }
+        let rules = self.call(|conn| shadow_rules(conn)).await?;
+        *cache = Some(rules.clone());
+        Ok(rules)
+    }
+
+    pub(crate) async fn join_rule_profile(
+        &self,
+        chat: i64,
+        user: i64,
+        episode: i64,
+        at: i64,
+    ) -> Result<Option<JoinSnapshot>, DbError> {
+        self.call(move |conn| {
+            let fields = snapshot_fields();
+            conn.prepare_cached(&format!(
+                "SELECT {fields} FROM learner_member_features f WHERE f.chat_id=?1 AND f.user_id=?3 AND f.episode=?4
+                   AND f.direct_gate_at IS NOT NULL AND f.join_profile_fetched_at<=?2
+                   AND NOT coalesce(f.is_admin,0) AND f.expires_at>?2
+                   AND f.episode=(SELECT episode FROM learner_member_features WHERE chat_id=?1 AND user_id=?3 {latest})",
+                latest = super::learner_features::LATEST,
+            ))?
+            .query_row(params![chat, at, user, episode], |row| JoinSnapshot::from_row(row, 0))
+            .optional()
+        }).await
+    }
+
+    pub(crate) async fn record_join_rule_hits(
+        &self,
+        rule_ids: Vec<i64>,
+        chat: i64,
+        user: i64,
+        at: i64,
+    ) -> Result<(), DbError> {
+        if rule_ids.is_empty() {
+            return Ok(());
+        }
+        self.call(move |conn| {
+            let tx = conn.transaction()?;
+            {
+                let mut insert = tx.prepare_cached(
+                    "INSERT INTO join_rule_hits(rule_id,chat_id,user_id,action,first_at,last_at)
+                     SELECT id,?2,?3,'shadow',?4,?4 FROM join_rules WHERE id=?1 AND state='shadow' AND created_at<=?4
+                       AND NOT EXISTS (SELECT 1 FROM member_meta WHERE chat_id=?2 AND user_id=?3 AND approved)
+                     ON CONFLICT(rule_id,chat_id,user_id,action)
+                     DO UPDATE SET first_at=min(first_at,excluded.first_at),last_at=max(last_at,excluded.last_at)",
+                )?;
+                for id in rule_ids {
+                    insert.execute(params![id, chat, user, at])?;
+                }
+            }
+            tx.commit()
+        })
+        .await
+    }
+
+    pub(crate) async fn shadow_join_rule_count(&self) -> Result<i64, DbError> {
+        Ok(self.shadow_join_rules().await?.len() as i64)
+    }
+
+    pub(super) async fn join_rule_count(&self) -> Result<i64, DbError> {
+        self.call(|conn| {
+            let mut stmt = conn.prepare_cached("SELECT id,traits,cutoff,state FROM join_rules")?;
+            let mut rows = stmt.query([])?;
+            let mut count = 0;
+            while let Some(row) = rows.next()? {
+                count += i64::from(decode_rule(row).1.is_some());
+            }
+            Ok(count)
+        })
+        .await
+    }
+
+    pub(super) async fn join_rule_page(&self, offset: i64, limit: i64) -> Result<Vec<ListedRule>, DbError> {
+        self.call(move |conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id,traits,cutoff,state,(
+                    SELECT count(DISTINCT user_id) FROM join_rule_hits h WHERE h.rule_id=join_rules.id AND h.action='shadow'
+                 ) FROM join_rules ORDER BY id DESC",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut page = Vec::new();
+            let mut remaining = offset;
+            while (page.len() as i64) < limit && let Some(row) = rows.next()? {
+                let Some(StoredRule { id, rule, state }) = decode_rule(row).1 else { continue };
+                if remaining > 0 {
+                    remaining -= 1;
+                    continue;
+                }
+                page.push(ListedRule {
+                    id,
+                    rule,
+                    state: state.to_owned(),
+                    shadow_accounts: row.get(4)?,
+                });
+            }
+            Ok(page)
+        }).await
+    }
+}
+
+#[cfg(test)]
+mod tests;

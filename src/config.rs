@@ -91,6 +91,13 @@ pub enum LlmCombine {
     Mean,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinRulesMode {
+    Auto,
+    Shadow,
+    Off,
+}
+
 #[derive(Debug, Error)]
 pub enum SettingsError {
     #[error("missing required environment variable {0}")]
@@ -172,6 +179,7 @@ pub struct Settings {
     pub llm_daily_calls: i64,
     pub llm_timeout_ms: i64,
     pub learner_on: bool,
+    pub join_rules: JoinRulesMode,
     pub learner_interval_hours: i64,
     pub learner_shadow_hours: i64,
     pub learner_min_senders: usize,
@@ -216,6 +224,7 @@ impl fmt::Debug for Settings {
             .field("llm_mode", &self.llm_mode)
             .field("llm_provider", &self.llm_provider)
             .field("llm_fallback_provider", &self.llm_fallback_provider)
+            .field("join_rules", &self.join_rules)
             .finish_non_exhaustive()
     }
 }
@@ -287,6 +296,10 @@ impl Settings {
             .and(self.admin_chat_id.filter(|&id| id != 0))
             .zip(self.openai_api_key.as_deref())
             .filter(|(_, key)| crate::judge::provider::AuthHeader::new("authorization", key).is_some())
+    }
+
+    pub(crate) fn join_rule_learning(&self) -> bool {
+        self.learner_on && self.join_rules != JoinRulesMode::Off
     }
 
     fn from_lookup(
@@ -592,6 +605,17 @@ impl Settings {
                 false,
                 &[("off", false), ("on", true)],
                 "off or on",
+            )?,
+            join_rules: mode(
+                "JOIN_RULES",
+                lookup("JOIN_RULES")?,
+                JoinRulesMode::Auto,
+                &[
+                    ("auto", JoinRulesMode::Auto),
+                    ("shadow", JoinRulesMode::Shadow),
+                    ("off", JoinRulesMode::Off),
+                ],
+                "auto, shadow or off",
             )?,
             learner_interval_hours: positive("LEARNER_INTERVAL_HOURS", 6, i64::MAX / 3600)?,
             learner_shadow_hours: positive("LEARNER_SHADOW_HOURS", 72, i64::MAX / 3600)?,
@@ -1580,6 +1604,28 @@ mod tests {
             ("LEARNER_NEW_ACCOUNT_ID_CUTOFF", ""),
         ] {
             assert!(matches!(load(&[(name,value)]),Err(SettingsError::Invalid { name:invalid,.. }) if invalid==name));
+        }
+    }
+
+    #[test]
+    fn join_rules_switch_defaults_to_auto_and_rejects_other_values() {
+        let defaults = load(&[]).unwrap();
+        assert_eq!(defaults.join_rules, JoinRulesMode::Auto);
+        assert!(!defaults.join_rule_learning());
+        for (value, mode) in [
+            ("auto", JoinRulesMode::Auto),
+            ("shadow", JoinRulesMode::Shadow),
+            ("off", JoinRulesMode::Off),
+        ] {
+            let configured = load(&[("LEARNER_MODE", "on"), ("JOIN_RULES", value)]).unwrap();
+            assert_eq!(configured.join_rules, mode);
+            assert_eq!(configured.join_rule_learning(), mode != JoinRulesMode::Off);
+        }
+        for invalid in ["", "active"] {
+            assert!(matches!(
+                load(&[("JOIN_RULES", invalid)]),
+                Err(SettingsError::Invalid { name: "JOIN_RULES", .. })
+            ));
         }
     }
 }

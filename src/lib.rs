@@ -9,6 +9,7 @@ pub mod db;
 pub mod error;
 mod feature_rules;
 pub mod gate;
+mod join_rules;
 pub mod judge;
 mod learner;
 mod learner_features;

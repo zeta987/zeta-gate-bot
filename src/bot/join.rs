@@ -1,8 +1,11 @@
-use crate::config::ModerationMode;
+use crate::config::{JoinRulesMode, ModerationMode};
 use crate::db::registry::RegistrySignal;
 use crate::gate::verifier::{DirectJoin, normalize_language_code};
-use crate::learner_features::{self, Event};
-use crate::tg::types::{CallbackQuery, ChatJoinRequest, ChatMember, ChatMemberUpdated, Message, SendMessageOptions};
+use crate::join_rules;
+use crate::learner_features::{self, Event, Identity};
+use crate::tg::types::{
+    CallbackQuery, ChatJoinRequest, ChatMember, ChatMemberUpdated, Message, SendMessageOptions, User,
+};
 
 use super::dispatch::{Dispatcher, HandlerResult, is_group};
 use super::{targets, texts};
@@ -238,7 +241,15 @@ impl Dispatcher {
             .verifier
             .start_direct_with_outcome(chat, user, Some(new), member_language)
             .await?;
-        if capture_join && event.date > 0 {
+        if matches!(outcome, DirectJoin::RestrictionFailed) || event.date <= 0 {
+            return Ok(());
+        }
+        if self.settings.join_rules != JoinRulesMode::Off
+            && let Err(error) = self.record_join_identity_hits(chat.id, user).await
+        {
+            tracing::warn!(%error, "could not record join identity shadow hits");
+        }
+        if capture_join {
             let raid = matches!(outcome, DirectJoin::Raid);
             let queue = self.moderation.profile_queue.as_deref();
             let queue_at = queue.map(|_| self.clock.unix_seconds());
@@ -261,6 +272,26 @@ impl Dispatcher {
             }
         }
         Ok(())
+    }
+
+    async fn record_join_identity_hits(&self, chat: i64, user: &User) -> Result<(), crate::db::DbError> {
+        let rules = self.db.shadow_join_rules().await?;
+        if rules.iter().all(|rule| rule.rule.needs_profile()) {
+            return Ok(());
+        }
+        let identity = Identity::from(user).join_snapshot();
+        let mut hits = Vec::new();
+        for rule in rules.iter() {
+            if !rule.rule.needs_profile() {
+                let traits = join_rules::derive_traits(identity, None, user.id, rule.rule.cutoff);
+                if rule.rule.matches(&traits) == Some(true) {
+                    hits.push(rule.id);
+                }
+            }
+        }
+        self.db
+            .record_join_rule_hits(hits, chat, user.id, self.clock.unix_seconds())
+            .await
     }
 
     pub(super) async fn on_join_request(&self, event: &ChatJoinRequest) -> HandlerResult {

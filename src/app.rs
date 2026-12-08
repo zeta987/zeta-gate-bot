@@ -315,7 +315,7 @@ async fn configure_bot(bot: &Bot, settings: &Settings) {
     }
     if let Some(chat_id) = settings.admin_chat_id.filter(|&id| id != 0) {
         let mut admin = if chat_id < 0 { group.to_vec() } else { private.to_vec() };
-        if settings.learner_credentials().is_some() {
+        if settings.learner_on {
             admin.extend([
                 BotCommand {
                     command: "digest",

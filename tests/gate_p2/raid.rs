@@ -602,3 +602,152 @@ async fn digest_reports_raid_joiners_as_separate_evidence() {
         "{diagnostics}"
     );
 }
+
+fn assert_raid_mute(fx: &Fixture, id: i64) {
+    assert_eq!(
+        fx.last_call("restrictChatMember"),
+        json!({
+            "chat_id": CHAT_ID,
+            "user_id": id,
+            "permissions": zeta_gate::gate::permissions::NO_PERMISSIONS,
+            "use_independent_chat_permissions": true,
+        })
+    );
+}
+
+async fn pending_raid_removal(fx: &Fixture, id: i64) -> Session {
+    let pending = fx.db.active_session(CHAT_ID, id).await.unwrap().unwrap();
+    assert_eq!(pending.kind, "direct");
+    assert_eq!(pending.status, "pending");
+    assert_eq!(pending.reason.as_deref(), Some("raid_removal_pending"));
+    assert!(pending.user_chat_id.is_none());
+    assert!(pending.page_token_hash.is_none());
+    pending
+}
+
+#[tokio::test]
+async fn refused_raid_join_is_muted_until_sweep_records_removal() {
+    let fx = Fixture::new().await;
+    fx.verifier.raid_on(CHAT_ID).await.unwrap();
+    let raid = fx.verifier.active_raids().await.unwrap().pop().unwrap();
+    fx.clock.advance(Duration::from_secs(1));
+    fx.fake.push_result("banChatMember", Ok(json!(false)));
+    join(&fx, CHAT_ID, USER_ID).await;
+
+    assert_raid_mute(&fx, USER_ID);
+    let pending = pending_raid_removal(&fx, USER_ID).await;
+    assert!(pending.created_at > raid.started_at);
+    assert!(pending.prompt_message_id.is_none());
+    assert_eq!(prompt_count(&fx, CHAT_ID), 0);
+    assert_eq!(fx.verifier.active_raids().await.unwrap()[0].silent_removals, 0);
+    assert_eq!(calls(&fx, "banChatMember", CHAT_ID).len(), 1);
+
+    fx.clock.advance(Duration::from_secs(1));
+    fx.verifier.sweep_once().await.unwrap();
+    assert_eq!(calls(&fx, "banChatMember", CHAT_ID).len(), 2);
+    assert_removal(&fx, USER_ID).await;
+    let settled = fx.db.get_session(&pending.sid).await.unwrap().unwrap();
+    assert_eq!(settled.status, "cancelled");
+    assert_eq!(settled.reason.as_deref(), Some("raid"));
+    assert_eq!(fx.verifier.active_raids().await.unwrap()[0].silent_removals, 1);
+    assert_eq!(prompt_count(&fx, CHAT_ID), 0);
+}
+
+#[tokio::test]
+async fn refused_raid_sweep_keeps_preexisting_session_past_deadline_until_manual_end() {
+    let server = mock_cap().await;
+    let (fx, directory) = timeout_fixture(&server).await;
+    let session = fx.direct(None).await;
+    assert!(session.prompt_message_id.is_some());
+    fx.clock.advance(Duration::from_secs(1));
+    fx.verifier.raid_on(CHAT_ID).await.unwrap();
+    fx.fake
+        .push_result("banChatMember", Err(TgError::new(403, "fixture removal denied")));
+    assert_eq!(fx.verifier.sweep_once().await.unwrap(), 0);
+    assert_eq!(pending_raid_removal(&fx, USER_ID).await.sid, session.sid);
+    assert_eq!(calls(&fx, "banChatMember", CHAT_ID).len(), 1);
+
+    fx.clock
+        .set(UNIX_EPOCH + Duration::from_secs(session.expires_at as u64 + 1));
+    fx.fake.push_result("banChatMember", Ok(json!(false)));
+    timeout_sweep_tick(&fx).await;
+    assert_eq!(pending_raid_removal(&fx, USER_ID).await.sid, session.sid);
+    assert_eq!(calls(&fx, "banChatMember", CHAT_ID).len(), 2);
+    assert_eq!(timeout_evidence(&directory, &session), (0, None));
+
+    assert!(fx.verifier.raid_off(CHAT_ID).await.unwrap());
+    assert_eq!(fx.verifier.sweep_once().await.unwrap(), 1);
+    let settled = fx.db.get_session(&session.sid).await.unwrap().unwrap();
+    assert_eq!(settled.status, "expired");
+    assert_eq!(settled.reason.as_deref(), Some("timeout"));
+    assert_eq!(timeout_evidence(&directory, &session), (0, None));
+}
+
+#[tokio::test]
+async fn refused_raid_sweep_allows_expiry_after_automatic_end() {
+    let server = mock_cap().await;
+    let directory = tempfile::tempdir().unwrap();
+    let fx = Fixture::with_options(
+        Db::open(directory.path().join("gate.db")).await.unwrap(),
+        &server.uri(),
+        "log",
+        &[("VERIFY_TIMEOUT", "45"), ("RAID_JOINS_PER_MINUTE", "2")],
+    );
+    fx.verifier.bootstrap_cap().await.unwrap();
+    let session = fx.direct(None).await;
+    fx.clock.advance(Duration::from_secs(1));
+    join(&fx, CHAT_ID, USER_ID + 1).await;
+    let raid = fx.verifier.active_raids().await.unwrap().pop().unwrap();
+    assert!(!raid.manual);
+
+    fx.fake.push_result("banChatMember", Ok(json!(false)));
+    fx.verifier.sweep_once().await.unwrap();
+    assert_eq!(pending_raid_removal(&fx, USER_ID).await.sid, session.sid);
+    fx.clock
+        .advance(Duration::from_secs(fx.settings.raid_min_seconds as u64));
+    fx.fake.push_result("banChatMember", Ok(json!(false)));
+    assert_eq!(timeout_sweep_tick(&fx).await, 1);
+    assert!(fx.verifier.active_raids().await.unwrap().is_empty());
+    let settled = fx.db.get_session(&session.sid).await.unwrap().unwrap();
+    assert_eq!(settled.status, "expired");
+    assert_eq!(settled.reason.as_deref(), Some("timeout"));
+    assert_eq!(timeout_evidence(&directory, &session), (0, None));
+}
+
+#[tokio::test]
+async fn refused_mute_still_persists_raid_removal() {
+    let fx = Fixture::new().await;
+    fx.verifier.raid_on(CHAT_ID).await.unwrap();
+    fx.fake
+        .push_result("banChatMember", Err(TgError::new(403, "fixture removal denied")));
+    fx.fake.push_result("restrictChatMember", Ok(json!(false)));
+    join(&fx, CHAT_ID, USER_ID).await;
+
+    assert_raid_mute(&fx, USER_ID);
+    assert!(pending_raid_removal(&fx, USER_ID).await.prompt_message_id.is_none());
+    assert_eq!(prompt_count(&fx, CHAT_ID), 0);
+    assert_eq!(fx.verifier.active_raids().await.unwrap()[0].silent_removals, 0);
+}
+
+#[tokio::test]
+async fn refused_threshold_join_is_muted_and_announces_raid() {
+    let admin_chat = ADMIN_CHAT.to_string();
+    let fx = fixture(&[("ADMIN_CHAT_ID", &admin_chat), ("RAID_JOINS_PER_MINUTE", "2")]).await;
+    join(&fx, CHAT_ID, USER_ID).await;
+    assert!(fx.verifier.active_raids().await.unwrap().is_empty());
+    let trigger = USER_ID + 1;
+    fx.fake
+        .push_result("banChatMember", Err(TgError::new(403, "fixture removal denied")));
+    join(&fx, CHAT_ID, trigger).await;
+
+    assert_raid_mute(&fx, trigger);
+    assert!(pending_raid_removal(&fx, trigger).await.prompt_message_id.is_none());
+    assert_eq!(prompt_count(&fx, CHAT_ID), 1);
+    assert_eq!(notices(&fx).len(), 1);
+    let admin_sends = calls(&fx, "sendMessage", ADMIN_CHAT);
+    assert_eq!(admin_sends.len(), 1);
+    assert_eq!(
+        admin_sends[0]["text"],
+        texts::raid_start_card(CHAT_ID, "minute", Some(2))
+    );
+}

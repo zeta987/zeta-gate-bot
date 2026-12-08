@@ -325,10 +325,7 @@ impl Settings {
             }
         };
         let raid_positive = |name, default| {
-            let value = match lookup(name)? {
-                Some(value) => integer(name, &value)?,
-                None => default,
-            };
+            let value = number(name, default)?;
             (value > 0).then_some(value).ok_or(SettingsError::Invalid {
                 name,
                 expected: "a positive integer",
@@ -340,7 +337,7 @@ impl Settings {
                 expected: "a positive count",
             })
         };
-        let raid_max_pass_percent = match lookup("RAID_MAX_PASS_PERCENT")? {
+        let raid_max_pass_percent = match optional("RAID_MAX_PASS_PERCENT")? {
             Some(value) => parse_decimal_i64(&value)
                 .and_then(|value| u8::try_from(value).ok())
                 .filter(|&value| value <= 100)
@@ -1037,7 +1034,7 @@ mod tests {
             "RAID_MIN_SECONDS",
             "RAID_END_BELOW_JOINS_PER_5_MINUTES",
         ] {
-            for invalid in ["", "0", "-1", "broken"] {
+            for invalid in ["   ", "0", "-1", "broken"] {
                 assert!(matches!(load(&[(key, invalid)]), Err(SettingsError::Invalid { name, .. }) if name == key));
             }
         }
@@ -1057,9 +1054,36 @@ mod tests {
 
         let key = "RAID_MAX_PASS_PERCENT";
         assert_eq!(load(&[(key, "100")]).unwrap().raid_max_pass_percent, 100);
-        for invalid in ["", "-1", "101", "broken"] {
+        for invalid in ["   ", "-1", "101", "broken"] {
             assert!(matches!(load(&[(key, invalid)]), Err(SettingsError::Invalid { name, .. }) if name == key));
         }
+    }
+
+    #[test]
+    fn empty_raid_settings_use_defaults() {
+        let keys = [
+            "RAID_JOINS_PER_MINUTE",
+            "RAID_JOINS_PER_5_MINUTES",
+            "RAID_MIN_RESOLVED_OUTCOMES",
+            "RAID_MAX_PASS_PERCENT",
+            "RAID_RATE_LIMIT_MIN_JOINS_PER_MINUTE",
+            "RAID_MIN_SECONDS",
+            "RAID_END_BELOW_JOINS_PER_5_MINUTES",
+        ];
+        let failures: Vec<_> = keys
+            .into_iter()
+            .filter_map(|key| load(&[(key, "")]).err().map(|err| format!("{key}: {err}")))
+            .collect();
+        assert!(failures.is_empty(), "empty raid settings failed: {failures:#?}");
+
+        let all_empty = load(&keys.map(|key| (key, ""))).unwrap();
+        assert_eq!(all_empty.raid_joins_per_minute, 10);
+        assert_eq!(all_empty.raid_joins_per_5_minutes, 15);
+        assert_eq!(all_empty.raid_min_resolved_outcomes, 10);
+        assert_eq!(all_empty.raid_max_pass_percent, 20);
+        assert_eq!(all_empty.raid_rate_limit_min_joins_per_minute, 5);
+        assert_eq!(all_empty.raid_min_seconds, 600);
+        assert_eq!(all_empty.raid_end_below_joins_per_5_minutes, 5);
     }
 
     #[test]

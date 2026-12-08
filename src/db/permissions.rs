@@ -165,7 +165,7 @@ impl Db {
             conn.query_row(
                 "SELECT COALESCE((SELECT status<>'succeeded' AND attempts>0 \
                  FROM permission_actions WHERE chat_id=?1 AND user_id=?2 \
-                 AND kind IN ('lift','probation','restore','moderation_hold') \
+                 AND kind IN ('lift','probation','restore','moderation_hold','raid_lift','raid_moderation_hold') \
                  AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.sid') END=?3 \
                  ORDER BY id DESC LIMIT 1),0)",
                 params![chat_id, user_id, sid],
@@ -216,6 +216,33 @@ impl Db {
             super::gate::clear_gate_strikes(&tx, chat_id, user_id)?;
             tx.commit()?;
             Ok(Some(action_id))
+        })
+        .await
+    }
+
+    pub(crate) async fn enqueue_permission_action(
+        &self,
+        chat_id: i64,
+        user_id: i64,
+        kind: &str,
+        payload: &str,
+        now: i64,
+    ) -> Result<i64, DbError> {
+        let kind = kind.to_owned();
+        let payload = payload.to_owned();
+        self.call(move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let action_id = tx.query_one(
+                "INSERT INTO permission_actions (chat_id, user_id, kind, payload, due_at, created_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5) RETURNING id",
+                params![chat_id, user_id, kind, payload, now],
+                |row| row.get(0),
+            )?;
+            if kind == "raid_moderation_hold" {
+                queue_moderation_expiry_restore(&tx, chat_id, user_id, now)?;
+            }
+            tx.commit()?;
+            Ok(action_id)
         })
         .await
     }

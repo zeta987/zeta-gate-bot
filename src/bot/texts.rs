@@ -78,6 +78,12 @@ pub fn raid_end_card(chat_id: i64, duration_seconds: i64, joins: i64, removals: 
     )
 }
 
+pub fn raid_removal_failed(chat_id: i64, user_mention: &str) -> String {
+    format!(
+        "⚠️ 群組 <code>{chat_id}</code> 無法移出突襲期間待處理的 {user_mention}，我已嘗試解除禁言，請管理員手動確認。"
+    )
+}
+
 pub(super) const RAID_ON: &str = "🚨 已手動開啟突襲模式，關閉前不會自動結束。";
 pub(super) const RAID_OFF: &str = "✅ 已關閉突襲模式。";
 pub(super) const RAID_ALREADY_OFF: &str = "突襲模式本來就沒有開啟。";

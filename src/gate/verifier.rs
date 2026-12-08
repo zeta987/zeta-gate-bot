@@ -412,7 +412,9 @@ impl Verifier {
             None
         };
         let unapplied = match previous.as_ref().filter(|session| {
-            session.kind == "direct" && session.status == "passed" && member.is_none_or(is_verification_mute)
+            session.kind == "direct"
+                && matches!(session.status.as_str(), "passed" | "expired")
+                && member.is_none_or(is_verification_mute)
         }) {
             Some(session) => {
                 self.db
@@ -648,7 +650,7 @@ impl Verifier {
                 && is_our_mute(new)
                 && let Some(session) = self.db.last_session(event.chat.id, new.user.id).await?
                 && session.kind == "direct"
-                && (session.active() || session.status == "passed")
+                && (session.active() || matches!(session.status.as_str(), "passed" | "expired"))
                 && event.date >= session.created_at
             {
                 self.db
@@ -1191,16 +1193,19 @@ impl Verifier {
                 return Ok(());
             }
         };
+        let raid_lift = matches!(action.kind.as_str(), "raid_lift" | "raid_moderation_hold");
+        let expected_status = if raid_lift { "expired" } else { "passed" };
         let Some(session) = self
             .db
             .last_session(action.chat_id, action.user_id)
             .await?
-            .filter(|session| session.sid == payload.sid && session.status == "passed")
+            .filter(|session| session.sid == payload.sid && session.status == expected_status)
         else {
             if self
                 .db
                 .finish_permission_action(id, action.attempts, PermissionActionResult::Cancelled)
                 .await?
+                && !raid_lift
                 && let Some(session) = self
                     .db
                     .get_session(&payload.sid)
@@ -1219,11 +1224,12 @@ impl Verifier {
             .map(|(until, _)| until)
             .filter(|&until| until > now);
         if let Some(until) = active_mute {
-            if action.kind != "moderation_hold" {
+            if !matches!(action.kind.as_str(), "moderation_hold" | "raid_moderation_hold") {
                 if self
                     .db
                     .finish_permission_action(id, action.attempts, PermissionActionResult::Cancelled)
                     .await?
+                    && !raid_lift
                 {
                     self.delete_prompt(&session).await;
                 }
@@ -1250,7 +1256,16 @@ impl Verifier {
                     .finish_permission_action(id, action.attempts, PermissionActionResult::Succeeded)
                     .await?
                 {
-                    self.announce_direct_pass(&session, &payload).await;
+                    if raid_lift {
+                        tracing::info!(
+                            chat_id = session.chat_id,
+                            user_id = session.user_id,
+                            sid = sid_prefix(&session.sid),
+                            "raid removal refused; verification mute lifted"
+                        );
+                    } else {
+                        self.announce_direct_pass(&session, &payload).await;
+                    }
                 }
                 return Ok(());
             }
@@ -1280,10 +1295,12 @@ impl Verifier {
                 user_id = session.user_id,
                 "permission action exhausted retries"
             );
-            self.delete_prompt(&session).await;
-            let user_link = texts::mention(session.user_id, &session.user_name);
-            self.notice(session.chat_id, &texts::lift_failed(&user_link), 3600)
-                .await;
+            if !raid_lift {
+                self.delete_prompt(&session).await;
+                let user_link = texts::mention(session.user_id, &session.user_name);
+                self.notice(session.chat_id, &texts::lift_failed(&user_link), 3600)
+                    .await;
+            }
         }
         Ok(())
     }
@@ -1340,7 +1357,7 @@ impl Verifier {
     ) -> Result<Option<String>, DbError> {
         if is_verification_mute(member)
             && let Some(previous) = self.db.last_session(chat_id, user_id).await?
-            && previous.status == "passed"
+            && matches!(previous.status.as_str(), "passed" | "expired")
             && previous.kind == "direct"
             && self
                 .db
@@ -1491,6 +1508,31 @@ impl Verifier {
         Ok(unstarted_strike(delivered, started, healthy, raid_overlap))
     }
 
+    async fn enqueue_raid_removal_lift(&self, session: &Session, now: i64) -> Result<i64, DbError> {
+        let (kind, permissions, until_date) = if let Some((until, restore)) =
+            self.db.moderation_mute(session.chat_id, session.user_id).await?
+            && until > now
+        {
+            let (permissions, until_date) =
+                restriction_after(restore.as_deref(), now).unwrap_or((ALL_PERMISSIONS, None));
+            ("raid_moderation_hold", permissions, until_date)
+        } else {
+            let (permissions, until_date) =
+                restriction_after(session.restore_perms.as_deref(), now).unwrap_or((ALL_PERMISSIONS, None));
+            ("raid_lift", permissions, until_date)
+        };
+        let payload = PermissionPayload {
+            sid: session.sid.clone(),
+            permissions,
+            until_date,
+            admin: None,
+        };
+        let payload = serde_json::to_string(&payload).expect("permission payload consists of primitive types");
+        self.db
+            .enqueue_permission_action(session.chat_id, session.user_id, kind, &payload, now)
+            .await
+    }
+
     async fn finalize_fail_locked(
         &self,
         session: &Session,
@@ -1519,6 +1561,7 @@ impl Verifier {
             let repeat = if healthy_timeout
                 && flags.is_none()
                 && admin.is_none()
+                && !session.raid_removal_pending()
                 && self
                     .eligible_for_unstarted_strike(session, now, healthy_timeout)
                     .await?
@@ -1543,8 +1586,10 @@ impl Verifier {
             }
             false
         };
-        // Failure to deliver the prompt must not count against the member.
+        // Failure to deliver the prompt, or an expiring raid-pending session, must not count against the member.
         let no_prompt = session.kind == "direct" && session.prompt_message_id.unwrap_or(0) == 0;
+        let raid_pending_expiry = session.kind == "direct" && expired && session.raid_removal_pending();
+        let uncounted = no_prompt || raid_pending_expiry;
         let permanent_admin = admin.filter(|_| session.kind == "direct" && !expired);
         let permanent = permanent_admin.is_some() || second_strike;
         let previous = self
@@ -1554,9 +1599,9 @@ impl Verifier {
         let ban = if permanent {
             0
         } else {
-            fail_ban_seconds(if no_prompt { 0 } else { previous })
+            fail_ban_seconds(if uncounted { 0 } else { previous })
         };
-        if !no_prompt {
+        if !uncounted {
             self.db.add_failure(session.chat_id, session.user_id, now).await?;
         }
         if session.kind == "direct" {
@@ -1639,8 +1684,21 @@ impl Verifier {
                 self.db.forget_messages(session.chat_id, &posted).await?;
             }
             self.delete_prompt(session).await;
+            if raid_pending_expiry && banned != Some(true) {
+                let id = self.enqueue_raid_removal_lift(session, now).await?;
+                self.apply_pending_permission(id).await?;
+                if let Some(chat) = self.settings.admin_chat_id.filter(|&chat| chat != 0) {
+                    let user_link = texts::mention(session.user_id, &session.user_name);
+                    let text = texts::raid_removal_failed(session.chat_id, &user_link);
+                    safe(
+                        self.bot.send_message(chat, &text, SendMessageOptions::default()),
+                        "raid removal failed notice",
+                    )
+                    .await;
+                }
+            }
             let suppressed = (expired || second_strike) && self.db.active_raid(session.chat_id).await?.is_some();
-            if (!permanent || banned == Some(true)) && !suppressed {
+            if ((!permanent && !raid_pending_expiry) || banned == Some(true)) && !suppressed {
                 let user_link = texts::mention(session.user_id, &session.user_name);
                 let text = if let Some(admin) = permanent_admin {
                     texts::admin_kicked_notice(&texts::mention(admin.id, &user_name(admin)), &user_link)
@@ -1821,7 +1879,9 @@ impl Verifier {
                 .transition(&session.sid, transition_at("cancelled", now, "left"))
                 .await?
             {
-                self.db.add_failure(chat_id, user_id, now).await?;
+                if !session.raid_removal_pending() {
+                    self.db.add_failure(chat_id, user_id, now).await?;
+                }
                 self.delete_prompt(&session).await;
             }
         }

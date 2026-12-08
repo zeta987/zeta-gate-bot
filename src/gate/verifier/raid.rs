@@ -32,19 +32,44 @@ impl RaidActivity {
     pub(super) fn record_outcome(&mut self, session: &Session, now: i64, passed: bool) {
         if !session.raid_removal_pending() && prompt_delivered_in_time(session) {
             self.outcomes.push_back((now, passed));
-            self.sweep_armed = true;
+            if !passed {
+                self.sweep_armed = true;
+            }
         }
     }
 
-    fn trigger(&mut self, now: i64, settings: &Settings) -> Option<(&'static str, usize)> {
+    fn prune(&mut self, now: i64, settings: &Settings) {
         prune_joins(&mut self.joins, now);
         let since = now.saturating_sub(FIVE_MINUTES.saturating_add(settings.verify_timeout));
         self.outcomes.retain(|&(at, _)| at > since && at <= now);
+    }
+
+    fn trigger(&mut self, now: i64, settings: &Settings) -> Option<(&'static str, usize)> {
+        self.prune(now, settings);
         let minute = distinct_joiners(&self.joins, now.saturating_sub(60));
         let five_minutes = distinct_joiners(&self.joins, now.saturating_sub(FIVE_MINUTES));
         let passed = self.outcomes.iter().filter(|&&(_, passed)| passed).count();
         join_trigger(minute, five_minutes, self.outcomes.len(), passed, settings)
     }
+
+    fn sweep_trigger(&mut self, now: i64, settings: &Settings) -> Option<(&'static str, usize)> {
+        self.prune(now, settings);
+        let five_minutes = distinct_joiners(&self.joins, now.saturating_sub(FIVE_MINUTES));
+        let passed = self.outcomes.iter().filter(|&&(_, passed)| passed).count();
+        five_minute_trigger(five_minutes, self.outcomes.len(), passed, settings)
+    }
+}
+
+fn five_minute_trigger(
+    five_minutes: usize,
+    resolved: usize,
+    passed: usize,
+    settings: &Settings,
+) -> Option<(&'static str, usize)> {
+    (five_minutes >= settings.raid_joins_per_5_minutes
+        && resolved >= settings.raid_min_resolved_outcomes
+        && (passed as u128) * 100 <= (resolved as u128) * u128::from(settings.raid_max_pass_percent))
+    .then_some(("five_minutes", five_minutes))
 }
 
 fn join_trigger(
@@ -56,13 +81,8 @@ fn join_trigger(
 ) -> Option<(&'static str, usize)> {
     if minute >= settings.raid_joins_per_minute {
         Some(("minute", minute))
-    } else if five_minutes >= settings.raid_joins_per_5_minutes
-        && resolved >= settings.raid_min_resolved_outcomes
-        && (passed as u128) * 100 <= (resolved as u128) * u128::from(settings.raid_max_pass_percent)
-    {
-        Some(("five_minutes", five_minutes))
     } else {
-        None
+        five_minute_trigger(five_minutes, resolved, passed, settings)
     }
 }
 
@@ -344,7 +364,10 @@ impl Verifier {
             let _settlement = state.settlement.read().await;
             let mut activity = state.joins.lock().await;
             let now = self.clock.unix_seconds();
-            let Some((trigger, count)) = activity.trigger(now, &self.settings).filter(|_| activity.sweep_armed) else {
+            let Some((trigger, count)) = activity
+                .sweep_trigger(now, &self.settings)
+                .filter(|_| activity.sweep_armed)
+            else {
                 continue;
             };
             if self.db.active_raid(chat).await?.is_some() {
@@ -424,5 +447,56 @@ mod tests {
         assert_eq!(distinct_joiners(&joins, 1_009), 0);
         prune_joins(&mut joins, 1_400);
         assert!(joins.is_empty());
+    }
+
+    #[test]
+    fn sweep_trigger_evaluates_only_five_minute_outcomes_and_pass_never_arms_sweep() {
+        let mut settings = settings();
+        settings.raid_joins_per_minute = 3;
+        settings.raid_joins_per_5_minutes = 5;
+        settings.raid_min_resolved_outcomes = 2;
+        settings.raid_max_pass_percent = 50;
+
+        let mut activity = RaidActivity {
+            joins: (1_000_001..=1_000_003).map(|id| (1_000, id)).collect(),
+            outcomes: VecDeque::from([(990, false)]),
+            sweep_armed: true,
+        };
+        assert_eq!(activity.trigger(1_000, &settings), Some(("minute", 3)));
+        assert_eq!(activity.sweep_trigger(1_000, &settings), None);
+
+        let session = super::Session {
+            sid: "fixture-sid".to_owned(),
+            kind: "direct".to_owned(),
+            chat_id: -1001234567890,
+            chat_title: "Example Group".to_owned(),
+            user_id: 1_000_001,
+            user_name: "Example".to_owned(),
+            query_id: None,
+            user_chat_id: None,
+            prompt_message_id: Some(10),
+            prompt_at: Some(980),
+            status: "pending".to_owned(),
+            created_at: 980,
+            expires_at: 1_040,
+            page_token_hash: None,
+            page_ip: None,
+            page_ua: None,
+            challenges: 0,
+            attempts: 0,
+            review_requested: 0,
+            decided_at: None,
+            reason: None,
+            flags: None,
+            restore_perms: None,
+        };
+        activity.sweep_armed = false;
+        activity.record_outcome(&session, 1_000, true);
+        assert!(!activity.sweep_armed);
+        assert_eq!(activity.outcomes.len(), 2);
+
+        activity.record_outcome(&session, 1_000, false);
+        assert!(activity.sweep_armed);
+        assert_eq!(activity.outcomes.len(), 3);
     }
 }

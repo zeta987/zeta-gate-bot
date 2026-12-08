@@ -131,9 +131,10 @@ pub(super) fn write_page_token(
     active_at: Option<i64>,
 ) -> rusqlite::Result<bool> {
     let updated = conn.execute(
-        "UPDATE sessions SET page_token_hash=?1, page_ip=?2, page_ua=?3 WHERE sid=?4 \
+        "UPDATE sessions SET page_token_hash=?1, page_ip=?2, page_ua=?3, \
+         reason=CASE WHEN reason=?6 THEN NULL ELSE reason END WHERE sid=?4 \
          AND (?5 IS NULL OR (status IN ('pending','review') AND expires_at>?5))",
-        params![token_hash, ip, ua, sid, active_at],
+        params![token_hash, ip, ua, sid, active_at, RAID_REMOVAL_PENDING],
     )?;
     if updated == 1
         && let Some(env) = env
@@ -281,8 +282,9 @@ impl Db {
         let sid = sid.to_owned();
         self.call(move |conn| {
             conn.execute(
-                "UPDATE sessions SET user_chat_id=? WHERE sid=?",
-                params![user_chat_id, sid],
+                "UPDATE sessions SET user_chat_id=?1, \
+                 reason=CASE WHEN reason=?3 THEN NULL ELSE reason END WHERE sid=?2",
+                params![user_chat_id, sid, RAID_REMOVAL_PENDING],
             )?;
             Ok(())
         })

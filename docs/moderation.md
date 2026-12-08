@@ -143,6 +143,13 @@ prompt while the learner is running. When enforcement is unavailable, including 
 group, hits are observational. A 10% holdout can keep one rule from banning a joiner. An eligible ban from another
 matching rule still applies. Would-be matches in Shadow and Off groups continue through the ordinary gate.
 
+Automatic activation requires at least 30 distinct accounts with an eligible verification pass at least 24 hours old,
+no session risk flags, and known values for all rule traits. A matching trusted member or eligible passer vetoes
+activation, including early approval. Trusted members, recent passers and passers with risk flags count only for the
+veto. Controls come from groups with learning enabled and moderation set to a mode other than Off. An account removed
+by a human moderator or used as positive join-rule evidence in any group during the last 30 days is excluded from
+controls across all groups.
+
 The bot mutes an ordinary joiner before applying join rules. During a raid it first mutes the joiner only when a
 rule needs a bounded profile lookup, which may take up to 1.5 seconds. The permanent rule ban takes precedence
 over the 60-second raid removal. Rule bans during a raid are excluded from the spike breaker's hourly rate.

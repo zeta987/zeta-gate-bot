@@ -1057,9 +1057,9 @@ pub(crate) fn join_rule_notice_unbanned(id: i64, user: &str) -> String {
     format!("🔓 已解除 {user} 的封鎖，入群規則 #{id} 已暫停。")
 }
 
-pub(crate) fn join_rule_activated(id: i64, labels: &str, hits: i64, removed: i64, controls: i64) -> String {
+pub(crate) fn join_rule_activated(id: i64, labels: &str, hits: i64, removed: i64, mature_passers: i64) -> String {
     format!(
-        "✅ 入群規則 #{id} 已啟用\n條件：{labels}\n影子期間命中 {hits} 個帳號｜相符的管理員移出 {removed} 個｜對照 {controls} 人命中 0\n符合條件的新成員會在驗證前直接被永久封鎖。"
+        "✅ 入群規則 #{id} 已啟用\n條件：{labels}\n影子期間命中 {hits} 個帳號｜相符的管理員移出 {removed} 個｜通過驗證滿 24 小時、無風險旗標且特徵已知 {mature_passers} 人｜所有對照命中 0\n符合條件的新成員會在驗證前直接被永久封鎖。"
     )
 }
 
@@ -1085,7 +1085,7 @@ pub(crate) fn join_rule_suspended(id: i64, reason: &str) -> String {
 
 pub(crate) fn join_rule_announcement(id: i64, proposal: &crate::join_rules::Proposal) -> String {
     format!(
-        "🧪 入群規則 #{id} 進入影子模式\n條件：{labels}\n證據：{group}｜{accounts} 個帳號、{days} 天｜相對一般組 {lift:.2} 倍\n對照：通過驗證與可信任 {controls} 人命中 0｜一般 {baseline_hits}/{baseline_known}\n影子模式只記錄可能命中的入群，不會封鎖任何人。",
+        "🧪 入群規則 #{id} 進入影子模式\n條件：{labels}\n證據：{group}｜{accounts} 個帳號、{days} 天｜相對一般組 {lift:.2} 倍\n特徵已知的對照 {controls} 人（可信任成員、驗證滿 24 小時且無風險旗標的通過者）｜所有對照命中 0｜一般 {baseline_hits}/{baseline_known}\n影子模式只記錄可能命中的入群，不會封鎖任何人。",
         labels = proposal.rule.label(),
         group = proposal.group.label(),
         accounts = proposal.counts.accounts,

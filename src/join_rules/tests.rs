@@ -26,7 +26,7 @@ fn anchor_row(user: i64, at: i64, cohort: Cohort, shared_avatar: Option<bool>) -
         user,
         at,
         cohort,
-        recent_passer: false,
+        veto_only_passer: false,
         traits: derive_traits(
             JoinIdentity {
                 premium: Some(true),
@@ -555,7 +555,7 @@ fn selects_at_most_three_rules_in_evidence_priority_order() {
                 user,
                 at,
                 cohort,
-                recent_passer: false,
+                veto_only_passer: false,
                 traits: derive_traits(identity, Some(profile), user, CUTOFF),
             });
         }

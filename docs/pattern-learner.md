@@ -135,8 +135,9 @@ in the same group. Each peer's removal must predate the direct join, and its mat
 observed by the time of that join. The bot stores the shared-avatar result when the qualifying join-time lookup
 completes. Mining and enforcement use that saved result even after peer records expire or are reversed. An episode
 without a saved result has unknown shared-avatar evidence. Each rule retains its creation-time cutoff. Profile
-traits count only when a full join-time lookup completes within 180 seconds of the direct gate, including at
-exactly 180 seconds. Unknown traits exclude the episode from both the hit count and the denominator for that rule.
+traits on join episodes count only when a full join-time lookup completes within 180 seconds of the direct gate,
+including at exactly 180 seconds. Unknown traits exclude the observation from both the hit count and the denominator
+for that rule.
 
 A rule needs at least two independent traits if it has an anchor, or three modifiers otherwise. An implied trait
 such as having a bio adds no independent support to a confirmed bio destination. The miner skips proposals with
@@ -150,9 +151,15 @@ at least 3, at least 20 known baseline episodes with a hit rate below 2%, and fi
 known traits. A modifier-only candidate needs three traits, lift of at least 5, and ten distinct matching accounts
 over three days in one group.
 
-The miner pools 30 days of controls across groups and counts each control account once. A hit in any known trusted
-or mature, risk-free passer episode vetoes the candidate, even if a newer episode missed. Posting does not disqualify
-a passer. The baseline uses episodes of members who posted cleanly, excluding positive and trusted episodes.
+The miner pools 30 days of controls from groups where the learner is enabled and moderation is not Off. It excludes
+an account from controls in every group if, in the last 30 days, the account supplied moderator-removal, repeated
+verification-rejection, unstarted-timeout, or raid-join evidence in any group, or was removed by a human moderator.
+Each account counts once. Sampled and Veteran profiles can supply known traits for the five trusted accounts. The
+miner checks a later trusted profile and the frozen join profile as separate observations. Newly captured profiles
+preserve the values from each lookup, and fields missing from a partial lookup stay unknown. A hit in any known
+trusted observation or on any eligible pass at least 24 hours old vetoes the candidate, even if a newer observation missed
+or the pass has risk flags. Posting does not disqualify a passer. The baseline uses episodes of members who posted
+cleanly, excluding positive and trusted episodes.
 
 The miner prefers smaller matching trait sets, avoids subsets and supersets of all stored rules, including suspended
 and disabled rules, and avoids overlap with rules already selected in the run. It creates up to three shadow rules
@@ -163,12 +170,14 @@ messages, or previously passed direct verification in the same group. The exempt
 Veteran status across repeated rejoins and retains the direct-pass marker when old sessions are pruned.
 
 On each hourly join-rule pass, a shadow rule can activate after 72 hours with at least ten distinct accounts first
-hit during shadow, five distinct matching moderator-removed accounts in the last 30 days, and zero hits across at
-least 30 known passer and trusted accounts. The evidence window is fixed at 30 days. Repeated verification
-rejections, unstarted timeouts, and raid joins can support proposals. Only moderator removals count toward the
-five-account activation requirement. Join-rule bans are excluded from positive evidence. A profile rule counts only
-controls with a qualifying join-time profile. A matching eligible passer blocks activation as soon as they pass.
-Passes less than 24 hours old count toward the veto only. The same veto applies when an admin approves a new rule early.
+hit during shadow, five distinct matching moderator-removed accounts in the last 30 days, and at least 30 distinct
+accounts with an eligible verification pass at least 24 hours old, no session risk flags, and known values for every
+trait in the rule. Profile traits for those passes come from a qualifying join-time lookup. The evidence window is
+fixed at 30 days. Repeated verification rejections, unstarted timeouts, and raid joins can support proposals. Only
+moderator removals count toward the five-account activation requirement. Join-rule bans are excluded from positive
+evidence. All eligible controls must have zero matches. Trusted members, recent passers and passers with risk flags
+can veto activation and do not count toward the 30-account floor. The same veto applies when an admin approves a new
+rule early.
 
 `/learned` lists join rules after feature rules and shows state and distinct shadow-hit accounts. `/digest` reports
 mining counts and the conditions holding each displayed shadow rule back. An administrator of the configured admin chat

@@ -21,7 +21,7 @@ use crate::feature_rules::Cohort;
 use crate::join_rules::{
     Diagnostics, Episode, JoinIdentity, JoinProfile, JoinRule, JoinTraits, Proposal, derive_traits,
 };
-use crate::learner_features::DAY;
+use crate::learner_features::{DAY, enabled};
 
 pub(crate) const MINING_INTERVAL: i64 = 3600;
 const CONTROL_WINDOW: i64 = 30 * DAY;
@@ -64,6 +64,12 @@ pub(super) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             "ALTER TABLE learner_member_features ADD COLUMN join_shared_avatar INTEGER CHECK(join_shared_avatar IN (0,1));",
         )?;
     }
+    if !super::migrate::has_column(conn, "learner_member_features", "join_control_profile")? {
+        conn.execute_batch(
+            "ALTER TABLE learner_member_features ADD COLUMN join_control_profile TEXT
+             CHECK(join_control_profile IS NULL OR json_valid(join_control_profile));",
+        )?;
+    }
     if !super::migrate::has_column(conn, "learner_state", "join_rules_mined_at")? {
         conn.execute_batch(
             "ALTER TABLE learner_state ADD COLUMN join_rules_mined_at INTEGER;
@@ -87,6 +93,10 @@ pub(super) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         conn.execute_batch(
             "ALTER TABLE join_rules ADD COLUMN owner_reobserved INTEGER NOT NULL DEFAULT 0 CHECK(owner_reobserved IN (0,1));",
         )?;
+    }
+    if !super::migrate::has_column(conn, "join_rule_activation_checks", "mature_passers")? {
+        // The legacy total included trusted accounts. A fresh assessment must supply the new count.
+        conn.execute_batch("ALTER TABLE join_rule_activation_checks ADD COLUMN mature_passers INTEGER;")?;
     }
     if !super::migrate::has_column(conn, "join_rule_hits", "holdout_sid")? {
         conn.execute_batch("ALTER TABLE join_rule_hits ADD COLUMN holdout_sid TEXT;")?;
@@ -245,12 +255,39 @@ fn snapshot_fields() -> String {
     )
 }
 
+fn trusted_profile_fields() -> String {
+    // Legacy rows still have aggregate profile flags. New lookups keep their own values, including NULLs.
+    let observed = |name: &str, legacy: &str| {
+        format!(
+            "CASE WHEN f.join_control_profile IS NULL THEN {legacy}
+             ELSE json_extract(f.join_control_profile,'$.{name}') END"
+        )
+    };
+    let identity_at = observed("identity_at", "f.identity_at");
+    let identity = ["is_premium", "name_script", "name_styled", "has_username"]
+        .map(|name| {
+            let field = observed(name, &format!("f.{name}"));
+            format!("CASE WHEN {identity_at} BETWEEN ?3 AND f.profile_fetched_at THEN {field} END")
+        })
+        .join(",");
+    let profile = [
+        "photo_bucket",
+        "bio_flags",
+        "pchat_flags",
+        "bio_has_confirmed_destination",
+    ]
+    .map(|name| observed(name, &format!("f.{name}")))
+    .join(",");
+    let shared_avatar = observed("shared_avatar", "CASE WHEN f.photo_bucket='0' THEN 0 END");
+    format!("{identity},1,{profile},{shared_avatar}")
+}
+
 struct EpisodeSnapshot {
     chat: i64,
     user: i64,
     at: i64,
     cohort: Cohort,
-    recent_passer: bool,
+    veto_only_passer: bool,
     snapshot: JoinSnapshot,
 }
 
@@ -261,10 +298,43 @@ impl EpisodeSnapshot {
             user: self.user,
             at: self.at,
             cohort: self.cohort,
-            recent_passer: self.recent_passer,
+            veto_only_passer: self.veto_only_passer,
             traits: self.snapshot.traits(self.user, cutoff),
         }
     }
+}
+
+fn join_evidence_ctes() -> String {
+    format!(
+        "{VERIFICATION_EPISODES}, join_evidence AS (
+            SELECT f.chat_id,f.user_id,f.episode,f.outcome_at AS at,0 AS kind
+            FROM learner_member_features f
+            WHERE f.profile_sampled_at IS NULL AND {POSITIVE} AND f.outcome_at BETWEEN ?1 AND ?2
+            UNION ALL SELECT chat_id,user_id,episode,at,1 FROM verification_episodes
+            UNION ALL SELECT chat_id,user_id,episode,at,2 FROM unstarted_episodes
+            UNION ALL SELECT chat_id,user_id,episode,at,3 FROM raid_episodes
+        )"
+    )
+}
+
+fn excluded_control_accounts(
+    conn: &Connection,
+    evidence: &str,
+    since: i64,
+    now: i64,
+) -> rusqlite::Result<HashSet<i64>> {
+    conn.prepare_cached(&format!(
+        "{evidence}
+         SELECT f.user_id FROM join_evidence e JOIN learner_member_features f USING(chat_id,user_id,episode)
+         LEFT JOIN member_meta m USING(chat_id,user_id) LEFT JOIN members member USING(chat_id,user_id)
+         WHERE coalesce(f.is_admin,0)=0 AND f.expires_at>?2 AND (e.kind=0 OR NOT ({TRUSTED}))
+         UNION SELECT user_id FROM learner_feature_removals WHERE at BETWEEN ?1 AND ?2
+         UNION SELECT user_id FROM learner_member_features
+         WHERE leave_kind='kicked' AND left_at BETWEEN ?1 AND ?2
+           AND (leave_detail='admin_ban' OR (leave_detail='bot_ban' AND outcome='admin_kick' AND outcome_at=left_at))"
+    ))?
+    .query_map(params![since, now], |row| row.get(0))?
+    .collect()
 }
 
 fn episode_snapshots(
@@ -274,32 +344,33 @@ fn episode_snapshots(
     now: i64,
     activation_only: bool,
 ) -> rusqlite::Result<Vec<EpisodeSnapshot>> {
+    let control_since = now.saturating_sub(CONTROL_WINDOW);
+    let evidence = join_evidence_ctes();
+    let excluded_controls = excluded_control_accounts(conn, &evidence, control_since, now)?;
     let fields = snapshot_fields();
+    let trusted_fields = trusted_profile_fields();
     let mut query = conn.prepare_cached(&format!(
-        "{VERIFICATION_EPISODES}, cohort_episodes AS (
+        "{evidence}, cohort_episodes AS (
             SELECT f.chat_id,f.user_id,f.episode,
                 coalesce(f.joined_at,f.requested_at,f.profile_sampled_at,f.first_post_at) AS at,4 AS kind
             FROM learner_member_features f LEFT JOIN member_meta m USING(chat_id,user_id)
             LEFT JOIN members member USING(chat_id,user_id)
-            WHERE f.profile_sampled_at BETWEEN ?3 AND ?2 OR
-                f.profile_sampled_at IS NULL AND f.outcome='none' AND ({TRUSTED}) AND (
+            WHERE f.outcome='none' AND (f.profile_sampled_at BETWEEN ?3 AND ?2 OR (
+                f.profile_sampled_at IS NULL AND ({TRUSTED}) AND (
                     f.joined_at BETWEEN ?3 AND ?2 OR coalesce(f.last_post_at,f.first_post_at) BETWEEN ?3 AND ?2
-                )
+                    OR f.profile_fetched_at BETWEEN ?3 AND ?2
+                )))
             UNION ALL
             SELECT f.chat_id,f.user_id,f.episode,f.first_post_at,5
             FROM learner_member_features f LEFT JOIN member_meta m USING(chat_id,user_id)
             LEFT JOIN members member USING(chat_id,user_id)
             WHERE NOT ?4 AND f.profile_sampled_at IS NULL AND f.outcome='none' AND NOT ({TRUSTED})
                 AND f.first_post_at BETWEEN ?1 AND ?2 AND f.verified AND f.flagged_at IS NULL AND f.actioned_at IS NULL
-            UNION ALL
-            SELECT f.chat_id,f.user_id,f.episode,f.outcome_at,0
-            FROM learner_member_features f
-            WHERE f.profile_sampled_at IS NULL AND {POSITIVE} AND f.outcome_at BETWEEN ?1 AND ?2
-            UNION ALL SELECT chat_id,user_id,episode,at,1 FROM verification_episodes WHERE NOT ?4
-            UNION ALL SELECT chat_id,user_id,episode,at,2 FROM unstarted_episodes WHERE NOT ?4
-            UNION ALL SELECT chat_id,user_id,episode,at,3 FROM raid_episodes WHERE NOT ?4
+            UNION ALL SELECT * FROM join_evidence WHERE NOT ?4 OR kind=0
          )
-         SELECT f.chat_id,f.user_id,c.at,c.kind,{fields}
+         SELECT f.chat_id,f.user_id,c.at,c.kind,{fields},
+            CASE WHEN c.kind=4 AND f.profile_fetched_at BETWEEN ?3 AND ?2 THEN f.profile_fetched_at END AS observed_at,
+            {trusted_fields}
          FROM cohort_episodes c JOIN learner_member_features f USING(chat_id,user_id,episode)
          LEFT JOIN member_meta m USING(chat_id,user_id) LEFT JOIN members member USING(chat_id,user_id)
          WHERE coalesce(f.is_admin,0)=0 AND f.expires_at>?2
@@ -309,15 +380,19 @@ fn episode_snapshots(
            ))
          ORDER BY f.chat_id,f.user_id,f.episode DESC"
     ))?;
-    let mut rows = query.query(params![since, now, now.saturating_sub(CONTROL_WINDOW), activation_only])?;
+    let mut rows = query.query(params![since, now, control_since, activation_only])?;
     let mut episodes = Vec::new();
     while let Some(row) = rows.next()? {
         let chat = row.get(0)?;
         let kind = row.get::<_, i64>(3)?;
-        if !settings.chat_allowed(chat) || (kind != 4 && settings.moderation_mode_for(chat) == ModerationMode::Off) {
+        let user = row.get(1)?;
+        if kind == 4 {
+            if !enabled(settings, chat) || excluded_controls.contains(&user) {
+                continue;
+            }
+        } else if !settings.chat_allowed(chat) || settings.moderation_mode_for(chat) == ModerationMode::Off {
             continue;
         }
-        let user = row.get(1)?;
         let at = row.get(2)?;
         let cohort = match kind {
             0 => Cohort::Positive,
@@ -332,30 +407,42 @@ fn episode_snapshots(
             user,
             at,
             cohort,
-            recent_passer: false,
+            veto_only_passer: false,
             snapshot: JoinSnapshot::from_row(row, 4)?,
         });
+        // A trusted member may have both a frozen join snapshot and a later profile observation.
+        // Keep them separate so a rule never combines traits from the two observations.
+        if let Some(at) = row.get(14)? {
+            episodes.push(EpisodeSnapshot {
+                chat,
+                user,
+                at,
+                cohort,
+                veto_only_passer: false,
+                snapshot: JoinSnapshot::from_row(row, 15)?,
+            });
+        }
     }
     let mut passers = conn.prepare_cached(&format!(
-        "SELECT s.chat_id,s.user_id,coalesce(f.joined_at,s.created_at),s.decided_at,{fields}
+        "SELECT s.chat_id,s.user_id,coalesce(f.joined_at,s.created_at),s.decided_at,{fields},s.has_session_risk
          FROM learner_passer_sessions s
          LEFT JOIN learner_member_features f ON (f.chat_id,f.user_id)=(s.chat_id,s.user_id) AND f.episode={PASS_EPISODE}
              AND f.expires_at>?2
          WHERE {} ORDER BY s.created_at DESC",
         passer_eligibility(if activation_only { 0 } else { DAY })
     ))?;
-    let mut rows = passers.query(params![now.saturating_sub(CONTROL_WINDOW), now])?;
+    let mut rows = passers.query(params![control_since, now])?;
     while let Some(row) = rows.next()? {
         let chat = row.get(0)?;
-        if settings.chat_allowed(chat) {
-            let user = row.get(1)?;
+        let user = row.get(1)?;
+        if enabled(settings, chat) && !excluded_controls.contains(&user) {
             let decided_at = row.get::<_, i64>(3)?;
             episodes.push(EpisodeSnapshot {
                 chat,
                 user,
                 at: row.get(2)?,
                 cohort: Cohort::Passer,
-                recent_passer: decided_at > now.saturating_sub(DAY),
+                veto_only_passer: row.get::<_, bool>(14)? || decided_at > now.saturating_sub(DAY),
                 snapshot: JoinSnapshot::from_row(row, 4)?,
             });
         }
@@ -495,12 +582,14 @@ impl Db {
     ) -> Result<Inputs, DbError> {
         self.call(move |conn| {
             let cutoff = settings.learner_new_account_id_cutoff;
-            let episodes: Vec<Episode> = episode_snapshots(conn, &settings, since, now, false)?
+            let tx = conn.transaction()?;
+            let episodes: Vec<Episode> = episode_snapshots(&tx, &settings, since, now, false)?
                 .iter()
                 .map(|episode| episode.episode(cutoff))
                 .collect();
             let fingerprint = inputs_fingerprint(&episodes, cutoff);
-            let (existing, stored) = stored_rules(conn)?;
+            let (existing, stored) = stored_rules(&tx)?;
+            tx.commit()?;
             Ok(Inputs {
                 episodes,
                 existing,

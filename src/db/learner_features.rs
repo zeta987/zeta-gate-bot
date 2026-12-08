@@ -949,6 +949,9 @@ impl Db {
                 return Ok(());
             }
             let tx = conn.transaction()?;
+            let identity = profile.identity.as_ref();
+            // The join-rule control describes this lookup. The general feature columns below retain older
+            // values after partial lookups and can also receive a later identity refresh.
             let changed = tx.execute(&format!("UPDATE learner_member_features SET
                 bio_flags=coalesce(?6,bio_flags),
                 bio_hmac=CASE WHEN ?6 IS NOT NULL THEN ?7 ELSE bio_hmac END,
@@ -959,11 +962,19 @@ impl Db {
                 pchat_flags=coalesce(?9,pchat_flags), photo_bucket=coalesce(?10,photo_bucket),
                 avatar_hmac=CASE WHEN ?10 IS NOT NULL THEN ?11 ELSE avatar_hmac END,
                 dest_hmacs=coalesce(?12,dest_hmacs), profile_fetched_at=?5, profile_fetch_kind=?13,
-                profile_sampled_at=CASE WHEN ?13='sample' THEN ?5 ELSE profile_sampled_at END
+                profile_sampled_at=CASE WHEN ?13='sample' THEN ?5 ELSE profile_sampled_at END,
+                join_control_profile=json_object(
+                    'identity_at',CASE WHEN ?14 IS NOT NULL THEN ?5 ELSE identity_at END,
+                    'is_premium',coalesce(?14,is_premium),'name_script',coalesce(?15,name_script),
+                    'name_styled',coalesce(?16,name_styled),'has_username',coalesce(?17,has_username),
+                    'photo_bucket',?10,'bio_flags',?6,'pchat_flags',?9,'bio_has_confirmed_destination',?8,
+                    'shared_avatar',CASE WHEN ?10='0' THEN 0 END
+                )
                 WHERE {ROW} AND profile_claimed_at=?4 AND expires_at>?5"),
                 params![chat,user,episode,claimed,at,profile.bio.as_ref().map(|bio| bio.flags),
-                    profile.bio.and_then(|bio| bio.hmac),profile.confirmed,profile.channel_flags,
-                    profile.photo_bucket,profile.avatar,profile.destinations,request.kind.name()])?;
+                    profile.bio.and_then(|bio| bio.hmac),profile.confirmed,profile.channel_flags,profile.photo_bucket,
+                    profile.avatar,profile.destinations,request.kind.name(),identity.map(|i| i.premium),
+                    identity.map(|i| i.script),identity.map(|i| i.styled),identity.map(|i| i.username)])?;
             let change = if changed > 0 {
                 if let Some(identity) = profile.identity {
                     set_identity(&tx, (chat,user,episode), at, &identity, new_account_cutoff, claimed)?;

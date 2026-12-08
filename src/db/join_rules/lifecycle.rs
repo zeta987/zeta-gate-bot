@@ -10,7 +10,7 @@ use std::sync::Arc;
 const SHADOW_AGE: i64 = 3 * DAY;
 const SHADOW_ACCOUNTS: i64 = 10;
 const REMOVED_ACCOUNTS: i64 = 5;
-const KNOWN_CONTROLS: i64 = 30;
+const MIN_MATURE_PASSERS: i64 = 30;
 const IDLE_AGE: i64 = 14 * DAY;
 
 #[derive(Clone, Debug)]
@@ -20,8 +20,8 @@ pub(crate) struct ActivationEvidence {
     pub shadow_age: i64,
     pub hits: i64,
     pub removed: i64,
-    pub controls: i64,
-    // Includes recent passers, who can veto without qualifying for the control minimum.
+    pub mature_passers: i64,
+    // Includes trusted members and passers who can veto without qualifying for the floor.
     pub matching_controls: i64,
 }
 
@@ -31,7 +31,7 @@ impl ActivationEvidence {
             (self.shadow_age < SHADOW_AGE, "shadow_time"),
             (self.hits < SHADOW_ACCOUNTS, "shadow_hits"),
             (self.removed < REMOVED_ACCOUNTS, "moderator_removals"),
-            (self.controls < KNOWN_CONTROLS, "known_controls"),
+            (self.mature_passers < MIN_MATURE_PASSERS, "mature_passers"),
             (self.matching_controls != 0, "control_match"),
         ]
         .into_iter()
@@ -101,21 +101,22 @@ fn assess(
     now: i64,
 ) -> rusqlite::Result<ActivationEvidence> {
     let hits = shadow_hits(conn, id, shadow_since, now)?;
-    let (removed, controls, matching_controls) = activation_support(rule, episodes);
+    let (removed, mature_passers, matching_controls) = activation_support(rule, episodes);
     let evidence = ActivationEvidence {
         id,
         rule,
         shadow_age: now.saturating_sub(shadow_since),
         hits,
         removed: removed as i64,
-        controls: controls as i64,
+        mature_passers: mature_passers as i64,
         matching_controls: matching_controls as i64,
     };
     conn.execute(
-        "INSERT INTO join_rule_activation_checks(rule_id,shadow_age,hits,removed,controls,matching_controls)
-         VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(rule_id) DO UPDATE SET shadow_age=excluded.shadow_age,
-             hits=excluded.hits,removed=excluded.removed,controls=excluded.controls,matching_controls=excluded.matching_controls",
-        params![id, evidence.shadow_age, hits, evidence.removed, evidence.controls, evidence.matching_controls],
+        "INSERT INTO join_rule_activation_checks(rule_id,shadow_age,hits,removed,controls,mature_passers,matching_controls)
+         VALUES(?1,?2,?3,?4,0,?5,?6) ON CONFLICT(rule_id) DO UPDATE SET shadow_age=excluded.shadow_age,
+             hits=excluded.hits,removed=excluded.removed,controls=0,mature_passers=excluded.mature_passers,
+             matching_controls=excluded.matching_controls",
+        params![id, evidence.shadow_age, hits, evidence.removed, evidence.mature_passers, evidence.matching_controls],
     )?;
     Ok(evidence)
 }
@@ -266,9 +267,9 @@ impl Db {
     pub(crate) async fn join_rule_activation_status(&self) -> Result<Vec<ActivationEvidence>, DbError> {
         self.call(|conn| {
             let mut stmt = conn.prepare_cached(
-                "SELECT r.id,r.traits,r.cutoff,r.state,c.shadow_age,c.hits,c.removed,c.controls,c.matching_controls
+                "SELECT r.id,r.traits,r.cutoff,r.state,c.shadow_age,c.hits,c.removed,c.mature_passers,c.matching_controls
                  FROM join_rules r JOIN join_rule_activation_checks c ON c.rule_id=r.id
-                 WHERE r.state='shadow' ORDER BY r.id",
+                 WHERE r.state='shadow' AND c.mature_passers IS NOT NULL ORDER BY r.id",
             )?;
             let mut rows = stmt.query([])?;
             let mut assessments = Vec::new();
@@ -280,7 +281,7 @@ impl Db {
                         shadow_age: row.get(4)?,
                         hits: row.get(5)?,
                         removed: row.get(6)?,
-                        controls: row.get(7)?,
+                        mature_passers: row.get(7)?,
                         matching_controls: row.get(8)?,
                     });
                 }

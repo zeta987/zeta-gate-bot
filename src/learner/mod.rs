@@ -146,7 +146,8 @@ pub(crate) async fn check_join_rule_lifecycle(settings: &Arc<Settings>, db: &Db,
                 }
                 for rule in changes.activated {
                     let label = rule.rule.label();
-                    let text = texts::join_rule_activated(rule.id, &label, rule.hits, rule.removed, rule.controls);
+                    let text =
+                        texts::join_rule_activated(rule.id, &label, rule.hits, rule.removed, rule.mature_passers);
                     if let Err(error) = bot.send_plain_message(chat, &text, Default::default()).await {
                         tracing::warn!(
                             rule_id = rule.id,
@@ -724,8 +725,8 @@ async fn append_diagnostics_stats(
                 let blockers = status.blocking_reasons().collect::<Vec<_>>().join(", ");
                 let _ = write!(
                     entry,
-                    "\nshadow_age={}s | hits={} | removed={} | controls={} | matching_controls={} | blocked=[{blockers}]",
-                    status.shadow_age, status.hits, status.removed, status.controls, status.matching_controls,
+                    "\nshadow_age={}s | hits={} | removed={} | mature_passers={} | matching_controls={} | blocked=[{blockers}]",
+                    status.shadow_age, status.hits, status.removed, status.mature_passers, status.matching_controls,
                 );
             }
             if text.encode_utf16().count() + entry.encode_utf16().count() > 4096 {

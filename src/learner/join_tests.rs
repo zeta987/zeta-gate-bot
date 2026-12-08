@@ -11,7 +11,7 @@ use crate::config::JoinRulesMode;
 use crate::db::join_rules::{ActivationResult, LiveJoinRuleState, MINING_INTERVAL as JOIN_MINING_INTERVAL};
 use crate::gate::capd::{CapClient, CapConfig};
 use crate::gate::verifier::Verifier;
-use crate::learner_features::{BIO_DEST, Behaviour, Bio, Event, HAS_BIO, Identity, Profile, Request};
+use crate::learner_features::{BIO_DEST, Behaviour, Bio, Event, HAS_BIO, Identity, LookupKind, Profile, Request};
 use crate::tg::testing::FakeTelegram;
 use crate::tg::types::User;
 use crate::tg::update::Update;
@@ -393,7 +393,7 @@ async fn scheduled_local_mining_announces_and_matches_replayed_joins_with_no_mod
     for rule in rules.iter() {
         assert_eq!(rule.rule.cutoff, CUTOFF);
         let expected = format!(
-            "🧪 入群規則 #{} 進入影子模式\n條件：{}\n證據：管理員移出｜5 個帳號、2 天｜相對一般組 38.50 倍\n對照：通過驗證與可信任 6 人命中 0｜一般 0/20\n影子模式只記錄可能命中的入群，不會封鎖任何人。",
+            "🧪 入群規則 #{} 進入影子模式\n條件：{}\n證據：管理員移出｜5 個帳號、2 天｜相對一般組 38.50 倍\n特徵已知的對照 6 人（可信任成員、驗證滿 24 小時且無風險旗標的通過者）｜所有對照命中 0｜一般 0/20\n影子模式只記錄可能命中的入群，不會封鎖任何人。",
             rule.id,
             rule.rule.label(),
         );
@@ -714,6 +714,461 @@ async fn persisted_gate_outcomes_propose_independently_and_a_join_rule_ban_remov
 }
 
 #[tokio::test]
+async fn activation_floor_counts_only_mature_passers_with_known_traits() {
+    let fixture = Fixture::open("http://127.0.0.1:1", false).await;
+    let db = &fixture.service.db;
+    let shadow = NOW - 3 * DAY;
+    let joined = NOW - 2 * DAY;
+    fixture.seed_shadow_rule(shadow);
+    fixture.positives(CUTOFF + 1..=CUTOFF + 5).await;
+    for user in 200..210 {
+        db.record_join_rule_hits(vec![1], CHAT, user, shadow + 1).await.unwrap();
+    }
+    for user in 100..130 {
+        fixture.seed_episode(user, joined, false).await;
+        fixture.trust(user);
+    }
+    let assess = || db.advance_join_rule_lifecycle(fixture.service.settings.clone(), NOW, true);
+    assert!(
+        assess().await.unwrap().activated.is_empty(),
+        "30 trusted accounts with known traits and zero passers must not activate a join rule"
+    );
+    assert_eq!(db.join_rule_activation_status().await.unwrap()[0].mature_passers, 0);
+
+    for user in 100..129 {
+        fixture.seed_pass(user, joined, joined + 10);
+    }
+    // A mature pass without a known anchor, a duplicate across chats, and a recent pass add nothing.
+    fixture
+        .capture(
+            130,
+            joined,
+            Event::Join {
+                identity: identity(130),
+                admin: false,
+            },
+        )
+        .await;
+    fixture.seed_pass(130, joined, joined + 10);
+    fixture.seed_pass(129, NOW - DAY - 10, NOW - DAY + 1);
+    fixture.sql.execute(
+        "INSERT INTO learner_member_features (chat_id,user_id,episode,joined_at,direct_gate_at,join_profile_fetched_at,
+            join_bio_flags,expires_at,updated_at)
+         SELECT ?1,user_id,episode,joined_at,direct_gate_at,join_profile_fetched_at,join_bio_flags,expires_at,updated_at
+         FROM learner_member_features WHERE chat_id=?2 AND user_id=100",
+        params![ADMIN_CHAT, CHAT],
+    ).unwrap();
+    fixture
+        .sql
+        .execute(
+            "INSERT INTO learner_passer_history(chat_id,user_id,created_at,decided_at,has_session_risk)
+         VALUES (?1,100,?2,?2+10,0)",
+            params![ADMIN_CHAT, joined],
+        )
+        .unwrap();
+    assert!(
+        assess().await.unwrap().activated.is_empty(),
+        "29 distinct mature passers must not activate"
+    );
+    assert_eq!(db.join_rule_activation_status().await.unwrap()[0].mature_passers, 29);
+
+    let changes = db
+        .advance_join_rule_lifecycle(fixture.service.settings.clone(), NOW + 1, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        changes.activated.len(),
+        1,
+        "the 30th passer reaches exactly 24 hours and activates"
+    );
+    assert_eq!(changes.activated[0].mature_passers, 30);
+}
+
+#[tokio::test]
+async fn flagged_passers_veto_activation_without_counting_toward_the_floor() {
+    let fixture = Fixture::open("http://127.0.0.1:1", false).await;
+    let db = &fixture.service.db;
+    let joined = NOW - 2 * DAY;
+    fixture.seed_shadow_rule(NOW - 3 * DAY);
+    fixture.seed_episode(CUTOFF + 1, joined, true).await;
+    fixture.seed_episode(42, joined, false).await;
+    for user in [CUTOFF + 1, 42] {
+        fixture.seed_pass(user, joined, joined + 10);
+    }
+    fixture
+        .sql
+        .execute("UPDATE sessions SET flags='[\"example-risk\"]'", [])
+        .unwrap();
+
+    assert!(
+        matches!(
+            db.early_activate_join_rule(fixture.service.settings.clone(), 1, NOW)
+                .await
+                .unwrap(),
+            ActivationResult::ControlMatched
+        ),
+        "a known matching flagged passer must veto early activation"
+    );
+    let check = db.join_rule_activation_status().await.unwrap().pop().unwrap();
+    assert_eq!((check.mature_passers, check.matching_controls), (0, 1));
+}
+
+#[tokio::test]
+async fn controls_exclude_cross_group_positive_accounts_and_reversed_human_removals() {
+    let fixture = Fixture::open("http://127.0.0.1:1", false).await;
+    let db = &fixture.service.db;
+    let joined = NOW - 2 * DAY;
+    let evidence_at = NOW - 20 * DAY;
+    fixture.seed_shadow_rule(NOW - 3 * DAY);
+    for (user, matches) in [
+        (CUTOFF + 1, true),
+        (CUTOFF + 2, true),
+        (CUTOFF + 3, true),
+        (CUTOFF + 4, true),
+        (CUTOFF + 5, true),
+        (42, false),
+        (43, false),
+    ] {
+        fixture.seed_episode(user, joined, matches).await;
+        fixture.seed_pass(user, joined, joined + 10);
+        fixture.trust(user);
+    }
+    for user in (CUTOFF + 1..=CUTOFF + 5).chain([43]) {
+        learner_features::capture(
+            &fixture.service.settings,
+            db,
+            None,
+            ADMIN_CHAT,
+            user,
+            evidence_at,
+            Event::Join {
+                identity: identity(user),
+                admin: false,
+            },
+        )
+        .await;
+    }
+    for user in [CUTOFF + 1, CUTOFF + 5, 43] {
+        let removed_at = if user == 43 {
+            NOW - 30 * DAY - 1
+        } else {
+            evidence_at + 10
+        };
+        if user == 43 {
+            fixture
+                .sql
+                .execute(
+                    "UPDATE learner_member_features SET joined_at=?3 WHERE chat_id=?1 AND user_id=?2",
+                    params![ADMIN_CHAT, user, removed_at - 1],
+                )
+                .unwrap();
+        }
+        learner_features::capture(
+            &fixture.service.settings,
+            db,
+            None,
+            ADMIN_CHAT,
+            user,
+            removed_at,
+            Event::Outcome("admin_kick"),
+        )
+        .await;
+    }
+    learner_features::capture(
+        &fixture.service.settings,
+        db,
+        None,
+        ADMIN_CHAT,
+        CUTOFF + 5,
+        evidence_at + 20,
+        Event::Reverse { min_age: 0 },
+    )
+    .await;
+    let raid = db.open_raid(ADMIN_CHAT, evidence_at - 1, "manual", None).await.unwrap();
+    db.record_raid_join(raid.id, ADMIN_CHAT, CUTOFF + 4, evidence_at)
+        .await
+        .unwrap();
+    fixture.sql.execute(
+        "INSERT INTO sessions(sid,kind,chat_id,user_id,status,created_at,expires_at,decided_at,reason,unstarted_timeout_at)
+         VALUES ('example-rejections','direct',?1,?2,'failed',?4,?4+60,?4+10,'cap_failed:example',NULL),
+                ('example-unstarted','direct',?1,?3,'expired',?4,?4+60,?4+60,'timeout',?4+60)",
+        params![ADMIN_CHAT, CUTOFF + 2, CUTOFF + 3, evidence_at],
+    ).unwrap();
+    fixture
+        .sql
+        .execute(
+            "INSERT INTO verification_rejections(sid,attempt_key,at,source)
+         VALUES ('example-rejections','example-first',?1+1,'provider_solution'),
+                ('example-rejections','example-second',?1+2,'provider_solution')",
+            [evidence_at],
+        )
+        .unwrap();
+
+    let mut settings = fixture.service.settings.clone();
+    Arc::make_mut(&mut settings).allowed_chat_ids.insert(CHAT);
+    db.advance_join_rule_lifecycle(settings.clone(), NOW, true)
+        .await
+        .unwrap();
+    let check = db.join_rule_activation_status().await.unwrap().pop().unwrap();
+    assert_eq!(
+        (check.mature_passers, check.matching_controls),
+        (2, 0),
+        "recent cross-group evidence must exclude the account from the floor and veto across all chats"
+    );
+    let inputs = db.join_rule_inputs(settings, NOW - DAY, NOW).await.unwrap();
+    assert!(
+        inputs
+            .episodes
+            .iter()
+            .all(|episode| !(CUTOFF + 1..=CUTOFF + 5).contains(&episode.user))
+    );
+}
+
+#[tokio::test]
+async fn controls_require_feature_learning_in_a_non_off_group() {
+    let fixture = Fixture::open("http://127.0.0.1:1", false).await;
+    let db = &fixture.service.db;
+    let joined = NOW - 2 * DAY;
+    fixture.seed_shadow_rule(NOW - 3 * DAY);
+    fixture.seed_episode(CUTOFF + 1, joined, true).await;
+    fixture.trust(CUTOFF + 1);
+    fixture.seed_episode(42, joined, false).await;
+    fixture.seed_pass(42, joined, joined + 10);
+    let mut settings = fixture.service.settings.clone();
+    Arc::make_mut(&mut settings)
+        .moderation_mode_overrides
+        .insert(CHAT, crate::config::ModerationMode::Off);
+    db.advance_join_rule_lifecycle(settings.clone(), NOW, true)
+        .await
+        .unwrap();
+    let check = db.join_rule_activation_status().await.unwrap().pop().unwrap();
+    assert_eq!(
+        (check.mature_passers, check.matching_controls),
+        (0, 0),
+        "trusted members and passers from a moderation-off group cannot contribute controls"
+    );
+    let mut settings = fixture.service.settings.clone();
+    Arc::make_mut(&mut settings).learner_on = false;
+    let inputs = db.join_rule_inputs(settings, NOW - 3 * DAY, NOW).await.unwrap();
+    assert!(
+        inputs.episodes.is_empty(),
+        "groups without feature learning cannot contribute controls"
+    );
+}
+
+#[tokio::test]
+async fn sampled_and_veteran_profiles_satisfy_anchor_rule_trusted_minimum() {
+    let fixture = Fixture::open("http://127.0.0.1:1", false).await;
+    fixture.controls().await;
+    fixture.sql.execute("DELETE FROM member_meta", []).unwrap();
+    // Keep exactly twenty known baseline accounts. The five trusted accounts below have no frozen join profile.
+    fixture
+        .sql
+        .execute(
+            "DELETE FROM learner_member_features WHERE user_id BETWEEN 26 AND 30",
+            [],
+        )
+        .unwrap();
+    fixture.positives(CUTOFF + 1..=CUTOFF + 5).await;
+    for user in 100..105 {
+        let sampled = user < 103;
+        fixture
+            .sql
+            .execute(
+                "INSERT INTO learner_member_features
+                (chat_id,user_id,episode,joined_at,first_post_at,profile_fetched_at,profile_sampled_at,
+                 name_script,is_premium,identity_at,bio_flags,pchat_flags,photo_bucket,expires_at,updated_at)
+             VALUES (?1,?2,1,CASE WHEN NOT ?5 THEN ?3 END,CASE WHEN NOT ?5 THEN ?4 END,
+                     ?4,CASE WHEN ?5 THEN ?4 END,'latin_only',0,?4,0,0,'0',?4+2592000,?4)",
+                params![CHAT, user, NOW - 31 * DAY, NOW - DAY, sampled],
+            )
+            .unwrap();
+        if sampled {
+            fixture.trust(user);
+        }
+    }
+    let rules = fixture.service.mine_join_rules().await.unwrap();
+    let requested = crate::join_rules::JoinRule::parse("bio_destination+new_account", CUTOFF).unwrap();
+    assert!(
+        rules
+            .iter()
+            .any(|rule| rule.proposal.rule == requested && rule.proposal.counts.trusted_known == 5),
+        "the anchor rule must mine with five known sampled or Veteran profiles"
+    );
+}
+
+#[tokio::test]
+async fn trusted_lookup_does_not_combine_a_partial_profile_with_an_older_bio() {
+    let fixture = Fixture::open("http://127.0.0.1:1", false).await;
+    let db = &fixture.service.db;
+    let sampled = NOW - 60;
+    fixture.seed_shadow_rule(NOW - 3 * DAY);
+    fixture
+        .sql
+        .execute("UPDATE join_rules SET traits='bio_destination+premium'", [])
+        .unwrap();
+    fixture
+        .sql
+        .execute(
+            "INSERT INTO learner_member_features (chat_id,user_id,episode,first_post_at,bio_flags,profile_fetched_at,
+            expires_at,updated_at) VALUES (?1,42,1,?2,?3,?4,?2+2592000,?2)",
+            params![CHAT, sampled - 1, HAS_BIO | BIO_DEST, NOW - 31 * DAY],
+        )
+        .unwrap();
+    fixture.trust(42);
+    let request = Request {
+        chat: CHAT,
+        user: 42,
+        episode: 1,
+        kind: LookupKind::Sample(sampled.div_euclid(DAY)),
+    };
+    assert!(db.claim_profile(request, sampled, true).await.unwrap().is_some());
+    db.store_join_rule_evidence_profile(
+        request,
+        sampled,
+        sampled + 1,
+        Profile {
+            identity: Some(identity(42)),
+            ..Profile::default()
+        },
+        CUTOFF,
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        matches!(
+            db.early_activate_join_rule(fixture.service.settings.clone(), 1, NOW)
+                .await
+                .unwrap(),
+            ActivationResult::Activated(_)
+        ),
+        "a partial trusted sample cannot veto using bio traits only present in an expired lookup"
+    );
+}
+
+#[tokio::test]
+async fn trusted_sample_retains_its_veto_after_a_post_refreshes_identity() {
+    let fixture = Fixture::open("http://127.0.0.1:1", false).await;
+    let db = &fixture.service.db;
+    let sampled = NOW - DAY;
+    fixture.seed_shadow_rule(NOW - 3 * DAY);
+    fixture
+        .sql
+        .execute("UPDATE join_rules SET traits='bio_destination+premium'", [])
+        .unwrap();
+    fixture
+        .sql
+        .execute(
+            "INSERT INTO learner_member_features (chat_id,user_id,episode,first_post_at,expires_at,updated_at)
+         VALUES (?1,42,1,?2,?2+2592000,?2)",
+            params![CHAT, sampled - 1],
+        )
+        .unwrap();
+    fixture.trust(42);
+    let request = Request {
+        chat: CHAT,
+        user: 42,
+        episode: 1,
+        kind: LookupKind::Sample(sampled.div_euclid(DAY)),
+    };
+    assert!(db.claim_profile(request, sampled, true).await.unwrap().is_some());
+    db.store_join_rule_evidence_profile(
+        request,
+        sampled,
+        sampled + 1,
+        Profile {
+            identity: Some(identity(42)),
+            bio: Some(Bio {
+                flags: HAS_BIO | BIO_DEST,
+                hmac: None,
+            }),
+            channel_flags: Some(0),
+            confirmed: Some(false),
+            photo_bucket: Some("0"),
+            complete: true,
+            ..Profile::default()
+        },
+        CUTOFF,
+    )
+    .await
+    .unwrap();
+    let assess = || db.early_activate_join_rule(fixture.service.settings.clone(), 1, NOW);
+    assert!(matches!(assess().await.unwrap(), ActivationResult::ControlMatched));
+
+    fixture
+        .capture(
+            42,
+            NOW,
+            Event::Post {
+                identity: identity(42),
+                behaviour: Behaviour {
+                    post_at: NOW,
+                    edit_age: None,
+                    flags: 0,
+                    pointer: false,
+                    flagged: false,
+                    silent: false,
+                },
+            },
+        )
+        .await;
+    assert!(
+        matches!(assess().await.unwrap(), ActivationResult::ControlMatched),
+        "a post refreshing identity must preserve the known match on the sampled profile"
+    );
+}
+
+#[tokio::test]
+async fn trusted_lookup_cannot_reuse_identity_outside_the_control_window() {
+    let fixture = Fixture::open("http://127.0.0.1:1", false).await;
+    let db = &fixture.service.db;
+    let lookup_at = NOW - 3 * DAY;
+    fixture.seed_shadow_rule(NOW - 3 * DAY);
+    fixture
+        .sql
+        .execute("UPDATE join_rules SET traits='bio_destination+premium'", [])
+        .unwrap();
+    fixture.sql.execute(
+        "INSERT INTO learner_member_features (chat_id,user_id,episode,joined_at,first_post_at,identity_at,is_premium,
+            expires_at,updated_at) VALUES (?1,42,1,?2,?3,?4,1,?3+2592000,?3)",
+        params![CHAT, NOW - 33 * DAY, lookup_at - 1, NOW - 32 * DAY],
+    ).unwrap();
+    let request = Request {
+        chat: CHAT,
+        user: 42,
+        episode: 1,
+        kind: LookupKind::FirstPost,
+    };
+    assert!(db.claim_profile(request, lookup_at, true).await.unwrap().is_some());
+    db.store_join_rule_evidence_profile(
+        request,
+        lookup_at,
+        lookup_at + 1,
+        Profile {
+            bio: Some(Bio {
+                flags: HAS_BIO | BIO_DEST,
+                hmac: None,
+            }),
+            ..Profile::default()
+        },
+        CUTOFF,
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        matches!(
+            db.early_activate_join_rule(fixture.service.settings.clone(), 1, NOW)
+                .await
+                .unwrap(),
+            ActivationResult::Activated(_)
+        ),
+        "a later trusted profile lookup must not renew the age of the cached identity"
+    );
+}
+
+#[tokio::test]
 async fn join_rule_activation_uses_fixed_windows_frozen_traits_and_all_automatic_thresholds() {
     let mut fixture = Fixture::open("http://127.0.0.1:1", false).await;
     let settings = Arc::make_mut(&mut fixture.service.settings);
@@ -747,7 +1202,7 @@ async fn join_rule_activation_uses_fixed_windows_frozen_traits_and_all_automatic
     db.record_raid_join(raid.id, CHAT, CUTOFF + 8, joined).await.unwrap();
     for user in 100..129 {
         fixture.seed_episode(user, joined, false).await;
-        fixture.trust(user);
+        fixture.seed_pass(user, joined, joined + 10);
     }
     let recent_join = NOW - 60;
     fixture.seed_episode(133, recent_join, false).await;
@@ -798,10 +1253,10 @@ async fn join_rule_activation_uses_fixed_windows_frozen_traits_and_all_automatic
     assert_eq!(db.live_join_rules().await.unwrap()[0].state, LiveJoinRuleState::Shadow);
     check_join_rule_lifecycle(&fixture.service.settings, db, &fixture.service.bot, NOW, false).await;
     let waiting = db.join_rule_activation_status().await.unwrap().pop().unwrap();
-    assert_eq!((waiting.hits, waiting.removed, waiting.controls), (9, 4, 29));
+    assert_eq!((waiting.hits, waiting.removed, waiting.mature_passers), (9, 4, 29));
     assert_eq!(
         waiting.blocking_reasons().collect::<Vec<_>>(),
-        ["shadow_time", "shadow_hits", "moderator_removals", "known_controls"],
+        ["shadow_time", "shadow_hits", "moderator_removals", "mature_passers"],
     );
     assert!(fixture.telegram.calls().is_empty());
 
@@ -824,7 +1279,7 @@ async fn join_rule_activation_uses_fixed_windows_frozen_traits_and_all_automatic
     Arc::make_mut(&mut shadow_settings).join_rules = JoinRulesMode::Shadow;
     check_join_rule_lifecycle(&shadow_settings, db, &fixture.service.bot, NOW + 1, true).await;
     let ready = db.join_rule_activation_status().await.unwrap().pop().unwrap();
-    assert_eq!((ready.hits, ready.removed, ready.controls), (10, 5, 30));
+    assert_eq!((ready.hits, ready.removed, ready.mature_passers), (10, 5, 30));
     assert!(ready.blocking_reasons().next().is_none());
     assert!(fixture.telegram.calls().is_empty());
 
@@ -849,7 +1304,7 @@ async fn join_rule_activation_uses_fixed_windows_frozen_traits_and_all_automatic
     fixture.seed_pass(recent_match, decision - 10, decision);
     check_join_rule_lifecycle(&fixture.service.settings, db, &fixture.service.bot, NOW + 1, true).await;
     let recent = db.join_rule_activation_status().await.unwrap().pop().unwrap();
-    assert_eq!((recent.controls, recent.matching_controls), (30, 1));
+    assert_eq!((recent.mature_passers, recent.matching_controls), (30, 1));
     assert_eq!(recent.blocking_reasons().collect::<Vec<_>>(), ["control_match"]);
     assert!(matches!(
         db.early_activate_join_rule(fixture.service.settings.clone(), 1, NOW + 1)
@@ -860,7 +1315,7 @@ async fn join_rule_activation_uses_fixed_windows_frozen_traits_and_all_automatic
     assert_eq!(db.live_join_rules().await.unwrap()[0].state, LiveJoinRuleState::Shadow);
     check_join_rule_lifecycle(&fixture.service.settings, db, &fixture.service.bot, NOW + 2, true).await;
     let mature = db.join_rule_activation_status().await.unwrap().pop().unwrap();
-    assert_eq!((mature.controls, mature.matching_controls), (31, 1));
+    assert_eq!((mature.mature_passers, mature.matching_controls), (31, 1));
     assert!(fixture.telegram.calls().is_empty());
 
     fixture
@@ -889,7 +1344,7 @@ async fn assert_join_rule_activation_blocked(
     shadow_age: i64,
     hits: i64,
     removed: i64,
-    controls: i64,
+    mature_passers: i64,
     control_matches: bool,
     reason: &str,
 ) {
@@ -904,9 +1359,9 @@ async fn assert_join_rule_activation_blocked(
         let raid = db.open_raid(CHAT, joined - 1, "manual", None).await.unwrap();
         db.record_raid_join(raid.id, CHAT, CUTOFF + 5, joined).await.unwrap();
     }
-    for user in 100..100 + controls {
+    for user in 100..100 + mature_passers {
         fixture.seed_episode(user, joined, false).await;
-        fixture.trust(user);
+        fixture.seed_pass(user, joined, joined + 10);
     }
     if control_matches {
         fixture.seed_episode(CUTOFF + 10, joined, true).await;
@@ -946,8 +1401,8 @@ async fn join_rule_activation_requires_five_moderator_removals_even_with_raid_ev
 }
 
 #[tokio::test]
-async fn join_rule_activation_requires_thirty_known_controls() {
-    assert_join_rule_activation_blocked(3 * DAY, 10, 5, 29, false, "known_controls").await;
+async fn join_rule_activation_reports_mature_passer_floor() {
+    assert_join_rule_activation_blocked(3 * DAY, 10, 5, 29, false, "mature_passers").await;
 }
 
 #[tokio::test]
@@ -982,7 +1437,7 @@ async fn early_join_rule_activation_only_bypasses_thresholds_and_retains_any_kno
         ActivationResult::ControlMatched,
     ));
     let evidence = db.join_rule_activation_status().await.unwrap().pop().unwrap();
-    assert_eq!((evidence.controls, evidence.matching_controls), (1, 1));
+    assert_eq!((evidence.mature_passers, evidence.matching_controls), (0, 1));
     assert!(evidence.blocking_reasons().any(|reason| reason == "control_match"));
 
     fixture.sql.execute(
@@ -994,8 +1449,13 @@ async fn early_join_rule_activation_only_bypasses_thresholds_and_retains_any_kno
         panic!("{result:?}")
     };
     assert_eq!(
-        (evidence.shadow_age, evidence.hits, evidence.removed, evidence.controls),
-        (60, 0, 0, 1)
+        (
+            evidence.shadow_age,
+            evidence.hits,
+            evidence.removed,
+            evidence.mature_passers
+        ),
+        (60, 0, 0, 0)
     );
     assert!(matches!(
         db.early_activate_join_rule(settings.clone(), 1, NOW).await.unwrap(),

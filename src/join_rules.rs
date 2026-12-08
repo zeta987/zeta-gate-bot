@@ -101,7 +101,7 @@ pub(crate) struct JoinIdentity<'a> {
     pub username: Option<bool>,
 }
 
-/// Supplied only for a completed join-time profile lookup.
+/// Supplied by a completed join-time lookup or an observed trusted control profile.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct JoinProfile<'a> {
     pub photo_bucket: Option<&'a str>,
@@ -274,7 +274,7 @@ pub(crate) struct Episode {
     pub user: i64,
     pub at: i64,
     pub cohort: Cohort,
-    pub recent_passer: bool,
+    pub veto_only_passer: bool,
     pub traits: JoinTraits,
 }
 
@@ -321,6 +321,7 @@ struct Observations {
     baseline_hits: usize,
     baseline_known: usize,
     controls: usize,
+    mature_passers: usize,
     trusted_known: usize,
     matching_controls: usize,
 }
@@ -328,6 +329,7 @@ struct Observations {
 fn measure<'a>(rule: JoinRule, episodes: impl IntoIterator<Item = &'a Episode>) -> Observations {
     let mut observations = Observations::default();
     let mut controls = HashSet::new();
+    let mut mature_passers = HashSet::new();
     let mut trusted = HashSet::new();
     let mut matching_controls = HashSet::new();
     for (episode, hit) in episodes
@@ -346,11 +348,12 @@ fn measure<'a>(rule: JoinRule, episodes: impl IntoIterator<Item = &'a Episode>) 
             observations.baseline_known += 1;
             observations.baseline_hits += usize::from(hit);
         } else {
-            if !episode.recent_passer {
-                controls.insert(episode.user);
-            }
             if episode.cohort == Cohort::Trusted {
                 trusted.insert(episode.user);
+                controls.insert(episode.user);
+            } else if !episode.veto_only_passer {
+                mature_passers.insert(episode.user);
+                controls.insert(episode.user);
             }
             if hit {
                 matching_controls.insert(episode.user);
@@ -358,6 +361,7 @@ fn measure<'a>(rule: JoinRule, episodes: impl IntoIterator<Item = &'a Episode>) 
         }
     }
     observations.controls = controls.len();
+    observations.mature_passers = mature_passers.len();
     observations.trusted_known = trusted.len();
     observations.matching_controls = matching_controls.len();
     observations
@@ -414,7 +418,7 @@ pub(crate) fn activation_support(rule: JoinRule, episodes: &[Episode]) -> (usize
     let observations = measure(rule, episodes);
     (
         observations.evidence[EvidenceGroup::Moderator as usize].accounts.len(),
-        observations.controls,
+        observations.mature_passers,
         observations.matching_controls,
     )
 }

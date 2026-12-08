@@ -452,7 +452,7 @@ const PASSER_FEATURE_RISK: &str = "EXISTS (
 
 pub(super) fn passer_eligibility(minimum_age: i64) -> String {
     format!(
-        "s.decided_at BETWEEN ?1 AND ?2-{minimum_age} AND NOT s.has_session_risk
+        "s.decided_at BETWEEN ?1 AND ?2-{minimum_age}
           AND coalesce(f.is_admin,0)=0 AND coalesce(f.direct_gate_raid,0)=0
           AND (f.left_at IS NULL OR f.left_at>=s.decided_at)
           AND NOT {PASSER_FEATURE_RISK}
@@ -503,7 +503,7 @@ fn query_passers(conn: &Connection, now: i64, cutoff: i64) -> rusqlite::Result<V
         LEFT JOIN learner_member_features f ON (f.chat_id,f.user_id)=(s.chat_id,s.user_id) AND f.episode={PASS_EPISODE}
         LEFT JOIN member_meta m ON (m.chat_id,m.user_id)=(s.chat_id,s.user_id)
         LEFT JOIN members member ON (member.chat_id,member.user_id)=(s.chat_id,s.user_id)
-        WHERE {} AND f.first_post_at IS NULL
+        WHERE {} AND NOT s.has_session_risk AND f.first_post_at IS NULL
           AND (f.episode IS NOT NULL OR NOT EXISTS (
               SELECT 1 FROM learner_member_features n WHERE (n.chat_id,n.user_id)=(s.chat_id,s.user_id)
                 AND n.joined_at IS NULL AND n.requested_at IS NULL AND n.first_post_at BETWEEN s.created_at AND ?2

@@ -3,6 +3,7 @@ use rusqlite::{Connection, OptionalExtension, Row, ToSql, params, params_from_it
 use super::{Db, DbError};
 
 pub const ACTIVE: [&str; 2] = ["pending", "review"];
+pub(super) const RAID_REMOVAL_PENDING: &str = "raid_removal_pending";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Session {
@@ -34,6 +35,10 @@ pub struct Session {
 impl Session {
     pub fn active(&self) -> bool {
         ACTIVE.contains(&self.status.as_str())
+    }
+
+    pub(crate) fn raid_removal_pending(&self) -> bool {
+        self.reason.as_deref() == Some(RAID_REMOVAL_PENDING)
     }
 
     pub(super) fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
@@ -143,6 +148,19 @@ pub(super) fn write_page_token(
 
 impl Db {
     pub async fn create_session(&self, session: NewSession<'_>) -> Result<(), DbError> {
+        self.create_session_with_reason(session, None).await
+    }
+
+    pub(crate) async fn create_raid_removal_session(&self, session: NewSession<'_>) -> Result<(), DbError> {
+        self.create_session_with_reason(session, Some(RAID_REMOVAL_PENDING))
+            .await
+    }
+
+    async fn create_session_with_reason(
+        &self,
+        session: NewSession<'_>,
+        reason: Option<&'static str>,
+    ) -> Result<(), DbError> {
         let sid = session.sid.to_owned();
         let kind = session.kind.to_owned();
         let chat_title = session.chat_title.to_owned();
@@ -152,8 +170,8 @@ impl Db {
         self.call(move |conn| {
             conn.execute(
                 "INSERT INTO sessions (sid, kind, chat_id, chat_title, user_id, user_name, query_id,\
-                  user_chat_id, status, created_at, expires_at, restore_perms)\
-                  VALUES (?,?,?,?,?,?,?,?,'pending',?,?,?)",
+                  user_chat_id, status, created_at, expires_at, restore_perms, reason)\
+                  VALUES (?,?,?,?,?,?,?,?,'pending',?,?,?,?)",
                 params![
                     sid,
                     kind,
@@ -166,6 +184,7 @@ impl Db {
                     session.now,
                     session.expires_at,
                     restore_perms,
+                    reason,
                 ],
             )?;
             Ok(())

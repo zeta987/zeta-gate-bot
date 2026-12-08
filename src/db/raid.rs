@@ -1,8 +1,9 @@
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
+use super::sessions::RAID_REMOVAL_PENDING;
 use super::{Db, DbError, Session};
 
-const UNSTARTED_DIRECT: &str = "kind='direct' AND status IN ('pending','review') AND created_at<=?2
+const UNSTARTED_DIRECT: &str = "kind='direct' AND status IN ('pending','review')
     AND user_chat_id IS NULL AND page_token_hash IS NULL";
 
 pub(super) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
@@ -172,6 +173,7 @@ impl Db {
                     "UPDATE gate_raids SET ended_at=MAX(?3,started_at) WHERE id=?1 AND ended_at IS NULL AND (
                        NOT ?4 OR (NOT manual AND NOT EXISTS (
                          SELECT 1 FROM sessions WHERE sessions.chat_id=gate_raids.chat_id AND {UNSTARTED_DIRECT}
+                           AND created_at<=?2 AND reason IS NOT '{RAID_REMOVAL_PENDING}'
                        ))
                     ) RETURNING *"
                 ),
@@ -196,7 +198,8 @@ impl Db {
         let (chat, start) = (raid.chat_id, raid.started_at);
         self.call(move |conn| {
             conn.prepare(&format!(
-                "SELECT * FROM sessions WHERE chat_id=?1 AND {UNSTARTED_DIRECT}"
+                "SELECT * FROM sessions WHERE chat_id=?1 AND {UNSTARTED_DIRECT}
+                 AND (created_at<=?2 OR reason='{RAID_REMOVAL_PENDING}')"
             ))?
             .query_map([chat, start], Session::from_row)?
             .collect()
@@ -204,18 +207,14 @@ impl Db {
         .await
     }
 
-    pub(crate) async fn cancel_raid_session(&self, raid: &Raid, session: &Session, now: i64) -> Result<bool, DbError> {
-        let start = raid.started_at;
+    pub(crate) async fn mark_raid_removal_pending(&self, session: &Session) -> Result<(), DbError> {
         let sid = session.sid.clone();
         self.call(move |conn| {
-            let changed = conn.execute(
-                &format!(
-                    "UPDATE sessions SET status='cancelled',decided_at=?3,reason='raid'
-                     WHERE sid=?1 AND {UNSTARTED_DIRECT}"
-                ),
-                params![sid, start, now],
+            conn.execute(
+                &format!("UPDATE sessions SET reason=?2 WHERE sid=?1 AND {UNSTARTED_DIRECT}"),
+                params![sid, RAID_REMOVAL_PENDING],
             )?;
-            Ok(changed != 0)
+            Ok(())
         })
         .await
     }
@@ -224,12 +223,20 @@ impl Db {
         &self,
         raid: &Raid,
         user: i64,
-        in_flight_at: Option<i64>,
+        session: Option<(&Session, i64)>,
     ) -> Result<(), DbError> {
         let (id, chat) = (raid.id, raid.chat_id);
+        let session = session.map(|(session, now)| (session.sid.clone(), now));
         self.call(move |conn| {
             let tx = conn.transaction()?;
-            if let Some(at) = in_flight_at {
+            if let Some((sid, at)) = session {
+                tx.execute(
+                    &format!(
+                        "UPDATE sessions SET status='cancelled',decided_at=?2,reason='raid'
+                         WHERE sid=?1 AND {UNSTARTED_DIRECT}"
+                    ),
+                    params![sid, at],
+                )?;
                 record_joiner(&tx, id, chat, user, at, true)?;
             }
             tx.execute(

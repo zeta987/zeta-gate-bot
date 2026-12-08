@@ -16,7 +16,7 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use self::raid::{RaidChat, raid_can_remove};
+use self::raid::RaidChat;
 use super::account::account_flag_with_profile;
 use super::capd::{CapClient, CapError};
 use super::health::CapHealth;
@@ -390,9 +390,9 @@ impl Verifier {
             members: &self.joining,
             key,
         };
-        if self.admit_raid_join(chat.id, user.id).await? {
-            return Ok(());
-        }
+        let raid_chat = self.raid_chat(chat.id);
+        let settlement = raid_chat.settlement.read().await;
+        let (mut raid, threshold) = self.admit_raid_join(&raid_chat, chat.id, user.id).await?;
         let (now, starts_in_baseline_second) = {
             let health = self.cap_health.lock().expect("cap health lock poisoned");
             let now = self.clock.unix_seconds();
@@ -435,42 +435,66 @@ impl Verifier {
         {
             safe(self.bot.delete_message(chat.id, prompt), "delete old prompt").await;
         }
-        let restricted = self
-            .bot
-            .restrict_chat_member(chat.id, user.id, &NO_PERMISSIONS, None)
-            .await;
-        let raid_chat = self.raid_chat(chat.id);
-        let settlement = raid_chat.settlement.read().await;
+        let restrict = || self.bot.restrict_chat_member(chat.id, user.id, &NO_PERMISSIONS, None);
+        let mut restricted = None;
+        if raid.is_none() {
+            restricted = Some(restrict().await);
+        }
         let joins = raid_chat.joins.lock().await;
-        if let Some(raid) = self.db.active_raid(chat.id).await? {
-            self.db
-                .record_raid_join(raid.id, chat.id, user.id, self.clock.unix_seconds())
-                .await?;
+        self.attach_new_raid(&mut raid, chat.id, user.id).await?;
+        let sid = random_token::<18>()?;
+        let name = user_name(user);
+        let new_session = NewSession {
+            sid: &sid,
+            kind: "direct",
+            chat_id: chat.id,
+            chat_title: chat.title.as_deref().unwrap_or_default(),
+            user_id: user.id,
+            user_name: &name,
+            now,
+            expires_at: now.saturating_add(self.settings.verify_timeout),
+            query_id: None,
+            user_chat_id: None,
+            restore_perms: restore.as_deref(),
+        };
+        if let Some(raid) = raid {
             drop(joins);
-            self.ban_raid_joiner(&raid, user.id, None).await?;
+            // A joiner Telegram will not remove stays muted under a session that the raid sweep retries.
+            let remove_or_mute = async {
+                if !self.ban_raid_joiner(&raid, user.id, None).await? {
+                    let persisted = self.db.create_raid_removal_session(new_session).await;
+                    if !matches!(restricted, Some(Ok(true))) {
+                        match restrict().await {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                tracing::warn!(chat_id = chat.id, user_id = user.id, "Telegram declined raid mute");
+                            }
+                            Err(error) => {
+                                tracing::warn!(chat_id = chat.id, user_id = user.id, %error, "raid mute failed");
+                            }
+                        }
+                    }
+                    persisted?;
+                }
+                Ok::<(), DbError>(())
+            };
+            if let Some(count) = threshold {
+                let (removal, announcement) =
+                    tokio::join!(remove_or_mute, self.announce_raid_start(&raid, Some(count)));
+                if let Err(error) = announcement {
+                    tracing::warn!(chat_id = chat.id, %error, "could not record raid announcement");
+                }
+                removal?;
+            } else {
+                remove_or_mute.await?;
+            }
             return Ok(());
         }
-        if let Err(error) = restricted {
+        if let Err(error) = restricted.expect("a join outside a raid attempts a verification mute") {
             tracing::error!(chat_id = chat.id, user_id = user.id, %error, "cannot restrict new member");
             return Ok(());
         }
-        let sid = random_token::<18>()?;
-        let name = user_name(user);
-        self.db
-            .create_session(NewSession {
-                sid: &sid,
-                kind: "direct",
-                chat_id: chat.id,
-                chat_title: chat.title.as_deref().unwrap_or_default(),
-                user_id: user.id,
-                user_name: &name,
-                now,
-                expires_at: now.saturating_add(self.settings.verify_timeout),
-                query_id: None,
-                user_chat_id: None,
-                restore_perms: restore.as_deref(),
-            })
-            .await?;
+        self.db.create_session(new_session).await?;
         drop(joins);
         drop(settlement);
         if starts_in_baseline_second {
@@ -1451,15 +1475,9 @@ impl Verifier {
         let second_strike = if direct_timeout {
             let raid_chat = self.raid_chat(session.chat_id);
             let _settlement = raid_chat.settlement.read().await;
-            let joins = raid_chat.joins.lock().await;
-            if let Some(raid) = self
-                .db
-                .active_raid(session.chat_id)
-                .await?
-                .filter(|raid| raid_can_remove(session, raid))
-            {
-                drop(joins);
-                self.remove_raid_session(&raid, session).await?;
+            let _joins = raid_chat.joins.lock().await;
+            if self.waits_for_raid_removal(session).await? {
+                // The raid sweep owns removal retries, including after the gate deadline.
                 return Ok(0);
             }
             if flags.is_none()

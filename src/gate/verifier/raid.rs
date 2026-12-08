@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use tokio::sync::RwLock;
 
-use super::{AsyncMutex, DbError, SendMessageOptions, Session, Verifier, safe, texts, transition_at};
+use super::{AsyncMutex, DbError, SendMessageOptions, Session, Verifier, safe, texts};
 use crate::db::Raid;
 
 const FIVE_MINUTES: i64 = 300;
@@ -31,11 +31,11 @@ fn distinct_joiners(joins: &VecDeque<(i64, i64)>, since: i64) -> usize {
         .len()
 }
 
-pub(super) fn raid_can_remove(session: &Session, raid: &Raid) -> bool {
+fn raid_can_remove(session: &Session, raid: &Raid) -> bool {
     session.kind == "direct"
         && session.active()
-        // New direct sessions stop at raid activation. Eligible existing sessions can share its second.
-        && session.created_at <= raid.started_at
+        // Eligible existing sessions can share the raid's first second.
+        && (session.created_at <= raid.started_at || session.raid_removal_pending())
         && session.user_chat_id.is_none()
         && session.page_token_hash.is_none()
 }
@@ -96,9 +96,12 @@ impl Verifier {
         Ok(false)
     }
 
-    pub(super) async fn admit_raid_join(&self, chat: i64, user: i64) -> Result<bool, DbError> {
-        let state = self.raid_chat(chat);
-        let _settlement = state.settlement.read().await;
+    pub(super) async fn admit_raid_join(
+        &self,
+        state: &RaidChat,
+        chat: i64,
+        user: i64,
+    ) -> Result<(Option<Raid>, Option<usize>), DbError> {
         let mut joins = state.joins.lock().await;
         let now = self.clock.unix_seconds();
         prune_joins(&mut joins, now);
@@ -114,36 +117,23 @@ impl Verifier {
             } else if five_minutes >= self.settings.raid_joins_per_5_minutes {
                 ("five_minutes", five_minutes)
             } else {
-                return Ok(false);
+                return Ok((None, None));
             };
             (self.db.open_raid(chat, now, trigger, Some(user)).await?, Some(count))
         };
-        drop(joins);
-        // The previous membership episode must not release the new one through a queued action.
-        let remove = async {
-            self.cancel_pending_permissions(chat, user, i64::MAX).await?;
-            if let Some(old) = self
-                .db
-                .active_session(chat, user)
-                .await?
-                .filter(|session| session.kind == "direct")
-                && self
-                    .db
-                    .transition(&old.sid, transition_at("cancelled", now, "rejoined"))
-                    .await?
-            {
-                self.delete_prompt(&old).await;
-            }
-            self.ban_raid_joiner(&raid, user, None).await
-        };
-        if threshold.is_some() {
-            let (removal, announcement) = tokio::join!(remove, self.announce_raid_start(&raid, threshold));
-            removal?;
-            announcement?;
-        } else {
-            remove.await?;
+        Ok((Some(raid), threshold))
+    }
+
+    pub(super) async fn attach_new_raid(&self, raid: &mut Option<Raid>, chat: i64, user: i64) -> Result<(), DbError> {
+        if raid.is_none()
+            && let Some(active) = self.db.active_raid(chat).await?
+        {
+            self.db
+                .record_raid_join(active.id, chat, user, self.clock.unix_seconds())
+                .await?;
+            *raid = Some(active);
         }
-        Ok(true)
+        Ok(())
     }
 
     pub(super) async fn start_rate_limited_raid(&self, chat: i64, user: i64) -> Result<(), DbError> {
@@ -165,25 +155,29 @@ impl Verifier {
         &self,
         raid: &Raid,
         user: i64,
-        in_flight_at: Option<i64>,
-    ) -> Result<(), DbError> {
+        session: Option<(&Session, i64)>,
+    ) -> Result<bool, DbError> {
         let until = self.clock.unix_seconds().saturating_add(RAID_REMOVAL_SECONDS);
         match self.bot.ban_chat_member(raid.chat_id, user, Some(until)).await {
-            Ok(true) => self.db.record_raid_removal(raid, user, in_flight_at).await?,
+            Ok(true) => {
+                self.db.record_raid_removal(raid, user, session).await?;
+                return Ok(true);
+            }
             Ok(false) => tracing::warn!(chat_id = raid.chat_id, user_id = user, "Telegram declined raid removal"),
             Err(error) => tracing::warn!(chat_id = raid.chat_id, user_id = user, %error, "raid removal failed"),
         }
-        Ok(())
+        Ok(false)
     }
 
     pub(super) async fn remove_raid_session(&self, raid: &Raid, session: &Session) -> Result<(), DbError> {
         let now = self.clock.unix_seconds();
-        if self.db.cancel_raid_session(raid, session, now).await? {
-            let (removal, ()) = tokio::join!(
-                self.ban_raid_joiner(raid, session.user_id, Some(now)),
-                self.delete_prompt(session)
-            );
-            removal?;
+        if self
+            .ban_raid_joiner(raid, session.user_id, Some((session, now)))
+            .await?
+        {
+            self.delete_prompt(session).await;
+        } else if !session.raid_removal_pending() {
+            self.db.mark_raid_removal_pending(session).await?;
         }
         Ok(())
     }
@@ -210,7 +204,7 @@ impl Verifier {
         self.db.finish_raid_notice(raid.id, message, retry_at).await
     }
 
-    async fn announce_raid_start(&self, raid: &Raid, threshold: Option<usize>) -> Result<(), DbError> {
+    pub(super) async fn announce_raid_start(&self, raid: &Raid, threshold: Option<usize>) -> Result<(), DbError> {
         let admin = async {
             if let Some(chat) = self.settings.admin_chat_id.filter(|&chat| chat != 0) {
                 let text = texts::raid_start_card(raid.chat_id, &raid.trigger, threshold);

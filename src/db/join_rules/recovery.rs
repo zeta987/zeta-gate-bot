@@ -1,5 +1,6 @@
 use rusqlite::{Connection, OptionalExtension, params};
 
+use super::pending::pending_ban;
 use super::pending::{current_pending_ban, queue_pending_ban_restore, remove_member_pending_bans, remove_pending_ban};
 use super::{Db, DbError, decode_rule};
 use crate::join_rules::JoinRule;
@@ -23,7 +24,6 @@ const OWNED_BY_HIT: &str = "b.banned_at=h.last_at AND b.by_id IS NULL AND (
     ))
 )";
 
-// The request identifies the ban. A successful retry can make it recent again.
 const LAST_BAN_APPLIED_AT: &str =
     "max(h.last_at,coalesce(h.last_raid_ban_at,h.last_at),coalesce(h.last_non_raid_ban_at,h.last_at))";
 
@@ -229,8 +229,25 @@ fn suspend_released_member_rules(
     ban: JoinRuleBan,
     now: i64,
     reason: &str,
+    pending: bool,
 ) -> rusqlite::Result<Vec<i64>> {
     let mut suspended = suspend_rules_for_member(conn, ban.chat, ban.user, now, reason)?;
+    if pending {
+        let mut stmt = conn.prepare_cached(
+            "UPDATE join_rules SET state='suspended',state_changed_at=max(state_changed_at,?5),suspension_reason=?6
+             WHERE state IN ('active','shadow') AND EXISTS (
+                 SELECT 1 FROM join_rule_pending_bans p WHERE (p.chat_id,p.user_id,p.rule_id,p.requested_at)=(?1,?2,?3,?4)
+                     AND (id=p.rule_id OR id IN (SELECT value FROM json_each(p.siblings)))
+                     AND (p.observed_at>shadow_since OR p.observed_at=shadow_since AND NOT owner_reobserved)
+             ) RETURNING id",
+        )?;
+        let args = params![ban.chat, ban.user, ban.rule_id, ban.banned_at, now, reason];
+        for id in stmt.query_map(args, |row| row.get(0))? {
+            suspended.push(id?);
+        }
+        remove_member_pending_bans(conn, ban.chat, ban.user, None)?;
+        return Ok(suspended);
+    }
     // An intent need not have a hit yet. It must still belong to this observation period.
     let current = conn
         .query_row(
@@ -422,9 +439,13 @@ impl Db {
                 queue_pending_ban_restore(&tx, ban, at)?;
             }
             let ban = pending.or(current_join_rule_ban(&tx, chat, user)?);
-            remove_member_pending_bans(&tx, chat, user, at)?;
+            let cleared = pending.is_none() && remove_member_pending_bans(&tx, chat, user, None)?;
             let Some(ban) = ban else {
-                tx.commit()?;
+                if cleared {
+                    tx.execute("DELETE FROM bans WHERE (chat_id,user_id)=(?1,?2)", [chat, user])?;
+                    tx.commit()?;
+                    return Ok(Some(Vec::new()));
+                }
                 return Ok(None);
             };
             if pending.is_none() {
@@ -436,7 +457,7 @@ impl Db {
                 )?;
             }
             settle_rule_release(&tx, ban.rule_id, chat, user, at)?;
-            let suspended = suspend_released_member_rules(&tx, ban, at, reason)?;
+            let suspended = suspend_released_member_rules(&tx, ban, at, reason, pending.is_some())?;
             tx.commit()?;
             Ok(Some(suspended))
         })
@@ -452,7 +473,13 @@ impl Db {
     ) -> Result<(), DbError> {
         self.call(move |conn| {
             // The native event supersedes the intent even if recording the new ban fails.
-            let superseded = remove_member_pending_bans(conn, chat, user, at)?;
+            let pending = pending_ban(conn, chat, user)?;
+            if let Some(pending) = &pending {
+                if pending.event_at > at {
+                    return Ok(());
+                }
+                remove_pending_ban(conn, pending.ban)?;
+            }
             conn.execute(
                 "INSERT INTO bans(chat_id,user_id,banned_at,by_id)
                  SELECT ?1,?2,?3,?4 WHERE EXISTS (
@@ -463,7 +490,7 @@ impl Db {
                  ) OR ?5 ON CONFLICT(chat_id,user_id) DO UPDATE SET banned_at=excluded.banned_at,by_id=excluded.by_id,
                      join_rule_id=NULL
                      WHERE bans.banned_at<=excluded.banned_at",
-                params![chat, user, at, actor, superseded],
+                params![chat, user, at, actor, pending.is_some()],
             )?;
             Ok(())
         })
@@ -483,17 +510,17 @@ impl Db {
                 return Ok(None);
             }
             let tx = conn.transaction()?;
-            let pending = current_pending_ban(&tx, chat, user)?;
-            let current = pending.or(current_join_rule_ban(&tx, chat, user)?);
-            let Some(ban) = current.filter(|ban| event_at > 0 && ban.banned_at <= event_at) else {
+            let pending = pending_ban(&tx, chat, user)?;
+            let current = pending.map(|row| row.ban).or(current_join_rule_ban(&tx, chat, user)?);
+            let join_at = pending.map(|row| row.event_at);
+            let Some(ban) = current.filter(|ban| event_at > 0 && join_at.unwrap_or(ban.banned_at) <= event_at) else {
                 return Ok(None);
             };
             if pending.is_some() {
                 queue_pending_ban_restore(&tx, ban, now)?;
-                remove_pending_ban(&tx, ban)?;
             }
             settle_rule_release(&tx, ban.rule_id, chat, user, now)?;
-            let suspended = suspend_released_member_rules(&tx, ban, now, reason)?;
+            let suspended = suspend_released_member_rules(&tx, ban, now, reason, pending.is_some())?;
             tx.commit()?;
             Ok(Some(suspended))
         })
@@ -509,12 +536,11 @@ impl Db {
     ) -> Result<Option<Vec<i64>>, DbError> {
         self.change_join_rules(move |conn| {
             let tx = conn.transaction()?;
-            let Some(ban) = current_pending_ban(&tx, chat, user)?.filter(|ban| ban.banned_at <= event_at) else {
+            let Some(pending) = pending_ban(&tx, chat, user)?.filter(|row| row.event_at <= event_at) else {
                 return Ok(None);
             };
-            remove_pending_ban(&tx, ban)?;
-            settle_rule_release(&tx, ban.rule_id, chat, user, event_at)?;
-            let suspended = suspend_released_member_rules(&tx, ban, event_at, reason)?;
+            settle_rule_release(&tx, pending.ban.rule_id, chat, user, event_at)?;
+            let suspended = suspend_released_member_rules(&tx, pending.ban, event_at, reason, true)?;
             tx.commit()?;
             Ok(Some(suspended))
         })

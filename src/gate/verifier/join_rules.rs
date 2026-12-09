@@ -1,9 +1,7 @@
 use std::sync::Arc;
 
 use crate::config::{JoinRulesMode, ModerationMode};
-use crate::db::join_rules::{
-    JoinRuleBan, JoinRuleBanSource, JoinSnapshot, LiveJoinRule, LiveJoinRuleState, PendingJoinRuleBan,
-};
+use crate::db::join_rules::{JoinRuleBan, JoinSnapshot, LiveJoinRule, LiveJoinRuleState, PendingJoinRuleBan};
 use crate::db::{PermissionAction, PermissionActionResult, Raid};
 use crate::join_rules::{derive_traits, is_holdout};
 use crate::learner::Trigger;
@@ -15,11 +13,10 @@ use super::{
     ButtonAction, DbError, InlineKeyboardMarkup, ProfileQueue, User, Verifier, button, prompt_options, texts, user_name,
 };
 
-const PENDING_RETRY_SECONDS: i64 = 60;
-
 #[derive(Clone, Copy)]
 pub(crate) struct JoinObservation<'a> {
     pub at: i64,
+    pub update_id: Option<i64>,
     pub queue: Option<&'a ProfileQueue>,
     pub learner: Option<&'a mpsc::Sender<Trigger>>,
 }
@@ -64,6 +61,7 @@ impl Verifier {
     }
 
     fn join_rule_enforcement_admin(&self, chat: i64, observation: JoinObservation<'_>) -> Option<i64> {
+        observation.update_id?;
         self.join_rule_enforcement_destination(chat)
             .filter(|_| observation.learner.is_some_and(|sender| !sender.is_closed()))
     }
@@ -179,7 +177,8 @@ impl Verifier {
         }
         self.record_join_rule_shadows(shadows, chat, user.id, observation.at)
             .await;
-        let Some(admin_chat) = admin_chat.filter(|_| !matching.is_empty()) else {
+        let Some((admin_chat, update_id)) = admin_chat.zip(observation.update_id).filter(|_| !matching.is_empty())
+        else {
             return JoinRuleOutcome::Continue;
         };
         let key = match self.db.join_rule_holdout_key(admin_chat, observation.at).await {
@@ -269,7 +268,7 @@ impl Verifier {
                     chat,
                     user.id,
                     self.clock.unix_seconds(),
-                    observation.at,
+                    (observation.at, update_id),
                     gate.restore,
                 )
                 .await
@@ -288,22 +287,12 @@ impl Verifier {
             };
             match self.bot.ban_chat_member(chat, user.id, None).await {
                 Ok(true) => {}
-                Ok(false) => {
-                    tracing::warn!(id, chat_id = chat, user_id = user.id, "Telegram declined join rule ban");
+                Ok(false) | Err(TgError { code: 400 | 403, .. }) => {
                     return self.refused_join_rule_ban(intent, JoinRuleOutcome::Continue).await;
                 }
                 Err(error) => {
-                    tracing::warn!(id, chat_id = chat, user_id = user.id, %error, "join rule ban failed");
-                    if !ambiguous_ban_error(&error) {
-                        return self.refused_join_rule_ban(intent, JoinRuleOutcome::Continue).await;
-                    }
-                    match self.pending_join_rule_ban_status(intent).await {
-                        Ok(Some(true)) => {}
-                        Ok(Some(false)) => {
-                            return self.refused_join_rule_ban(intent, JoinRuleOutcome::Continue).await;
-                        }
-                        Ok(None) | Err(_) => return JoinRuleOutcome::Unknown,
-                    }
+                    tracing::warn!(id, chat_id = chat, user_id = user.id, %error, "join rule ban status unknown");
+                    return JoinRuleOutcome::Unknown;
                 }
             }
             // A raid can open while the profile or Telegram response is pending. Settlement
@@ -338,7 +327,7 @@ impl Verifier {
                 Ok(reason) => reason,
                 Err(error) => {
                     tracing::error!(id, chat_id = chat, user_id = user.id, %error, "could not record accepted join rule ban after retries");
-                    return match self.bot.unban_chat_member(chat, user.id, true).await {
+                    let outcome = match self.bot.unban_chat_member(chat, user.id, true).await {
                         Ok(true) => self.refused_join_rule_ban(intent, JoinRuleOutcome::RolledBack).await,
                         Ok(false) => {
                             tracing::error!(
@@ -358,6 +347,12 @@ impl Verifier {
                             }
                         }
                     };
+                    if matches!(outcome, JoinRuleOutcome::RollbackFailed(_))
+                        && let Err(error) = self.db.set_review_delivery(intent, -1).await
+                    {
+                        tracing::error!(id, chat_id = chat, user_id = user.id, %error, "could not suppress rollback review card");
+                    }
+                    return outcome;
                 }
             };
             drop(ban_guard);
@@ -381,116 +376,6 @@ impl Verifier {
     pub(crate) async fn pending_join_rule_ban_status(&self, ban: JoinRuleBan) -> Result<Option<bool>, TgError> {
         let member = self.bot.get_chat_member(ban.chat, ban.user).await?;
         Ok(pending_ban_status(&member, ban.user))
-    }
-
-    async fn defer_pending_ban(
-        &self,
-        ban: JoinRuleBan,
-        delay: i64,
-        reason: impl std::fmt::Display,
-        before_rate_limited_reban: Option<&PendingJoinRuleBan>,
-    ) -> Result<(), DbError> {
-        let retry_at = self
-            .clock
-            .unix_seconds()
-            .saturating_add(delay.max(PENDING_RETRY_SECONDS));
-        let exhausted = self
-            .db
-            .retry_pending_join_rule_ban(ban, retry_at, before_rate_limited_reban)
-            .await?;
-        tracing::warn!(rule_id = ban.rule_id, chat_id = ban.chat, user_id = ban.user, %reason, exhausted,
-            "pending join rule ban could not be reconciled");
-        if exhausted && let Some(destination) = self.join_rule_notice_destination(ban.chat) {
-            let text = texts::join_rule_recovery_exhausted(ban.rule_id, ban.chat, ban.user);
-            let markup = InlineKeyboardMarkup {
-                inline_keyboard: vec![vec![button(
-                    texts::JOIN_RULE_UNBAN_BUTTON,
-                    ButtonAction::CallbackData(format!("ju:{}:{}:{}", ban.rule_id, ban.chat, ban.user)),
-                )]],
-            };
-            super::safe(
-                self.bot.send_message(destination, &text, prompt_options(&markup)),
-                "alert pending join ban",
-            )
-            .await;
-        }
-        Ok(())
-    }
-
-    async fn record_recovered_join_rule_ban(&self, pending: &PendingJoinRuleBan, user: &User) -> Result<(), DbError> {
-        let ban = pending.ban;
-        let reason = self
-            .db
-            .recover_pending_join_rule_ban(
-                pending,
-                user,
-                self.clock.unix_seconds(),
-                self.settings.join_rule_raid_ban_ceiling,
-                self.join_rule_notice_destination(ban.chat).is_some(),
-            )
-            .await?;
-        if let Some(reason) = reason {
-            self.announce_join_rule_suspensions(&[ban.rule_id], &reason).await;
-        }
-        Ok(())
-    }
-
-    async fn recover_present_joiner(
-        &self,
-        pending: &PendingJoinRuleBan,
-        member: &crate::tg::types::ChatMember,
-    ) -> Result<(), DbError> {
-        let ban = pending.ban;
-        let now = self.clock.unix_seconds();
-        if pending.reban_at.is_none()
-            && let Some(admin) = self.join_rule_enforcement_destination(ban.chat)
-            && !self
-                .db
-                .filter_active_join_rules(vec![ban.rule_id], ban.chat, ban.user, now)
-                .await?
-                .is_empty()
-            && !is_holdout(&self.db.join_rule_holdout_key(admin, now).await?, ban.chat, ban.user)
-        {
-            if let Some(reason) = self
-                .db
-                .check_raid_ban_ceiling(ban.rule_id, ban.chat, now, self.settings.join_rule_raid_ban_ceiling)
-                .await?
-            {
-                self.announce_join_rule_suspensions(&[ban.rule_id], &reason).await;
-            } else if let Some(claimed) = self.db.claim_pending_rule_reban(ban, now).await? {
-                // The durable claim prevents a second Telegram write after a lost response or a restart.
-                match self.bot.ban_chat_member(ban.chat, ban.user, None).await {
-                    Ok(true) => return self.record_recovered_join_rule_ban(&claimed, &member.user).await,
-                    Ok(false) => {}
-                    Err(error) if (400..500).contains(&error.code) && error.code != 429 => {}
-                    Err(error) => {
-                        // A 429 did not apply the ban, so a later sweep may safely try again.
-                        let before_rate_limited_reban = (error.code == 429).then_some(pending);
-                        return self
-                            .defer_pending_ban(ban, retry_delay_from_telegram(&error), error, before_rate_limited_reban)
-                            .await;
-                    }
-                }
-            } else {
-                return Ok(());
-            }
-        }
-        self.db.discard_pending_join_rule_ban(ban).await?;
-        if let Some(destination) = self.join_rule_notice_destination(ban.chat) {
-            let mention = texts::mention(ban.user, &user_name(&member.user));
-            let text = texts::join_rule_recovery_dismissed(
-                ban.rule_id,
-                ban.chat,
-                &mention,
-                super::is_verification_mute(member),
-            );
-            super::safe(
-                self.bot.send_message(destination, &text, Default::default()),
-                "alert unresolved joiner",
-            )
-            .await;
-        }
-        Ok(())
     }
 
     pub(super) async fn apply_join_rule_restore(
@@ -544,47 +429,46 @@ impl Verifier {
 
     pub(super) async fn sweep_pending_join_rule_bans(&self) -> Result<(), DbError> {
         for pending in self.db.due_pending_join_rule_bans(self.clock.unix_seconds()).await? {
-            let ban = pending.ban;
+            let PendingJoinRuleBan { ban, update_id, .. } = pending;
             let Some(_member) = self.try_user_lock(ban.chat, ban.user) else {
                 continue;
             };
-            let raid_chat = self.raid_chat(ban.chat);
-            let _settlement = raid_chat.settlement.read().await;
-            let _rule = self.join_rule_ban_lock(ban.rule_id).await;
-            if self.db.join_rule_ban_source(ban).await? != JoinRuleBanSource::Pending {
-                self.db.discard_pending_join_rule_ban(ban).await?;
-                continue;
-            }
-            let member = match self.bot.get_chat_member(ban.chat, ban.user).await {
-                Ok(member) if member.user.id == ban.user => member,
-                Ok(_) => {
-                    self.defer_pending_ban(ban, 0, "Telegram returned a different member", None)
-                        .await?;
-                    continue;
-                }
-                Err(error) => {
-                    self.defer_pending_ban(ban, retry_delay_from_telegram(&error), error, None)
-                        .await?;
-                    continue;
-                }
-            };
-            let result = match member.status.as_str() {
-                "kicked" if member.until_date == Some(0) => {
-                    self.record_recovered_join_rule_ban(&pending, &member.user).await
-                }
-                "kicked" if member.until_date.is_none() => {
-                    self.defer_pending_ban(ban, 0, "Telegram omitted the ban expiry", None)
-                        .await
-                }
-                "member" => self.recover_present_joiner(&pending, &member).await,
-                "restricted" if member.is_member => self.recover_present_joiner(&pending, &member).await,
-                _ => self.db.discard_pending_join_rule_ban(ban).await,
-            };
-            if let Err(error) = result {
-                self.defer_pending_ban(ban, 0, error, None).await?;
+            if let Err(error) = self.deliver_join_rule_review(ban, update_id).await {
+                tracing::warn!(chat_id = ban.chat, user_id = ban.user, %error, "could not process join rule review delivery");
             }
         }
         Ok(())
+    }
+
+    async fn deliver_join_rule_review(&self, ban: JoinRuleBan, update_id: i64) -> Result<(), DbError> {
+        let now = self.clock.unix_seconds();
+        let review = self.db.pending_review(ban.chat, ban.user).await?;
+        let Some(row) = review.filter(|p| p.ban == ban && p.update_id == update_id && (0..=now).contains(&p.retry_at))
+        else {
+            return Ok(());
+        };
+        let mut delay = (60_i64 << row.attempts.clamp(0, 6)).min(3600);
+        if let Some(destination) = self.join_rule_notice_destination(ban.chat).filter(|&id| id != 0) {
+            let stamp =
+                crate::bot::Dispatcher::join_rule_stamp([ban.rule_id, ban.chat, ban.user, ban.banned_at, update_id]);
+            let callback = |action| ButtonAction::CallbackData(format!("jx:{action}:{stamp}"));
+            let markup = InlineKeyboardMarkup {
+                inline_keyboard: vec![vec![
+                    button(texts::JOIN_REVIEW_BAN, callback("b")),
+                    button(texts::JOIN_REVIEW_RELEASE, callback("r")),
+                ]],
+            };
+            let text = texts::join_rule_review(ban.rule_id, ban.chat, ban.user);
+            match self.bot.send_message(destination, &text, prompt_options(&markup)).await {
+                Ok(msg) if msg.message_id > 0 && msg.chat.id == destination => {
+                    return self.db.set_review_delivery(ban, -1).await;
+                }
+                Ok(_) => {}
+                Err(error) => delay = delay.max(i64::try_from(error.retry_after.unwrap_or(0)).unwrap_or(i64::MAX)),
+            }
+        }
+        let due = self.clock.unix_seconds().saturating_add(delay);
+        self.db.set_review_delivery(ban, due).await
     }
 
     async fn record_join_rule_shadows(&self, ids: Vec<i64>, chat: i64, user: i64, at: i64) {
@@ -739,13 +623,6 @@ impl Verifier {
 
 fn ambiguous_ban_error(error: &TgError) -> bool {
     error.code == 0 || (500..600).contains(&error.code)
-}
-
-fn retry_delay_from_telegram(error: &TgError) -> i64 {
-    error
-        .retry_after
-        .and_then(|seconds| i64::try_from(seconds).ok())
-        .unwrap_or(0)
 }
 
 fn pending_ban_status(member: &crate::tg::types::ChatMember, user: i64) -> Option<bool> {

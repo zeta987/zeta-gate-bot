@@ -195,7 +195,11 @@ that matched records a shadow hit for recovery.
 Shadow and Off source groups only record would-be hits. Profile-dependent enforcement uses the join lookup budget
 and respects the Telegram rate-limit pause. An unavailable profile falls back to the ordinary gate. A late result
 can record a shadow hit. Profile capture requires the learner and a mode other than Off in the source chat.
-See [Moderation](moderation.md#learned-join-rules) for how the bot records and recovers pending bans.
+When Telegram's ban response is ambiguous, the bot leaves the verification mute in place and sends an admin
+review card. The bot makes no further automatic ban attempt for that join. A moderator's Ban action is recorded
+as a human ban, without rule hits or counters. Release can suspend the selected rule and the other rules that
+matched during their current observation periods. See [Moderation](moderation.md#learned-join-rules) for card
+delivery and how moderators resolve pending bans.
 
 A holdout that passes verification without a human approval immediately returns the rules that recorded that session's holdout
 to shadow across groups and sends a notice to the admin chat for each rule. A review opens for each matching rule

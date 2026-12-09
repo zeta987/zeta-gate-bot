@@ -214,6 +214,17 @@ impl Dispatcher {
                 return Ok(());
             }
         }
+        // A replayed or older join leaves the pending review row alone.
+        // A service twin carries no update ID, and its date can differ from the native join's by a few seconds.
+        if !was_in
+            && now_in
+            && let Some(row) = self.db.pending_review(chat.id, user.id).await?
+            && (event.date < row.event_at
+                || from_service_message && same_join_date(row.event_at, event.date)
+                || event.date == row.event_at && (row.update_id == 0 || update_id.unwrap_or_default() <= row.update_id))
+        {
+            return Ok(());
+        }
         if !from_service_message
             && self.settings.probe_delete_enabled_for(chat.id)
             && (was_in != now_in || crate::gate::permissions::permission_changed(&event.old_chat_member, new))
@@ -436,9 +447,7 @@ impl Dispatcher {
                     .members
                     .remove(&(chat.id, user.id));
                 if new.status == "left" && event.date > 0 && old.user.id == user.id {
-                    self.db
-                        .discard_pending_bans_after_leave(chat.id, user.id, event.date)
-                        .await?;
+                    self.db.disown_pending_gate_mute(chat.id, user.id, event.date).await?;
                 }
                 self.verifier.cancel_for_departure(chat.id, user.id).await?;
                 let voluntary = event.from.id == user.id
@@ -454,18 +463,23 @@ impl Dispatcher {
         if !now_in {
             return Ok(());
         }
+        let update_id = update_id.filter(|&id| id > 0);
         let superseded_restore = if event.date > 0 && event.old_chat_member.user.id == user.id {
             self.db
                 .discard_pending_bans_before_join(
                     chat.id,
                     user.id,
                     event.date,
+                    update_id,
                     new.is_member && crate::gate::permissions::is_verification_mute(new),
                 )
                 .await?
         } else {
             None
         };
+        if self.db.has_pending_join_rule_ban(chat.id, user.id).await? {
+            return Ok(());
+        }
         self.db
             .record_join(
                 chat.id,
@@ -535,6 +549,7 @@ impl Dispatcher {
         });
         let observation = (event.date > 0).then_some(JoinObservation {
             at: event.date,
+            update_id,
             queue: self.moderation.profile_queue.as_deref(),
             learner: self.learner.as_ref(),
         });

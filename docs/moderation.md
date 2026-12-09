@@ -173,41 +173,49 @@ number of additional rules. An open manual raid with rule bans gets an interim c
 24 hours thereafter. Both cards can lift bans still attributed to that raid, including bans made more than
 24 hours ago. The ordinary `/learned` buttons and private appeals remain available.
 
+Rule bans apply only when Telegram's join update reaches the bot first. A join the bot first learns of from the
+join service message gets the ordinary gate instead of a rule ban.
+
 The bot applies the verification mute before a permanent rule ban, including during a raid. If it
 cannot apply the mute, it skips the rule ban. It saves a pending ban in SQLite before asking Telegram
-to apply it. A refusal on the initial request, including a 429 rate limit, clears the record and resumes normal gate or raid
-handling. If the ban request times out or returns a server error, the bot checks membership once.
-It records a confirmed permanent ban or resumes normal join handling after a confirmed refusal.
-If the status is still unknown, the pending record is
-the only state for that join. The bot creates no gate or raid-removal session, sends no prompt, and makes
-no further permission or ban changes for that joiner. The same applies when a rollback response leaves
-the outcome unknown.
+to apply it. A false result or a Telegram 400 or 403 response clears the record and resumes ordinary gate or
+raid handling. An ambiguous result, including a timeout, 429 rate limit, server error or malformed response,
+leaves the verification mute in place. The bot opens no verification or raid-removal session for that join
+and sends no gate prompt. If Telegram accepts a ban but local recording fails, the bot tries to roll back the ban.
+A transport failure or a 5xx response during rollback leaves an open review and the sweep sends a review card.
+A definite rollback refusal sends the existing rollback alert.
 
-The pending-ban sweep continues after restart. For members still in the group, it checks that the rule
-can still enforce, including exemptions, holdout assignment and any administrator release. It can send
-one additional permanent ban request that may take effect. If that request gets a 429, the bot keeps
-the intent and can try again after Telegram's `retry_after` delay, with a minimum wait of 60 seconds.
-Other uncertain results defer the membership check. When the rule can no longer ban the member or the
-request gets a definite refusal, the bot clears the record and sends one alert to the admin chat. A member still under the
-verification mute stays muted. The alert asks an admin to unmute or remove that member in Telegram.
-There is no late gate prompt. The sweep clears the record for a member who left. The sweep allows up
-to six unresolved attempts, including 429 deferrals, spaced at least 60 seconds apart. When attempts run out, the bot sends one
-alert asking admins to check the member's status and decide what to do. After 30 days an exhausted
-record can be pruned. Any remaining verification mute stays in place. The permission queue restores a
-pending or recovered ban's bot-applied mute only after an administrator authorizes release. A newer join or an
-independently confirmed ban supersedes an older intent. A replay of the original join keeps its intent even if
-Telegram's clock is ahead. For a direct join with a pending intent, the bot checks live membership first. It only
-applies a missing verification mute to a member Telegram confirms is still in the group, saving their live permissions.
+The sweep delivers an ambiguous-ban review card to the separate `ADMIN_CHAT_ID`, including during a raid and
+after restart. Only card delivery is retried, starting at 60 seconds and doubling up to one hour. The sweep
+waits longer if Telegram requests a longer delay. It makes no membership lookup or member changes. A lost
+delivery acknowledgement can produce duplicate cards. They share one review, and a click on an already
+handled card returns an “Already handled” notification.
+Changing `ADMIN_CHAT_ID` makes cards already delivered to the old chat inactive. Resolve affected reviews with
+`/unban` or `/kick` in the source group, or use Telegram's native moderation controls.
 
-During join handling, a successful ban removes the join service message. Confirmed bans count toward
-the raid summary if their raid is still active. The bot sends individual notices for bans outside raids
-and for bans recovered after their raid has ended, regardless of how old the request is. A rate-limited
-notice is retried once after Telegram's retry delay. A raid's bulk-unban button only suspends a rule if
+The card's **Ban** and **Release** buttons require current ban rights in the source group. Ban makes one permanent
+ban request and records a confirmed ban under the clicking administrator. It does not count as a rule ban.
+An uncertain or refused request leaves the review available for the administrator to decide again. If Telegram
+accepts the ban and local recording fails, use `/unban` in the group to undo it. Release checks live membership,
+lifts a confirmed permanent ban or queues restoration of a verification mute the bot still owns, suspends the
+matching rules for their current observation periods, and grants the group-wide 24-hour join-rule exemption.
+
+An open review stays actionable after a departure and has no time limit. A qualifying native release or an
+independent ban can settle it. A processed, strictly newer join retires the older review, including for admin
+invites and admitted join requests. A higher Telegram update ID breaks a tie in the join timestamp when the open
+review has its originating update ID. A new direct join follows ordinary gate and rule handling and carries forward
+saved permissions only if the returning member still has the verification mute. While an older review is open,
+an equal or older direct join makes no Telegram call. For an unrecorded ban after a review closes, a group
+administrator can use `/unban <id>` or lift it in Telegram.
+
+During join handling, a successful rule ban removes the join service message. Confirmed rule bans count toward
+the raid summary if their raid is still active. The bot sends individual notices for rule bans outside raids.
+A rate-limited notice is retried once after Telegram's retry delay. A raid's bulk-unban button only suspends a rule if
 that raid still has a recorded or pending ban attributable to the rule.
 The notice's individual unban button requires current ban rights in the source group and a current ban attributed
 to the specified rule. The appeal card uses the same source-group authorization. The notice and the rule's `/learned`
 entry also offer bulk unban to admin-chat administrators. Bulk unban suspends the rule and considers its current
-bans whose latest ban time was within the previous 24 hours, including a recent re-ban of an older intent.
+bans and pending ban requests from the previous 24 hours.
 The bot checks the administrator's ban rights once per source group during the batch. The kept count includes
 independent moderator bans and bans the administrator
 lacks permission to lift. The result reports permission lookup failures separately and leaves those bans in place.
@@ -228,11 +236,12 @@ ban rights. Hits from before a rule's current shadow period are ignored. When th
 account within five seconds, the bot treats the pair as a kick and keeps the moderator-removal evidence.
 See [Pattern learner](pattern-learner.md#join-rules) for activation thresholds and automatic safeguards.
 
-An account with a current join-rule ban recorded in the previous 30 days can message the bot privately to appeal.
+An account with a current join-rule ban or pending ban request from the previous 30 days can message the bot
+privately to appeal. For an open review, the bot sends an appeal card only when Telegram reports the member's
+live status as `kicked` with `until_date = 0`.
 A private `/start` without a payload also initiates an appeal. The bot sends one card per current rule ban for each
 account and group, with a limit of one new card per account per 24 hours across groups. The card shows the account,
 group and rule criteria. A moderator with current ban rights in the source group can release that ban from the card.
-The card remains valid if the sweep records the same ban after the card was issued.
 Release clears its appeal so a later ban can be appealed under the same rate limit. The bot replies in the account's
 Telegram language or the source group's default if Telegram did not supply a language.
 

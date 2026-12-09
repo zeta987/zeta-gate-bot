@@ -146,9 +146,13 @@ impl Dispatcher {
                 data if data.starts_with("g:") => self.on_prompt_button(&query, data).await,
                 data if data.starts_with("k:") => self.on_kick_button(&query, data).await,
                 data if data.starts_with("ub:") => self.on_unban_button(&query, data).await,
-                data if data.starts_with("ju:") => self.on_join_rule_unban(&query, data).await,
+                data if data.starts_with("ju:") || data.starts_with("jp:") => {
+                    self.on_rule_member_action(&query, data, &data[..3]).await
+                }
                 data if data.starts_with("jb:") => self.on_join_rule_bulk_unban(&query, data).await,
-                data if data.starts_with("jp:") => self.on_join_rule_appeal_unban(&query, data).await,
+                data if data.starts_with("jx:b:") || data.starts_with("jx:r:") => {
+                    self.on_rule_member_action(&query, data, &data[..5]).await
+                }
                 data if data.starts_with("jr:") => self.on_join_rule_button(&query, data).await,
                 data if data.starts_with("mc:") => self.on_moderation_button(&query, data).await,
                 data if data.starts_with("pd:") => self.on_probe_button(&query, data).await,

@@ -37,3 +37,11 @@ Most ad accounts join, never post and never start verification. Learned rules th
 - **Holdout assignment.** It is one stable assignment per account and group, shared by all rules. A holdout pass moves every rule that matched that account back to shadow. Such a rule returns to active only if a human moderator removes that account within 24 hours; otherwise it is suspended.
 - **After a release.** A released member is exempt from every join rule in that group for 24 hours. A suspended rule can be sent back to shadow, which starts a fresh observation.
 - **During a raid.** Rule bans count toward a per-rule raid ceiling that suspends the rule. Per-ban admin notices are replaced by the raid summary.
+
+## Amendment (2026-12-09)
+
+When Telegram may have applied a learned join-rule ban, the bot makes no further automatic ban attempt for that join
+and leaves any verification mute in place. A source-group administrator can choose Ban or Release in the configured
+admin review chat. Ban is attributed to that administrator. Release restores permissions the bot still owns, lifts
+an applicable permanent ban, suspends matching rules for the current observation period, and grants the existing
+24-hour exemption.

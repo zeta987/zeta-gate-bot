@@ -166,7 +166,9 @@ impl TelegramApi for FixtureTelegram {
                 } else {
                     FIXTURE_SENT_ID_BASE + self.sends.fetch_add(1, Ordering::Relaxed) + 1
                 };
-                result["message_id"] = json!(id);
+                if result["message_id"].as_i64() != Some(0) {
+                    result["message_id"] = json!(id);
+                }
             }
             if let Some(id) = body["user_id"].as_i64() {
                 let mut banned = self.banned.lock().unwrap();

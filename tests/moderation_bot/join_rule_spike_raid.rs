@@ -116,13 +116,6 @@ fn assert_bans(fixture: &Fixture, expected: &[(i64, i64, Option<i64>)], context:
     assert_eq!(actual, expected, "{context}");
 }
 
-fn fail_rule_ban_lookup(fixture: &Fixture) {
-    fixture.api.wire.push_result(
-        "getChatMember",
-        Err(TgError::new(0, "fixture membership response lost")),
-    );
-}
-
 async fn join_with_ambiguous_raid_rule_ban(fixture: &Fixture, account: i64) {
     fixture.verifier.raid_on(CHAT).await.unwrap();
     fixture.clock.advance(Duration::from_secs(1));
@@ -130,7 +123,6 @@ async fn join_with_ambiguous_raid_rule_ban(fixture: &Fixture, account: i64) {
         .api
         .wire
         .push_result("banChatMember", Err(TgError::new(0, "fixture ban response lost")));
-    fail_rule_ban_lookup(fixture);
     join(fixture, account).await;
 }
 
@@ -512,7 +504,7 @@ async fn old_raid_end_control_releases_only_current_bans_attributed_to_that_raid
 }
 
 #[tokio::test]
-async fn stage7_recovered_ban_from_ended_raid_gets_its_own_notice() {
+async fn ambiguous_ban_from_ended_raid_gets_an_admin_review_card() {
     let (_dir, fixture, _conn) = raid_fixture("10", "50").await;
     let account = ACCOUNTS[0];
     *fixture.api.apply_ban_before_error.lock().unwrap() = Some(account);
@@ -520,13 +512,14 @@ async fn stage7_recovered_ban_from_ended_raid_gets_its_own_notice() {
     assert!(fixture.verifier.raid_off(CHAT).await.unwrap());
     fixture.clock.advance(Duration::from_secs(10 * 60));
     fixture.verifier.sweep_once().await.unwrap();
-    assert!(fixture.db.ban_record(CHAT, account).await.unwrap().is_some());
+    assert!(fixture.db.ban_record(CHAT, account).await.unwrap().is_none());
+    assert_eq!(fixture.calls("banChatMember").len(), 1);
     assert!(
         fixture
             .calls("sendMessage")
             .iter()
-            .any(|body| body["chat_id"] == CARD_CHAT && !buttons_with_prefix(body, "ju:").is_empty()),
-        "a confirmed permanent ban must be reachable after the raid card was sent"
+            .any(|body| body["chat_id"] == CARD_CHAT && buttons_with_prefix(body, "jx:").len() == 2),
+        "the pending decision must be reachable after the raid card was sent"
     );
 }
 

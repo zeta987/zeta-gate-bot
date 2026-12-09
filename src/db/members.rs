@@ -299,7 +299,7 @@ impl Db {
         let username = username.map(str::to_owned);
         self.call(move |conn| {
             // An accepted ban from another path replaces any older join-rule attempt independently of this write.
-            super::join_rules::remove_member_pending_bans(conn, chat_id, user_id, now)?;
+            super::join_rules::remove_member_pending_bans(conn, chat_id, user_id, Some(now))?;
             store_ban(conn, chat_id, user_id, &name, username.as_deref(), now, by_id)
         })
         .await

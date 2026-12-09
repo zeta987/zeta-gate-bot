@@ -1080,21 +1080,24 @@ pub(crate) fn join_rule_rollback_failed(id: i64, chat_id: i64, user: &str, user_
     )
 }
 
-pub(crate) fn join_rule_recovery_exhausted(id: i64, chat_id: i64, user_id: i64) -> String {
+pub(crate) const JOIN_REVIEW_BAN: &str = "永久封鎖";
+pub(crate) const JOIN_REVIEW_RELEASE: &str = "放行";
+pub(super) const JOIN_REVIEW_DECLINED: &str = "Telegram 未接受封鎖。";
+pub(super) const JOIN_REVIEW_UNKNOWN: &str = "無法確認封鎖是否生效。";
+pub(super) const JOIN_REVIEW_UNRECORDED: &str = "Telegram 已接受封鎖，但本機記錄失敗。若為誤判，請在群組使用 /unban。";
+pub(super) const JOIN_REVIEW_RELEASE_FAILED: &str = "無法完成放行，請確認成員狀態。";
+
+pub(crate) fn join_rule_review(rule: i64, chat: i64, user: i64) -> String {
     format!(
-        "⚠️ 群組 <code>{chat_id}</code> 的入群規則 #{id} 已用盡封鎖確認次數。請確認 {} 的成員狀態。\n\
-         若成員仍在群組且仍處於驗證禁言，請在 Telegram 手動解除禁言或移除成員。機器人會保留現有禁言。",
-        mention(user_id, &user_id.to_string())
+        "入群規則封鎖待處理\n群組 <code>{chat}</code>｜成員 <code>{user}</code>｜規則 #<code>{rule}</code>\n請確認是否永久封鎖或放行。"
     )
 }
 
-pub(crate) fn join_rule_recovery_dismissed(id: i64, chat_id: i64, user: &str, muted: bool) -> String {
-    let instruction = if muted {
-        "成員仍處於驗證禁言，請在 Telegram 手動解除禁言或移除成員。"
-    } else {
-        "成員仍在群組，請在 Telegram 確認是否應允許成員留下。"
-    };
-    format!("⚠️ 群組 <code>{chat_id}</code> 的入群規則 #{id} 已結束對 {user} 的封鎖確認。{instruction}")
+pub(super) fn join_rule_review_decided(actor: &str, ban: bool) -> String {
+    match ban {
+        true => format!("{actor} 已永久封鎖此成員。"),
+        false => format!("{actor} 已放行此成員，並給予 24 小時豁免。"),
+    }
 }
 
 pub(crate) fn join_rule_appeal(id: i64, user: &str, chat_id: i64, labels: &str) -> String {

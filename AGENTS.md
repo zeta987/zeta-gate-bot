@@ -87,6 +87,7 @@ mocks.
 | `ju:` | Join-rule ban notice unban |
 | `jb:` | Join-rule bulk unban, either the last 24 hours or a specific raid |
 | `jp:` | Join-rule appeal unban |
+| `jx:` | Ambiguous join-rule ban review: Ban or Release |
 
 A new button needs its own unused prefix.
 

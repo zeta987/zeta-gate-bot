@@ -491,6 +491,14 @@ pub(super) fn apply(conn: &mut Connection) -> rusqlite::Result<()> {
     if !has_column(&tx, "bans", "join_rule_id")? {
         tx.execute_batch("ALTER TABLE bans ADD COLUMN join_rule_id INTEGER")?;
     }
+    let has_pending_bans: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='join_rule_pending_bans')",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_pending_bans && !has_column(&tx, "join_rule_pending_bans", "join_update_id")? {
+        tx.execute_batch("ALTER TABLE join_rule_pending_bans ADD COLUMN join_update_id INTEGER")?;
+    }
     adopt_early_v3_labels(&tx)?;
     super::registry::adopt_confirmation_provenance(&tx)?;
     super::moderation::adopt_case_revisions(&tx)?;

@@ -489,35 +489,6 @@ impl Verifier {
     ) -> Result<DirectJoin, VerifierError> {
         let restrict = || self.bot.restrict_chat_member(chat.id, user.id, &NO_PERMISSIONS, None);
         if self.db.has_pending_join_rule_ban(chat.id, user.id).await? {
-            if let Some(live) = safe(self.bot.get_chat_member(chat.id, user.id), "read pending joiner").await
-                && live.user.id == user.id
-                && (live.status == "member" || live.status == "restricted" && live.is_member)
-                && !is_verification_mute(&live)
-            {
-                let now = self.clock.unix_seconds();
-                let restore = match self
-                    .db
-                    .moderation_mute(chat.id, user.id)
-                    .await?
-                    .filter(|(until, _)| *until > now)
-                {
-                    Some((_, restore)) => restore,
-                    None => restriction_snapshot(&live),
-                };
-                match restrict().await {
-                    Ok(true) => {
-                        self.db
-                            .remember_pending_gate_mute(chat.id, user.id, restore.as_deref())
-                            .await?
-                    }
-                    result => tracing::warn!(
-                        chat_id = chat.id,
-                        user_id = user.id,
-                        ?result,
-                        "could not mute rejoiner with a pending rule ban"
-                    ),
-                }
-            }
             return Ok(DirectJoin::RuleBanUnknown);
         }
         let sid = random_token::<18>()?;

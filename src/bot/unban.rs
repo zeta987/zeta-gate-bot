@@ -3,7 +3,7 @@ use std::collections::{HashMap, hash_map::Entry};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 
 use crate::config::ModerationMode;
-use crate::db::join_rules::JoinRuleBanSource;
+use crate::db::join_rules::{JoinRuleBan, JoinRuleBanSource};
 use crate::db::{BanRecord, DbError};
 use crate::learner_features::Event;
 use crate::tg::types::{
@@ -19,26 +19,28 @@ use super::texts;
 const BAN_PICKER_LIMIT: i64 = 10;
 
 pub(super) fn join_rule_appeal_unban_data(rule: i64, chat: i64, user: i64, banned_at: i64) -> String {
-    let stamp = [rule, chat, user, banned_at].map(i64::to_be_bytes);
-    format!("jp:{}", URL_SAFE_NO_PAD.encode(stamp.as_flattened()))
+    format!("jp:{}", Dispatcher::join_rule_stamp([rule, chat, user, banned_at]))
 }
 
-fn join_rule_unban_target(data: &str, prefix: &str) -> Option<(i64, i64, i64, Option<i64>)> {
+fn join_rule_unban_target(data: &str, prefix: &str) -> Option<(i64, i64, i64, Option<i64>, i64)> {
     let payload = data.strip_prefix(prefix)?;
-    let (rule, chat, user, stamp) = if prefix == "jp:" && !payload.contains(':') {
-        // The unpadded encoding of four i64 values is 43 bytes.
-        if payload.len() != 43 {
-            return None;
-        }
+    let review = prefix.starts_with("jx:");
+    let (rule, chat, user, stamp, update_id) = if review || (prefix == "jp:" && !payload.contains(':')) {
         let bytes = URL_SAFE_NO_PAD.decode(payload).ok()?;
-        let ([rule, chat, user, stamp], []) = bytes.as_chunks::<8>() else {
+        let ([rule, chat, user, stamp, rest @ ..], []) = bytes.as_chunks::<8>() else {
             return None;
+        };
+        let update_id = match (review, rest) {
+            (false, []) => 0,
+            (true, [id]) => i64::from_be_bytes(*id),
+            _ => return None,
         };
         (
             i64::from_be_bytes(*rule),
             i64::from_be_bytes(*chat),
             i64::from_be_bytes(*user),
             Some(i64::from_be_bytes(*stamp)),
+            update_id,
         )
     } else {
         let mut parts = payload.split(':');
@@ -48,9 +50,10 @@ fn join_rule_unban_target(data: &str, prefix: &str) -> Option<(i64, i64, i64, Op
         if parts.next().is_some() {
             return None;
         }
-        (rule, chat, user, None)
+        (rule, chat, user, None, 0)
     };
-    (rule > 0 && chat < 0 && user > 0).then_some((rule, chat, user, stamp))
+    (rule > 0 && chat < 0 && user > 0 && update_id >= 0 && (!review || stamp.is_some_and(|at| at > 0)))
+        .then_some((rule, chat, user, stamp, update_id))
 }
 
 fn join_rule_bulk_unban_target(data: &str) -> Option<(i64, Option<String>)> {
@@ -68,6 +71,10 @@ fn join_rule_bulk_unban_target(data: &str) -> Option<(i64, Option<String>)> {
 }
 
 impl Dispatcher {
+    pub(crate) fn join_rule_stamp<const N: usize>(fields: [i64; N]) -> String {
+        URL_SAFE_NO_PAD.encode(fields.map(i64::to_be_bytes).as_flattened())
+    }
+
     pub(super) async fn cmd_unban(&self, message: &Message, args: &str) -> HandlerResult {
         if !self.command_allowed(message) {
             return Ok(());
@@ -154,41 +161,67 @@ impl Dispatcher {
         Ok(())
     }
 
-    pub(super) async fn on_join_rule_unban(&self, query: &CallbackQuery, data: &str) -> HandlerResult {
-        self.on_join_rule_member_unban(query, data, "ju:").await
-    }
-
-    pub(super) async fn on_join_rule_appeal_unban(&self, query: &CallbackQuery, data: &str) -> HandlerResult {
-        self.on_join_rule_member_unban(query, data, "jp:").await
-    }
-
-    async fn on_join_rule_member_unban(&self, query: &CallbackQuery, data: &str, prefix: &str) -> HandlerResult {
+    pub(super) async fn on_rule_member_action(&self, query: &CallbackQuery, data: &str, prefix: &str) -> HandlerResult {
         let Some(message) =
             accessible_callback_message(query).filter(|message| self.settings.admin_chat_id == Some(message.chat.id))
         else {
             return self.reject_join_rule_unban(query).await;
         };
-        let Some((rule_id, chat_id, user_id, card_banned_at)) = join_rule_unban_target(data, prefix) else {
+        let Some((rule_id, chat_id, user_id, card_banned_at, update_id)) = join_rule_unban_target(data, prefix) else {
             return self.reject_join_rule_unban(query).await;
         };
         if query.from.id <= 0 || query.from.is_bot || !self.settings.chat_allowed(chat_id) {
             return self.reject_join_rule_unban(query).await;
         }
+        let review = prefix.starts_with("jx:");
+        let same_chat = review && chat_id == message.chat.id;
         let actor = texts::mention(query.from.id, &full_name(&query.from));
         let guard = self.verifier.user_lock(chat_id, user_id).await;
-        if !self.has_current_moderation_rights(chat_id, query.from.id).await {
+        if same_chat || !self.has_current_moderation_rights(chat_id, query.from.id).await {
             return self.reject_join_rule_unban(query).await;
+        }
+        if review {
+            let pending = self.db.pending_review(chat_id, user_id).await?;
+            let Some(row) = pending.filter(|p| {
+                p.ban.rule_id == rule_id && card_banned_at == Some(p.ban.banned_at) && p.update_id == update_id
+            }) else {
+                self.bot
+                    .answer_callback_query(&query.id, Some(texts::DONE), false)
+                    .await?;
+                return Ok(());
+            };
+            let ban = prefix == "jx:b:";
+            let failure = if ban {
+                self.ban_from_join_review(row.ban, query.from.id).await
+            } else {
+                let (status, _) = self.release_ban(chat_id, user_id, true, Some(row.owns_mute)).await?;
+                matches!(status, UnbanStatus::Failed).then_some(texts::JOIN_REVIEW_RELEASE_FAILED)
+            };
+            drop(guard);
+            if let Some(text) = failure {
+                return self.join_rule_callback(query, text).await;
+            }
+            let text = texts::join_rule_review_decided(&actor, ban);
+            let clear = InlineKeyboardMarkup::default();
+            let answer = self.bot.answer_callback_query(&query.id, None, false).await;
+            self.bot
+                .edit_message_text(message.chat.id, message.message_id, &text, Some(&clear))
+                .await?;
+            return answer.map(drop).map_err(Into::into);
         }
         let Some(ban) = self.db.join_rule_ban(rule_id, chat_id, user_id).await? else {
             return self.reject_join_rule_unban(query).await;
         };
         let source = self.db.join_rule_ban_source(ban).await?;
         let owned = matches!(source, JoinRuleBanSource::Rule | JoinRuleBanSource::Pending);
-        if !owned || (prefix == "jp:" && !self.db.has_join_rule_appeal(ban, card_banned_at).await?) {
+        if !owned {
             return self.reject_join_rule_unban(query).await;
         }
+        if prefix == "jp:" && !self.db.has_join_rule_appeal(ban, card_banned_at).await? {
+            return self.join_rule_callback(query, texts::LEARNER_STALE).await;
+        }
         let (status, target) = self
-            .release_ban(chat_id, user_id, source == JoinRuleBanSource::Pending)
+            .release_ban(chat_id, user_id, source == JoinRuleBanSource::Pending, None)
             .await?;
         drop(guard);
         if matches!(status, UnbanStatus::Failed) {
@@ -213,6 +246,18 @@ impl Dispatcher {
         answer?;
         edit?;
         Ok(())
+    }
+
+    async fn ban_from_join_review(&self, ban: JoinRuleBan, actor: i64) -> Option<&'static str> {
+        match self.bot.ban_chat_member(ban.chat, ban.user, None).await {
+            Ok(true) => {
+                let result = self.db.record_review_ban(ban, actor, self.clock.unix_seconds()).await;
+                result.err().map(|_| texts::JOIN_REVIEW_UNRECORDED)
+            }
+            Ok(false) => Some(texts::JOIN_REVIEW_DECLINED),
+            Err(error) if matches!(error.code, 400 | 403 | 429) => Some(texts::JOIN_REVIEW_DECLINED),
+            Err(_) => Some(texts::JOIN_REVIEW_UNKNOWN),
+        }
     }
 
     pub(super) async fn on_join_rule_bulk_unban(&self, query: &CallbackQuery, data: &str) -> HandlerResult {
@@ -285,7 +330,7 @@ impl Dispatcher {
             };
             if can_release {
                 match self
-                    .release_ban(ban.chat, ban.user, source == JoinRuleBanSource::Pending)
+                    .release_ban(ban.chat, ban.user, source == JoinRuleBanSource::Pending, None)
                     .await?
                     .0
                 {
@@ -348,7 +393,7 @@ impl Dispatcher {
     async fn unban(&self, chat: &Chat, user_id: i64, actor: &str) -> Result<String, DbError> {
         let chat_id = chat.id;
         let guard = self.verifier.user_lock(chat_id, user_id).await;
-        let (status, label) = self.release_ban(chat_id, user_id, false).await?;
+        let (status, label) = self.release_ban(chat_id, user_id, false, None).await?;
         drop(guard);
         Ok(match status {
             UnbanStatus::Failed => texts::unban_failed(&label),
@@ -368,6 +413,7 @@ impl Dispatcher {
         chat_id: i64,
         user_id: i64,
         pending_rule: bool,
+        review_owns_mute: Option<bool>,
     ) -> Result<(UnbanStatus, String), DbError> {
         let ban = self.db.ban_record(chat_id, user_id).await?;
         let label = ban
@@ -382,13 +428,14 @@ impl Dispatcher {
             (true, false)
         } else if let Some(member) = self.release_target_member(chat_id, user_id).await {
             let banned = member.status == "kicked";
-            if pending_rule && banned && member.until_date != Some(0) {
+            let verification_mute = member.is_member && crate::gate::permissions::is_verification_mute(&member);
+            let foreign = review_owns_mute.is_some_and(|owns| !owns || !verification_mute);
+            if (pending_rule && banned && member.until_date != Some(0))
+                || (foreign && member.is_member && member.status == "restricted")
+            {
                 return Ok((UnbanStatus::Failed, label));
             }
-            (
-                banned,
-                member.is_member && crate::gate::permissions::is_verification_mute(&member),
-            )
+            (banned, verification_mute)
         } else {
             return Ok((UnbanStatus::Failed, label));
         };

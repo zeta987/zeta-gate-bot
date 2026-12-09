@@ -652,12 +652,12 @@ async fn admin_unmute_finishes_verification_but_bot_updates_are_ignored() {
     let fx = Fixture::new().await;
     let session = fx.direct(None).await;
     fx.verifier
-        .on_member_changed(CHAT_ID, &member("member"), Some(BOT_ID))
+        .on_member_changed(CHAT_ID, &member("member"), Some(BOT_ID), false)
         .await
         .unwrap();
     assert_eq!(fx.active().await.sid, session.sid);
     fx.verifier
-        .on_member_changed(CHAT_ID, &member("member"), Some(7))
+        .on_member_changed(CHAT_ID, &member("member"), Some(7), true)
         .await
         .unwrap();
     let finished = fx.db.get_session(&session.sid).await.unwrap().unwrap();
@@ -1236,7 +1236,7 @@ async fn restores_admin_permissions_after_pass_and_respects_an_edit_during_verif
     let second = fx.direct(None).await;
     let until = NOW as i64 + 120;
     fx.verifier
-        .on_member_changed(CHAT_ID, &restriction(until), Some(7))
+        .on_member_changed(CHAT_ID, &restriction(until), Some(7), false)
         .await
         .unwrap();
     assert!(fx.verifier.finalize_pass(&second, None, None).await.unwrap());

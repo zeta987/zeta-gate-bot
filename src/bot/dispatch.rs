@@ -18,6 +18,7 @@ use crate::tg::update::{Update, UpdateKind};
 use crate::tg::{Bot, TgError};
 
 use super::commands::CommandThrottle;
+use super::join::JoinOrigins;
 use super::profile_attribution_test::TestAttribution;
 use super::{targets, texts};
 
@@ -44,6 +45,7 @@ pub struct Dispatcher {
     pub(super) clock: Arc<dyn Clock>,
     pub(super) moderation: Arc<Moderation>,
     seen: Arc<Mutex<HashMap<(i64, i64), Instant>>>,
+    pub(super) join_origins: Arc<Mutex<JoinOrigins>>,
     pub(super) throttle: Arc<Mutex<CommandThrottle>>,
     pub(super) learner_throttle: Arc<Mutex<CommandThrottle>>,
     pub(super) learner: Option<tokio::sync::mpsc::Sender<crate::learner::Trigger>>,
@@ -67,6 +69,7 @@ impl Dispatcher {
             clock,
             moderation,
             seen: Arc::default(),
+            join_origins: Arc::default(),
             throttle: Arc::default(),
             learner_throttle: Arc::default(),
             learner: None,
@@ -161,7 +164,10 @@ impl Dispatcher {
                 }
                 _ => Ok(()),
             },
-            UpdateKind::ChatMember(event) => self.on_chat_member(&event, update.update_id).await,
+            UpdateKind::ChatMember(event) => {
+                self.on_chat_member(*event, super::join::JoinSignal::ChatMember(update.update_id))
+                    .await
+            }
             UpdateKind::MyChatMember(event) => self.on_my_chat_member(&event).await,
             UpdateKind::ChatJoinRequest(event) => self.on_join_request(&event).await,
             UpdateKind::Other => Ok(()),
@@ -193,6 +199,9 @@ impl Dispatcher {
         }
         let group = is_group(&message.chat);
         if group {
+            if !edited && !message.new_chat_members.is_empty() {
+                self.on_service_joins(message).await?;
+            }
             let probing = self.settings.probe_delete_enabled_for(message.chat.id);
             let sweeps = self.settings.admin_chat_id.is_some()
                 && self.settings.chat_allowed(message.chat.id)

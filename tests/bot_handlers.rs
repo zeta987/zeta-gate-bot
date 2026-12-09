@@ -16,7 +16,10 @@ use zeta_gate::gate::policy::DAY;
 use zeta_gate::gate::verifier::Verifier;
 use zeta_gate::tg::{Bot, TelegramApi, TgError, testing::FakeTelegram, update::Update};
 
-const CHAT: i64 = -100777;
+#[path = "bot_handlers/join_gate.rs"]
+mod join_gate;
+
+const CHAT: i64 = -100111;
 const ADMIN: i64 = 7;
 const VETERAN: i64 = 20;
 const NEWBIE: i64 = 30;
@@ -52,21 +55,29 @@ struct Harness {
     dispatcher: Dispatcher,
     db: Db,
     api: Arc<TestTelegram>,
+    clock: Arc<TestClock>,
     id: i64,
 }
 
 impl Harness {
     async fn new() -> Self {
+        Self::with_config(Db::open(":memory:").await.unwrap(), &[]).await
+    }
+
+    async fn with_config(db: Db, overrides: &[(&str, &str)]) -> Self {
         let settings = Arc::new(
-            Settings::from_pairs([
-                ("BOT_TOKEN", "42:TEST"),
-                ("CAP_ADMIN_KEY", "test-admin-key"),
-                ("PUBLIC_BASE_URL", "https://gate.example.test"),
-                ("ALLOWED_CHAT_IDS", "-100777"),
-            ])
+            Settings::from_pairs(
+                [
+                    ("BOT_TOKEN", "42:TEST"),
+                    ("CAP_ADMIN_KEY", "test-admin-key"),
+                    ("PUBLIC_BASE_URL", "https://gate.example.test"),
+                    ("ALLOWED_CHAT_IDS", &CHAT.to_string()),
+                ]
+                .into_iter()
+                .chain(overrides.iter().copied()),
+            )
             .unwrap(),
         );
-        let db = Db::open(":memory:").await.unwrap();
         let api = Arc::new(TestTelegram::default());
         api.statuses.lock().unwrap().insert(ADMIN, "administrator");
         let bot = Bot::new(api.clone(), 42, "gate_bot");
@@ -94,7 +105,7 @@ impl Harness {
             settings.clone(),
             clock.clone(),
         ));
-        let dispatcher = Dispatcher::new(verifier, bot, db.clone(), settings, clock);
+        let dispatcher = Dispatcher::new(verifier, bot, db.clone(), settings, clock.clone());
         for (id, days, handle) in [
             (VETERAN, 100, Some("veteran")),
             (NEWBIE, 2, Some("adguy")),
@@ -115,6 +126,7 @@ impl Harness {
             dispatcher,
             db,
             api,
+            clock,
             id: 100,
         }
     }
@@ -224,7 +236,7 @@ impl Harness {
 }
 
 fn chat() -> Value {
-    json!({"id":CHAT,"type":"supergroup","title":"測試群"})
+    json!({"id":CHAT,"type":"supergroup","title":"Example Group"})
 }
 
 fn user(id: i64) -> Value {
@@ -598,7 +610,7 @@ async fn service_messages_are_deleted_and_disallowed_groups_are_left() {
     });
     h.update("my_chat_member", joined).await;
     assert_eq!(h.ids("leaveChat", "chat_id"), [-100765]);
-    assert_eq!(h.calls("sendMessage")[0]["text"], texts::NOT_ALLOWED_CHAT);
+    assert_eq!(h.calls("sendMessage").last().unwrap()["text"], texts::NOT_ALLOWED_CHAT);
 }
 
 #[tokio::test]

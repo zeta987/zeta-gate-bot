@@ -898,8 +898,9 @@ impl Verifier {
         chat_id: i64,
         member: &ChatMember,
         by_user_id: Option<i64>,
+        human_release: bool,
     ) -> Result<(), DbError> {
-        self.on_member_changed_with_holdout_reviews(chat_id, member, by_user_id, None)
+        self.on_member_changed_with_holdout_reviews(chat_id, member, by_user_id, human_release, None)
             .await
             .map(|_| ())
     }
@@ -909,6 +910,7 @@ impl Verifier {
         chat_id: i64,
         member: &ChatMember,
         by_user_id: Option<i64>,
+        human_release: bool,
         native_release: Option<NativeHoldoutRelease>,
     ) -> Result<bool, DbError> {
         if by_user_id == Some(self.bot.id) {
@@ -935,6 +937,40 @@ impl Verifier {
         match member.status.as_str() {
             "member" | "administrator" | "creator" => {
                 if native_release.is_some_and(|release| release.at < session.created_at) {
+                    return Ok(false);
+                }
+                if member.status == "member" && !human_release {
+                    match self.bot.get_chat_member(chat_id, user_id).await {
+                        Ok(live) if live.user.id == user_id && live.status == "member" => {
+                            self.db
+                                .set_restore(&session.sid, restriction_snapshot(&live).as_deref())
+                                .await?;
+                        }
+                        Ok(_) => return Ok(false),
+                        // Keep the last known restore permissions if the live lookup fails.
+                        Err(_) => {}
+                    }
+                    match self
+                        .bot
+                        .restrict_chat_member(chat_id, user_id, &NO_PERMISSIONS, None)
+                        .await
+                    {
+                        Ok(true) => tracing::info!(
+                            chat_id,
+                            user_id,
+                            ?by_user_id,
+                            sid = sid_prefix(&session.sid),
+                            "verification mute reapplied after non-human release"
+                        ),
+                        result => tracing::warn!(
+                            chat_id,
+                            user_id,
+                            ?by_user_id,
+                            sid = sid_prefix(&session.sid),
+                            ?result,
+                            "could not reapply verification mute after non-human release"
+                        ),
+                    }
                     return Ok(false);
                 }
                 let actor = by_user_id.map_or_else(|| "None".to_owned(), |id| id.to_string());

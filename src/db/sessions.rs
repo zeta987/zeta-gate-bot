@@ -251,6 +251,36 @@ impl Db {
         .await
     }
 
+    pub(crate) async fn has_join_request_for_episode(
+        &self,
+        chat_id: i64,
+        user_id: i64,
+        join_window: i64,
+    ) -> Result<bool, DbError> {
+        self.call(move |conn| {
+            conn.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM (
+                        SELECT kind, status, created_at FROM sessions WHERE chat_id=?1 AND user_id=?2
+                        ORDER BY created_at DESC, rowid DESC LIMIT 1
+                    ) request
+                    WHERE request.kind<>'direct' AND request.status IN ('pending','review','passed','admitted')
+                      -- A leave recorded before the request says nothing about this episode; a recorded
+                      -- join or departure at or after the request ends its exemption.
+                      AND NOT EXISTS (
+                        SELECT 1 FROM member_joins WHERE chat_id=?1 AND user_id=?2 AND joined_at>=request.created_at-?3
+                      )
+                      AND NOT EXISTS (
+                        SELECT 1 FROM member_departures WHERE chat_id=?1 AND user_id=?2 AND left_at>=request.created_at-?3
+                      )
+                )",
+                [chat_id, user_id, join_window],
+                |row| row.get(0),
+            )
+        })
+        .await
+    }
+
     pub async fn set_prompt(&self, sid: &str, message_id: i64) -> Result<(), DbError> {
         let sid = sid.to_owned();
         self.call(move |conn| {

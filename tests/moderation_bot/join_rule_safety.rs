@@ -567,7 +567,7 @@ async fn native_release_review_uses_the_event_time_when_updates_arrive_late() {
         .dispatch(Update::from_raw(json!({
             "update_id":402,"chat_member":{
                 "chat":group(CHAT),"from":user(ADMIN),"date":NOW+2,
-                "old_chat_member":{"status":"member","user":user(HOLDOUT)},
+                "old_chat_member":{"status":"administrator","user":user(HOLDOUT)},
                 "new_chat_member":{"status":"kicked","user":user(HOLDOUT)}
             }
         })))
@@ -583,13 +583,15 @@ async fn native_release_review_uses_the_event_time_when_updates_arrive_late() {
 async fn native_holdout_release(fixture: &Fixture, update_id: i64, at: i64, human: bool) {
     let mut actor = user(ADMIN);
     actor["is_bot"] = json!(!human);
+    // Promotions still open an untrusted-release review when the actor is a bot.
+    let status = if human { "member" } else { "administrator" };
     fixture
         .bot
         .dispatch(Update::from_raw(json!({
             "update_id":update_id,"chat_member":{
                 "chat":group(CHAT),"from":actor,"date":at,
                 "old_chat_member":{"status":"restricted","is_member":true,"user":user(HOLDOUT)},
-                "new_chat_member":{"status":"member","user":user(HOLDOUT)}
+                "new_chat_member":{"status":status,"user":user(HOLDOUT)}
             }
         })))
         .await;

@@ -674,6 +674,45 @@ async fn ambiguous_ban_can_be_confirmed_immediately_without_opening_the_gate() {
 }
 
 #[tokio::test]
+async fn service_first_unknown_rule_ban_survives_its_native_twin() {
+    let (_dir, fixture, conn, _rule) = setup().await;
+    lose_ban_response(&fixture);
+    fixture.api.wire.push_result(
+        "getChatMember",
+        Err(TgError::new(0, "fixture service-time membership unavailable")),
+    );
+    fixture.api.wire.push_result(
+        "getChatMember",
+        Err(TgError::new(0, "fixture membership response lost")),
+    );
+    let mut account = user(ACCOUNT);
+    account["first_name"] = json!("alice");
+    account["is_premium"] = json!(true);
+    fixture
+        .dispatch(
+            "message",
+            json!({"chat": group(CHAT), "from": account, "date": NOW, "message_id": 501, "new_chat_members": [account]}),
+        )
+        .await;
+    assert_eq!(pending_count(&conn), 1);
+    assert!(fixture.db.active_session(CHAT, ACCOUNT).await.unwrap().is_none());
+
+    join_at(&fixture, NOW + 1).await;
+    assert_eq!(pending_count(&conn), 1);
+    assert!(fixture.db.active_session(CHAT, ACCOUNT).await.unwrap().is_none());
+    assert_eq!(fixture.calls("banChatMember").len(), 1);
+    assert_eq!(fixture.calls("restrictChatMember").len(), 1);
+    let joins: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM member_joins WHERE chat_id=? AND user_id=?",
+            [CHAT, ACCOUNT],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(joins, 1);
+}
+
+#[tokio::test]
 async fn ambiguous_ban_survives_without_a_session_and_sweep_makes_it_actionable() {
     for action in ["bulk", "appeal", "/unban"] {
         let (_dir, fixture, conn, rule) = setup().await;

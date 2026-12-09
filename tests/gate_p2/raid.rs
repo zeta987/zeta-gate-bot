@@ -212,7 +212,7 @@ async fn five_minute_trigger_checks_pass_ratio_on_join() {
             let session = fx.db.active_session(CHAT_ID, id).await.unwrap().unwrap();
             if index == 0 {
                 fx.verifier
-                    .on_member_changed(CHAT_ID, &member("member"), Some(GATE_MODERATOR_ID))
+                    .on_member_changed(CHAT_ID, &member("member"), Some(GATE_MODERATOR_ID), true)
                     .await
                     .unwrap();
                 assert_eq!(fx.db.get_session(&session.sid).await.unwrap().unwrap().status, "passed");

@@ -87,6 +87,10 @@ An ordinary direct join that reaches the verification gate goes like this:
 4. The Cap widget solves its challenge through the proxy. The bot has capd verify the token and reads the risk markers.
 5. The bot passes, fails or sends the case to admin review. Permission changes that Telegram refuses are queued in SQLite and retried after 30 s, 2 min, 10 min and 30 min; if all of them fail, admins are asked to lift the mute by hand.
 
+The bot also treats the join service message as a join signal, so a join is still gated when Telegram's join update is lost, for example during an API outage. Whichever of the two arrives first starts the gate, and the member is gated once. The service message alone does not gate a member the bot saw in the group before the join with no recorded join, a member added by an admin, or a member whose join request the bot handled.
+
+Only a human admin with the right to restrict members releases a pending member by lifting the mute in Telegram. When another admin bot, an anonymous admin or an account without that right lifts it, the bot mutes the member again and verification continues; admins can still release the member with the button on the prompt. Promoting a pending member to administrator still ends verification.
+
 ## Development
 
 The toolchain is pinned to Rust 1.99.1 in `rust-toolchain.toml` (edition 2024), with `rustfmt`, `clippy` and `llvm-tools-preview`.

@@ -1,12 +1,70 @@
+use std::collections::HashMap;
+use std::time::Duration;
+
+use tokio::time::Instant;
+
 use crate::config::ModerationMode;
+use crate::db::DbError;
 use crate::db::join_rules::NativeHoldoutRelease;
 use crate::db::registry::RegistrySignal;
-use crate::gate::verifier::{JoinObservation, normalize_language_code};
+use crate::gate::verifier::{DirectJoin, JoinObservation, normalize_language_code};
 use crate::learner_features::{self, Event};
 use crate::tg::types::{CallbackQuery, ChatJoinRequest, ChatMember, ChatMemberUpdated, Message, SendMessageOptions};
 
 use super::dispatch::{Dispatcher, HandlerResult, is_group};
 use super::{targets, texts};
+
+const JOIN_SIGNAL_WINDOW_SECS: i64 = 5;
+// First-seen uses the bot clock while the service message carries Telegram's date, so allow for skew.
+const LONG_STANDING_MARGIN_SECS: i64 = 300;
+const JOIN_ORIGIN_TTL: Duration = Duration::from_secs(86_400);
+const MAX_JOIN_ORIGINS: usize = 50_000;
+
+#[derive(Clone, Copy)]
+pub(super) enum JoinSignal {
+    ChatMember(Option<i64>),
+    ServiceMessage,
+}
+
+#[derive(Clone, Copy)]
+enum JoinOrigin {
+    Service(i64),
+    Native,
+}
+
+#[derive(Default)]
+pub(super) struct JoinOrigins {
+    members: HashMap<(i64, i64), (JoinOrigin, Instant)>,
+}
+
+impl JoinOrigins {
+    fn remember(&mut self, key: (i64, i64), origin: JoinOrigin) {
+        if self.members.len() >= MAX_JOIN_ORIGINS && !self.members.contains_key(&key) {
+            self.members.retain(|_, (_, at)| at.elapsed() < JOIN_ORIGIN_TTL);
+            if self.members.len() >= MAX_JOIN_ORIGINS {
+                self.members.clear();
+            }
+        }
+        self.members.insert(key, (origin, Instant::now()));
+    }
+
+    fn observe_native(&mut self, key: (i64, i64)) -> Option<JoinOrigin> {
+        let previous = self
+            .members
+            .get(&key)
+            .filter(|(_, at)| at.elapsed() < JOIN_ORIGIN_TTL)
+            .map(|(origin, _)| *origin);
+        // A service marker outlives its native twin so a redelivered twin is skipped too; a leave clears it.
+        if !matches!(previous, Some(JoinOrigin::Service(_))) {
+            self.remember(key, JoinOrigin::Native);
+        }
+        previous
+    }
+}
+
+fn same_join_date(first: i64, second: i64) -> bool {
+    first.abs_diff(second) <= JOIN_SIGNAL_WINDOW_SECS as u64
+}
 
 pub(super) fn membership(member: &ChatMember) -> Option<bool> {
     match member.status.as_str() {
@@ -33,24 +91,136 @@ pub fn missing_rights(member: &ChatMember) -> Vec<&'static str> {
 }
 
 impl Dispatcher {
-    pub(super) async fn on_chat_member(&self, event: &ChatMemberUpdated, update_id: Option<i64>) -> HandlerResult {
-        let chat = &event.chat;
-        let new = &event.new_chat_member;
-        let user = &new.user;
-        if !is_group(chat) || !self.settings.chat_allowed(chat.id) || chat.id == 0 || user.id <= 0 {
+    pub(super) async fn on_service_joins(&self, message: &Message) -> HandlerResult {
+        if message.chat.kind != "supergroup" || !self.settings.chat_allowed(message.chat.id) {
             return Ok(());
         }
+        for user in &message.new_chat_members {
+            let event = ChatMemberUpdated {
+                chat: message.chat.clone(),
+                from: message.from.clone().unwrap_or_default(),
+                date: message.date,
+                old_chat_member: ChatMember {
+                    user: user.clone(),
+                    status: "left".into(),
+                    ..ChatMember::default()
+                },
+                new_chat_member: ChatMember {
+                    user: user.clone(),
+                    status: "member".into(),
+                    ..ChatMember::default()
+                },
+                ..ChatMemberUpdated::default()
+            };
+            self.on_chat_member(event, JoinSignal::ServiceMessage).await?;
+        }
+        Ok(())
+    }
+
+    // The caller holds the member lock through the live check and the join decision.
+    async fn skip_service_join(&self, event: &ChatMemberUpdated) -> Result<bool, DbError> {
+        let chat_id = event.chat.id;
+        let user_id = event.new_chat_member.user.id;
+        // Bots and members added by an admin never get a gate; the chat_member update alone handles them.
+        if event.new_chat_member.user.is_bot
+            || (event.from.id > 0 && event.from.id != user_id && self.verifier.is_admin(chat_id, event.from.id).await)
+        {
+            return Ok(true);
+        }
+        let since = event.date.saturating_sub(JOIN_SIGNAL_WINDOW_SECS);
+        if let Some(member) = self.db.get_member(chat_id, user_id).await? {
+            match member.source.as_deref() {
+                Some("join") if member.joined_at.is_some_and(|at| at >= since) => return Ok(true),
+                Some("seen")
+                    if self
+                        .db
+                        .member_meta(chat_id, user_id)
+                        .await?
+                        .first_seen
+                        .is_some_and(|at| at < event.date.saturating_sub(LONG_STANDING_MARGIN_SECS)) =>
+                {
+                    return Ok(true);
+                }
+                _ => {}
+            }
+        }
+        Ok(self
+            .db
+            .active_session(chat_id, user_id)
+            .await?
+            .is_some_and(|s| s.kind == "direct")
+            || self
+                .db
+                .has_join_request_for_episode(chat_id, user_id, JOIN_SIGNAL_WINDOW_SECS)
+                .await?)
+    }
+
+    pub(super) async fn on_chat_member(&self, mut event: ChatMemberUpdated, signal: JoinSignal) -> HandlerResult {
+        let chat = &event.chat;
+        let user_id = event.new_chat_member.user.id;
+        if !is_group(chat) || !self.settings.chat_allowed(chat.id) || chat.id == 0 || user_id <= 0 {
+            return Ok(());
+        }
+        let _guard = self.verifier.user_lock(chat.id, user_id).await;
+        let (from_service_message, update_id) = match signal {
+            JoinSignal::ChatMember(update_id) => (false, update_id),
+            JoinSignal::ServiceMessage => (true, None),
+        };
+        if from_service_message {
+            if self.skip_service_join(&event).await? {
+                return Ok(());
+            }
+            match self.bot.get_chat_member(chat.id, user_id).await {
+                Ok(mut live)
+                    if live.user.id == user_id
+                        && (live.status == "member" || (live.status == "restricted" && live.is_member)) =>
+                {
+                    live.user.is_bot |= event.new_chat_member.user.is_bot;
+                    event.new_chat_member = live;
+                }
+                Ok(_) => return Ok(()),
+                // Keep the synthetic member if Telegram cannot confirm the live status.
+                Err(_) => {}
+            }
+        }
+        let new = &event.new_chat_member;
+        let user = &new.user;
         let was_admin = matches!(event.old_chat_member.status.as_str(), "creator" | "administrator");
         let (Some(was_in), Some(now_in)) = (membership(&event.old_chat_member), membership(new)) else {
             return Ok(());
         };
-        let _guard = self.verifier.user_lock(chat.id, user.id).await;
-        if self.settings.probe_delete_enabled_for(chat.id)
+        if !from_service_message && !was_in && now_in {
+            let origin = self
+                .join_origins
+                .lock()
+                .expect("join origins lock poisoned")
+                .observe_native((chat.id, user.id));
+            if matches!(origin, Some(JoinOrigin::Service(at)) if same_join_date(at, event.date)) {
+                // If the request update was lost, via_join_request arrives too late to prevent the service gate.
+                return Ok(());
+            }
+            // A restart can lose the origin; use the active direct gate as a fallback.
+            if origin.is_none()
+                && self
+                    .db
+                    .active_session(chat.id, user.id)
+                    .await?
+                    .is_some_and(|session| session.kind == "direct")
+                && self.db.get_member(chat.id, user.id).await?.is_some_and(|member| {
+                    member.source.as_deref() == Some("join")
+                        && member.joined_at.is_some_and(|at| same_join_date(at, event.date))
+                })
+            {
+                return Ok(());
+            }
+        }
+        if !from_service_message
+            && self.settings.probe_delete_enabled_for(chat.id)
             && (was_in != now_in || crate::gate::permissions::permission_changed(&event.old_chat_member, new))
         {
             self.db.retire_member_probes(chat.id, user.id).await?;
         }
-        self.verifier.observe_permission_change(event).await?;
+        self.verifier.observe_permission_change(&event).await?;
         if !user.is_bot {
             let probe_kick = was_in
                 && !now_in
@@ -198,7 +368,7 @@ impl Dispatcher {
                 human: human_release,
             });
             self.verifier
-                .on_member_changed_with_holdout_reviews(chat.id, new, by_user, native_release)
+                .on_member_changed_with_holdout_reviews(chat.id, new, by_user, human_release, native_release)
                 .await?
         } else {
             false
@@ -260,6 +430,11 @@ impl Dispatcher {
                 }
             } else {
                 self.db.record_leave(chat.id, user.id).await?;
+                self.join_origins
+                    .lock()
+                    .expect("join origins lock poisoned")
+                    .members
+                    .remove(&(chat.id, user.id));
                 if new.status == "left" && event.date > 0 && old.user.id == user.id {
                     self.db
                         .discard_pending_bans_after_leave(chat.id, user.id, event.date)
@@ -363,9 +538,19 @@ impl Dispatcher {
             queue: self.moderation.profile_queue.as_deref(),
             learner: self.learner.as_ref(),
         });
-        self.verifier
+        let outcome = self
+            .verifier
             .start_direct_with_outcome(chat, user, Some(new), member_language, observation, superseded_restore)
             .await?;
+        if from_service_message && !matches!(outcome, DirectJoin::RestrictionFailed) {
+            self.join_origins
+                .lock()
+                .expect("join origins lock poisoned")
+                .remember((chat.id, user.id), JoinOrigin::Service(event.date));
+            if matches!(outcome, DirectJoin::Gate) {
+                tracing::info!(chat_id = chat.id, user_id = user.id, "join gated from service message");
+            }
+        }
         Ok(())
     }
 

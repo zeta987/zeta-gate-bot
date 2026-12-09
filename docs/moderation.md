@@ -218,7 +218,11 @@ A member released from a rule ban gets a 24-hour exemption from all join rules i
 rules match a ban, the bot records one ban hit and records shadow hits for the other matching rules. A successful
 unban, admin approval from the gate prompt, or a human legitimate or undo moderation decision suspends matching
 shadow or active rules across groups. Human approval of a held-out joiner, including a native release, suspends
-all matching rules immediately. A native unban can suspend the rules tied to the current rule ban, including when
+all matching rules immediately. Only a human with current restrict rights can pass a pending verification by lifting
+the mute in Telegram; when another admin bot or an anonymous admin lifts it, the bot mutes the joiner again and
+verification continues. If the bot never received a join request, for example because the update was lost, and an
+admin approves it, the join service message can still start the gate for that member; the member is released by
+passing Cap or by an admin's release button on the prompt. A native unban can suspend the rules tied to the current rule ban, including when
 an admin bot or an anonymous admin lifts it. For other native unbans, suspension requires a human with current
 ban rights. Hits from before a rule's current shadow period are ignored. When the same human bans and unbans an
 account within five seconds, the bot treats the pair as a kick and keeps the moderator-removal evidence.

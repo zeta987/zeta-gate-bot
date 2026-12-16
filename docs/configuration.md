@@ -122,15 +122,17 @@ The verification Mini App chooses its initial language from the signed `initData
 | Name | Default | Meaning |
 |---|---|---|
 | `LLM_MODE` | `off` | `off`, `shadow` or `assist`; see [Decision AI](decision-ai.md). |
-| `LLM_PROVIDER` | `openai` | Primary provider: `openai` or `gemini`. |
-| `LLM_FALLBACK_PROVIDER` | none | `openai` or `gemini`; must differ from `LLM_PROVIDER`. |
-| `LLM_DELETE_THRESHOLD` | `0.72` (openai), `0.92` (gemini) | Delete cut from 0 to 1 for the primary provider. |
+| `LLM_PROVIDER` | `gemini` | Primary provider, either `gemini` or `openai`. If you specify only a fallback, the other provider becomes primary. |
+| `LLM_FALLBACK_PROVIDER` | `openai` when both settings are omitted | Must differ from the primary. An empty value or specifying only the primary disables fallback. |
+| `LLM_DELETE_THRESHOLD` | `0.7942142` (gemini), `0.72` (openai) | Delete cut from 0 to 1 for the primary provider. Leave empty to use the calibrated default. |
 | `LLM_REVIEW_THRESHOLD` | `0.60` | Review cut for the primary provider; must not exceed the delete cut. The fallback always uses its own defaults. |
 | `OPENAI_API_KEY` | unset | Needed when OpenAI is the primary or the fallback, or for phrase and feature proposals from the pattern learner. |
 | `GEMINI_API_KEY` | unset | Needed when Gemini is the primary or the fallback. Sent in a header, never in the URL. |
 | `LLM_DAILY_CALLS` | `300` | Outbound calls per UTC day, all providers together. Cache hits are free. `0` or less makes no calls. |
-| `LLM_TIMEOUT_MS` | `1500` | Per-call deadline in milliseconds, clamped to 1 to 60000. The moderation layer waits at most 1.5 s in total for the AI, so values above 1500 gain nothing. |
+| `LLM_TIMEOUT_MS` | `1500` | Per-call deadline in milliseconds, clamped to 1 to 60000. One assessment allows one deadline per configured provider plus 250 ms in total for local work. |
 | `LLM_COMBINE` | `single` | Accepts `single`, `and`, `or` and `mean`, but only `single` is implemented; any other value logs a warning and runs one provider (plus the fallback). |
+
+To switch an existing installation, set `LLM_PROVIDER=gemini` and `LLM_FALLBACK_PROVIDER=openai`. Review any custom thresholds because they apply to the new primary. Set `LLM_FALLBACK_PROVIDER=` if the OpenAI key is for the learner only.
 
 If `LLM_MODE` is not `off` but the primary key is missing, the AI stays off and a warning is logged. A fallback without a usable key is dropped with a warning.
 

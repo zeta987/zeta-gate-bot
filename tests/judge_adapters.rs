@@ -137,8 +137,8 @@ fn openai_template() -> Value {
     serde_json::from_str(OPENAI_TEMPLATE).unwrap()
 }
 
-/// The Gemini request the eval sent (`prompts_v2.gemini_questions()`): the same question
-/// strings, each prefixed with the context and a blank line; no `criteria` on yes/no questions.
+/// Decision 2 uses the eval's three scoring questions, each prefixed
+/// with the context and a blank line. Yes/no questions have no `criteria`.
 fn gemini_expected(evidence: &Evidence) -> Value {
     let template = openai_template();
     let context = template["input"][0]["content"].as_str().unwrap();
@@ -157,26 +157,12 @@ fn gemini_expected(evidence: &Evidence) -> Value {
                     .collect();
                 json!({"type": "choice", "instructions": instructions, "criteria": criteria})
             }
-            "score" => {
-                let criteria: Vec<String> = question["levels"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|l| {
-                        format!(
-                            "{}: {}",
-                            l["label"].as_str().unwrap(),
-                            l["description"].as_str().unwrap()
-                        )
-                    })
-                    .collect();
-                json!({"type": "score", "instructions": instructions, "criteria": criteria})
-            }
+            "score" if name == "spam_level" => continue,
             other => panic!("unexpected question type {other}"),
         };
         questions.insert(name.to_owned(), entry);
     }
-    json!({"model": "gemini-decision-1", "input": evidence.to_text(), "questions": questions})
+    json!({"model": "gemini-decision-2", "input": evidence.to_text(), "questions": questions})
 }
 
 fn openai_answers(offer: f64, redirect: f64, ad: f64, scam: f64) -> Value {
@@ -209,10 +195,7 @@ fn gemini_answers(offer: f64, redirect: f64, ad: f64, scam: f64) -> Value {
             "contact_redirect": {"type": "noul", "noul": redirect, "confidence": redirect},
             "intent": {"type": "choice", "choice": "ad_or_resale", "confidence": ad, "probabilities": {
                 "warning_about_spam": 0.001, "scam_or_phishing": scam, "ad_or_resale": ad, "off_topic": 0.001
-            }},
-            "spam_level": {"type": "score", "score": 2.966, "confidence": 0.968,
-                           "legend": {"0": "Normal: ...", "3": "Clearly an ad: ..."},
-                           "probabilities": {"3": 0.968, "0": 0.0002}}
+            }}
         },
         "usage": {"total_input_tokens": 1398, "total_output_tokens": 0, "total_tokens": 1398}
     })
@@ -289,6 +272,14 @@ async fn openai_request_matches_the_documented_template_and_parses_the_min_rule(
     assert_eq!(data["mentions"], json!(["@example_seller"]));
     assert_eq!(data["links"], json!(["t.me/example_shop"]));
     assert_eq!(data["sender"], json!({"hours_since_join": 2, "group_messages": 1}));
+}
+
+#[test]
+fn gemini_accepts_noul_endpoints() {
+    for (offer, redirect, expected) in [(0.0, 1.0, 0.0), (1.0, 0.0, 0.0), (1.0, 1.0, 1.0)] {
+        let body = gemini_answers(offer, redirect, 1.0, 0.0);
+        assert_eq!(gemini::parse_response(&body), Ok(Answer::Spam(expected)));
+    }
 }
 
 #[tokio::test]

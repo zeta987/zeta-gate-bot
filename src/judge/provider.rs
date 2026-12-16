@@ -77,6 +77,10 @@ pub trait Provider: Send + Sync + 'static {
     /// Provider name used in verdicts, cache keys and usage rows (`openai`, `gemini`).
     fn name(&self) -> &'static str;
     fn model(&self) -> &'static str;
+    /// Cache identity of the question set sent by this adapter.
+    fn prompt_version(&self) -> &'static str {
+        super::prompt::PROMPT_VERSION
+    }
     /// One HTTP call without timeout, cache, budget or breaker (the guard adds those).
     fn call<'a>(&'a self, evidence: &'a Evidence) -> BoxFuture<'a, Result<Answer, Failure>>;
 }

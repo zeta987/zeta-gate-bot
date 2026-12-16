@@ -1,4 +1,4 @@
-//! Gemini Decisions API (`POST /v1beta/decisions`, `gemini-decision-1`).
+//! Gemini Decisions API (`POST /v1beta/decisions`, `gemini-decision-2`).
 //!
 //! The API has no system field and no JSON part: the shared context is prefixed to each
 //! question, and the evidence is serialised into the untrusted text `input`. The key goes in
@@ -8,12 +8,12 @@ use serde_json::{Map, Value, json};
 
 use super::prompt::{
     COMMERCIAL_OFFER, CONTACT_REDIRECT, CONTEXT, Evidence, INTENT, INTENT_CHOICES, Q_COMMERCIAL_OFFER,
-    Q_CONTACT_REDIRECT, Q_INTENT, Q_SPAM_LEVEL, SPAM_INTENTS, SPAM_LEVEL, SPAM_LEVELS, spam_probability,
+    Q_CONTACT_REDIRECT, Q_INTENT, SPAM_INTENTS, spam_probability,
 };
 use super::provider::{Answer, AuthHeader, BoxFuture, Failure, Provider, post_json};
 
 pub const NAME: &str = "gemini";
-pub const MODEL: &str = "gemini-decision-1";
+pub const MODEL: &str = "gemini-decision-2";
 pub const BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
 
 /// Error codes of an HTTP 400 input-safety block (decisions guide).
@@ -53,10 +53,6 @@ pub fn request_body(evidence: &Evidence) -> Value {
         .iter()
         .map(|(value, description)| ((*value).to_owned(), Value::from(*description)))
         .collect();
-    let levels: Vec<String> = SPAM_LEVELS
-        .iter()
-        .map(|(label, description)| format!("{label}: {description}"))
-        .collect();
     json!({
         "model": MODEL,
         "input": evidence.to_text(),
@@ -64,7 +60,6 @@ pub fn request_body(evidence: &Evidence) -> Value {
             COMMERCIAL_OFFER: {"type": "noul", "instructions": instructions(Q_COMMERCIAL_OFFER)},
             CONTACT_REDIRECT: {"type": "noul", "instructions": instructions(Q_CONTACT_REDIRECT)},
             INTENT: {"type": "choice", "instructions": instructions(Q_INTENT), "criteria": intent},
-            SPAM_LEVEL: {"type": "score", "instructions": instructions(Q_SPAM_LEVEL), "criteria": levels},
         },
     })
 }
@@ -128,6 +123,10 @@ impl Provider for Gemini {
 
     fn model(&self) -> &'static str {
         MODEL
+    }
+
+    fn prompt_version(&self) -> &'static str {
+        "v2-2026-12-04-no-spam-level"
     }
 
     fn call<'a>(&'a self, evidence: &'a Evidence) -> BoxFuture<'a, Result<Answer, Failure>> {

@@ -74,11 +74,11 @@ impl LlmProvider {
         }
     }
 
-    /// Operating cuts `(delete, review)` from the v2 decision eval (2026-12-04, newcomer messages).
+    /// Provider defaults `(delete, review)`. Gemini's delete cut uses the three-question evaluation.
     pub const fn default_cuts(self) -> (f32, f32) {
         match self {
             Self::OpenAi => (0.72, 0.60),
-            Self::Gemini => (0.92, 0.60),
+            Self::Gemini => (0.794_214_2, 0.60),
         }
     }
 }
@@ -170,7 +170,7 @@ pub struct Settings {
     pub llm_combine: LlmCombine,
     /// Asked only when the primary times out, fails in transport, or answers 5xx or 429.
     pub llm_fallback_provider: Option<LlmProvider>,
-    /// Delete cut for the primary provider's verdicts (default from its v2 eval cuts).
+    /// Delete cut for the primary provider's verdicts.
     pub llm_delete_threshold: f32,
     /// Review cut for the primary provider's verdicts; below it the verdict counts as clean.
     pub llm_review_threshold: f32,
@@ -437,24 +437,24 @@ impl Settings {
         }
 
         let providers = [("openai", LlmProvider::OpenAi), ("gemini", LlmProvider::Gemini)];
-        let llm_provider = mode(
-            "LLM_PROVIDER",
-            optional("LLM_PROVIDER")?,
-            LlmProvider::OpenAi,
-            &providers,
-            "openai or gemini",
-        )?;
-        let llm_fallback_provider = optional("LLM_FALLBACK_PROVIDER")?
-            .map(|value| {
-                mode(
-                    "LLM_FALLBACK_PROVIDER",
-                    Some(value),
-                    llm_provider,
-                    &providers,
-                    "openai or gemini",
-                )
-            })
-            .transpose()?;
+        let primary = optional("LLM_PROVIDER")?;
+        // Only install the default pair when neither provider was specified. An empty fallback disables it.
+        let llm_fallback_provider = match lookup("LLM_FALLBACK_PROVIDER")?.as_deref() {
+            None if primary.is_none() => Some(LlmProvider::OpenAi),
+            None | Some("") => None,
+            Some(value) => Some(parse_mode(
+                "LLM_FALLBACK_PROVIDER",
+                value,
+                &providers,
+                "openai or gemini",
+            )?),
+        };
+        // Older configurations could select Gemini as fallback with an implicit OpenAI primary.
+        let default_primary = match llm_fallback_provider {
+            Some(LlmProvider::Gemini) => LlmProvider::OpenAi,
+            _ => LlmProvider::Gemini,
+        };
+        let llm_provider = mode("LLM_PROVIDER", primary, default_primary, &providers, "openai or gemini")?;
         if llm_fallback_provider == Some(llm_provider) {
             return Err(SettingsError::Invalid {
                 name: "LLM_FALLBACK_PROVIDER",
@@ -1399,22 +1399,56 @@ mod tests {
         assert!(settings.group_language_overrides.is_empty());
         assert_eq!(settings.admin_chat_id, None);
         assert_eq!(settings.llm_mode, LlmMode::Off);
-        assert_eq!(settings.llm_provider, LlmProvider::OpenAi);
+        assert_eq!(settings.llm_provider, LlmProvider::Gemini);
         assert_eq!(settings.llm_combine, LlmCombine::Single);
         assert_eq!(settings.llm_daily_calls, 300);
         assert_eq!(settings.llm_timeout_ms, 1500);
         assert_eq!(settings.openai_api_key, None);
         assert_eq!(settings.gemini_api_key, None);
-        assert_eq!(settings.llm_fallback_provider, None);
-        assert_eq!(settings.llm_delete_threshold, 0.72);
+        assert_eq!(settings.llm_fallback_provider, Some(LlmProvider::OpenAi));
+        assert_eq!(settings.llm_delete_threshold, 0.794_214_2);
         assert_eq!(settings.llm_review_threshold, 0.60);
+    }
+
+    #[test]
+    fn judge_provider_overrides_preserve_single_and_fallback_only_configurations() {
+        use LlmProvider::{Gemini, OpenAi};
+
+        for (pairs, primary, fallback) in [
+            (&[("LLM_PROVIDER", "openai")][..], OpenAi, None),
+            (&[("LLM_PROVIDER", "gemini")][..], Gemini, None),
+            (&[("LLM_FALLBACK_PROVIDER", "")][..], Gemini, None),
+            (&[("LLM_FALLBACK_PROVIDER", "openai")][..], Gemini, Some(OpenAi)),
+            (&[("LLM_FALLBACK_PROVIDER", " gemini ")][..], OpenAi, Some(Gemini)),
+        ] {
+            let settings = load(pairs).unwrap();
+            assert_eq!(settings.llm_provider, primary, "{pairs:?}");
+            assert_eq!(settings.llm_fallback_provider, fallback, "{pairs:?}");
+            assert_eq!(
+                (settings.llm_delete_threshold, settings.llm_review_threshold),
+                primary.default_cuts(),
+                "{pairs:?}"
+            );
+        }
+        for provider in ["openai", "gemini"] {
+            assert!(matches!(
+                load(&[("LLM_PROVIDER", provider), ("LLM_FALLBACK_PROVIDER", provider)]),
+                Err(SettingsError::Invalid {
+                    name: "LLM_FALLBACK_PROVIDER",
+                    ..
+                })
+            ));
+        }
     }
 
     #[test]
     fn judge_cuts_default_per_provider_and_reject_bad_values() {
         let gemini = load(&[("LLM_PROVIDER", "gemini"), ("LLM_FALLBACK_PROVIDER", "openai")]).unwrap();
         assert_eq!(gemini.llm_fallback_provider, Some(LlmProvider::OpenAi));
-        assert_eq!((gemini.llm_delete_threshold, gemini.llm_review_threshold), (0.92, 0.60));
+        assert_eq!(
+            (gemini.llm_delete_threshold, gemini.llm_review_threshold),
+            (0.794_214_2, 0.60)
+        );
         let custom = load(&[
             ("LLM_FALLBACK_PROVIDER", " gemini "),
             ("LLM_DELETE_THRESHOLD", "0.8"),
@@ -1423,17 +1457,13 @@ mod tests {
         .unwrap();
         assert_eq!(custom.llm_fallback_provider, Some(LlmProvider::Gemini));
         assert_eq!((custom.llm_delete_threshold, custom.llm_review_threshold), (0.8, 0.5));
-        assert_eq!(
-            load(&[("LLM_FALLBACK_PROVIDER", "")]).unwrap().llm_fallback_provider,
-            None
-        );
         for (pairs, key) in [
-            (&[("LLM_FALLBACK_PROVIDER", "openai")][..], "LLM_FALLBACK_PROVIDER"),
+            (&[("LLM_PROVIDER", "claude")][..], "LLM_PROVIDER"),
             (&[("LLM_FALLBACK_PROVIDER", "claude")][..], "LLM_FALLBACK_PROVIDER"),
             (&[("LLM_DELETE_THRESHOLD", "1.2")][..], "LLM_DELETE_THRESHOLD"),
             (&[("LLM_DELETE_THRESHOLD", "NaN")][..], "LLM_DELETE_THRESHOLD"),
             (&[("LLM_REVIEW_THRESHOLD", "-0.1")][..], "LLM_REVIEW_THRESHOLD"),
-            (&[("LLM_REVIEW_THRESHOLD", "0.9")][..], "LLM_REVIEW_THRESHOLD"),
+            (&[("LLM_REVIEW_THRESHOLD", "0.80")][..], "LLM_REVIEW_THRESHOLD"),
         ] {
             assert!(
                 matches!(load(pairs), Err(SettingsError::Invalid { name, .. }) if name == key),

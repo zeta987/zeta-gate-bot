@@ -1,4 +1,4 @@
-//! Optional decision-AI second opinion (OpenAI Decisions, Gemini Decisions).
+//! Optional decision-AI second opinion (Gemini and OpenAI).
 //!
 //! The trait and data types connect moderation to the provider adapters.
 
@@ -71,7 +71,7 @@ pub struct Cuts {
 }
 
 impl Cuts {
-    /// The v2 eval cuts for a vendor (OpenAI 0.72 / 0.60, Gemini 0.92 / 0.60).
+    /// The provider's default cuts without any primary overrides.
     pub fn vendor_default(provider: LlmProvider) -> Self {
         let (delete, review) = provider.default_cuts();
         Self { delete, review }
@@ -79,7 +79,7 @@ impl Cuts {
 }
 
 /// The cuts for the provider named in a [`JudgeOutcome::Verdict`]: the configured
-/// `LLM_DELETE_THRESHOLD` / `LLM_REVIEW_THRESHOLD` for the primary, the vendor's v2 cuts for the
+/// `LLM_DELETE_THRESHOLD` / `LLM_REVIEW_THRESHOLD` for the primary, the provider's defaults for the
 /// fallback, `None` for any other name.
 pub fn cuts_for(settings: &Settings, provider: &str) -> Option<Cuts> {
     if provider == settings.llm_provider.name() {
@@ -147,7 +147,6 @@ pub fn build(settings: &Settings, db: Db, clock: Arc<dyn Clock>, http: reqwest::
         let cuts = cuts_for(settings, adapter.name()).expect("configured providers have cuts");
         Guard::new(adapter, cuts, db.clone(), clock.clone(), limits)
     };
-    let primary_guard = guard(primary_adapter);
     let fallback = settings.llm_fallback_provider.and_then(|fallback| {
         let adapter = adapter(settings, fallback, &http);
         if adapter.is_none() {
@@ -161,13 +160,16 @@ pub fn build(settings: &Settings, db: Db, clock: Arc<dyn Clock>, http: reqwest::
     tracing::info!(
         mode = ?settings.llm_mode,
         provider = primary.name(),
+        model = primary_adapter.model(),
         fallback = fallback.as_ref().map(|adapter| adapter.name()),
+        fallback_model = fallback.as_ref().map(|adapter| adapter.model()),
         delete = settings.llm_delete_threshold,
         review = settings.llm_review_threshold,
         daily_calls = settings.llm_daily_calls,
         timeout_ms = limits.timeout.as_millis() as u64,
         "decision judge enabled"
     );
+    let primary_guard = guard(primary_adapter);
     Some(match fallback {
         Some(secondary) => Arc::new(Fallback::new(primary_guard, guard(secondary))),
         None => Arc::new(Single::new(primary_guard)),
@@ -202,27 +204,28 @@ mod tests {
 
     #[tokio::test]
     async fn the_judge_is_built_only_when_enabled_with_the_primary_key() {
-        assert!(built(&[("OPENAI_API_KEY", "sk-example")]).await.is_none());
+        let gemini = ("GEMINI_API_KEY", "g-example");
+        let openai = ("OPENAI_API_KEY", "sk-example");
+        assert!(built(&[gemini, openai]).await.is_none());
         assert!(built(&[("LLM_MODE", "assist")]).await.is_none());
+        assert!(built(&[("LLM_MODE", "assist"), openai]).await.is_none());
         assert!(
-            built(&[("LLM_MODE", "assist"), ("GEMINI_API_KEY", "g-example")])
+            built(&[("LLM_MODE", "assist"), ("GEMINI_API_KEY", "bad\nkey")])
                 .await
                 .is_none()
         );
-        assert!(
-            built(&[("LLM_MODE", "assist"), ("OPENAI_API_KEY", "bad\nkey")])
-                .await
-                .is_none()
-        );
-        assert!(
-            built(&[("LLM_MODE", "shadow"), ("OPENAI_API_KEY", "sk-example")])
-                .await
-                .is_some()
-        );
+        assert!(built(&[("LLM_MODE", "shadow"), gemini]).await.is_some());
+        assert!(built(&[("LLM_MODE", "assist"), gemini, openai]).await.is_some());
+        let invalid_openai_primary = [
+            ("LLM_MODE", "assist"),
+            ("LLM_PROVIDER", "openai"),
+            ("OPENAI_API_KEY", "bad\nkey"),
+        ];
+        assert!(built(&invalid_openai_primary).await.is_none());
         let fallback_without_key = [
             ("LLM_MODE", "assist"),
             ("LLM_FALLBACK_PROVIDER", "gemini"),
-            ("OPENAI_API_KEY", "sk-example"),
+            openai,
             ("LLM_COMBINE", "mean"),
         ];
         assert!(built(&fallback_without_key).await.is_some());
@@ -230,15 +233,15 @@ mod tests {
             ("LLM_MODE", "assist"),
             ("LLM_PROVIDER", "gemini"),
             ("LLM_FALLBACK_PROVIDER", "openai"),
-            ("OPENAI_API_KEY", "sk-example"),
-            ("GEMINI_API_KEY", "g-example"),
+            openai,
+            gemini,
         ];
         assert!(built(&gemini_primary).await.is_some());
     }
 
     #[test]
     fn verdict_cuts_follow_the_provider_that_answered() {
-        let single = settings(&[]);
+        let single = settings(&[("LLM_PROVIDER", "openai")]);
         assert_eq!(
             cuts_for(&single, "openai"),
             Some(Cuts {
@@ -248,6 +251,15 @@ mod tests {
         );
         assert_eq!(cuts_for(&single, "gemini"), None);
         assert_eq!(cuts_for(&single, "fake"), None);
+        let defaults = settings(&[("LLM_DELETE_THRESHOLD", "0.8"), ("LLM_REVIEW_THRESHOLD", "0.5")]);
+        assert_eq!(
+            cuts_for(&defaults, "gemini"),
+            Some(Cuts {
+                delete: 0.8,
+                review: 0.5
+            })
+        );
+        assert_eq!(cuts_for(&defaults, "openai"), cuts_for(&single, "openai"));
         let fallback = settings(&[("LLM_FALLBACK_PROVIDER", "gemini"), ("LLM_DELETE_THRESHOLD", "0.8")]);
         assert_eq!(
             cuts_for(&fallback, "openai"),
@@ -259,7 +271,7 @@ mod tests {
         assert_eq!(
             cuts_for(&fallback, "gemini"),
             Some(Cuts {
-                delete: 0.92,
+                delete: 0.794_214_2,
                 review: 0.60
             })
         );

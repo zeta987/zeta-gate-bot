@@ -5,9 +5,10 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
-use wiremock::matchers::path;
+use wiremock::matchers::{body_partial_json, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 use zeta_gate::clock::TestClock;
+use zeta_gate::config::LlmProvider;
 use zeta_gate::db::Db;
 use zeta_gate::judge::combine::{Fallback, Single};
 use zeta_gate::judge::gemini::Gemini;
@@ -55,13 +56,9 @@ impl Harness {
 
     fn gemini(&self, base: &str) -> Guard {
         let provider = Gemini::new(reqwest::Client::new(), &format!("{base}/v1beta"), "example-gemini").unwrap();
-        let cuts = Cuts {
-            delete: 0.92,
-            review: 0.60,
-        };
         Guard::new(
             Arc::new(provider),
-            cuts,
+            Cuts::vendor_default(LlmProvider::Gemini),
             self.db.clone(),
             Arc::new(self.clock.clone()),
             self.limits,
@@ -105,8 +102,7 @@ fn gemini_body(p: f64) -> Value {
     json!({"answers": {
         "commercial_offer": {"type": "noul", "noul": p},
         "contact_redirect": {"type": "noul", "noul": p},
-        "intent": {"type": "choice", "choice": "ad_or_resale", "probabilities": {"ad_or_resale": p}},
-        "spam_level": {"type": "score", "score": 1.0, "probabilities": {}}
+        "intent": {"type": "choice", "choice": "ad_or_resale", "probabilities": {"ad_or_resale": p}}
     }})
 }
 
@@ -122,6 +118,7 @@ async fn openai_server(response: ResponseTemplate) -> MockServer {
 async fn gemini_server(response: ResponseTemplate) -> MockServer {
     let server = MockServer::start().await;
     Mock::given(path("/v1beta/decisions"))
+        .and(body_partial_json(json!({"model": "gemini-decision-2"})))
         .respond_with(response)
         .mount(&server)
         .await;
@@ -156,6 +153,37 @@ async fn closing_server() -> String {
         }
     });
     format!("http://{address}")
+}
+
+#[tokio::test]
+async fn three_question_gemini_skips_the_old_cache_but_openai_reuses_it() {
+    use xxhash_rust::xxh3::xxh3_128;
+    use zeta_gate::db::judge::CachedVerdict;
+    use zeta_gate::judge::prompt::{Evidence, cache_texts};
+
+    let h = Harness::new(100, 2_000).await;
+    let message = input("hello");
+    let (full, _) = cache_texts(&Evidence::from_input(&message));
+    for (provider, model) in [("gemini", "gemini-decision-2"), ("openai", "gpt-6-luna")] {
+        let old = format!("{provider}|{model}|v2-2026-12-04|full|{full}");
+        let key = format!("{:032x}", xxh3_128(old.as_bytes()));
+        h.db.judge_cache_put(
+            vec![key],
+            provider,
+            CachedVerdict { spam: false, p: 0.1 },
+            h.clock_now(),
+            60,
+        )
+        .await
+        .unwrap();
+    }
+    let google = gemini_server(ResponseTemplate::new(200).set_body_json(gemini_body(0.97))).await;
+    let openai = openai_server(ResponseTemplate::new(500)).await;
+    let judge = Single::new(h.gemini(&google.uri()));
+    assert_eq!(p_of(&judge.assess(&message).await), 0.97);
+    assert_eq!(p_of(&judge.assess(&message).await), 0.97);
+    assert_eq!(p_of(&Single::new(h.openai(&openai.uri())).assess(&message).await), 0.1);
+    assert_eq!((hits(&google).await, hits(&openai).await), (1, 0));
 }
 
 #[tokio::test]
@@ -365,6 +393,43 @@ async fn the_fallback_answers_after_timeouts_transport_errors_5xx_and_429() {
             other => panic!("{reason}: {other:?}"),
         }
         assert_eq!(hits(&secondary).await, 1, "{reason}");
+    }
+}
+
+#[tokio::test]
+async fn gemini_primary_uses_openai_on_429_but_not_on_a_verdict_or_refusal() {
+    let cases = [
+        (
+            ResponseTemplate::new(200).set_body_json(gemini_body(0.97)),
+            JudgeOutcome::Verdict {
+                provider: "gemini".into(),
+                p_spam: 0.97,
+            },
+            0,
+        ),
+        (
+            ResponseTemplate::new(400).set_body_json(json!({"error": {"code": "safety"}})),
+            JudgeOutcome::Refused {
+                provider: "gemini".into(),
+            },
+            0,
+        ),
+        (
+            ResponseTemplate::new(429),
+            JudgeOutcome::Verdict {
+                provider: "openai".into(),
+                p_spam: 0.75,
+            },
+            1,
+        ),
+    ];
+    for (response, expected, openai_hits) in cases {
+        let h = Harness::new(100, 2_000).await;
+        let primary = gemini_server(response).await;
+        let secondary = openai_server(ResponseTemplate::new(200).set_body_json(openai_body(0.75))).await;
+        let judge = Fallback::new(h.gemini(&primary.uri()), h.openai(&secondary.uri()));
+        assert_eq!(judge.assess(&input("出售官key")).await, expected);
+        assert_eq!((hits(&primary).await, hits(&secondary).await), (1, openai_hits));
     }
 }
 

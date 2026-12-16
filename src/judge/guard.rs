@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use xxhash_rust::xxh3::xxh3_128;
 
 use super::Cuts;
-use super::prompt::{Evidence, PROMPT_VERSION, cache_texts};
+use super::prompt::{Evidence, cache_texts};
 use super::provider::{Answer, Failure, Provider};
 use crate::clock::Clock;
 use crate::db::Db;
@@ -84,7 +84,7 @@ impl Guard {
             "{}|{}|{}|{}|{}",
             self.provider.name(),
             self.provider.model(),
-            PROMPT_VERSION,
+            self.provider.prompt_version(),
             namespace,
             text
         );

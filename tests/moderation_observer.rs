@@ -140,7 +140,11 @@ async fn judge_deadline_leaves_the_fallback_time_to_answer() {
     // An answer after 1.8 s is dropped without a fallback and used with one.
     for (fallback, expected) in [("", Action::Review), ("gemini", Action::DeleteMute(86_400))] {
         let db = Db::open(":memory:").await.unwrap();
-        let settings = settings_with("enforce", "assist", &[("LLM_FALLBACK_PROVIDER", fallback)]);
+        let settings = settings_with(
+            "enforce",
+            "assist",
+            &[("LLM_PROVIDER", "openai"), ("LLM_FALLBACK_PROVIDER", fallback)],
+        );
         let judge = Arc::new(SlowJudge {
             delay: std::time::Duration::from_millis(1_800),
             p_spam: 0.99,
@@ -382,14 +386,16 @@ async fn guards_cap_judge_mutes_only_in_enforce_and_preserve_repeat_escalation_o
 #[tokio::test]
 async fn judge_assist_uses_delete_cut_for_the_provider_that_answered() {
     let mute = Action::DeleteMute(86_400);
+    let gemini_cut = 0.794_214_2_f32;
     for (primary, fallback, provider, p_spam, expected) in [
         ("openai", "", "openai", 0.71, Action::Review),
         ("openai", "", "openai", 0.72, mute),
-        ("gemini", "", "gemini", 0.91, Action::Review),
-        ("gemini", "", "gemini", 0.92, mute),
+        ("gemini", "", "gemini", gemini_cut.next_down(), Action::Review),
+        ("gemini", "", "gemini", gemini_cut, mute),
         ("gemini", "openai", "openai", 0.72, mute),
         ("openai", "gemini", "gemini", 0.72, Action::Review),
-        ("openai", "gemini", "gemini", 0.92, mute),
+        ("openai", "gemini", "gemini", gemini_cut.next_down(), Action::Review),
+        ("openai", "gemini", "gemini", gemini_cut, mute),
         ("openai", "", "gemini", 0.99, Action::Review),
     ] {
         let db = Db::open(":memory:").await.unwrap();
@@ -413,6 +419,7 @@ async fn judge_assist_honors_primary_delete_and_review_overrides() {
     let mute = Action::DeleteMute(86_400);
     for (p_spam, review_action, mute_action) in [
         (0.50, Action::Review, mute),
+        (0.794_214_2, Action::Review, mute),
         (0.80, mute, mute),
         (0.49, Action::Review, Action::Review),
     ] {
@@ -422,7 +429,7 @@ async fn judge_assist_honors_primary_delete_and_review_overrides() {
             "assist",
             &[("LLM_DELETE_THRESHOLD", "0.80"), ("LLM_REVIEW_THRESHOLD", "0.50")],
         );
-        let observer = Moderation::new(db, settings).with_judge(TestJudge::verdict("openai", p_spam));
+        let observer = Moderation::new(db, settings).with_judge(TestJudge::verdict("gemini", p_spam));
         let observed = observer
             .observe(&message(1, "出售官key @example_seller_bot", None), "test_bot", NOW)
             .await

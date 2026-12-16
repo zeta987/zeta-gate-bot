@@ -2,7 +2,8 @@
 //!
 //! Every string matches the prompt set used in the offline evaluation
 //! (prompt sha `53edc1557209836e`); `tests/judge_prompt.rs` recomputes that sha.
-//! Both vendors receive the same context and byte-identical question strings.
+//! Both vendors receive the same context and three byte-identical questions used for scoring.
+//! Only OpenAI receives the fourth question, `spam_level`.
 
 use std::io;
 
@@ -64,7 +65,7 @@ pub const INTENT_CHOICES: [(&str, &str); 6] = [
     ),
 ];
 
-/// `spam_level` levels, lowest first (index = level), unchanged from v1. Logged only.
+/// OpenAI's `spam_level` levels, lowest first (index = level). Excluded from scoring.
 pub const SPAM_LEVELS: [(&str, &str); 4] = [
     ("Normal", "An ordinary member message with no promotion."),
     (

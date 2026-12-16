@@ -122,15 +122,17 @@ Bot API 不會提供成員入群日期，因此機器人只能從自身觀測到
 | 名稱 | 預設值 | 說明 |
 |---|---|---|
 | `LLM_MODE` | `off` | `off`、`shadow` 或 `assist`；詳見 [決策 AI](decision-ai.md)。 |
-| `LLM_PROVIDER` | `openai` | 主要供應商：`openai` 或 `gemini`。 |
-| `LLM_FALLBACK_PROVIDER` | 無 | `openai` 或 `gemini`；必須與 `LLM_PROVIDER` 不同。 |
-| `LLM_DELETE_THRESHOLD` | `0.72`（openai）、`0.92`（gemini） | 主要供應商的刪除門檻，範圍為 0 至 1。 |
+| `LLM_PROVIDER` | `gemini` | 主要供應商可選 `gemini` 或 `openai`。若只指定備援，另一家會成為主要供應商。 |
+| `LLM_FALLBACK_PROVIDER` | 兩欄皆未設定時為 `openai` | 必須與主要供應商不同。明確設為空字串或只指定主要供應商時，停用備援。 |
+| `LLM_DELETE_THRESHOLD` | `0.7942142`（gemini）、`0.72`（openai） | 主要供應商的刪除門檻，範圍為 0 至 1。留空即使用校準後的預設值。 |
 | `LLM_REVIEW_THRESHOLD` | `0.60` | 主要供應商的審核門檻；不得高於刪除門檻。備援供應商一律使用各自預設值。 |
 | `OPENAI_API_KEY` | 未設定 | 使用 OpenAI 作為主要或備援供應商，或需要廣告模式學習的詞句與特徵提案時必填。 |
 | `GEMINI_API_KEY` | 未設定 | 當 Gemini 為主要或備援供應商時必填。透過標頭傳送，絕不出現在網址中。 |
 | `LLM_DAILY_CALLS` | `300` | 每個 UTC 日的對外呼叫上限（所有供應商合計）。快取命中不計入額度。設為 `0` 以下則不發出任何呼叫。 |
-| `LLM_TIMEOUT_MS` | `1500` | 單次呼叫的毫秒時限，限制在 1 至 60000 之間。審核層對 AI 的總等待時間最多為 1.5 s，因此設超過 1500 不會有額外效果。 |
+| `LLM_TIMEOUT_MS` | `1500` | 單次呼叫的毫秒時限，限制在 1 至 60000 之間。每次判定為每家已設定的供應商各保留一次呼叫時限，另加共 250 ms 供本機處理。 |
 | `LLM_COMBINE` | `single` | 可接受 `single`、`and`、`or` 與 `mean`，但目前僅實作 `single`；其他值會記錄警告並改為執行單一供應商（搭配備援供應商）。 |
+
+既有環境要切換順序，請設定 `LLM_PROVIDER=gemini` 和 `LLM_FALLBACK_PROVIDER=openai`。自訂門檻會套用到新的主要供應商，切換時請一併檢查。若 OpenAI 金鑰只供廣告模式學習使用，請設為 `LLM_FALLBACK_PROVIDER=`。
 
 若 `LLM_MODE` 非 `off` 但缺少主要供應商金鑰，AI 會維持關閉並記錄警告。沒有可用金鑰的備援供應商則會在記錄警告後略過。
 

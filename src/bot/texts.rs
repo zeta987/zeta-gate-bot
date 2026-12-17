@@ -8,7 +8,7 @@ use crate::model::Authored;
 use crate::spam::Tenure;
 
 pub(crate) use super::card_identity::CardIdentity;
-use super::card_identity::clean_name;
+use super::card_identity::{clean_name, group_url};
 
 mod catalog;
 mod duration;
@@ -58,6 +58,31 @@ pub(super) fn card_chat_plain(chat_id: i64, title: &str) -> String {
     format!("{}（{chat_id}）", display_title(&clean_name(title, chat_id)))
 }
 
+/// Only link the title line of a bound review card. Body excerpts are untrusted.
+pub(super) fn group_link_entity(
+    body: &str,
+    chat_id: i64,
+    username: Option<&str>,
+    message_id: Option<i64>,
+) -> Option<serde_json::Value> {
+    let (header, body) = body.split_once('\n')?;
+    let line = body.lines().next()?;
+    let prefix = ["群組 ", "來源群組 "]
+        .into_iter()
+        .find(|prefix| line.starts_with(prefix))?;
+    let title = line.strip_prefix(prefix)?.strip_suffix(&format!("（{chat_id}）"))?;
+    if title.trim().is_empty() {
+        return None;
+    }
+    let url = group_url(chat_id, username, message_id)?;
+    Some(serde_json::json!({
+        "type": "text_link",
+        "url": url,
+        "offset": header.encode_utf16().count() + 1 + prefix.encode_utf16().count(),
+        "length": title.encode_utf16().count(),
+    }))
+}
+
 impl CardIdentity {
     fn display_name(&self) -> &str {
         if !self.name.is_empty() {
@@ -86,13 +111,21 @@ impl CardIdentity {
         format!("{user} <code>{}</code>", self.user_id)
     }
 
+    fn group_html(&self, post: Option<i64>) -> String {
+        let title = escape(display_title(&self.title));
+        let label = match group_url(self.chat_id, self.group_username.as_deref(), post) {
+            Some(url) => format!("<a href=\"{url}\">{title}</a>"),
+            None => title,
+        };
+        format!("{label} <code>{}</code>", self.chat_id)
+    }
+
     fn html(&self) -> String {
-        format!(
-            "群組 {} <code>{}</code>\n對象 {}",
-            escape(display_title(&self.title)),
-            self.chat_id,
-            self.user_html()
-        )
+        self.html_at(None)
+    }
+
+    fn html_at(&self, post: Option<i64>) -> String {
+        format!("群組 {}\n對象 {}", self.group_html(post), self.user_html())
     }
 }
 
@@ -144,12 +177,7 @@ pub fn raid_removal_failed(chat_id: i64, user_mention: &str) -> String {
 }
 
 pub(crate) fn raid_removal_review(identity: &CardIdentity) -> String {
-    let group = format!(
-        "{} <code>{}</code>",
-        escape(display_title(&identity.title)),
-        identity.chat_id
-    );
-    raid_removal_notice(&group, &identity.user_html())
+    raid_removal_notice(&identity.group_html(None), &identity.user_html())
 }
 
 fn raid_removal_notice(group: &str, user_mention: &str) -> String {
@@ -602,6 +630,14 @@ pub const UNBAN_USAGE: &str = "用法：/unban 會列出最近的封鎖名單；
 pub const UNBAN_LIST_TITLE: &str = "最近被封鎖的成員，點按鈕解除封鎖：";
 pub const UNBAN_LIST_EMPTY: &str = "目前沒有我記錄的封鎖名單。也可以輸入 /unban @使用者名稱 或 /unban 名字。";
 pub const UNBAN_PICK: &str = "找到多位符合的成員，請選擇要解除封鎖的人：";
+pub(super) const OWNER_UNBAN_USAGE: &str =
+    "審核群群主可輸入 <code>/unban 群組ID 使用者ID</code>。請保留群組 ID 開頭的負號。";
+pub(super) const OWNER_UNBAN_DENIED: &str = "無法確認跨群解封權限，請用審核群群主的本人帳號操作。";
+pub(super) const OWNER_UNBAN_DONE: &str = "已解除指定成員的封鎖。";
+pub(super) const OWNER_UNBAN_NOT_BANNED: &str = "指定成員目前未被封鎖。";
+pub(super) const OWNER_UNBAN_FAILED: &str = "無法完成解封，請核對群組與成員 ID，以及機器人在該群的權限。";
+pub(super) const OWNER_UNBAN_STALE: &str =
+    "此按鈕已無法核對目前的封鎖。請確認成員狀態，審核群群主可用 /unban 群組ID 使用者ID 解封。";
 pub const ADMIN_ONLY_COMMAND: &str = "只有能封鎖成員的管理員可以操作。";
 pub const BTN_REJOIN: &str = "重新加入群組";
 pub const ENABLED: &str = group(Locale::ZhTw).enabled;
@@ -682,7 +718,7 @@ pub(super) fn moderation_card(
     let mut text = format!(
         "<b>{heading}</b> #{}\n{}\n訊息 <code>{}</code>　{}　分數 <b>{:.1}</b>",
         case.id,
-        identity.html(),
+        identity.html_at((case.state == "open" && case.action == "review").then_some(case.message_id)),
         case.message_id,
         tenure,
         case.score,
@@ -789,9 +825,12 @@ pub(crate) fn profile_decision_notice(identity: &CardIdentity, confirmed: bool, 
         "新成員的簡介同時命中廣告條件和 Gemini 判斷門檻。"
     };
     let status = if confirmed {
-        "已永久封鎖並要求 Telegram 撤回訊息。若有誤判，請在原群使用 /unban 解除封鎖。已刪除的訊息無法復原。"
+        format!(
+            "已永久封鎖並要求 Telegram 撤回訊息。已刪除的訊息無法復原。\n若有誤判，原群管理員可在原群使用 /unban，審核群群主可複製以下指令解封。\n<code>/unban {} {}</code>",
+            identity.chat_id, identity.user_id
+        )
     } else {
-        "Telegram 尚未確認封鎖結果。請查看原群的最近操作與成員權限。"
+        "Telegram 尚未確認封鎖結果。請查看原群的最近操作與成員權限。".to_owned()
     };
     format!("{source}\n{}\n{status}", identity.html())
 }
@@ -809,6 +848,44 @@ fn moderation_evidence(content: &str, limit: usize) -> String {
 
 pub(super) fn moderation_done(original: &str) -> String {
     format!("{}\n\n<b>{DONE}</b>", escape(utf16_prefix(original, 4000)))
+}
+
+/// Telegram callbacks contain visible text and entities, not the original HTML.
+/// Rebuild only the bound identity header. Never re-enable links inside evidence.
+pub(super) fn named_moderation_done(
+    message: &crate::tg::types::Message,
+    case: &Case,
+    keep_post: bool,
+) -> Option<String> {
+    let mut lines = message.text.as_deref()?.splitn(4, '\n');
+    let heading = lines.next()?;
+    let title = lines
+        .next()?
+        .strip_prefix("群組 ")?
+        .strip_suffix(&format!(" {}", case.chat_id))?;
+    let name = lines
+        .next()?
+        .strip_prefix("對象 ")?
+        .strip_suffix(&format!(" {}", case.user_id))?;
+    let offset = heading.encode_utf16().count() + "\n群組 ".encode_utf16().count();
+    let username = message
+        .entities
+        .iter()
+        .find(|e| e.kind == "text_link" && e.offset == offset && e.length == title.encode_utf16().count())
+        .and_then(|e| e.url.as_deref())
+        .and_then(|url| url.strip_prefix("https://t.me/"));
+    let identity = CardIdentity::new(case.chat_id, title, case.user_id, name).with_group_username(username);
+    let mut text = format!(
+        "{}\n{}",
+        escape(utf16_prefix(heading, 100)),
+        // A successful review does not bring back a post already deleted by an earlier tier.
+        identity.html_at((keep_post && case.action == "review" && case.state == "open").then_some(case.message_id))
+    );
+    if let Some(tail) = lines.next() {
+        let _ = write!(text, "\n{}", escape(utf16_prefix(tail, 3650)));
+    }
+    let _ = write!(text, "\n\n<b>{DONE}</b>");
+    Some(text)
 }
 
 /// Recognize only the original ID-only header, using the already authorized case.
@@ -1368,6 +1445,39 @@ mod tests {
     use crate::db::learner::Metrics;
     use crate::feature_rules::{Candidate, Conjunction, Counts, Proposal};
     use crate::locale::ALL;
+
+    #[test]
+    fn group_link_on_review_completion_never_points_to_an_automatically_deleted_post() {
+        let mut case = Case {
+            id: 1,
+            chat_id: -1001234567890,
+            user_id: 42,
+            message_id: 77,
+            revision: 1,
+            score: 5.0,
+            reasons: Vec::new(),
+            action: "review".into(),
+            state: "open".into(),
+            card_chat_id: Some(-100111),
+            card_message_id: Some(1),
+            created_at: 1,
+            decided_by: None,
+            decided_at: None,
+        };
+        let message = crate::tg::types::Message::from_raw(serde_json::json!({
+            "text": "審核\n群組 Example Group -1001234567890\n對象 Alice 42\n訊息 77",
+        }));
+        let link = |case: &Case, keep| named_moderation_done(&message, case, keep).unwrap();
+        assert!(link(&case, true).contains("https://t.me/c/1234567890/77"));
+        assert!(link(&case, false).contains("https://web.telegram.org/k/#-1234567890"));
+        case.action = "delete_mute".into();
+        for state in ["open", "muted"] {
+            case.state = state.into();
+            let rendered = link(&case, true);
+            assert!(rendered.contains("https://web.telegram.org/k/#-1234567890"));
+            assert!(!rendered.contains("t.me/c/"));
+        }
+    }
 
     fn extract_placeholders(text: &str) -> BTreeMap<&str, usize> {
         let mut counts = BTreeMap::new();

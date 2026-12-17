@@ -57,6 +57,7 @@ pub(crate) struct JoinRuleNotice {
     pub user: i64,
     pub rule: JoinRule,
     pub name: String,
+    pub(crate) unban_stamp: Option<i64>,
     banned_at: i64,
     attempt: i64,
 }
@@ -428,13 +429,15 @@ impl Db {
             ).optional()?;
             let notice = if let Some((banned_at, attempt)) = claim {
                 let mut stmt = tx.prepare_cached(
-                    "SELECT r.id,r.traits,r.cutoff,r.state,b.name FROM join_rules r LEFT JOIN bans b
+                    "SELECT r.id,r.traits,r.cutoff,r.state,b.name,CASE WHEN b.join_rule_id=r.id THEN b.unban_stamp END
+                         FROM join_rules r LEFT JOIN bans b
                          ON b.chat_id=?2 AND b.user_id=?3 AND b.banned_at=?4 WHERE r.id=?1",
                 )?;
                 let mut rows = stmt.query(params![rule_id, chat, user, banned_at])?;
                 if let Some(row) = rows.next()? && let Some(stored) = decode_rule(row).1 {
                     let name = row.get::<_, Option<String>>(4)?.unwrap_or_else(|| user.to_string());
-                    Some(JoinRuleNotice { rule_id, chat, user, rule: stored.rule, name, banned_at, attempt })
+                    let unban_stamp = row.get(5)?;
+                    Some(JoinRuleNotice { rule_id, chat, user, rule: stored.rule, name, unban_stamp, banned_at, attempt })
                 } else {
                     None
                 }
@@ -479,5 +482,59 @@ impl Db {
             Ok(())
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rule_notice_and_review_use_distinct_ban_stamps_and_a_native_reban_clears_them() {
+        let db = Db::open(":memory:").await.unwrap();
+        db.call(|conn| {
+            conn.execute(
+                "INSERT INTO join_rules(id,traits,cutoff,evidence_group,state,created_at,shadow_since,state_changed_at,proposal)
+                 VALUES(1,'bio_destination+premium',8000000000,'moderator_removal','active',1,1,1,'{}')",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let selection = SelectedJoinRuleBan {
+            rule_id: 1,
+            siblings: vec![],
+            observed_at: 100,
+        };
+        let user = User::from_raw(serde_json::json!({"id":42, "first_name":"Alice"}));
+        let ban = JoinRuleBan {
+            rule_id: 1,
+            chat: -100111,
+            user: user.id,
+            banned_at: 100,
+        };
+        db.record_join_rule_ban(&selection, ban, &user, 100, 50, true)
+            .await
+            .unwrap();
+        let notice = db
+            .claim_join_rule_notice(1, ban.chat, ban.user, 100)
+            .await
+            .unwrap()
+            .unwrap();
+        let stamp = notice.unban_stamp.unwrap();
+        assert_eq!(db.ban_stamp(ban.chat, ban.user).await.unwrap(), Some(stamp));
+        assert_eq!(db.automatic_ban_stamp(ban.chat, ban.user, 7).await.unwrap(), None);
+        db.attribute_native_join_rule_reban(ban.chat, ban.user, 99, 8)
+            .await
+            .unwrap();
+        assert_eq!(db.ban_stamp(ban.chat, ban.user).await.unwrap(), Some(stamp));
+        db.attribute_native_join_rule_reban(ban.chat, ban.user, 100, 8)
+            .await
+            .unwrap();
+        assert_eq!(db.ban_stamp(ban.chat, ban.user).await.unwrap(), None);
+        db.record_review_ban(ban, 9, 100).await.unwrap();
+        assert_ne!(db.ban_stamp(ban.chat, ban.user).await.unwrap().unwrap(), stamp);
+        assert_eq!(db.automatic_ban_stamp(ban.chat, ban.user, 7).await.unwrap(), None);
     }
 }

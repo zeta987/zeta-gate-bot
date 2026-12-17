@@ -72,8 +72,10 @@ async fn deliver(
         {
             continue;
         }
+        let mut entity = None;
         if card.retained && may_name {
-            let source = source.filter(|message| message.message_id == card.message_id);
+            let source =
+                source.filter(|message| message.chat.id == card.chat_id && message.message_id == card.message_id);
             let identity = texts::CardIdentity::from_message(db, bot, card.chat_id, card.user_id, source).await;
             // A lookup can outlive the snapshot. Read the current outbox row before
             // rendering names, and never revive an expired body or its buttons.
@@ -89,6 +91,12 @@ async fn deliver(
             card = fresh;
             if card.retained {
                 card.rendered = texts::named_learner_card(&identity, card.message_id, &card.rendered);
+                entity = texts::group_link_entity(
+                    &card.rendered,
+                    card.chat_id,
+                    identity.group_username.as_deref(),
+                    card.pending.then_some(card.message_id),
+                );
             }
         }
         let mut markup = InlineKeyboardMarkup::default();
@@ -99,7 +107,10 @@ async fn deliver(
             ]);
         }
         let result = if let Some((chat, message)) = card.binding {
-            match bot.edit_plain_message(chat, message, &card.rendered, &markup).await {
+            match bot
+                .edit_plain_card(chat, message, &card.rendered, &markup, entity)
+                .await
+            {
                 Ok(()) => {
                     db.learner_card_synced(card.id, card.version).await?;
                     Ok(())
@@ -111,7 +122,7 @@ async fn deliver(
                 reply_markup: Some(&markup),
                 ..Default::default()
             };
-            match bot.send_plain_message(chat, &card.rendered, options).await {
+            match bot.send_plain_card(chat, &card.rendered, options, entity, false).await {
                 Ok(sent) if sent.message_id > 0 => {
                     db.learner_bind_card(card.id, card.version, chat, sent.message_id, clock.unix_seconds())
                         .await?;

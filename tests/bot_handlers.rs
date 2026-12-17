@@ -6,6 +6,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 use zeta_gate::bot::{Dispatcher, texts};
 use zeta_gate::clock::TestClock;
@@ -18,6 +19,8 @@ use zeta_gate::tg::{Bot, TelegramApi, TgError, testing::FakeTelegram, update::Up
 
 #[path = "bot_handlers/join_gate.rs"]
 mod join_gate;
+#[path = "bot_handlers/owner_unban.rs"]
+mod owner_unban;
 
 const CHAT: i64 = -100111;
 const ADMIN: i64 = 7;
@@ -31,6 +34,8 @@ const NOW: i64 = 1_700_000_000;
 struct TestTelegram {
     transport: FakeTelegram,
     statuses: Mutex<HashMap<i64, &'static str>>,
+    banned_until: Mutex<HashMap<i64, Option<i64>>>,
+    chats: Mutex<HashMap<i64, Value>>,
 }
 
 impl TelegramApi for TestTelegram {
@@ -41,10 +46,23 @@ impl TelegramApi for TestTelegram {
     ) -> Pin<Box<dyn Future<Output = Result<Value, TgError>> + Send + 'a>> {
         Box::pin(async move {
             let user_id = body["user_id"].as_i64();
+            let chat_id = body["chat_id"].as_i64();
             let result = self.transport.call_raw(method, body).await?;
+            if let ("getChat", Some(id)) = (method, chat_id)
+                && let Some(chat) = self.chats.lock().unwrap().get(&id)
+            {
+                return Ok(chat.clone());
+            }
             if let ("getChatMember", Some(id)) = (method, user_id) {
                 let status = self.statuses.lock().unwrap().get(&id).copied().unwrap_or("member");
-                return Ok(member(id, status));
+                let mut response = member(id, status);
+                if status == "kicked" {
+                    response["is_member"] = json!(false);
+                    if let Some(until) = self.banned_until.lock().unwrap().get(&id).copied().unwrap_or(Some(0)) {
+                        response["until_date"] = json!(until);
+                    }
+                }
+                return Ok(response);
             }
             Ok(result)
         })
@@ -232,6 +250,24 @@ impl Harness {
 
     fn mark_banned(&self, id: i64) {
         self.api.statuses.lock().unwrap().insert(id, "kicked");
+    }
+
+    fn unban_picker(&mut self) -> (String, Value) {
+        let sent = self.calls("sendMessage").pop().unwrap();
+        let data = sent["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+            .as_str()
+            .unwrap();
+        assert_eq!(data.len(), 37);
+        let bytes = URL_SAFE_NO_PAD.decode(data.strip_prefix("ub:2:").unwrap()).unwrap();
+        let ([source, target, _stamp], []) = bytes.as_chunks::<8>() else {
+            panic!("expected exactly three signed 64-bit fields");
+        };
+        assert_eq!(i64::from_be_bytes(*source), CHAT);
+        assert_eq!(i64::from_be_bytes(*target), NEWBIE);
+        let mut picker = self.message(42, sent["text"].as_str().unwrap());
+        picker["message_id"] = json!(1);
+        picker["reply_markup"] = sent["reply_markup"].clone();
+        (data.to_owned(), picker)
     }
 }
 
@@ -531,13 +567,11 @@ async fn unban_list_and_button() {
     h.mark_banned(NEWBIE);
     h.send(ADMIN, "/unban").await;
     let button = h.button();
-    let data = button["callback_data"].as_str().unwrap();
-    assert_eq!(data, "ub:30");
     assert!(button["text"].as_str().unwrap().contains("廣告哥"));
-    let picker = h.message(42, "list");
-    h.callback(VETERAN, data, picker.clone()).await;
+    let (data, picker) = h.unban_picker();
+    h.callback(VETERAN, &data, picker.clone()).await;
     assert!(h.calls("unbanChatMember").is_empty());
-    h.callback(ADMIN, data, picker).await;
+    h.callback(ADMIN, &data, picker).await;
     assert_eq!(h.ids("unbanChatMember", "user_id"), [NEWBIE]);
     assert!(h.db.ban_record(CHAT, NEWBIE).await.unwrap().is_none());
 }

@@ -33,7 +33,7 @@ Everything is stored in the SQLite file at `DB_PATH`. Pruning runs at most every
 | Join-rule appeals (`join_rule_appeals`): account, rule, and chat IDs, with ban and submission timestamps | Until the ban is released or superseded |
 | Join-rule appeal rate limit (`join_rule_appeal_rate`): account ID and most recent submission timestamp | 24 hours, then eligible for pruning |
 | Members: observed join time, username, display name, first seen, clean-message count, approved flag | **Not pruned** (needed for tenure and `@username` lookup) |
-| Bans made through the bot (name, username, time, actor, and the rule ID for join-rule bans) | Until unbanned |
+| Bans made through the bot (name, username, time, actor, rule ID for join-rule bans and an optional random `unban_stamp` identifying this ban). A replacement ban gets a new stamp. Migration leaves older records unstamped. | Until unbanned |
 | Chat ids and titles | **Not pruned** |
 
 Unflagged revisions keep only a digest, destinations, the score and a category list, never their text. capd keeps its own analytics for 30 days and anonymises them after 7 days (set by the bot). The decision AI receives message text only when it is enabled.

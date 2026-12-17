@@ -202,6 +202,18 @@ impl Dispatcher {
             };
         }
         let group = is_group(&message.chat);
+        let command = if edited {
+            None
+        } else {
+            targets::command(message, &self.bot.username)
+        };
+        // Only the explicit owner command can originate outside the managed groups.
+        // Managed groups still go through the gate and normal moderation below.
+        if (message.chat.kind == "private" || (group && !self.settings.chat_allowed(message.chat.id)))
+            && let Some(("unban", args)) = command
+        {
+            return self.cmd_unban(message, args).await;
+        }
         if group {
             if !edited && !message.new_chat_members.is_empty() {
                 self.on_service_joins(message).await?;
@@ -240,11 +252,6 @@ impl Dispatcher {
                 return Ok(());
             }
         }
-        let command = if edited {
-            None
-        } else {
-            targets::command(message, &self.bot.username)
-        };
         if message.chat.kind == "supergroup"
             && let Some(authored) =
                 moderation_authored(message, command, self.settings.llm_media_enabled_for(message.chat.id))

@@ -5,7 +5,6 @@ use crate::tg::types::{CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup
 
 use super::commands::{accessible_callback_message, callback_button};
 use super::dispatch::{Dispatcher, HandlerError, HandlerResult};
-use super::unban::join_rule_appeal_unban_data;
 use super::{targets, texts};
 
 pub(crate) fn append_join_rule_buttons(rows: &mut Vec<Vec<InlineKeyboardButton>>, rule: &ListedRule) {
@@ -96,7 +95,8 @@ impl Dispatcher {
                 continue;
             }
             let guard = self.verifier.user_lock(ban.chat, ban.user).await;
-            let banned = match self.db.join_rule_ban_source(ban).await? {
+            let source = self.db.join_rule_ban_source(ban).await?;
+            let banned = match source {
                 JoinRuleBanSource::Rule => self.target_is_banned(ban.chat, user.id).await == Some(true),
                 JoinRuleBanSource::Pending => self.verify_pending_rule_ban(ban).await,
                 JoinRuleBanSource::Independent | JoinRuleBanSource::Missing => false,
@@ -104,6 +104,13 @@ impl Dispatcher {
             if !banned {
                 continue;
             }
+            // Read the matching ban before claiming delivery. A pending intent
+            // cannot borrow the stamp of an unrelated ban for the same member.
+            let stamp = if source == JoinRuleBanSource::Rule {
+                self.db.ban_stamp(ban.chat, ban.user).await?
+            } else {
+                None
+            };
             let now = self.clock.unix_seconds();
             let claimed = self.db.claim_join_rule_appeal(ban, now).await?;
             drop(guard);
@@ -117,11 +124,18 @@ impl Dispatcher {
                     texts::CardIdentity::resolve(&self.db, &self.bot, ban.chat, "", user.id, &targets::full_name(user))
                         .await;
                 let text = texts::join_rule_appeal(ban.rule_id, &identity, &appeal.rule.label());
+                let data = match stamp {
+                    Some(stamp) => format!(
+                        "jp:2:{}",
+                        Self::join_rule_stamp([ban.rule_id, ban.chat, ban.user, ban.banned_at, stamp])
+                    ),
+                    None => format!(
+                        "jp:{}",
+                        Self::join_rule_stamp([ban.rule_id, ban.chat, ban.user, ban.banned_at])
+                    ),
+                };
                 let markup = InlineKeyboardMarkup {
-                    inline_keyboard: vec![vec![callback_button(
-                        texts::JOIN_RULE_APPEAL_UNBAN_BUTTON,
-                        join_rule_appeal_unban_data(ban.rule_id, ban.chat, ban.user, ban.banned_at),
-                    )]],
+                    inline_keyboard: vec![vec![callback_button(texts::JOIN_RULE_APPEAL_UNBAN_BUTTON, data)]],
                 };
                 let sent = self
                     .bot

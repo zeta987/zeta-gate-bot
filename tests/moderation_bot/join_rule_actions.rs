@@ -270,7 +270,7 @@ async fn join_rule_actions_command_picker_and_native_unban_suspend_rules() {
     fixture.dispatch("message", message(301, ADMIN, "/unban 50")).await;
     fixture.dispatch("message", message(302, ADMIN, "/unban")).await;
     let body = fixture.card();
-    let button = Fixture::callback_data(&body, "ub:51");
+    let button = Fixture::stamped_button(&body, "ub", [CHAT, SENDER + 1]);
     fixture
         .dispatch("callback_query", callback(&button, ADMIN, CHAT, fixture.last_sent_id()))
         .await;

@@ -488,7 +488,7 @@ impl Db {
                  ) OR EXISTS (
                      SELECT 1 FROM bans WHERE (chat_id,user_id)=(?1,?2) AND join_rule_id IS NOT NULL
                  ) OR ?5 ON CONFLICT(chat_id,user_id) DO UPDATE SET banned_at=excluded.banned_at,by_id=excluded.by_id,
-                     join_rule_id=NULL
+                     join_rule_id=NULL,unban_stamp=NULL
                      WHERE bans.banned_at<=excluded.banned_at",
                 params![chat, user, at, actor, pending.is_some()],
             )?;

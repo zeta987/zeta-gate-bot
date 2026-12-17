@@ -36,6 +36,11 @@ Settings are environment variables. Parsing rules:
 
 The denylist requires `ACCOUNT_SCAN`, explicit `ALLOWED_CHAT_IDS`, a separate admin chat, and `confirmed` or `enforce`. It works with the decision AI off. After muting a new member, the bot checks the bio before sending the verification prompt. If a service message arrives first, the bot needs a matching direct join update before it can remove the prompt and ban. An exact match triggers a permanent ban and message removal. Unbanning cannot recover messages. Approved members and previous direct verification passers are exempt. If the profile is unavailable, normal verification continues.
 
+To prelist the fictional bio destination `@example_seller`, compute SHA-256 locally over `gate-bio-v1:example_seller`.
+Append the 64-digit hex digest to the private `GATE_BIO_DENYLIST`, separating entries with commas, and restart the bot.
+No sample post is needed. A Gemini verdict does not edit this list. To teach the bot from a real message,
+confirm the ad on its [review card](moderation.md#admin-cards).
+
 ## Raid mode
 
 Raid settings take positive integers, with the pass percentage also accepting zero. Join windows count distinct direct joiners subject to the gate in each group independently. The five-minute trigger also requires enough resolved sessions and a low pass percentage. A Telegram 429 on a verification prompt requires enough joins in the 60-second window.

@@ -27,7 +27,10 @@ English · [正體中文](zh-TW/overview.md) · [README](../README.md)
 **Community `/kick` and admin `/unban`**
 
 - `/kick`: an admin with the right to ban users bans at once. Members with 30 days in the group can shoot down accounts that joined less than 30 days ago, after a confirmation and with a cooldown based on their own tenure (1 minute at 90 days or more, 30 minutes at 60 or more, 1 hour at 30 or more or when unknown). The target is banned permanently and their last 48 hours of messages are deleted.
-- `/unban` (admins with the right to ban users): a picker of recent bans, or a target by `@username`, id or name. The user gets a private message with a button to rejoin.
+- In the source group, admins with ban rights can use `/unban` to open the recent-ban picker or specify an `@username`, ID or name.
+- The review group owner can send `/unban <negative-group-ID> <positive-user-ID>`, for example `/unban -100111 42`, in a private chat with the bot, the review group or any group where the bot receives the command. Send a new message from your own account. Anonymous, forwarded and edited messages do not qualify. A group message exposes both IDs to other readers.
+- Each time, the bot checks Telegram for the sole current human `creator` of the group configured in `ADMIN_CHAT_ID`. No separate owner ID is needed. Other review group admins gain no extra rights, and failed checks grant none. The target must be a different managed group where the bot is an administrator with permission to restrict members. This exception covers [individual unbans](moderation.md#admin-cards) only.
+- After an unban, the bot tries to notify the user privately and includes a rejoin button when a link is available.
 
 **Optional decision AI**
 

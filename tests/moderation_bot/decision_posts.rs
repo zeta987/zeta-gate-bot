@@ -185,12 +185,16 @@ async fn review_and_completed_card_keep_the_source_group_and_author() {
     let f = Fixture::open("shadow", true).await;
     let mut post = message(101, SENDER, OFFER);
     post["chat"]["title"] = json!("Example Group");
+    post["chat"]["username"] = json!("example_group");
+    post["chat"]["invite_link"] = json!("https://t.me/+ExampleInvite");
     post["from"]["first_name"] = json!("Alice");
     post["from"]["last_name"] = json!("Fixture");
     f.dispatch("message", post).await;
     let card = f.card();
     let text = card["text"].as_str().unwrap();
-    assert!(text.contains(&format!("群組 Example Group <code>{CHAT}</code>")));
+    let linked = format!("群組 <a href=\"https://t.me/example_group\">Example Group</a> <code>{CHAT}</code>");
+    assert!(text.contains(&linked));
+    assert!(!text.contains("ExampleInvite"));
     assert!(text.contains(&format!(
         "對象 <a href=\"tg://user?id={SENDER}\">Alice Fixture</a> <code>{SENDER}</code>"
     )));
@@ -201,7 +205,12 @@ async fn review_and_completed_card_keep_the_source_group_and_author() {
     click["message"]["chat"]["title"] = json!("Headquarters");
     // Telegram sends the visible text, without the outbound HTML formatting.
     let identity = format!("群組 Example Group {CHAT}\n對象 Alice Fixture {SENDER}");
-    click["message"]["text"] = json!(format!("審核\n{identity}"));
+    let heading = "🛡️ 審核";
+    click["message"]["text"] = json!(format!("{heading}\n{identity}\n訊息 101　新成員\n<example>"));
+    click["message"]["entities"] = json!([{
+        "type":"text_link", "offset":format!("{heading}\n群組 ").encode_utf16().count(),
+        "length":"Example Group".len(), "url":"https://t.me/example_group"
+    }]);
     let calls = f.api.wire.calls().len();
     f.dispatch("callback_query", click).await;
     assert!(
@@ -211,7 +220,12 @@ async fn review_and_completed_card_keep_the_source_group_and_author() {
     );
     let edits = f.calls("editMessageText");
     let completed = edits.last().unwrap()["text"].as_str().unwrap();
-    assert!(completed.contains(&identity));
+    assert!(completed.contains(&linked), "{completed}");
+    assert!(completed.contains(&format!(
+        "對象 {} <code>{SENDER}</code>",
+        texts::mention(SENDER, "Alice Fixture")
+    )));
+    assert!(completed.contains("&lt;example&gt;"));
     assert!(!completed.contains("Moderator"));
     assert!(!completed.contains("Headquarters"));
 }
@@ -242,7 +256,9 @@ async fn legacy_review_completion_restores_source_names_and_preserves_evidence()
     assert_eq!(edit["message_id"], card_id);
     let text = edit["text"].as_str().unwrap();
     assert!(text.contains(&heading));
-    assert!(text.contains(&format!("群組 Example &amp; Group <code>{CHAT}</code>")));
+    assert!(text.contains(&format!(
+        "群組 <a href=\"https://web.telegram.org/k/#{CHAT}\">Example &amp; Group</a> <code>{CHAT}</code>"
+    )));
     assert!(text.contains(&format!(
         "對象 <a href=\"tg://user?id={SENDER}\">Alice &lt;Fixture&gt;</a> <code>{SENDER}</code>"
     )));
@@ -382,7 +398,9 @@ async fn media_only_verdict_opens_review_without_punishment_or_repeat_evidence()
         let card = f.card();
         let text = card["text"].as_str().unwrap();
         assert!(text.contains("https://t.me/c/123/101"));
-        assert!(text.contains(&format!("群組 Test <code>{CHAT}</code>")));
+        assert!(text.contains(&format!(
+            "群組 <a href=\"https://web.telegram.org/k/#{CHAT}\">Test</a> <code>{CHAT}</code>"
+        )));
         assert!(text.contains(&format!(
             "對象 <a href=\"tg://user?id={SENDER}\">Test</a> <code>{SENDER}</code>"
         )));

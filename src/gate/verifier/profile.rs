@@ -247,8 +247,10 @@ impl Verifier {
             user_chat_id: None,
             restore_perms: restore,
         };
+        let identity = texts::CardIdentity::new(group, intent.chat_title, id, intent.user_name)
+            .with_group_username(chat.username.as_deref());
         if let Decision::Review { sale } = decision {
-            return Ok(self.request_profile_review(intent, gate, sale).await?);
+            return Ok(self.request_profile_review(intent, gate, sale, &identity).await?);
         }
         {
             let state = self.raid_chat(group);
@@ -289,7 +291,7 @@ impl Verifier {
                 if let Some(gate) = gate {
                     self.delete_prompt(gate).await;
                 }
-                self.profile_notice(intent, false, denied).await;
+                self.profile_notice(group, &identity, false, denied).await;
                 // Membership can prove a ban exists but cannot identify who issued it.
                 if self.bot.get_chat_member(group, id).await.is_ok_and(|m| {
                     m.user.id == id && m.user.raw["is_bot"] == false && m.status == "kicked" && m.until_date == Some(0)
@@ -303,7 +305,7 @@ impl Verifier {
         if let Some(gate) = gate {
             self.delete_prompt(gate).await;
         }
-        self.confirm_profile_ban(intent, user, denied).await?;
+        self.confirm_profile_ban(intent, user, denied, &identity).await?;
         Ok(true)
     }
 
@@ -312,8 +314,9 @@ impl Verifier {
         intent: NewSession<'_>,
         gate: Option<&Session>,
         sale: bool,
+        identity: &texts::CardIdentity,
     ) -> Result<bool, DbError> {
-        let (chat, user, sid) = (intent.chat_id, intent.user_id, intent.sid);
+        let (chat, sid) = (intent.chat_id, intent.sid);
         let Some(admin) = self.settings.admin_chat_id.filter(|&id| id != 0 && id != chat) else {
             return Ok(false);
         };
@@ -342,8 +345,7 @@ impl Verifier {
                 .await?
         };
         if claim == ReviewClaim::Started {
-            let identity = texts::CardIdentity::new(chat, intent.chat_title, user, intent.user_name);
-            let text = texts::profile_review_card(&identity, sale, self.settings.review_timeout);
+            let text = texts::profile_review_card(identity, sale, self.settings.review_timeout);
             let action = |key| super::ButtonAction::CallbackData(format!("g:{key}:bio:{sid}"));
             let markup = super::InlineKeyboardMarkup {
                 inline_keyboard: vec![vec![
@@ -567,15 +569,13 @@ impl Verifier {
         Ok(())
     }
 
-    async fn profile_notice(&self, intent: NewSession<'_>, confirmed: bool, denied: bool) {
+    async fn profile_notice(&self, group: i64, identity: &texts::CardIdentity, confirmed: bool, denied: bool) {
         if let Some(admin) = self
             .settings
             .admin_chat_id
-            .filter(|&admin| admin != 0 && admin != intent.chat_id)
+            .filter(|&admin| admin != 0 && admin != group)
         {
-            let identity =
-                texts::CardIdentity::new(intent.chat_id, intent.chat_title, intent.user_id, intent.user_name);
-            let text = texts::profile_decision_notice(&identity, confirmed, denied);
+            let text = texts::profile_decision_notice(identity, confirmed, denied);
             safe(
                 self.bot.send_message(admin, &text, Default::default()),
                 "profile ban notice",
@@ -597,7 +597,13 @@ impl Verifier {
         Ok(())
     }
 
-    async fn confirm_profile_ban(&self, intent: NewSession<'_>, user: &User, denied: bool) -> Result<(), DbError> {
+    async fn confirm_profile_ban(
+        &self,
+        intent: NewSession<'_>,
+        user: &User,
+        denied: bool,
+        identity: &texts::CardIdentity,
+    ) -> Result<(), DbError> {
         self.db
             .record_ban(
                 intent.chat_id,
@@ -610,7 +616,7 @@ impl Verifier {
             .await?;
         self.finish_profile_intent(intent.sid, "failed", if denied { DENIED } else { "profile_ban" })
             .await?;
-        self.profile_notice(intent, true, denied).await;
+        self.profile_notice(intent.chat_id, identity, true, denied).await;
         self.purge_profile_posts(intent.chat_id, user.id, intent.now).await
     }
 

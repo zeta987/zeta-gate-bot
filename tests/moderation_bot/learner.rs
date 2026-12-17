@@ -244,9 +244,9 @@ async fn off_mode_reply_kicks_are_relabelled_by_unban_and_picker_before_the_next
     fixture.dispatch("message", message(216, ADMIN, "/unban 901")).await;
     fixture.dispatch("message", message(217, ADMIN, "/unban")).await;
     let picker = fixture.last_sent_id();
-    assert!(buttons(&fixture.card()).iter().any(|(_, data)| *data == "ub:902"));
+    let button = Fixture::stamped_button(&fixture.card(), "ub", [CHAT, 902]);
     fixture
-        .dispatch("callback_query", callback("ub:902", ADMIN, CHAT, picker))
+        .dispatch("callback_query", callback(&button, ADMIN, CHAT, picker))
         .await;
     assert_eq!(
         count(
@@ -921,6 +921,12 @@ async fn sweeper_does_not_repeat_core_prune_after_learner_prune_failure() {
     assert_eq!(count(&conn, "SELECT message_id FROM messages WHERE chat_id=-1"), 2);
 }
 
+// Each differential run creates its own random stamp per (chat, user) ban.
+// Use the same stable symbol for that ban in the row and its verified Undo button.
+pub(super) fn ban_stamp_symbol(chat: i64, user: i64) -> String {
+    format!("<ban-{chat}-{user}>")
+}
+
 pub(super) fn table_snapshot(db: &Connection) -> BTreeMap<String, Vec<Vec<SqlValue>>> {
     let tables = db
         .prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'learner_*'")
@@ -947,11 +953,22 @@ pub(super) fn table_snapshot(db: &Connection) -> BTreeMap<String, Vec<Vec<SqlVal
                 .unwrap();
             let columns = statement.column_count();
             let snapshot_column = (name == "revisions").then(|| statement.column_index("snapshot").unwrap());
+            let stamp_column = (name == "bans").then(|| statement.column_index("unban_stamp").unwrap());
+            let mut stamps = HashSet::new();
             let rows = statement
                 .query_map([], |row| {
                     (0..columns)
                         .map(|column| {
-                            if Some(column) == snapshot_column {
+                            if Some(column) == stamp_column {
+                                let Some(stamp) = row.get::<_, Option<i64>>(column)? else {
+                                    return Ok(SqlValue::Null);
+                                };
+                                assert!(stamps.insert(stamp), "different bans reused an unban stamp");
+                                Ok(SqlValue::Text(ban_stamp_symbol(
+                                    row.get("chat_id")?,
+                                    row.get("user_id")?,
+                                )))
+                            } else if Some(column) == snapshot_column {
                                 // Each run serializes the same allowlist from a separately seeded HashSet.
                                 let data: String = row.get(column)?;
                                 let mut snapshot: Value = serde_json::from_str(&data).unwrap();

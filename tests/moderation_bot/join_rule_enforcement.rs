@@ -286,7 +286,7 @@ async fn unrecordable_join_rule_ban_is_compensated_before_any_fallback() {
             assert_eq!(
                 alert["text"],
                 format!(
-                    "⚠️ 入群規則 #{rule} 已封鎖成員\n群組 Test <code>{CHAT}</code>\n對象 {} <code>{ACCOUNT}</code>\n無法記錄也無法自動解除，請用 /unban {ACCOUNT} 手動處理。",
+                    "⚠️ 入群規則 #{rule} 已封鎖成員\n群組 <a href=\"https://web.telegram.org/k/#{CHAT}\">Test</a> <code>{CHAT}</code>\n對象 {} <code>{ACCOUNT}</code>\n無法記錄也無法自動解除，請用 /unban {ACCOUNT} 手動處理。",
                     texts::mention(ACCOUNT, "Test")
                 )
             );
@@ -576,11 +576,14 @@ async fn join_rule_notice_retries_once_at_retry_after_without_retrying_the_ban()
         assert_eq!(notices[0], notices[1]);
         assert_eq!(notices[1]["chat_id"], CARD_CHAT);
         assert!(notices[1]["text"].as_str().unwrap().contains(&format!(
-            "群組 Test <code>{CHAT}</code>\n對象 {} <code>{ACCOUNT}</code>",
+            "群組 <a href=\"https://web.telegram.org/k/#{CHAT}\">Test</a> <code>{CHAT}</code>\n對象 {} <code>{ACCOUNT}</code>",
             texts::mention(ACCOUNT, "Test")
         )));
-        let payload = format!("ju:{rule}:{CHAT}:{ACCOUNT}");
-        assert_eq!(Fixture::callback_data(&notices[1], &payload), payload);
+        let payload = Fixture::stamped_button(&notices[1], "ju", [rule, CHAT, ACCOUNT]);
+        assert_eq!(
+            notices[1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"],
+            payload
+        );
         let bulk_payload = format!("jb:{rule}");
         assert_eq!(Fixture::callback_data(&notices[1], &bulk_payload), bulk_payload);
         fixture.clock.advance(Duration::from_secs(3601));

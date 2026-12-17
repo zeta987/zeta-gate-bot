@@ -349,6 +349,14 @@ impl Dispatcher {
         let human_actor =
             (event.from.id > 0 && event.from.id != self.bot.id && event.from.id != user.id && !event.from.is_bot)
                 .then_some(event.from.id);
+        // A native change can replace an automatic ban without creating another moderation case.
+        if (native_unban || native_ban_change)
+            && event.from.id != self.bot.id
+            && event.from.id != user.id
+            && event.date > 0
+        {
+            self.db.invalidate_unban_stamp(chat.id, user.id, event.date).await?;
+        }
         if native_ban_change
             && let Err(error) = self
                 .db

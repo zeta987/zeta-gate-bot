@@ -628,15 +628,15 @@ impl Verifier {
                             self.announce_raid_start_admin(raid, Some(count)).await;
                         }
                         drop(settlement);
-                        let title = chat.title.as_deref().unwrap_or_default();
                         match outcome {
                             JoinRuleOutcome::Banned(rule) => {
-                                if let Err(error) = self.send_join_rule_notice(rule, chat.id, user.id, title).await {
+                                if let Err(error) = self.send_join_rule_notice(rule, chat.id, user.id, Some(chat)).await
+                                {
                                     tracing::warn!(chat_id = chat.id, user_id = user.id, %error, "join rule ban notice failed");
                                 }
                             }
                             JoinRuleOutcome::RollbackFailed(rule) => {
-                                self.send_join_rule_rollback_alert(rule, chat.id, user, title).await;
+                                self.send_join_rule_rollback_alert(rule, chat, user).await;
                             }
                             _ => unreachable!(),
                         }

@@ -16,7 +16,7 @@ use crate::tg::{Bot, DatedTelegramResponse, TelegramApi};
 
 use super::*;
 
-const CHAT: i64 = -100123;
+const CHAT: i64 = -1001234567890;
 const ADMIN_CHAT: i64 = -100999;
 const SENDER: i64 = 83;
 const ADMIN: i64 = 9;
@@ -112,9 +112,9 @@ impl Fixture {
                 ("BOT_TOKEN", "42:TEST"),
                 ("CAP_ADMIN_KEY", "test-admin-key"),
                 ("PUBLIC_BASE_URL", "https://gate.example.test"),
-                ("ALLOWED_CHAT_IDS", "-100123"),
+                ("ALLOWED_CHAT_IDS", "-1001234567890"),
                 ("ADMIN_CHAT_ID", "-100999"),
-                ("PROBE_DELETE_CHAT_IDS", "-100123"),
+                ("PROBE_DELETE_CHAT_IDS", "-1001234567890"),
                 ("PROBE_DELETE_METHOD", method),
                 ("PROBE_DELETE_ACTION", action),
             ])
@@ -243,7 +243,8 @@ impl Fixture {
     async fn click_with_text(&self, action: &str, actor: i64, card: i64, text: &str) {
         let query = CallbackQuery::from_raw(json!({
             "id":"callback", "from":{"id":actor,"is_bot":false},
-            "message":{"message_id":card,"chat":{"id":ADMIN_CHAT,"type":"supergroup"},"date":DUE,"text":text},
+            "message":{"message_id":card,"chat":{"id":ADMIN_CHAT,"type":"supergroup"},"date":DUE,"text":text,
+                "entities":[{"type":"text_link","offset":0,"length":2,"url":"https://example.org/other"}]},
         }));
         self.dispatcher
             .on_probe_button(&query, &format!("pd:{}:{action}", self.id))
@@ -268,7 +269,7 @@ async fn only_an_exact_legacy_probe_header_is_upgraded_on_pass() {
         f.current_moderator();
         f.private_destination();
         let header = "🔎 低優先審核｜首則產品提問仍在群組";
-        let suffix = format!("https://t.me/c/123/{MESSAGE}\n\n{KICK_NOTE}");
+        let suffix = format!("https://t.me/c/1234567890/{MESSAGE}\n\n{KICK_NOTE}");
         let legacy = format!("{header}\n來源群組 {chat}\n成員 {user}\n訊息 {message}\n{suffix}");
         f.click_with_text("p", ADMIN, CARD, &legacy).await;
         let expected = if (chat, user, message) == (CHAT, SENDER, MESSAGE) {
@@ -279,6 +280,15 @@ async fn only_an_exact_legacy_probe_header_is_upgraded_on_pass() {
             legacy
         };
         assert_eq!(f.calls("editMessageText")[0]["text"], format!("{expected}\n\n{PASSED}"));
+        let edits = f.calls("editMessageText");
+        if (chat, user, message) == (CHAT, SENDER, MESSAGE) {
+            assert_eq!(
+                edits[0]["entities"][0]["url"],
+                format!("https://t.me/c/1234567890/{MESSAGE}")
+            );
+        } else {
+            assert!(edits[0].get("entities").is_none());
+        }
         assert!(f.calls("banChatMember").is_empty());
     }
 }
@@ -317,7 +327,17 @@ async fn surviving_source_copy_is_silent_protected_and_retried_for_cleanup() {
     let text = cards[0]["text"].as_str().unwrap();
     assert!(text.contains(&format!("來源群組 Example Group（{CHAT}）")));
     assert!(text.contains(&format!("成員 Alice Example（{SENDER}）")));
-    assert!(text.contains(&format!("https://t.me/c/123/{MESSAGE}")));
+    assert!(text.contains(&format!("https://t.me/c/1234567890/{MESSAGE}")));
+    assert!(cards[0].get("parse_mode").is_none());
+    assert_eq!(
+        cards[0]["entities"],
+        json!([{
+            "type":"text_link",
+            "offset":"🔎 低優先審核｜首則產品提問仍在群組\n來源群組 ".encode_utf16().count(),
+            "length":"Example Group".encode_utf16().count(),
+            "url":format!("https://t.me/c/1234567890/{MESSAGE}")
+        }])
+    );
     assert_eq!(f.calls("getChatMember").len(), 1);
     let buttons = cards[0]["reply_markup"]["inline_keyboard"][0].as_array().unwrap();
     assert_eq!(buttons.len(), 2);
@@ -333,7 +353,38 @@ async fn surviving_source_copy_is_silent_protected_and_retried_for_cleanup() {
     f.click("p", ADMIN, CARD).await;
     assert_eq!(f.calls("answerCallbackQuery")[0]["text"], PASSED);
     assert_eq!(f.calls("editMessageText")[0]["text"], format!("{text}\n\n{PASSED}"));
+    assert_eq!(f.calls("editMessageText")[0]["entities"], cards[0]["entities"]);
     assert!(f.calls("banChatMember").is_empty());
+}
+
+#[tokio::test]
+async fn kicking_a_present_probe_drops_the_post_link_even_if_the_response_is_lost() {
+    for confirmed in [true, false] {
+        let f = Fixture::open("reaction", "review").await;
+        f.make_due();
+        f.private_destination();
+        f.target("member", false);
+        f.dispatcher.sweep_probes().await;
+        let post = format!("https://t.me/c/1234567890/{MESSAGE}");
+        assert_eq!(f.calls("sendMessage")[0]["entities"][0]["url"], post);
+        f.current_moderator();
+        f.private_destination();
+        f.dated_target(Some(f.clock.now()), Duration::ZERO);
+        if !confirmed {
+            f.error("banChatMember", 0, "request timed out");
+        }
+        f.click("k", ADMIN, CARD).await;
+        let edits = f.calls("editMessageText");
+        assert_eq!(edits.len(), 1);
+        assert_eq!(
+            edits[0]["entities"][0]["url"],
+            "https://web.telegram.org/k/#-1234567890"
+        );
+        let body = edits[0]["text"].as_str().unwrap();
+        assert!(!body.contains(&post));
+        assert!(body.contains(&format!("訊息 {MESSAGE}\n\n{KICK_NOTE}")));
+        assert!(body.ends_with(if confirmed { KICKED } else { KICK_UNCONFIRMED }));
+    }
 }
 
 #[tokio::test]
@@ -352,6 +403,10 @@ async fn unavailable_source_requires_bound_card_and_live_moderator_and_kicks_onc
     assert!(f.calls("copyMessage").is_empty());
     let cards = f.calls("sendMessage");
     assert!(cards[0]["disable_notification"].is_null());
+    assert_eq!(
+        cards[0]["entities"][0]["url"],
+        "https://web.telegram.org/k/#-1234567890"
+    );
     let buttons = cards[0]["reply_markup"]["inline_keyboard"][0].as_array().unwrap();
     assert_eq!(buttons.len(), 1);
     assert_eq!(buttons[0]["text"], "Kick");
@@ -370,6 +425,7 @@ async fn unavailable_source_requires_bound_card_and_live_moderator_and_kicks_onc
         [json!({"chat_id":CHAT,"user_id":SENDER,"until_date":DUE+60})]
     );
     assert!(f.calls("unbanChatMember").is_empty());
+    assert_eq!(f.calls("editMessageText")[0]["entities"], cards[0]["entities"]);
     assert_eq!(
         f.calls("editMessageText")[0]["text"],
         format!("{}\n\n{KICKED}", cards[0]["text"].as_str().unwrap())

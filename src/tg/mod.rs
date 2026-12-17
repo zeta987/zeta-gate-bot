@@ -126,7 +126,7 @@ impl Bot {
         text: &str,
         options: SendMessageOptions<'_>,
     ) -> Result<Message, TgError> {
-        self.send_text(chat_id, text, options, true, false).await
+        self.send_text(chat_id, text, options, true, false, None).await
     }
 
     pub(crate) async fn send_plain_message(
@@ -135,16 +135,18 @@ impl Bot {
         text: &str,
         options: SendMessageOptions<'_>,
     ) -> Result<Message, TgError> {
-        self.send_text(chat_id, text, options, false, false).await
+        self.send_plain_card(chat_id, text, options, None, false).await
     }
 
-    pub(crate) async fn send_silent_plain_message(
+    pub(crate) async fn send_plain_card(
         &self,
         chat_id: i64,
         text: &str,
         options: SendMessageOptions<'_>,
+        entity: Option<Value>,
+        silent: bool,
     ) -> Result<Message, TgError> {
-        self.send_text(chat_id, text, options, false, true).await
+        self.send_text(chat_id, text, options, false, silent, entity).await
     }
 
     async fn send_text(
@@ -154,6 +156,7 @@ impl Bot {
         options: SendMessageOptions<'_>,
         html: bool,
         silent: bool,
+        entity: Option<Value>,
     ) -> Result<Message, TgError> {
         let mut body = json!({
             "chat_id": chat_id,
@@ -162,6 +165,8 @@ impl Bot {
         });
         if html {
             body["parse_mode"] = json!("HTML");
+        } else if let Some(entity) = entity {
+            body["entities"] = Value::Array(vec![entity]);
         }
         if silent {
             body["disable_notification"] = json!(true);
@@ -185,7 +190,8 @@ impl Bot {
         text: &str,
         reply_markup: Option<&InlineKeyboardMarkup>,
     ) -> Result<Message, TgError> {
-        self.edit_text(chat_id, message_id, text, reply_markup, true).await
+        self.edit_text(chat_id, message_id, text, reply_markup, true, None)
+            .await
     }
 
     pub(crate) async fn edit_plain_message(
@@ -195,8 +201,20 @@ impl Bot {
         text: &str,
         reply_markup: &InlineKeyboardMarkup,
     ) -> Result<(), TgError> {
+        self.edit_plain_card(chat_id, message_id, text, reply_markup, None)
+            .await
+    }
+
+    pub(crate) async fn edit_plain_card(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        text: &str,
+        reply_markup: &InlineKeyboardMarkup,
+        entity: Option<Value>,
+    ) -> Result<(), TgError> {
         match self
-            .edit_text(chat_id, message_id, text, Some(reply_markup), false)
+            .edit_text(chat_id, message_id, text, Some(reply_markup), false, entity)
             .await
         {
             Ok(_) => Ok(()),
@@ -212,6 +230,7 @@ impl Bot {
         text: &str,
         reply_markup: Option<&InlineKeyboardMarkup>,
         html: bool,
+        entity: Option<Value>,
     ) -> Result<Message, TgError> {
         let mut body = json!({
             "chat_id": chat_id,
@@ -221,6 +240,8 @@ impl Bot {
         });
         if html {
             body["parse_mode"] = json!("HTML");
+        } else if let Some(entity) = entity {
+            body["entities"] = Value::Array(vec![entity]);
         }
         if let Some(markup) = reply_markup {
             body["reply_markup"] = json!(markup);
@@ -372,6 +393,38 @@ impl Bot {
             json!({"chat_id": chat_id, "return_bots": true}),
         )
         .await
+    }
+
+    // Keep identities out of the cached anonymous-admin roster. Here a missing
+    // is_bot must fail decoding rather than defaulting to a human account.
+    pub(crate) async fn get_chat_owner(&self, chat_id: i64) -> Result<Option<i64>, TgError> {
+        #[derive(serde::Deserialize)]
+        struct Owner {
+            id: i64,
+            is_bot: bool,
+        }
+
+        #[derive(serde::Deserialize)]
+        #[serde(tag = "status", rename_all = "snake_case")]
+        enum Admin {
+            Creator { user: Owner },
+            Administrator,
+        }
+
+        let admins: Vec<Admin> = self
+            .call(
+                "getChatAdministrators",
+                json!({"chat_id": chat_id, "return_bots": true}),
+            )
+            .await?;
+        let mut owners = admins.into_iter().filter_map(|admin| match admin {
+            Admin::Creator { user } => Some(user),
+            Admin::Administrator => None,
+        });
+        Ok(match (owners.next(), owners.next()) {
+            (Some(owner), None) if owner.id > 0 && !owner.is_bot => Some(owner.id),
+            _ => None,
+        })
     }
 
     pub async fn get_chat(&self, chat_id: i64) -> Result<Chat, TgError> {

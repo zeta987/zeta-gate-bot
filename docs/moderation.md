@@ -116,6 +116,10 @@ Individual review cards show the source group title and the member's display nam
 each alongside its numeric ID. If a name is unavailable, the card keeps the ID and shows `未知群組`, `未知成員`
 or `未知頻道`. Check the IDs before acting. Names can change and never determine a button's target or permissions.
 
+Group title links use the public group username when available. Otherwise they point to a known message in
+the supergroup or, if none is available, to Telegram Web K. The signed-in account needs access. The title
+link never includes an invitation or grants membership.
+
 A card shows the message (defanged so it cannot be clicked: `@` becomes `＠`, `.` becomes `[.]`), any quote or reply preview, the sender's tenure, the score and up to 10 reasons. Buttons:
 
 - `🔨 確認廣告`: ban, delete 48 h of messages, learn as admin-confirmed spam.
@@ -124,7 +128,14 @@ A card shows the message (defanged so it cannot be clicked: `@` becomes `＠`, `
 - `🔇 禁言 1 天`: mute for 1 day.
 - On an automatic-ban card, `🔓 誤判解封`: unban, restore, withdraw what was learned, approve.
 
-Only the group's creator or an admin with the right to ban users can press them.
+The source group's creator or an admin with ban rights can use these buttons. The [review group owner](overview.md)
+can also undo a single user's ban on a valid audit card in the review group or unban one user from a join-rule
+notice or appeal card. This exception excludes bulk unbans, Release on pending bans and all other moderation actions.
+
+Stamped unban buttons on cards and pickers must match their source and the current ban in the bot's records.
+The bot cannot detect manual changes it missed on Telegram. Unstamped buttons retain the usual source-group
+moderator checks. If the bot cannot verify a button, the review group owner can check the current ban and send
+`/unban <negative-group-ID> <positive-user-ID>` privately or in any group where the bot receives commands.
 
 ## Learning
 
@@ -218,8 +229,8 @@ During join handling, a successful rule ban removes the join service message. Co
 the raid summary if their raid is still active. The bot sends individual notices for rule bans outside raids.
 A rate-limited notice is retried once after Telegram's retry delay. A raid's bulk-unban button only suspends a rule if
 that raid still has a recorded or pending ban attributable to the rule.
-The notice's individual unban button requires current ban rights in the source group and a current ban attributed
-to the specified rule. The appeal card uses the same source-group authorization. The notice and the rule's `/learned`
+The individual unban buttons on notices and appeals use the [single-user permissions](#admin-cards) above.
+The current ban must belong to that rule. The notice and the rule's `/learned`
 entry also offer bulk unban to admin-chat administrators. Bulk unban suspends the rule and considers its current
 bans and pending ban requests from the previous 24 hours.
 The bot checks the administrator's ban rights once per source group during the batch. The kept count includes
@@ -247,7 +258,7 @@ privately to appeal. For an open review, the bot sends an appeal card only when 
 live status as `kicked` with `until_date = 0`.
 A private `/start` without a payload also initiates an appeal. The bot sends one card per current rule ban for each
 account and group, with a limit of one new card per account per 24 hours across groups. The card shows the account,
-group and rule criteria. A moderator with current ban rights in the source group can release that ban from the card.
+group and rule criteria. Anyone authorized to unban that user can lift the ban from the card.
 Release clears its appeal so a later ban can be appealed under the same rate limit. The bot replies in the account's
 Telegram language or the source group's default if Telegram did not supply a language.
 

@@ -155,6 +155,7 @@ async fn adopts_python_fixture_in_place_with_additive_columns_and_preserves_lega
     migrated_fixture
         .execute_batch(
             "ALTER TABLE bans ADD COLUMN join_rule_id INTEGER;
+         ALTER TABLE bans ADD COLUMN unban_stamp INTEGER;
          ALTER TABLE sessions ADD COLUMN prompt_at INTEGER;
          ALTER TABLE sessions ADD COLUMN unstarted_timeout_at INTEGER;
          ALTER TABLE sessions ADD COLUMN native_holdout_release TEXT;
@@ -203,6 +204,27 @@ async fn adopts_python_fixture_in_place_with_additive_columns_and_preserves_lega
             assert_eq!(columns, expected_columns, "{table}");
         }
     }
+}
+
+#[tokio::test]
+async fn legacy_bans_stay_unstamped_and_new_stamps_survive_reopen() {
+    let (_dir, path) = fixture_copy();
+    let db = Db::open(&path).await.unwrap();
+    db.record_ban(CHAT, 42, "Alice", None, NOW, Some(7)).await.unwrap();
+    db.close().await.unwrap();
+
+    let stamps = |conn: &Connection| {
+        rows(
+            conn,
+            "SELECT user_id,unban_stamp FROM bans WHERE user_id IN (42,1000007) ORDER BY user_id",
+        )
+    };
+    let expected = stamps(&Connection::open(&path).unwrap());
+    assert_eq!(expected.len(), 2);
+    assert!(matches!(expected[0][1], Value::Integer(_)));
+    assert_eq!(expected[1][1], Value::Null);
+    Db::open(&path).await.unwrap().close().await.unwrap();
+    assert_eq!(stamps(&Connection::open(&path).unwrap()), expected);
 }
 
 #[tokio::test]

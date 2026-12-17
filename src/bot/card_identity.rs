@@ -13,6 +13,7 @@ const LOOKUP_TIMEOUT: Duration = Duration::from_millis(750);
 pub(crate) struct CardIdentity {
     pub(super) chat_id: i64,
     pub(super) title: String,
+    pub(super) group_username: Option<String>,
     pub(super) user_id: i64,
     pub(super) name: String,
 }
@@ -22,9 +23,17 @@ impl CardIdentity {
         Self {
             chat_id,
             title: clean_name(title, chat_id),
+            group_username: None,
             user_id,
             name: clean_name(name, user_id),
         }
+    }
+
+    pub(crate) fn with_group_username(mut self, username: Option<&str>) -> Self {
+        if let Some(username) = username {
+            self.group_username = Some(username.to_owned());
+        }
+        self
     }
 
     pub(super) async fn from_message(db: &Db, bot: &Bot, chat_id: i64, user_id: i64, source: Option<&Message>) -> Self {
@@ -48,7 +57,9 @@ impl CardIdentity {
                     })
             })
             .unwrap_or_default();
-        Self::resolve(db, bot, chat_id, title, user_id, &name).await
+        Self::resolve(db, bot, chat_id, title, user_id, &name)
+            .await
+            .with_group_username(source.and_then(|message| message.chat.username.as_deref()))
     }
 
     /// Only for rendering, after any enforcement. Delayed cards may no longer have the update.
@@ -69,7 +80,7 @@ impl CardIdentity {
         tokio::join!(
             async {
                 if target.title.is_empty() {
-                    target.title = telegram_title(bot, chat_id).await;
+                    (target.title, target.group_username) = telegram_title(bot, chat_id).await;
                 }
             },
             async {
@@ -77,7 +88,7 @@ impl CardIdentity {
                     return;
                 }
                 if user_id < 0 {
-                    target.name = telegram_title(bot, user_id).await;
+                    target.name = telegram_title(bot, user_id).await.0;
                 } else if user_id > 0
                     && let Ok(Ok(member)) =
                         tokio::time::timeout(LOOKUP_TIMEOUT, bot.get_chat_member(chat_id, user_id)).await
@@ -90,20 +101,42 @@ impl CardIdentity {
         target
     }
 
-    pub(super) async fn resolve_chat(db: &Db, bot: &Bot, chat_id: i64) -> String {
+    pub(super) async fn resolve_chat(db: &Db, bot: &Bot, chat_id: i64) -> (String, Option<String>) {
         let identity = Self::resolve(db, bot, chat_id, "", 0, "").await;
-        identity.chat_plain()
+        (identity.chat_plain(), identity.group_username)
     }
 }
 
-async fn telegram_title(bot: &Bot, id: i64) -> String {
+async fn telegram_title(bot: &Bot, id: i64) -> (String, Option<String>) {
     if let Ok(Ok(chat)) = tokio::time::timeout(LOOKUP_TIMEOUT, bot.get_chat(id)).await
         && chat.id == id
-        && let Some(title) = chat.title
     {
-        return clean_name(&title, id);
+        return (clean_name(chat.title.as_deref().unwrap_or_default(), id), chat.username);
     }
-    String::new()
+    (String::new(), None)
+}
+
+/// A navigation link must never grant access. Do not use a private invite or invent a post ID.
+pub(super) fn group_url(chat_id: i64, username: Option<&str>, post: Option<i64>) -> Option<String> {
+    // Bot API dialog IDs include an offset for supergroups. Web K uses signed MTProto peer IDs.
+    let peer = match chat_id {
+        -1_997_852_516_352..=-1_000_000_000_001 => chat_id + 1_000_000_000_000,
+        -999_999_999_999..=-1 => chat_id,
+        _ => return None,
+    };
+    if let Some(handle) = username.filter(|s| {
+        (1..=32).contains(&s.len())
+            && s.as_bytes()[0].is_ascii_alphabetic()
+            && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    }) {
+        return Some(format!("https://t.me/{handle}"));
+    }
+    if peer != chat_id
+        && let Some(id) = post.filter(|id| *id > 0)
+    {
+        return Some(format!("https://t.me/c/{}/{id}", -peer));
+    }
+    Some(format!("https://web.telegram.org/k/#{peer}"))
 }
 
 /// Keep untrusted names on one line. Defang contact details before adding Telegram markup.
@@ -153,6 +186,43 @@ mod tests {
 
     use super::*;
     use crate::tg::testing::FakeTelegram;
+
+    #[test]
+    fn group_links_use_public_handles_or_real_posts_and_never_grant_membership() {
+        const CHAT: i64 = -1001234567890;
+        assert_eq!(
+            group_url(CHAT, Some("example_group"), Some(12)).as_deref(),
+            Some("https://t.me/example_group")
+        );
+        assert_eq!(
+            group_url(CHAT, None, Some(12)).as_deref(),
+            Some("https://t.me/c/1234567890/12")
+        );
+        for handle in [
+            None,
+            Some(""),
+            Some("+Example"),
+            Some("joinchat/example"),
+            Some("x?start=1"),
+            Some("bad\"name"),
+        ] {
+            assert_eq!(
+                group_url(CHAT, handle, None).as_deref(),
+                Some("https://web.telegram.org/k/#-1234567890")
+            );
+        }
+        assert_eq!(
+            group_url(-42, None, Some(12)).as_deref(),
+            Some("https://web.telegram.org/k/#-42")
+        );
+        assert_eq!(
+            group_url(-1_000_000_000_001, None, Some(0)).as_deref(),
+            Some("https://web.telegram.org/k/#-1")
+        );
+        for invalid in [0, 42, i64::MIN, -1_000_000_000_000, -2_000_000_000_001] {
+            assert!(group_url(invalid, Some("example_group"), Some(1)).is_none());
+        }
+    }
 
     #[test]
     fn card_identity_keeps_names_on_one_line_and_does_not_activate_contact_links() {

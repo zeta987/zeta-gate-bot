@@ -1166,7 +1166,7 @@ async fn refused_raid_pending_expiry_suppresses_group_notice_queues_restore_and_
     assert_eq!(
         admin_sends.last().unwrap()["text"],
         format!(
-            "⚠️ 群組 Example Group <code>{CHAT_ID}</code> 無法移出突襲期間待處理的 {} <code>1000001</code>，我已嘗試解除禁言，請管理員手動確認。",
+            "⚠️ 群組 <a href=\"https://web.telegram.org/k/#-1234567890\">Example Group</a> <code>{CHAT_ID}</code> 無法移出突襲期間待處理的 {} <code>1000001</code>，我已嘗試解除禁言，請管理員手動確認。",
             texts::mention(1_000_001, "Example")
         )
     );
@@ -1488,7 +1488,7 @@ async fn refused_raid_pending_expiry_on_preexisting_prompt_deletes_prompt_lifts_
     assert_eq!(
         admin_sends.last().unwrap()["text"],
         format!(
-            "⚠️ 群組 {} <code>{CHAT_ID}</code> 無法移出突襲期間待處理的 {} <code>{USER_ID}</code>，我已嘗試解除禁言，請管理員手動確認。",
+            "⚠️ 群組 <a href=\"https://web.telegram.org/k/#-1234567890\">{}</a> <code>{CHAT_ID}</code> 無法移出突襲期間待處理的 {} <code>{USER_ID}</code>，我已嘗試解除禁言，請管理員手動確認。",
             texts::escape(&session.chat_title),
             texts::mention(USER_ID, &session.user_name)
         )

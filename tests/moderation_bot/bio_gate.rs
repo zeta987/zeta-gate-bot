@@ -665,7 +665,7 @@ async fn review_and_decision_keep_the_escaped_source_and_original_member_identit
         let initial = fixture.card();
         for card in [&initial, edit] {
             let text = card["text"].as_str().unwrap();
-            assert!(text.contains("群組 開發 &lt;A&gt; &amp; B <code>-100123</code>\n對象 <a href=\"tg://user?id=50\">小明 &lt;b&gt; 陳 &amp; 李</a> <code>50</code>"), "{text}");
+            assert!(text.contains("群組 <a href=\"https://web.telegram.org/k/#-100123\">開發 &lt;A&gt; &amp; B</a> <code>-100123</code>\n對象 <a href=\"tg://user?id=50\">小明 &lt;b&gt; 陳 &amp; 李</a> <code>50</code>"), "{text}");
             for private in [DEST, "AbC_fIx", "t.me/", "討論組"] {
                 assert!(!text.contains(private));
             }
@@ -688,6 +688,9 @@ async fn shared_list_and_gemini_notices_identify_the_source_without_disclosing_t
         };
         let mut event = native_join(SENDER, NOW);
         event["chat"]["title"] = json!("測試 & 討論");
+        event["chat"]["username"] = json!("example_group");
+        event["chat"]["invite_link"] = json!("https://t.me/+FakeInvite42");
+        event["new_chat_member"]["user"]["username"] = json!("person_handle");
         event["new_chat_member"]["user"]["first_name"] = json!("Alice");
         event["new_chat_member"]["user"]["last_name"] = json!("<Chen>");
         fixture.dispatch("chat_member", event).await;
@@ -695,8 +698,16 @@ async fn shared_list_and_gemini_notices_identify_the_source_without_disclosing_t
         assert_eq!(sends.len(), 1);
         assert_eq!(sends[0]["chat_id"], CARD_CHAT);
         let text = sends[0]["text"].as_str().unwrap();
-        assert!(text.contains("群組 測試 &amp; 討論 <code>-100123</code>\n對象 <a href=\"tg://user?id=50\">Alice &lt;Chen&gt;</a> <code>50</code>"), "{text}");
-        for private in [DEST, "AbC_fIx", "Example", "@Example_Seller", "歡迎交流"] {
+        assert!(text.contains("群組 <a href=\"https://t.me/example_group\">測試 &amp; 討論</a> <code>-100123</code>\n對象 <a href=\"tg://user?id=50\">Alice &lt;Chen&gt;</a> <code>50</code>"), "{text}");
+        for private in [
+            DEST,
+            "AbC_fIx",
+            "Example",
+            "@Example_Seller",
+            "歡迎交流",
+            "FakeInvite42",
+            "person_handle",
+        ] {
             assert!(!text.contains(private));
         }
         assert_eq!(text.contains("Gemini"), !denied);
@@ -719,11 +730,61 @@ async fn uncertain_ban_notice_uses_explicit_placeholders_when_names_are_missing(
     let text = sends[0]["text"].as_str().unwrap();
     assert!(
         text.contains(
-            "群組 未知群組 <code>-100123</code>\n對象 <a href=\"tg://user?id=50\">未知成員</a> <code>50</code>"
+            "群組 <a href=\"https://web.telegram.org/k/#-100123\">未知群組</a> <code>-100123</code>\n對象 <a href=\"tg://user?id=50\">未知成員</a> <code>50</code>"
         ),
         "{text}"
     );
     assert!(!text.contains(DEST));
+}
+
+#[tokio::test]
+async fn immediate_review_and_uncertain_ban_only_link_to_the_source_group() {
+    for review in [true, false] {
+        let (fixture, _) = gemini_setup("enforce", if review { RECRUIT } else { SALE }, verdict(1.0)).await;
+        if !review {
+            fixture
+                .api
+                .wire
+                .push_result("banChatMember", Err(TgError::new(503, "fixture")));
+        }
+        let mut event = native_join(SENDER, NOW);
+        event["chat"]["title"] = json!("來源群");
+        event["chat"]["username"] = json!("example_group");
+        event["chat"]["invite_link"] = json!("https://t.me/+FixtureSecret");
+        event["from"]["username"] = json!("actor_handle");
+        event["new_chat_member"]["user"]["username"] = json!("member_handle");
+        fixture.dispatch("chat_member", event).await;
+        let sends = fixture.calls("sendMessage");
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0]["chat_id"], CARD_CHAT);
+        let text = sends[0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("群組 <a href=\"https://t.me/example_group\">來源群</a> <code>-100123</code>"),
+            "{text}"
+        );
+        for private in [
+            "FixtureSecret",
+            "actor_handle",
+            "member_handle",
+            "AbC_fIx",
+            "Example_Seller",
+        ] {
+            assert!(!text.contains(private));
+        }
+        assert_eq!(fixture.calls("getChat").len(), 1);
+        if review {
+            let data = review_action(&fixture, true);
+            let mut query = callback(&data, ADMIN, CARD_CHAT, fixture.last_sent_id());
+            query["message"]["chat"]["username"] = json!("headquarters_handle");
+            fixture.dispatch("callback_query", query).await;
+            let edits = fixture.calls("editMessageText");
+            let updated = edits.iter().find(|edit| edit["chat_id"] == CARD_CHAT).unwrap()["text"]
+                .as_str()
+                .unwrap();
+            assert!(updated.contains("群組 <a href=\"https://web.telegram.org/k/#-100123\">來源群</a>"));
+            assert!(!updated.contains("headquarters_handle"));
+        }
+    }
 }
 
 #[tokio::test]

@@ -14,6 +14,7 @@ mod sweep;
 pub(crate) mod targets;
 pub mod texts;
 mod unban;
+mod unban_owner;
 
 pub use dispatch::Dispatcher;
 pub use join::missing_rights;

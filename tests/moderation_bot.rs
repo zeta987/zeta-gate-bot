@@ -53,6 +53,8 @@ mod join_rules;
 mod learner;
 #[path = "moderation_bot/learner_reviews.rs"]
 mod learner_reviews;
+#[path = "moderation_bot/owner_cards.rs"]
+mod owner_cards;
 #[path = "moderation_bot/post_leave.rs"]
 mod post_leave;
 #[path = "moderation_bot/profile_pointer.rs"]
@@ -86,6 +88,7 @@ struct FixtureTelegram {
     left: Mutex<HashSet<i64>>,
     admins: Mutex<HashSet<i64>>,
     chat_admins: Mutex<HashSet<(i64, i64)>>,
+    review_owner: Mutex<Option<i64>>,
     restrict_revoked: Mutex<HashSet<i64>>,
     restrictions: Mutex<HashMap<i64, Value>>,
     sends: AtomicI64,
@@ -168,6 +171,18 @@ impl TelegramApi for FixtureTelegram {
                 }
             }
             let mut result = response?;
+            if let Some(owner) = *self.review_owner.lock().unwrap() {
+                match (method, body["chat_id"].as_i64()) {
+                    ("getChat", Some(chat @ (CHAT | CARD_CHAT))) => return Ok(group(chat)),
+                    ("getChatAdministrators", Some(CARD_CHAT)) => {
+                        return Ok(json!([
+                            {"status":"administrator","user":user(BOT)},
+                            {"status":"creator","user":user(owner)}
+                        ]));
+                    }
+                    _ => {}
+                }
+            }
             if method == "sendMessage" && result.is_object() {
                 let id = if learner_card {
                     2 * FIXTURE_SENT_ID_BASE + self.review_sends.fetch_add(1, Ordering::Relaxed) + 1
@@ -259,6 +274,11 @@ impl Drop for AbortLearner {
 }
 
 impl Fixture {
+    fn enable_review_owner(&self, owner: i64) {
+        *self.api.review_owner.lock().unwrap() = Some(owner);
+        self.api.chat_admins.lock().unwrap().insert((CHAT, BOT));
+    }
+
     async fn open(mode: &str, central: bool) -> Self {
         Self::open_with(mode, central, &[]).await
     }
@@ -453,6 +473,29 @@ impl Fixture {
             .find_map(|button| button["callback_data"].as_str().filter(|data| data.ends_with(action)))
             .unwrap()
             .to_owned()
+    }
+
+    /// Select the emitted button by its full target, including the source group. The
+    /// final eight bytes are the random stamp of the particular ban being reversed.
+    fn stamped_button<const N: usize>(card: &Value, action: &str, target: [i64; N]) -> String {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+
+        let prefix = format!("{action}:2:");
+        let expected = target.map(i64::to_be_bytes);
+        let data = card["reply_markup"]["inline_keyboard"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|row| row.as_array().unwrap())
+            .filter_map(|button| button["callback_data"].as_str())
+            .find(|data| {
+                data.strip_prefix(&prefix)
+                    .and_then(|payload| URL_SAFE_NO_PAD.decode(payload).ok())
+                    .is_some_and(|bytes| bytes.len() == (N + 1) * 8 && bytes.starts_with(expected.as_flattened()))
+            })
+            .unwrap_or_else(|| panic!("missing {action} button for {target:?}"));
+        assert!(data.len() <= 64);
+        data.to_owned()
     }
 
     async fn case_for(&self, data: &str) -> zeta_gate::db::moderation::Case {
@@ -1291,7 +1334,10 @@ async fn contact_text_is_digit_free_from_extraction_through_observation_and_card
         assert!(body.contains("聯絡人名片"), "{body}");
         // Check the author explicitly: the attached contact must never supply the name.
         let mut lines = body.lines().skip(1);
-        assert_eq!(lines.next().unwrap(), format!("群組 Test <code>{CHAT}</code>"));
+        assert_eq!(
+            lines.next().unwrap(),
+            format!("群組 <a href=\"https://web.telegram.org/k/#{CHAT}\">Test</a> <code>{CHAT}</code>")
+        );
         assert_eq!(
             lines.next().unwrap(),
             format!("對象 {} <code>{SENDER}</code>", texts::mention(SENDER, "Test"))

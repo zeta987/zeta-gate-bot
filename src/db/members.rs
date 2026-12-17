@@ -40,9 +40,9 @@ pub(super) fn store_ban(
 ) -> rusqlite::Result<()> {
     let username = username.filter(|name| !name.is_empty()).map(str::to_lowercase);
     conn.execute(
-        "INSERT INTO bans (chat_id, user_id, name, username, banned_at, by_id) VALUES (?,?,?,?,?,?)
+        "INSERT INTO bans (chat_id, user_id, name, username, banned_at, by_id, unban_stamp) VALUES (?,?,?,?,?,?,random())
          ON CONFLICT(chat_id, user_id) DO UPDATE SET name=excluded.name, username=excluded.username,
-         banned_at=excluded.banned_at, by_id=excluded.by_id, join_rule_id=NULL",
+         banned_at=excluded.banned_at, by_id=excluded.by_id, join_rule_id=NULL, unban_stamp=excluded.unban_stamp",
         params![chat_id, user_id, name, username, now, by_id],
     )?;
     Ok(())
@@ -346,6 +346,56 @@ impl Db {
         .await
     }
 
+    // The stamp identifies the ban, including replacements within one Telegram second.
+    // Callers still authorize the actor and check the target's current membership.
+    pub(crate) async fn ban_stamp(&self, chat: i64, user: i64) -> Result<Option<i64>, DbError> {
+        self.call(move |conn| {
+            conn.query_row(
+                "SELECT unban_stamp FROM bans WHERE chat_id=? AND user_id=? AND unban_stamp IS NOT NULL",
+                [chat, user],
+                |row| row.get(0),
+            )
+            .optional()
+        })
+        .await
+    }
+
+    pub(crate) async fn automatic_ban_stamp(&self, chat: i64, user: i64, bot_id: i64) -> Result<Option<i64>, DbError> {
+        self.call(move |conn| {
+            conn.query_row(
+                "SELECT unban_stamp FROM bans WHERE chat_id=? AND user_id=? AND by_id=?
+                 AND join_rule_id IS NULL AND unban_stamp IS NOT NULL",
+                [chat, user, bot_id],
+                |row| row.get(0),
+            )
+            .optional()
+        })
+        .await
+    }
+
+    pub(crate) async fn invalidate_unban_stamp(&self, chat: i64, user: i64, at: i64) -> Result<(), DbError> {
+        self.call(move |conn| {
+            conn.execute(
+                "UPDATE bans SET unban_stamp=NULL WHERE chat_id=? AND user_id=?
+                 AND banned_at<=? AND unban_stamp IS NOT NULL",
+                [chat, user, at],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub(crate) async fn retire_unban_button(&self, chat: i64, user: i64, stamp: i64) -> Result<(), DbError> {
+        self.call(move |conn| {
+            conn.execute(
+                "UPDATE bans SET unban_stamp=NULL WHERE chat_id=? AND user_id=? AND unban_stamp=?",
+                [chat, user, stamp],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn remove_ban(&self, chat_id: i64, user_id: i64) -> Result<(), DbError> {
         self.call(move |conn| {
             conn.execute("DELETE FROM bans WHERE chat_id=? AND user_id=?", [chat_id, user_id])?;
@@ -355,24 +405,32 @@ impl Db {
     }
 
     pub async fn recent_bans(&self, chat_id: i64, limit: i64) -> Result<Vec<BanRecord>, DbError> {
-        self.call(move |conn| {
-            conn.prepare(
-                "SELECT user_id, name, username, banned_at FROM bans WHERE chat_id=? ORDER BY banned_at DESC LIMIT ?",
-            )?
-            .query_map([chat_id, limit], BanRecord::from_row)?
-            .collect()
-        })
-        .await
+        self.unban_choices(chat_id, None, limit)
+            .await
+            .map(|rows| rows.into_iter().map(|(record, _)| record).collect())
     }
 
     pub async fn find_bans(&self, chat_id: i64, query: &str, limit: i64) -> Result<Vec<BanRecord>, DbError> {
-        let needle = format!("%{}%", query.trim().trim_start_matches('@').to_lowercase());
+        self.unban_choices(chat_id, Some(query), limit)
+            .await
+            .map(|rows| rows.into_iter().map(|(record, _)| record).collect())
+    }
+
+    pub(crate) async fn unban_choices(
+        &self,
+        chat_id: i64,
+        query: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<(BanRecord, Option<i64>)>, DbError> {
+        let needle = query.map(|q| format!("%{}%", q.trim().trim_start_matches('@').to_lowercase()));
         self.call(move |conn| {
             conn.prepare(
-                "SELECT user_id, name, username, banned_at FROM bans WHERE chat_id=? AND \
-                 (lower(name) LIKE ? OR username LIKE ?) ORDER BY banned_at DESC LIMIT ?",
+                "SELECT user_id, name, username, banned_at, unban_stamp FROM bans WHERE chat_id=?1
+                 AND (?2 IS NULL OR lower(name) LIKE ?2 OR username LIKE ?2) ORDER BY banned_at DESC LIMIT ?3",
             )?
-            .query_map(params![chat_id, needle, needle, limit], BanRecord::from_row)?
+            .query_map(params![chat_id, needle, limit], |row| {
+                Ok((BanRecord::from_row(row)?, row.get(4)?))
+            })?
             .collect()
         })
         .await
@@ -574,6 +632,53 @@ mod tests {
 
     const CHAT: i64 = -100111;
     const OTHER: i64 = -100112;
+
+    #[tokio::test]
+    async fn same_second_bans_get_distinct_stamps_and_choices_read_the_matching_row() {
+        let db = Db::open(":memory:").await.unwrap();
+        assert_eq!(db.ban_stamp(CHAT, 42).await.unwrap(), None);
+        db.record_ban(CHAT, 42, "Alice", Some("alice"), 100, Some(7))
+            .await
+            .unwrap();
+        let first = db.ban_stamp(CHAT, 42).await.unwrap().unwrap();
+        assert_eq!(db.automatic_ban_stamp(CHAT, 42, 7).await.unwrap(), Some(first));
+        assert_eq!(db.automatic_ban_stamp(CHAT, 42, 8).await.unwrap(), None);
+        db.record_ban(CHAT, 42, "Bob", Some("example_seller"), 100, Some(8))
+            .await
+            .unwrap();
+        let second = db.ban_stamp(CHAT, 42).await.unwrap().unwrap();
+        assert_ne!(first, second);
+        assert_eq!(db.automatic_ban_stamp(CHAT, 42, 7).await.unwrap(), None);
+        let record = db.ban_record(CHAT, 42).await.unwrap().unwrap();
+        for query in [None, Some("  @SELLER "), Some("bob")] {
+            assert_eq!(
+                db.unban_choices(CHAT, query, 1).await.unwrap(),
+                [(record.clone(), Some(second))]
+            );
+        }
+        db.remove_ban(CHAT, 42).await.unwrap();
+        assert_eq!(db.ban_stamp(CHAT, 42).await.unwrap(), None);
+        db.record_ban(CHAT, 42, "Bob", None, 100, Some(8)).await.unwrap();
+        assert_ne!(db.ban_stamp(CHAT, 42).await.unwrap().unwrap(), second);
+    }
+
+    #[tokio::test]
+    async fn native_events_invalidate_only_the_matching_ban_at_or_before_the_event() {
+        let db = Db::open(":memory:").await.unwrap();
+        for (chat, user) in [(CHAT, 42), (OTHER, 42), (CHAT, 43)] {
+            db.record_ban(chat, user, "Alice", None, 100, Some(7)).await.unwrap();
+        }
+        let stamp = db.ban_stamp(CHAT, 42).await.unwrap().unwrap();
+        db.invalidate_unban_stamp(CHAT, 42, 99).await.unwrap();
+        assert_eq!(db.ban_stamp(CHAT, 42).await.unwrap(), Some(stamp));
+        db.invalidate_unban_stamp(CHAT, 42, 100).await.unwrap();
+        db.invalidate_unban_stamp(CHAT, 42, 101).await.unwrap();
+        assert_eq!(db.ban_stamp(CHAT, 42).await.unwrap(), None);
+        assert_eq!(db.automatic_ban_stamp(CHAT, 42, 7).await.unwrap(), None);
+        assert!(db.ban_record(CHAT, 42).await.unwrap().is_some());
+        assert!(db.ban_stamp(OTHER, 42).await.unwrap().is_some());
+        assert!(db.ban_stamp(CHAT, 43).await.unwrap().is_some());
+    }
 
     #[tokio::test]
     async fn card_names_never_borrow_from_another_chat_or_target() {

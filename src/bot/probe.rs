@@ -133,9 +133,11 @@ impl Dispatcher {
                     KickResult::NotAttempted => KICK_NOT_ATTEMPTED,
                     KickResult::Unconfirmed => KICK_UNCONFIRMED,
                 };
-                let text = format!("{}\n\n{notice}", self.probe_card_text(&probe, outcome, &name).await);
+                let (mut text, username) = self.probe_card_text(&probe, outcome, &name).await;
+                text.push_str(&format!("\n\n{notice}"));
+                let entity = texts::group_link_entity(&text, probe.chat_id, username.as_deref(), None);
                 self.bot
-                    .send_plain_message(destination, &text, SendMessageOptions::default())
+                    .send_plain_card(destination, &text, SendMessageOptions::default(), entity, false)
                     .await?;
             }
             ProbeOutcome::Present | ProbeOutcome::Unavailable | ProbeOutcome::UnavailableForReview => {
@@ -254,7 +256,7 @@ impl Dispatcher {
         }
     }
 
-    async fn probe_card_text(&self, probe: &Probe, outcome: ProbeOutcome, name: &str) -> String {
+    async fn probe_card_text(&self, probe: &Probe, outcome: ProbeOutcome, name: &str) -> (String, Option<String>) {
         let identity = texts::CardIdentity::resolve(&self.db, &self.bot, probe.chat_id, "", probe.user_id, name).await;
         let header = match outcome {
             ProbeOutcome::Present => "🔎 低優先審核｜首則產品提問仍在群組",
@@ -270,7 +272,7 @@ impl Dispatcher {
         {
             text.push_str(&format!("\nhttps://t.me/c/{chat}/{message}"));
         }
-        text
+        (text, identity.group_username)
     }
 
     async fn send_probe_card(
@@ -280,7 +282,8 @@ impl Dispatcher {
         destination: i64,
         name: &str,
     ) -> HandlerResult {
-        let text = format!("{}\n\n{KICK_NOTE}", self.probe_card_text(probe, outcome, name).await);
+        let (mut text, username) = self.probe_card_text(probe, outcome, name).await;
+        text.push_str(&format!("\n\n{KICK_NOTE}"));
         if self
             .db
             .claim_probe_card(probe.id, self.clock.unix_seconds())
@@ -300,11 +303,17 @@ impl Dispatcher {
             reply_markup: Some(&markup),
             ..SendMessageOptions::default()
         };
-        let sent = if outcome == ProbeOutcome::Present {
-            self.bot.send_silent_plain_message(destination, &text, options).await
-        } else {
-            self.bot.send_plain_message(destination, &text, options).await
-        };
+        let present = outcome == ProbeOutcome::Present;
+        let entity = texts::group_link_entity(
+            &text,
+            probe.chat_id,
+            username.as_deref(),
+            present.then_some(probe.message_id),
+        );
+        let sent = self
+            .bot
+            .send_plain_card(destination, &text, options, entity, present)
+            .await;
         let anchor = sent
             .as_ref()
             .ok()
@@ -383,6 +392,7 @@ impl Dispatcher {
         };
         let answered = self.answer_probe_button(query, note, alert).await;
         let mut text = card.text.clone().unwrap_or_default();
+        let mut username = None;
         // Only upgrade the ID-only header of the already authorized, bound probe.
         let legacy = format!(
             "來源群組 {}\n成員 {}\n訊息 {}",
@@ -391,7 +401,7 @@ impl Dispatcher {
         if text.trim().is_empty()
             && let Some(outcome) = probe.outcome
         {
-            text = self.probe_card_text(&probe, outcome, "").await;
+            (text, username) = self.probe_card_text(&probe, outcome, "").await;
         } else if let Some((header, body)) = text.split_once('\n')
             && let Some(rest) = body.strip_prefix(&legacy)
             && (rest.is_empty() || rest.starts_with('\n'))
@@ -404,11 +414,32 @@ impl Dispatcher {
                 identity.user_plain(),
                 probe.message_id
             );
+            username = identity.group_username;
         }
         text.push_str(&format!("\n\n{note}"));
+        // A kick can revoke the original post even if the API response was lost.
+        if action == ProbeAction::Kick
+            && probe.outcome == Some(ProbeOutcome::Present)
+            && let Some(chat) = probe.chat_id.to_string().strip_prefix("-100")
+        {
+            let post = format!("\nhttps://t.me/c/{chat}/{}\n", probe.message_id);
+            text = text.replacen(&post, "\n", 1);
+        }
+        let entity = texts::group_link_entity(
+            &text,
+            probe.chat_id,
+            username.as_deref(),
+            (action == ProbeAction::Pass && probe.outcome == Some(ProbeOutcome::Present)).then_some(probe.message_id),
+        );
         let _ = self
             .bot
-            .edit_plain_message(card.chat.id, card.message_id, &text, &InlineKeyboardMarkup::default())
+            .edit_plain_card(
+                card.chat.id,
+                card.message_id,
+                &text,
+                &InlineKeyboardMarkup::default(),
+                entity,
+            )
             .await;
         answered
     }

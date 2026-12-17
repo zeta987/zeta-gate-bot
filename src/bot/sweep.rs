@@ -45,8 +45,13 @@ impl Dispatcher {
         {
             return Ok(());
         }
-        let source = texts::CardIdentity::resolve_chat(&self.db, &self.bot, batch.source_chat_id).await;
-        self.sweep_notice(chat, &card::render(&batch, &source).0).await
+        let (source, username) = texts::CardIdentity::resolve_chat(&self.db, &self.bot, batch.source_chat_id).await;
+        let (body, _) = card::render(&batch, &source);
+        let entity = texts::group_link_entity(&body, batch.source_chat_id, username.as_deref(), None);
+        self.bot
+            .send_plain_card(chat, &body, SendMessageOptions::default(), entity, false)
+            .await?;
+        Ok(())
     }
 
     pub(super) async fn cmd_sweep(&self, message: &Message, args: &str) -> HandlerResult {
@@ -167,17 +172,20 @@ impl Dispatcher {
                 self.sweep_notice(destination, "候選的成員狀態已更新，請重新巡查。")
                     .await?;
             } else {
-                let source = texts::CardIdentity::resolve_chat(&self.db, &self.bot, chat).await;
+                let (source, username) = texts::CardIdentity::resolve_chat(&self.db, &self.bot, chat).await;
                 let (body, markup) = card::render(&batch, &source);
+                let entity = texts::group_link_entity(&body, chat, username.as_deref(), None);
                 let sent = self
                     .bot
-                    .send_plain_message(
+                    .send_plain_card(
                         destination,
                         &body,
                         SendMessageOptions {
                             reply_markup: Some(&markup),
                             ..Default::default()
                         },
+                        entity,
+                        false,
                     )
                     .await?;
                 self.db
@@ -301,15 +309,15 @@ impl Dispatcher {
         }
         let now = self.clock.unix_seconds();
         if batch.version != callback.version {
-            let label = texts::CardIdentity::resolve_chat(&self.db, &self.bot, source).await;
-            self.render_sweep(&batch, &label).await.ok();
+            let (label, username) = texts::CardIdentity::resolve_chat(&self.db, &self.bot, source).await;
+            self.render_sweep(&batch, &label, username.as_deref()).await.ok();
             return self.answer_sweep(query, STALE).await;
         }
         let changed = match choice {
             SweepChoice::Select(selection) => self.db.select_sweep(callback, selection, now).await?,
             SweepChoice::Skip => self.db.skip_sweep(callback, now).await?,
             SweepChoice::Apply(action) => {
-                let title = if action == SweepAction::Kick {
+                let (title, username) = if action == SweepAction::Kick {
                     let Some(chat) = timeout(ROLE_TIMEOUT, self.bot.get_chat(source))
                         .await
                         .ok()
@@ -318,16 +326,16 @@ impl Dispatcher {
                     else {
                         return self.answer_sweep(query, "只有已確認的超級群組支援限時移出。").await;
                     };
-                    chat.title.filter(|title| !title.trim().is_empty())
+                    (chat.title.filter(|title| !title.trim().is_empty()), chat.username)
                 } else {
-                    None
+                    (None, None)
                 };
                 let Some(claimed) = self.db.claim_sweep(callback, action, self.clock.unix_seconds()).await? else {
                     return self.answer_sweep(query, STALE).await;
                 };
                 let task = self.clone();
                 tokio::spawn(async move {
-                    if let Err(error) = task.finish_sweep(claimed, action, title).await {
+                    if let Err(error) = task.finish_sweep(claimed, action, title, username.as_deref()).await {
                         tracing::warn!(%error, "could not complete sweep batch");
                     }
                 });
@@ -336,18 +344,25 @@ impl Dispatcher {
         };
         let reply = if changed.is_some() { "已更新。" } else { STALE };
         if let Some(current) = changed {
-            let label = texts::CardIdentity::resolve_chat(&self.db, &self.bot, source).await;
-            self.render_sweep(&current, &label).await?;
+            let (label, username) = texts::CardIdentity::resolve_chat(&self.db, &self.bot, source).await;
+            self.render_sweep(&current, &label, username.as_deref()).await?;
         }
         self.answer_sweep(query, reply).await
     }
 
-    async fn finish_sweep(&self, batch: SweepBatch, action: SweepAction, title: Option<String>) -> HandlerResult {
-        let source = match title {
-            Some(title) => texts::card_chat_plain(batch.source_chat_id, &title),
+    async fn finish_sweep(
+        &self,
+        batch: SweepBatch,
+        action: SweepAction,
+        title: Option<String>,
+        username: Option<&str>,
+    ) -> HandlerResult {
+        let (source, resolved_username) = match title {
+            Some(title) => (texts::card_chat_plain(batch.source_chat_id, &title), None),
             None => texts::CardIdentity::resolve_chat(&self.db, &self.bot, batch.source_chat_id).await,
         };
-        self.render_sweep(&batch, &source).await.ok();
+        let username = username.or(resolved_username.as_deref());
+        self.render_sweep(&batch, &source, username).await.ok();
         for entry in batch
             .entries
             .iter()
@@ -374,16 +389,17 @@ impl Dispatcher {
             && matches!(updated.state, SweepState::Claimed(_))
             && self.sweep_admin_chat_is_private(updated.card_chat_id).await
         {
-            self.render_sweep(&updated, &source).await?;
+            self.render_sweep(&updated, &source, username).await?;
         }
         Ok(())
     }
 
-    async fn render_sweep(&self, batch: &SweepBatch, source: &str) -> HandlerResult {
+    async fn render_sweep(&self, batch: &SweepBatch, source: &str, username: Option<&str>) -> HandlerResult {
         if let Some(id) = batch.card_message_id {
             let (body, markup) = card::render(batch, source);
+            let entity = texts::group_link_entity(&body, batch.source_chat_id, username, None);
             self.bot
-                .edit_plain_message(batch.card_chat_id, id, &body, &markup)
+                .edit_plain_card(batch.card_chat_id, id, &body, &markup, entity)
                 .await?;
         }
         Ok(())

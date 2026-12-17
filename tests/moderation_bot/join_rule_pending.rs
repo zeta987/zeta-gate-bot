@@ -194,7 +194,7 @@ async fn review_card_restart_after_intent_commit_delivers_without_enforcement() 
     assert_eq!(
         review_cards(&restarted)[0]["text"],
         format!(
-            "入群規則封鎖待處理\n群組 Example &amp; Group <code>{CHAT}</code>\n對象 {} <code>{ACCOUNT}</code>\n規則 #<code>{rule}</code>\n請確認是否永久封鎖或放行。",
+            "入群規則封鎖待處理\n群組 <a href=\"https://web.telegram.org/k/#{CHAT}\">Example &amp; Group</a> <code>{CHAT}</code>\n對象 {} <code>{ACCOUNT}</code>\n規則 #<code>{rule}</code>\n請確認是否永久封鎖或放行。",
             texts::mention(ACCOUNT, "alice")
         )
     );
@@ -224,7 +224,7 @@ async fn pending_review_missing_name_checks_only_for_display_and_never_repeats_t
         let (card, _) = deliver_review(&fixture).await;
         let name = if unavailable { "未知成員" } else { "Test" };
         assert!(card["text"].as_str().unwrap().contains(&format!(
-            "群組 Example Group <code>{CHAT}</code>\n對象 {} <code>{ACCOUNT}</code>",
+            "群組 <a href=\"https://web.telegram.org/k/#{CHAT}\">Example Group</a> <code>{CHAT}</code>\n對象 {} <code>{ACCOUNT}</code>",
             texts::mention(ACCOUNT, name)
         )));
         assert_eq!(member_checks(&fixture), 1);
@@ -451,7 +451,7 @@ async fn review_card_human_ban_consumes_row_without_rule_attribution() {
     assert_card_edited(&fixture, id, "已永久封鎖");
     let edited = fixture.calls("editMessageText").pop().unwrap();
     assert!(edited["text"].as_str().unwrap().contains(&format!(
-        "群組 Example Group <code>{CHAT}</code>\n對象 {} <code>{ACCOUNT}</code>",
+        "群組 <a href=\"https://web.telegram.org/k/#{CHAT}\">Example Group</a> <code>{CHAT}</code>\n對象 {} <code>{ACCOUNT}</code>",
         texts::mention(ACCOUNT, "alice")
     )));
 }
@@ -593,7 +593,7 @@ async fn review_card_release_settles_the_mute_or_permanent_ban_and_current_rules
         assert_card_edited(&fixture, id, "已放行此成員，並給予 24 小時豁免");
         let edited = fixture.calls("editMessageText").pop().unwrap();
         assert!(edited["text"].as_str().unwrap().contains(&format!(
-            "群組 Example Group <code>{CHAT}</code>\n對象 {} <code>{ACCOUNT}</code>",
+            "群組 <a href=\"https://web.telegram.org/k/#{CHAT}\">Example Group</a> <code>{CHAT}</code>\n對象 {} <code>{ACCOUNT}</code>",
             texts::mention(ACCOUNT, "Test")
         )));
         if kicked {
@@ -655,6 +655,34 @@ async fn review_card_release_leaves_foreign_restrictions_untouched() {
         assert!(fixture.calls("unbanChatMember").is_empty());
         assert!(fixture.calls("editMessageText").is_empty());
     }
+}
+
+#[tokio::test]
+async fn review_ownership_does_not_authorize_either_pending_join_decision() {
+    let (_dir, fixture, conn, _) = setup().await;
+    interrupt_in_flight_ban(&fixture).await;
+    let (card, id) = deliver_review(&fixture).await;
+    fixture.enable_review_owner(CENTER_ADMIN);
+    for (update, action) in [(2, "b"), (3, "r")] {
+        click(
+            &fixture,
+            update,
+            &review_button(&card, action),
+            CENTER_ADMIN,
+            CARD_CHAT,
+            id,
+        )
+        .await;
+        assert_eq!(
+            fixture.calls("answerCallbackQuery").last().unwrap()["text"],
+            texts::ADMIN_ONLY_COMMAND
+        );
+        assert_eq!(pending_count(&conn), 1);
+    }
+    assert!(fixture.calls("banChatMember").is_empty());
+    assert!(fixture.calls("unbanChatMember").is_empty());
+    assert!(fixture.calls("editMessageText").is_empty());
+    assert_eq!(fixture.calls("restrictChatMember").len(), 1);
 }
 
 #[tokio::test]

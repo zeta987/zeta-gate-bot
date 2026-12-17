@@ -491,6 +491,9 @@ pub(super) fn apply(conn: &mut Connection) -> rusqlite::Result<()> {
     if !has_column(&tx, "bans", "join_rule_id")? {
         tx.execute_batch("ALTER TABLE bans ADD COLUMN join_rule_id INTEGER")?;
     }
+    if !has_column(&tx, "bans", "unban_stamp")? {
+        tx.execute_batch("ALTER TABLE bans ADD COLUMN unban_stamp INTEGER")?;
+    }
     let has_pending_bans: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='join_rule_pending_bans')",
         [],

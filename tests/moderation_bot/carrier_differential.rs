@@ -153,11 +153,12 @@ fn rows(db: &Connection, sql: &str) -> Vec<Value> {
         .collect()
 }
 
-fn canonical_call((method, mut body): (String, Value)) -> (String, Value) {
+fn canonical_call(db: &Connection, (method, mut body): (String, Value)) -> (String, Value) {
     if body["message_id"].as_i64().is_some_and(|id| id > FIXTURE_SENT_ID_BASE) {
         body["message_id"] = json!("<bot message>");
     }
-    let mut moderation_card = false;
+    let mut moderation_card = None;
+    let destination = body["chat_id"].as_i64();
     if let Some(keyboard) = body
         .get_mut("reply_markup")
         .and_then(|markup| markup.get_mut("inline_keyboard"))
@@ -167,18 +168,35 @@ fn canonical_call((method, mut body): (String, Value)) -> (String, Value) {
             let Some(data) = button["callback_data"].as_str() else {
                 continue;
             };
-            if let Some((_, action)) = data.strip_prefix("mc:").and_then(|rest| rest.split_once(':')) {
-                button["callback_data"] = json!(format!("mc:<case>:{action}"));
-                moderation_card = true;
+            if let Some((id, action)) = data.strip_prefix("mc:").and_then(|rest| rest.split_once(':')) {
+                let case = id.parse::<i64>().unwrap();
+                assert_eq!(*moderation_card.get_or_insert(case), case);
+                button["callback_data"] = if action == "undo" || action.ends_with(":undo") {
+                    // These sequences undo only automatic member bans. Verify the exact
+                    // case, destination and current ban before replacing the random stamp.
+                    let (chat, user, stamp): (i64, i64, i64) = db
+                        .query_row(
+                            "SELECT c.chat_id,c.user_id,b.unban_stamp FROM cases c JOIN bans b USING(chat_id,user_id)
+                             WHERE c.id=? AND c.state='banned' AND c.card_chat_id=? AND b.by_id=? AND b.join_rule_id IS NULL",
+                            rusqlite::params![case, destination, super::BOT],
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                        )
+                        .unwrap();
+                    assert_eq!(data, format!("mc:{case}:v2:{stamp}:undo"));
+                    let symbol = super::learner::ban_stamp_symbol(chat, user);
+                    json!(format!("mc:<case>:v2:{symbol}:undo"))
+                } else {
+                    json!(format!("mc:<case>:{action}"))
+                };
             } else if let Some((action, _)) = data.strip_prefix("k:").and_then(|rest| rest.split_once(':')) {
                 button["callback_data"] = json!(format!("k:{action}:<prompt>"));
             }
         }
     }
-    if moderation_card {
+    if let Some(case) = moderation_card {
         let (heading, contents) = body["text"].as_str().unwrap().split_once('\n').unwrap();
         let (heading, id) = heading.rsplit_once(" #").unwrap();
-        assert!(id.parse::<i64>().is_ok());
+        assert_eq!(id.parse::<i64>().unwrap(), case);
         body["text"] = json!(format!("{heading} #<case>\n{contents}"));
     }
     (method, body)
@@ -382,7 +400,7 @@ async fn run_sequence(kind: &str, mode: &str, sequence: Sequence, with_carrier: 
             .calls()
             .into_iter()
             .skip(cursor)
-            .map(canonical_call)
+            .map(|call| canonical_call(&db, call))
             .collect(),
         destinations: rows(
             &db,

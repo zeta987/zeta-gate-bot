@@ -36,7 +36,7 @@ fn pm(id: i64, account: i64, body: &str) -> Value {
     json!({"message_id":id,"date":NOW,"chat":{"id":account,"type":"private"},"from":user(account),"text":body})
 }
 
-fn appeal_button(rule: i64, chat: i64, user: i64, at: i64) -> String {
+fn legacy_appeal_button(rule: i64, chat: i64, user: i64, at: i64) -> String {
     let fields = [rule, chat, user, at].map(i64::to_be_bytes);
     format!("jp:{}", URL_SAFE_NO_PAD.encode(fields.as_flattened()))
 }
@@ -159,10 +159,13 @@ async fn join_rule_notice_can_release_a_disabled_rules_ban_after_100_days() {
     fixture.verifier.sweep_once().await.unwrap();
     let notice = fixture.card();
     let notice_id = fixture.last_sent_id();
-    let button = format!("ju:{rule}:{CHAT}:{SENDER}");
-    assert_eq!(notice["reply_markup"]["inline_keyboard"][0][0]["callback_data"], button);
+    // This legacy ban has no explicit join_rule_id, so only a source moderator can use its notice.
+    let button = notice["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        .as_str()
+        .unwrap();
+    assert_eq!(button, format!("ju:{rule}:{CHAT}:{SENDER}"));
     let identity = format!(
-        "群組 Example &lt;Group&gt; <code>{CHAT}</code>\n對象 {} <code>{SENDER}</code>",
+        "群組 <a href=\"https://web.telegram.org/k/#{CHAT}\">Example &lt;Group&gt;</a> <code>{CHAT}</code>\n對象 {} <code>{SENDER}</code>",
         texts::mention(SENDER, "Alice & Bob")
     );
     assert!(notice["text"].as_str().unwrap().contains(&identity));
@@ -183,7 +186,7 @@ async fn join_rule_notice_can_release_a_disabled_rules_ban_after_100_days() {
     assert_eq!(provenance_counts(), (1, 1));
 
     fixture
-        .dispatch("callback_query", callback(&button, ADMIN, CARD_CHAT, notice_id))
+        .dispatch("callback_query", callback(button, ADMIN, CARD_CHAT, notice_id))
         .await;
     assert_eq!(fixture.calls("unbanChatMember").len(), 1);
     assert_eq!(fixture.calls("editMessageText")[0]["message_id"], notice_id);
@@ -404,6 +407,186 @@ async fn join_rule_bulk_unban_keeps_live_bans_in_sources_the_actor_cannot_modera
     );
 }
 
+async fn current_rule_ban(fixture: &Fixture, conn: &Connection, rule: i64) {
+    rule_ban(fixture, conn, rule, CHAT, SENDER, NOW, NOW).await;
+    fixture.api.banned_until.lock().unwrap().insert(SENDER, Some(0));
+    conn.execute(
+        "UPDATE bans SET join_rule_id=? WHERE chat_id=? AND user_id=?",
+        params![rule, CHAT, SENDER],
+    )
+    .unwrap();
+}
+
+async fn individual_rule_card(fixture: &Fixture, conn: &Connection, rule: i64, appeal: bool) -> (String, i64) {
+    current_rule_ban(fixture, conn, rule).await;
+    if appeal {
+        fixture.dispatch("message", pm(310, SENDER, "Appeal")).await;
+        (
+            Fixture::stamped_button(&fixture.card(), "jp", [rule, CHAT, SENDER, NOW]),
+            fixture.last_sent_id() - 1,
+        )
+    } else {
+        conn.execute(
+            "INSERT INTO join_rule_ban_notices(rule_id,chat_id,user_id,banned_at,retry_at) VALUES (?1,?2,?3,?4,?4)",
+            params![rule, CHAT, SENDER, NOW],
+        )
+        .unwrap();
+        fixture.verifier.sweep_once().await.unwrap();
+        (
+            Fixture::stamped_button(&fixture.card(), "ju", [rule, CHAT, SENDER]),
+            fixture.last_sent_id(),
+        )
+    }
+}
+
+#[tokio::test]
+async fn review_owner_cannot_release_a_same_second_reban_by_the_same_rule() {
+    for appeal in [false, true] {
+        let (_dir, fixture, conn) = fixture("enforce", "auto").await;
+        let rule = seed_rule(&conn, "active", SENDER);
+        let (button, id) = individual_rule_card(&fixture, &conn, rule, appeal).await;
+        fixture.enable_review_owner(CENTER_ADMIN);
+        let stamp = || {
+            conn.query_row(
+                "SELECT unban_stamp FROM bans WHERE (chat_id,user_id,banned_at,join_rule_id)=(?1,?2,?3,?4)",
+                params![CHAT, SENDER, NOW, rule],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        let previous = stamp();
+        current_rule_ban(&fixture, &conn, rule).await;
+        assert_ne!(previous, stamp());
+        fixture
+            .dispatch("callback_query", callback(&button, CENTER_ADMIN, CARD_CHAT, id))
+            .await;
+        assert!(fixture.calls("unbanChatMember").is_empty());
+        assert!(fixture.api.banned.lock().unwrap().contains(&SENDER));
+        assert_eq!(state(&conn, rule), "active");
+        assert_eq!(exemption(&conn, rule, SENDER), None);
+    }
+}
+
+#[tokio::test]
+async fn observed_release_or_temporary_ban_retires_only_the_individual_rule_button() {
+    for appeal in [false, true] {
+        for temporary in [false, true] {
+            let (_dir, fixture, conn) = fixture("enforce", "auto").await;
+            let rule = seed_rule(&conn, "active", SENDER);
+            let (button, id) = individual_rule_card(&fixture, &conn, rule, appeal).await;
+            fixture.enable_review_owner(CENTER_ADMIN);
+            let click = || fixture.dispatch("callback_query", callback(&button, CENTER_ADMIN, CARD_CHAT, id));
+            let record = fixture.db.ban_record(CHAT, SENDER).await.unwrap().unwrap();
+            let stamp = || {
+                conn.query_row(
+                    "SELECT unban_stamp FROM bans WHERE chat_id=? AND user_id=? AND join_rule_id=?",
+                    params![CHAT, SENDER, rule],
+                    |row| row.get::<_, Option<i64>>(0),
+                )
+                .unwrap()
+            };
+            assert!(stamp().is_some());
+            if temporary {
+                fixture.api.banned_until.lock().unwrap().insert(SENDER, Some(NOW + 600));
+            } else {
+                assert!(fixture.api.banned.lock().unwrap().remove(&SENDER));
+            }
+            click().await;
+            assert_eq!(stamp(), None);
+            // A later permanent ban can arrive without a corresponding local update.
+            fixture.api.banned.lock().unwrap().insert(SENDER);
+            fixture.api.banned_until.lock().unwrap().insert(SENDER, Some(0));
+            click().await;
+            assert!(fixture.calls("unbanChatMember").is_empty());
+            assert!(fixture.calls("editMessageText").is_empty());
+            assert!(fixture.api.banned.lock().unwrap().contains(&SENDER));
+            assert_eq!(fixture.db.ban_record(CHAT, SENDER).await.unwrap(), Some(record));
+            assert_eq!(state(&conn, rule), "active");
+            assert_eq!(exemption(&conn, rule, SENDER), None);
+            let appeals: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM join_rule_appeals WHERE rule_id=? AND chat_id=? AND user_id=?",
+                    params![rule, CHAT, SENDER],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(appeals, i64::from(appeal));
+        }
+    }
+}
+
+#[tokio::test]
+async fn review_owner_can_release_only_a_current_individual_rule_ban() {
+    for appeal in [false, true] {
+        let (_dir, fixture, conn) = fixture("enforce", "auto").await;
+        let rule = seed_rule(&conn, "active", SENDER);
+        let (button, id) = individual_rule_card(&fixture, &conn, rule, appeal).await;
+        fixture.enable_review_owner(CENTER_ADMIN);
+        let click = || fixture.dispatch("callback_query", callback(&button, CENTER_ADMIN, CARD_CHAT, id));
+        fixture
+            .dispatch("callback_query", callback(&button, CENTER_ADMIN, CHAT, id))
+            .await;
+        let legacy = if appeal {
+            legacy_appeal_button(rule, CHAT, SENDER, NOW)
+        } else {
+            format!("ju:{rule}:{CHAT}:{SENDER}")
+        };
+        fixture
+            .dispatch("callback_query", callback(&legacy, CENTER_ADMIN, CARD_CHAT, id))
+            .await;
+        assert!(fixture.calls("unbanChatMember").is_empty());
+        fixture.api.restrict_revoked.lock().unwrap().insert(BOT);
+        click().await;
+        fixture.api.restrict_revoked.lock().unwrap().remove(&BOT);
+        assert!(fixture.calls("unbanChatMember").is_empty());
+        assert!(fixture.calls("editMessageText").is_empty());
+        assert_eq!(state(&conn, rule), "active");
+        assert_eq!(exemption(&conn, rule, SENDER), None);
+        assert!(fixture.db.ban_record(CHAT, SENDER).await.unwrap().is_some());
+        click().await;
+        assert_eq!(
+            fixture.calls("unbanChatMember"),
+            [json!({"chat_id":CHAT,"user_id":SENDER,"only_if_banned":true})]
+        );
+        assert_eq!(state(&conn, rule), "suspended");
+        assert_eq!(exemption(&conn, rule, SENDER), Some(NOW + DAY));
+        assert_eq!(fixture.calls("editMessageText")[0]["message_id"], id);
+        assert!(
+            fixture
+                .calls("getChatAdministrators")
+                .iter()
+                .any(|body| body["chat_id"] == CARD_CHAT)
+        );
+        assert!(
+            fixture
+                .calls("getChatMember")
+                .contains(&json!({"chat_id":CHAT,"user_id":BOT}))
+        );
+    }
+}
+
+#[tokio::test]
+async fn review_ownership_does_not_grant_bulk_release_in_the_source_group() {
+    let (_dir, fixture, conn) = fixture("enforce", "auto").await;
+    let rule = seed_rule(&conn, "active", SENDER);
+    rule_ban(&fixture, &conn, rule, CHAT, SENDER, NOW, NOW).await;
+    fixture.enable_review_owner(CENTER_ADMIN);
+    fixture
+        .dispatch(
+            "callback_query",
+            callback(&format!("jb:{rule}"), CENTER_ADMIN, CARD_CHAT, 501),
+        )
+        .await;
+    assert!(
+        fixture
+            .calls("getChatMember")
+            .contains(&json!({"chat_id":CHAT,"user_id":CENTER_ADMIN}))
+    );
+    assert!(fixture.calls("unbanChatMember").is_empty());
+    assert!(fixture.api.banned.lock().unwrap().contains(&SENDER));
+    assert_eq!(exemption(&conn, rule, SENDER), None);
+}
+
 #[tokio::test]
 async fn join_rule_notice_and_appeal_unban_require_rights_in_each_source() {
     for prefix in ["ju", "jp"] {
@@ -512,11 +695,15 @@ async fn join_rule_unban_buttons_suspend_both_matching_enforcing_rules_and_exemp
         assert_eq!(hits, [(winner, "ban".into()), (sibling, "shadow".into())]);
 
         let (data, actor, card_id) = match action {
-            "ju" => (format!("ju:{winner}:{CHAT}:{SENDER}"), ADMIN, fixture.last_sent_id()),
+            "ju" => (
+                Fixture::stamped_button(&fixture.card(), "ju", [winner, CHAT, SENDER]),
+                ADMIN,
+                fixture.last_sent_id(),
+            ),
             "jp" => {
                 fixture.dispatch("message", pm(310, SENDER, "Appeal")).await;
                 (
-                    appeal_button(winner, CHAT, SENDER, NOW),
+                    Fixture::stamped_button(&fixture.card(), "jp", [winner, CHAT, SENDER, NOW]),
                     ADMIN,
                     fixture.last_sent_id() - 1,
                 )
@@ -587,7 +774,7 @@ async fn join_rule_appeal_card_deduplicates_and_unbans_only_its_current_rule() {
     let messages = fixture.calls("sendMessage");
     assert_eq!(messages.len(), 3);
     let card = &messages[0];
-    let button = appeal_button(rule, CHAT, SENDER, NOW);
+    let button = Fixture::stamped_button(card, "jp", [rule, CHAT, SENDER, NOW]);
     assert_eq!(card["chat_id"], CARD_CHAT);
     assert_eq!(
         card["reply_markup"]["inline_keyboard"][0][0],
@@ -600,7 +787,7 @@ async fn join_rule_appeal_card_deduplicates_and_unbans_only_its_current_rule() {
             .starts_with(&format!("📨 入群規則 #{rule} 封鎖的帳號提出申訴\n"))
     );
     assert!(card["text"].as_str().unwrap().contains(&format!(
-        "群組 Example &amp; Group <code>{CHAT}</code>\n對象 {} <code>{SENDER}</code>\n條件：",
+        "群組 <a href=\"https://web.telegram.org/k/#{CHAT}\">Example &amp; Group</a> <code>{CHAT}</code>\n對象 {} <code>{SENDER}</code>\n條件：",
         texts::mention(SENDER, "Alice <Example>")
     )));
     assert!(
@@ -643,7 +830,7 @@ async fn join_rule_appeal_card_deduplicates_and_unbans_only_its_current_rule() {
     let edit = fixture.calls("editMessageText").pop().unwrap();
     assert_eq!(edit["message_id"], card_id);
     assert!(edit["text"].as_str().unwrap().contains(&format!(
-        "群組 Example &amp; Group <code>{CHAT}</code>\n對象 {} <code>{SENDER}</code>",
+        "群組 <a href=\"https://web.telegram.org/k/#{CHAT}\">Example &amp; Group</a> <code>{CHAT}</code>\n對象 {} <code>{SENDER}</code>",
         texts::mention(SENDER, "Test")
     )));
     let no_card_but_quota_remains: (i64, i64) = conn
@@ -710,7 +897,7 @@ async fn one_rule_can_receive_appeals_in_two_groups_and_again_after_release() {
     };
 
     fixture.dispatch("message", pm(401, SENDER, "First")).await;
-    let first = appeal_button(rule, CHAT, SENDER, NOW);
+    let first = Fixture::stamped_button(&fixture.card(), "jp", [rule, CHAT, SENDER, NOW]);
     assert_eq!(cards().as_slice(), std::slice::from_ref(&first));
     let first_card = fixture.last_sent_id() - 1;
     fixture.clock.advance(Duration::from_secs((DAY - 1) as u64));
@@ -719,7 +906,7 @@ async fn one_rule_can_receive_appeals_in_two_groups_and_again_after_release() {
 
     fixture.clock.advance(Duration::from_secs(1));
     fixture.dispatch("message", pm(403, SENDER, "Second group")).await;
-    let second = appeal_button(rule, SECOND_SOURCE, SENDER, NOW - 1);
+    let second = Fixture::stamped_button(&fixture.card(), "jp", [rule, SECOND_SOURCE, SENDER, NOW - 1]);
     assert_eq!(cards(), [first.clone(), second.clone()]);
     let second_card = fixture.last_sent_id() - 1;
     assert_eq!(
@@ -741,7 +928,7 @@ async fn one_rule_can_receive_appeals_in_two_groups_and_again_after_release() {
     let later = NOW + 2 * DAY;
     rule_ban(&fixture, &conn, rule, CHAT, SENDER, later, later).await;
     fixture.dispatch("message", pm(404, SENDER, "Later ban")).await;
-    let fresh = appeal_button(rule, CHAT, SENDER, later);
+    let fresh = Fixture::stamped_button(&fixture.card(), "jp", [rule, CHAT, SENDER, later]);
     assert_eq!(cards(), [first.clone(), second, fresh.clone()]);
     let fresh_card = fixture.last_sent_id() - 1;
 

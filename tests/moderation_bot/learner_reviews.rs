@@ -63,15 +63,26 @@ async fn learner_review_names_are_display_only_on_send_and_resolution() {
     let (_dir, f, db) = setup("enforce", &[]).await;
     rule(&db, TERM, "active");
     let mut raw = message(199, SENDER, TERM);
-    raw["chat"]["title"] = json!("Example Group");
+    raw["chat"]["title"] = json!("Example Group 📚");
+    raw["chat"]["username"] = json!("example_group");
     raw["from"]["first_name"] = json!("Example Member");
     f.dispatch("message", raw).await;
 
-    let check = |card: &Value| {
+    let check = |card: &Value, url: &str| {
         let text = card["text"].as_str().unwrap();
-        assert!(card["parse_mode"].is_null());
-        let header =
-            format!("學習規則審查\n群組 Example Group（{CHAT}）\n對象 Example Member（{SENDER}）\n訊息 199\n\n訊息\n");
+        assert!(card.get("parse_mode").is_none());
+        assert_eq!(
+            card["entities"],
+            json!([{
+                "type":"text_link",
+                "offset":"學習規則審查\n群組 ".encode_utf16().count(),
+                "length":"Example Group 📚".encode_utf16().count(),
+                "url":url
+            }])
+        );
+        let header = format!(
+            "學習規則審查\n群組 Example Group 📚（{CHAT}）\n對象 Example Member（{SENDER}）\n訊息 199\n\n訊息\n"
+        );
         assert!(text.starts_with(&header) && text.contains(TERM), "{text}");
         let (rendered, snapshot): (String, String) = db
             .query_row(
@@ -86,10 +97,10 @@ async fn learner_review_names_are_display_only_on_send_and_resolution() {
         }
     };
     let card = &learner_cards(&f, "sendMessage")[0];
-    check(card);
+    check(card, "https://t.me/example_group");
     let sent = review_card_id(&db);
     // Callback delivery has no source message and must use the same chat's records.
-    f.db.note_chat(CHAT, "Example Group", NOW).await.unwrap();
+    f.db.note_chat(CHAT, "Example Group 📚", NOW).await.unwrap();
     let action = Fixture::callback_data(card, ":n");
     f.dispatch("callback_query", callback(&action, ADMIN, CARD_CHAT, sent))
         .await;
@@ -98,7 +109,7 @@ async fn learner_review_names_are_display_only_on_send_and_resolution() {
         .into_iter()
         .find(|body| body["message_id"] == sent)
         .unwrap();
-    check(&edit);
+    check(&edit, &format!("https://web.telegram.org/k/#{CHAT}"));
     assert!(edit["text"].as_str().unwrap().contains("已標記為非廣告"));
     assert_eq!(edit["reply_markup"]["inline_keyboard"], json!([]));
 }
@@ -714,6 +725,7 @@ async fn learner_bound_card_syncs_without_identity_after_configuration_changes()
         assert_eq!(edits[0]["chat_id"], CARD_CHAT);
         assert_eq!(edits[0]["message_id"], sent);
         assert_eq!(edits[0]["text"], stored);
+        assert!(edits[0].get("entities").is_none());
         assert!(!stored.contains("Example Member"));
         assert_eq!(edits[0]["reply_markup"]["inline_keyboard"], json!([]));
         for method in ["getChat", "getChatMember", "sendMessage"] {
@@ -741,6 +753,7 @@ async fn learner_cleared_resolution_never_looks_up_names_or_restores_an_old_rend
     sweep.abort();
     assert_eq!(edit["message_id"], sent);
     assert_eq!(edit["text"], "學習規則審查已逾期。");
+    assert!(edit.get("entities").is_none());
     assert_eq!(edit["reply_markup"]["inline_keyboard"], json!([]));
     assert_eq!((f.calls("getChat").len(), f.calls("getChatMember").len()), lookups);
 }
@@ -767,6 +780,7 @@ async fn learner_expiry_edits_the_card_and_scrubs_the_snapshot_after_processing_
     sweep.abort();
     assert_eq!(edit["message_id"], sent);
     assert_eq!(edit["text"], "學習規則審查已逾期。");
+    assert!(edit.get("entities").is_none());
     assert_eq!(edit["reply_markup"]["inline_keyboard"], json!([]));
     assert_eq!((f.calls("getChat").len(), f.calls("getChatMember").len()), lookups);
     assert_eq!(
@@ -898,7 +912,7 @@ async fn learner_shadow_and_active_without_admin_decisions_preserve_all_core_row
             learner_cards(&f, "editMessageText").len(),
             usize::from(state == "active")
         );
-        let calls: Vec<_> = f
+        let mut calls: Vec<_> = f
             .api
             .wire
             .calls()
@@ -909,6 +923,42 @@ async fn learner_shadow_and_active_without_admin_decisions_preserve_all_core_row
                     .is_some_and(|data| data.starts_with("lv:"))
             })
             .collect();
+        // Only replace the random field after matching the entire callback to the
+        // case and its current ban. Swapped, missing or duplicate buttons must fail.
+        let mut undos = HashMap::new();
+        for (message, user) in [(291, SENDER + 1), (293, SENDER)] {
+            let (case, stamp): (i64, i64) = db
+                .query_row(
+                    "SELECT c.id,b.unban_stamp FROM cases c JOIN bans b USING(chat_id,user_id)
+                     WHERE c.chat_id=? AND c.user_id=? AND c.message_id=? AND c.state='banned'",
+                    params![CHAT, user, message],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            let symbol = learner::ban_stamp_symbol(CHAT, user);
+            undos.insert(
+                format!("mc:{case}:v2:{stamp}:undo"),
+                format!("mc:{case}:v2:{symbol}:undo"),
+            );
+        }
+        for (_, body) in &mut calls {
+            let Some(rows) = body
+                .pointer_mut("/reply_markup/inline_keyboard")
+                .and_then(Value::as_array_mut)
+            else {
+                continue;
+            };
+            for button in rows.iter_mut().flat_map(|row| row.as_array_mut().unwrap()) {
+                if let Some(data) = button["callback_data"].as_str()
+                    && data.starts_with("mc:")
+                    && data.ends_with(":undo")
+                {
+                    let normalized = undos.remove(data).expect("Undo must match exactly one current ban");
+                    button["callback_data"] = Value::String(normalized);
+                }
+            }
+        }
+        assert!(undos.is_empty(), "missing automatic-ban Undo button");
         let evidence = (learner::table_snapshot(&db), calls);
         if let Some(ref baseline) = baseline {
             assert_eq!(&evidence, baseline, "{state}");

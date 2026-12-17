@@ -33,7 +33,7 @@ enum CardAction {
     Legit,
     Delete,
     Mute,
-    Undo,
+    Undo(Option<i64>),
 }
 
 impl CardAction {
@@ -48,7 +48,15 @@ impl CardAction {
             "legit" => Self::Legit,
             "delete" => Self::Delete,
             "mute" => Self::Mute,
-            "undo" => Self::Undo,
+            "undo" => Self::Undo(None),
+            value if value.starts_with("v2:") => {
+                let stamp = value.strip_prefix("v2:")?.strip_suffix(":undo")?;
+                let version = stamp.parse::<i64>().ok()?;
+                if stamp != version.to_string() {
+                    return None;
+                }
+                Self::Undo(Some(version))
+            }
             _ => return None,
         };
         Some((id, action, None))
@@ -60,13 +68,13 @@ impl CardAction {
             Self::Legit => (texts::MOD_LEGIT, "legit"),
             Self::Delete => (texts::MOD_DELETE, "delete"),
             Self::Mute => (texts::MOD_MUTE, "mute"),
-            Self::Undo => (texts::MOD_UNDO, "undo"),
+            Self::Undo(_) => (texts::MOD_UNDO, "undo"),
         }
     }
 
     fn supports(self, case: &Case) -> bool {
         match self {
-            Self::Undo => case.state == "banned",
+            Self::Undo(_) => case.state == "banned",
             Self::Mute => case.user_id > 0 && matches!(case.state.as_str(), "open" | "muted"),
             _ => matches!(case.state.as_str(), "open" | "muted"),
         }
@@ -78,23 +86,27 @@ impl CardAction {
             Self::Legit => "legit",
             Self::Delete => "deleted",
             Self::Mute => "manual_mute",
-            Self::Undo => "undone",
+            Self::Undo(_) => "undone",
         }
     }
 }
 
-fn markup(case: &Case, audit: bool, profile_handle: Option<&str>) -> InlineKeyboardMarkup {
+fn markup(case: &Case, audit: bool, profile_handle: Option<&str>, ban_stamp: Option<i64>) -> InlineKeyboardMarkup {
     let row = |actions: &[CardAction]| {
         actions
             .iter()
             .map(|&action| {
                 let (label, key) = action.button();
-                callback_button(label, format!("mc:{}:{key}", case.id))
+                let data = match action {
+                    CardAction::Undo(Some(stamp)) => format!("mc:{}:v2:{stamp}:{key}", case.id),
+                    _ => format!("mc:{}:{key}", case.id),
+                };
+                callback_button(label, data)
             })
             .collect()
     };
     let mut inline_keyboard = if audit {
-        vec![row(&[CardAction::Undo])]
+        vec![row(&[CardAction::Undo(ban_stamp)])]
     } else {
         let actions: &[_] = if case.user_id > 0 {
             &[CardAction::Delete, CardAction::Mute]
@@ -426,7 +438,8 @@ impl Dispatcher {
                 chat.title.as_deref().unwrap_or_default(),
                 case.user_id,
                 &targets::full_name(user),
-            ),
+            )
+            .with_group_username(chat.username.as_deref()),
         };
         let mut body = texts::moderation_card(
             case,
@@ -471,7 +484,15 @@ impl Dispatcher {
                     .collect(),
             }
         } else {
-            markup(case, audit, profile_handle)
+            // The caller still holds the member lock for this automatic ban.
+            let stamp = if audit && case.user_id > 0 {
+                self.db
+                    .automatic_ban_stamp(case.chat_id, case.user_id, self.bot.id)
+                    .await?
+            } else {
+                None
+            };
+            markup(case, audit, profile_handle, stamp)
         };
         if let Some(message_id) = case.card_message_id
             && case.card_chat_id == Some(destination)
@@ -566,15 +587,35 @@ impl Dispatcher {
                 .await;
         }
         let _guard = self.verifier.user_lock(case.chat_id, case.user_id).await;
-        if !self.bot.get_chat_member(case.chat_id, actor).await.is_ok_and(|member| {
-            member.user.id == actor
-                && (member.status == "creator" || (member.status == "administrator" && member.can_restrict_members))
-        }) {
+        let moderator = self.has_current_moderation_rights(case.chat_id, actor).await;
+        if !moderator
+            && !(matches!(action, CardAction::Undo(_))
+                && case.user_id > 0
+                && query.from.raw["is_bot"].as_bool() == Some(false)
+                && self.settings.admin_chat_id == Some(message.chat.id)
+                && self.owner_can_unban(actor, case.chat_id).await)
+        {
             return self
                 .answer_moderation_button(query, texts::ADMIN_ONLY_COMMAND, true)
                 .await;
         }
-        let stale = if matches!(action, CardAction::Undo) {
+        let stale = if let CardAction::Undo(stamp) = action {
+            if let Some(stamp) = stamp {
+                if self
+                    .db
+                    .automatic_ban_stamp(case.chat_id, case.user_id, self.bot.id)
+                    .await?
+                    != Some(stamp)
+                {
+                    return self
+                        .answer_moderation_button(query, texts::OWNER_UNBAN_STALE, true)
+                        .await;
+                }
+            } else if !moderator {
+                return self
+                    .answer_moderation_button(query, texts::OWNER_UNBAN_STALE, true)
+                    .await;
+            }
             self.db
                 .latest_ban_case(case.chat_id, case.user_id)
                 .await?
@@ -584,6 +625,26 @@ impl Dispatcher {
         };
         if stale {
             return self.answer_moderation_button(query, texts::DONE, false).await;
+        }
+        if !moderator {
+            let CardAction::Undo(Some(stamp)) = action else {
+                return self
+                    .answer_moderation_button(query, texts::OWNER_UNBAN_STALE, true)
+                    .await;
+            };
+            let Some(member) = self.release_target_member(case.chat_id, case.user_id).await else {
+                return self
+                    .answer_moderation_button(query, texts::OWNER_UNBAN_FAILED, true)
+                    .await;
+            };
+            if !self
+                .owner_card_ban_is_current(case.chat_id, case.user_id, stamp, &member)
+                .await?
+            {
+                return self
+                    .answer_moderation_button(query, texts::OWNER_UNBAN_STALE, true)
+                    .await;
+            }
         }
         if let Some(handle) = profile_handle
             && (!self.moderation.matches_profile_handle(&case, handle).await?
@@ -635,14 +696,14 @@ impl Dispatcher {
                 CardAction::Confirm => Some(Event::Outcome("confirmed_ad")),
                 CardAction::Legit => Some(Event::Legit),
                 CardAction::Delete | CardAction::Mute => Some(Event::Action { freeze: false }),
-                CardAction::Undo => None,
+                CardAction::Undo(_) => None,
             };
             if let Some(feature) = feature {
                 self.capture_feature(case.chat_id, case.user_id, decided_at, feature)
                     .await;
             }
         }
-        if decided && matches!(action, CardAction::Confirm | CardAction::Legit | CardAction::Undo) {
+        if decided && matches!(action, CardAction::Confirm | CardAction::Legit | CardAction::Undo(_)) {
             self.moderation.record_learner_case(&case, decided_at).await;
         }
         if decided && matches!(action, CardAction::Legit) {
@@ -659,11 +720,15 @@ impl Dispatcher {
         // A bound card may still be actionable after the admin chat has changed.
         let mode = self.settings.moderation_mode_for(case.chat_id);
         let audit = case.state == "banned" && mode == ModerationMode::Confirmed;
-        let mut completed = if self.moderation_card_destination(&case, mode, audit) == Some(message.chat.id)
-            && let Some((heading, tail)) = texts::legacy_moderation_body(original, &case)
-        {
+        let current = self.moderation_card_destination(&case, mode, audit) == Some(message.chat.id);
+        let mut completed = if current && let Some((heading, tail)) = texts::legacy_moderation_body(original, &case) {
             let identity = texts::CardIdentity::resolve(&self.db, &self.bot, case.chat_id, "", case.user_id, "").await;
             texts::legacy_moderation_done(heading, tail, case.message_id, &identity)
+        } else if current
+            && let Some(named) =
+                texts::named_moderation_done(message, &case, matches!(action, CardAction::Legit | CardAction::Mute))
+        {
+            named
         } else {
             texts::moderation_done(original)
         };
@@ -704,7 +769,7 @@ impl Dispatcher {
             }
             CardAction::Delete => return Ok(self.delete_case_message(case).await),
             CardAction::Mute => return self.mute_case(case, DAY).await,
-            CardAction::Undo => {
+            CardAction::Undo(_) => {
                 if !self.unban_target(case.chat_id, case.user_id).await? {
                     return Ok(false);
                 }

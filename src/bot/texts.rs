@@ -678,6 +678,17 @@ pub(super) fn moderation_card(
     text
 }
 
+pub(crate) fn profile_decision_notice(chat: i64, user: i64, confirmed: bool) -> String {
+    let status = if confirmed {
+        "已永久封鎖並要求 Telegram 撤回訊息。若有誤判，請在原群使用 /unban 解除封鎖。已刪除的訊息無法復原。"
+    } else {
+        "Telegram 尚未確認封鎖結果。請查看原群的最近操作與成員權限。"
+    };
+    format!(
+        "新成員的簡介含有本群黑名單中的 Telegram 連結或帳號。\n群組 <code>{chat}</code>　帳號 <code>{user}</code>\n{status}"
+    )
+}
+
 fn moderation_evidence(content: &str, limit: usize) -> String {
     let input: String = content.chars().take(limit).collect();
     let safe: String = input

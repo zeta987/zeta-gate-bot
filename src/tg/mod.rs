@@ -308,6 +308,15 @@ impl Bot {
         self.call("banChatMember", body).await
     }
 
+    pub(crate) async fn ban_and_revoke(&self, chat_id: i64, user_id: i64) -> Result<bool, TgError> {
+        let body = json!({"chat_id": chat_id, "user_id": user_id, "revoke_messages": true});
+        self.api
+            .call_once("banChatMember", body)
+            .await?
+            .as_bool()
+            .ok_or_else(|| TgError::new(0, "unexpected result from banChatMember"))
+    }
+
     pub async fn unban_chat_member(&self, chat_id: i64, user_id: i64, only_if_banned: bool) -> Result<bool, TgError> {
         self.call(
             "unbanChatMember",

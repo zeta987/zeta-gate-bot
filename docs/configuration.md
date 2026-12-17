@@ -31,7 +31,10 @@ Settings are environment variables. Parsing rules:
 | `PROBATION_ALLOW_PHOTOS` | `true` | Strict boolean. Allow photos during probation. |
 | `DELETE_SERVICE_MESSAGES` | `true` | Delete join and leave service messages. |
 | `ACCOUNT_SCAN` | `true` | Strict boolean. For direct joins, when verification starts, check the joiner's bio, personal channel title and username, and up to 5 personal-channel posts against destinations confirmed as spam in this group. A hit sends a passing verification to review and adds 2 points to that member's later messages. |
+| `GATE_BIO_DENYLIST` | empty | One list of comma-separated SHA-256 hashes for all explicitly allowed groups except the admin chat. Hash the UTF-8 string `gate-bio-v1:<destination>` without a newline. Use the lowercase Telegram username without `@` or the case-sensitive `t.me/+InviteCode`. Keep real entries private. |
 | `ATTEST_MODE` | `log` | `off` or `log`. `log` stores the Mini App's client-environment report with the session and adds it to the verdict log line. It never changes a verdict. |
+
+The denylist requires `ACCOUNT_SCAN`, explicit `ALLOWED_CHAT_IDS`, a separate admin chat, and `confirmed` or `enforce`. It works with the decision AI off. After muting a new member, the bot checks the bio before sending the verification prompt. If a service message arrives first, the bot needs a matching direct join update before it can remove the prompt and ban. An exact match triggers a permanent ban and message removal. Unbanning cannot recover messages. Approved members and previous direct verification passers are exempt. If the profile is unavailable, normal verification continues.
 
 ## Raid mode
 

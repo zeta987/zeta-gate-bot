@@ -25,6 +25,8 @@ use zeta_gate::tg::types::Message;
 use zeta_gate::tg::update::Update;
 use zeta_gate::tg::{Bot, DatedTelegramResponse, TelegramApi, TgError};
 
+#[path = "moderation_bot/bio_gate.rs"]
+mod bio_gate;
 #[path = "moderation_bot/body_edits.rs"]
 mod body_edits;
 #[path = "moderation_bot/carrier_differential.rs"]

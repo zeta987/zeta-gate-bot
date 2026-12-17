@@ -146,6 +146,7 @@ pub struct Settings {
     pub rate_limit_max_keys: i64,
     pub attest_mode: AttestMode,
     pub account_scan: bool,
+    bio_denylist: BTreeSet<String>,
     pub raid_joins_per_minute: usize,
     pub raid_joins_per_5_minutes: usize,
     pub raid_min_resolved_outcomes: usize,
@@ -267,6 +268,47 @@ impl Settings {
                 self.moderation_mode_for(chat_id),
                 ModerationMode::Confirmed | ModerationMode::Enforce
             )
+    }
+
+    pub(crate) fn active_bio_denylist_chats(&self) -> usize {
+        self.allowed_chat_ids
+            .iter()
+            .filter(|&&chat| self.bio_denylist_enabled_for(chat))
+            .count()
+    }
+
+    pub fn bio_denylist_enabled_for(&self, chat_id: i64) -> bool {
+        self.account_scan
+            && !self.bio_denylist.is_empty()
+            && chat_id < 0
+            && self.allowed_chat_ids.contains(&chat_id)
+            && self.admin_chat_id.is_some_and(|admin| admin != 0 && admin != chat_id)
+            && matches!(
+                self.moderation_mode_for(chat_id),
+                ModerationMode::Confirmed | ModerationMode::Enforce
+            )
+    }
+
+    pub fn denied_bio_destination(&self, chat_id: i64, destination: &str) -> bool {
+        if !self.bio_denylist_enabled_for(chat_id) {
+            return false;
+        }
+        let valid = if let Some(invite) = destination.strip_prefix("t.me/+") {
+            !invite.is_empty()
+                && invite
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        } else {
+            (4..=32).contains(&destination.len())
+                && destination.starts_with(|c: char| c.is_ascii_lowercase())
+                && destination
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+        };
+        valid
+            && self
+                .bio_denylist
+                .contains(&crate::gate::verifier::digest(&format!("gate-bio-v1:{destination}")))
     }
 
     pub fn moderation_mode_for(&self, chat_id: i64) -> ModerationMode {
@@ -520,6 +562,7 @@ impl Settings {
                 "off or log",
             )?,
             account_scan: strict_boolean("ACCOUNT_SCAN", true)?,
+            bio_denylist: parse_bio_denylist(&lookup("GATE_BIO_DENYLIST")?.unwrap_or_default())?,
             raid_joins_per_minute: raid_count("RAID_JOINS_PER_MINUTE", 10)?,
             raid_joins_per_5_minutes: raid_count("RAID_JOINS_PER_5_MINUTES", 15)?,
             raid_min_resolved_outcomes: raid_count("RAID_MIN_RESOLVED_OUTCOMES", 10)?,
@@ -838,6 +881,23 @@ fn parse_group_language_overrides(raw: &str) -> Result<BTreeMap<i64, Locale>, Se
         }
     }
     Ok(overrides)
+}
+
+fn parse_bio_denylist(raw: &str) -> Result<BTreeSet<String>, SettingsError> {
+    let mut entries = BTreeSet::new();
+    if raw.trim().is_empty() {
+        return Ok(entries);
+    }
+    for hash in raw.split(',').map(str::trim) {
+        if hash.len() != 64 || !hash.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Err(SettingsError::Invalid {
+                name: "GATE_BIO_DENYLIST",
+                expected: "comma-separated SHA-256 hex digests",
+            });
+        }
+        entries.insert(hash.to_ascii_lowercase());
+    }
+    Ok(entries)
 }
 
 fn parse_shared_confirmation_groups(
@@ -1177,6 +1237,105 @@ mod tests {
                     })
                 ),
                 "{pools:?} with {allowed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bio_denylist_rejects_malformed_entries() {
+        let hash = "a".repeat(64);
+        for raw in [
+            format!("-1001:{hash}"),
+            format!("{hash},"),
+            format!("{hash}, ,{hash}"),
+            format!("{hash},{}", &hash[1..]),
+            format!("{hash}0"),
+            format!("{}z", &hash[1..]),
+            "example_seller".to_owned(),
+            "t.me/+AbC_12-Z".to_owned(),
+        ] {
+            assert!(matches!(
+                load(&[("GATE_BIO_DENYLIST", &raw)]),
+                Err(SettingsError::Invalid {
+                    name: "GATE_BIO_DENYLIST",
+                    ..
+                })
+            ));
+        }
+        for raw in ["", "  "] {
+            assert!(load(&[("GATE_BIO_DENYLIST", raw)]).unwrap().bio_denylist.is_empty());
+        }
+    }
+
+    #[test]
+    fn bio_denylist_shares_exact_destinations_across_managed_groups() {
+        let hash = |dest| crate::gate::verifier::digest(&format!("gate-bio-v1:{dest}"));
+        let invalid = [
+            "example.org",
+            "t.me/+",
+            "t.me/+abc/",
+            "@example_seller",
+            "Example_Seller",
+            "1234",
+            "abc",
+        ];
+        let mut entries = vec![hash("example_seller").to_uppercase(), hash("t.me/+AbC_12-Z")];
+        entries.extend(invalid.map(hash));
+        let settings = load(&[
+            ("GATE_BIO_DENYLIST", &entries.join(", ")),
+            ("ADMIN_CHAT_ID", "-2001"),
+            ("ALLOWED_CHAT_IDS", "-1001,-1002,-1003,-2001,42,-1004"),
+            ("SHARED_CONFIRMATION_GROUPS", "-1001,-1002"),
+            ("MODERATION_MODE_OVERRIDES", "-1004:shadow"),
+            ("LLM_PROVIDER", "openai"),
+            ("LLM_MODE", "off"),
+        ])
+        .unwrap();
+        assert!(settings.denied_bio_destination(-1001, "example_seller"));
+        assert!(settings.denied_bio_destination(-1001, "t.me/+AbC_12-Z"));
+        assert!(!settings.denied_bio_destination(-1001, "t.me/+abc_12-Z"));
+        assert!(!settings.denied_bio_destination(-1001, "example_seller2"));
+        assert_eq!(settings.active_bio_denylist_chats(), 3);
+        assert!(settings.denied_bio_destination(-1002, "example_seller"));
+        assert!(settings.denied_bio_destination(-1003, "example_seller"));
+        for chat in [-2001, 42, -1004, -1005] {
+            assert!(!settings.denied_bio_destination(chat, "example_seller"));
+        }
+        for dest in invalid {
+            assert!(!settings.denied_bio_destination(-1001, dest));
+        }
+        let debug = format!("{settings:?}").to_ascii_lowercase();
+        assert!(!debug.contains(&hash("example_seller")));
+    }
+
+    #[test]
+    fn bio_denylist_requires_account_scan_allowed_group_admin_and_active_enforcement() {
+        let hash = crate::gate::verifier::digest("gate-bio-v1:example_seller");
+        for (key, value, enabled) in [
+            ("MODERATION_MODE_OVERRIDES", "-1001:off", false),
+            ("MODERATION_MODE_OVERRIDES", "-1001:shadow", false),
+            ("MODERATION_MODE_OVERRIDES", "-1001:confirmed", true),
+            ("MODERATION_MODE_OVERRIDES", "-1001:enforce", true),
+            ("ACCOUNT_SCAN", "false", false),
+            ("ALLOWED_CHAT_IDS", "-1002", false),
+            ("ALLOWED_CHAT_IDS", "", false),
+            ("GATE_BIO_DENYLIST", "", false),
+            ("ADMIN_CHAT_ID", "", false),
+            ("ADMIN_CHAT_ID", "0", false),
+            ("ADMIN_CHAT_ID", "-1001", false),
+        ] {
+            let settings = load(&[
+                (key, value),
+                ("GATE_BIO_DENYLIST", &hash),
+                ("ALLOWED_CHAT_IDS", "-1001"),
+                ("ADMIN_CHAT_ID", "-2001"),
+            ])
+            .unwrap();
+            assert_eq!(settings.bio_denylist_enabled_for(-1001), enabled, "{key}={value}");
+            assert_eq!(
+                settings.denied_bio_destination(-1001, "example_seller"),
+                enabled,
+                "{key}={value}"
             );
         }
     }

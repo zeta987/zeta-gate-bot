@@ -17,6 +17,7 @@ use super::{
 pub(crate) struct JoinObservation<'a> {
     pub at: i64,
     pub update_id: Option<i64>,
+    pub check_profile: bool,
     pub queue: Option<&'a ProfileQueue>,
     pub learner: Option<&'a mpsc::Sender<Trigger>>,
 }

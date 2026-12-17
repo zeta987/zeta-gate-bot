@@ -26,9 +26,9 @@ pub(super) enum JoinSignal {
     ServiceMessage,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum JoinOrigin {
-    Service(i64),
+    Service(i64, Option<String>),
     Native,
 }
 
@@ -53,9 +53,11 @@ impl JoinOrigins {
             .members
             .get(&key)
             .filter(|(_, at)| at.elapsed() < JOIN_ORIGIN_TTL)
-            .map(|(origin, _)| *origin);
+            .map(|(origin, _)| origin.clone());
         // A service marker outlives its native twin so a redelivered twin is skipped too; a leave clears it.
-        if !matches!(previous, Some(JoinOrigin::Service(_))) {
+        if let Some(JoinOrigin::Service(at, _)) = &previous {
+            self.remember(key, JoinOrigin::Service(*at, None));
+        } else {
             self.remember(key, JoinOrigin::Native);
         }
         previous
@@ -166,6 +168,7 @@ impl Dispatcher {
             JoinSignal::ChatMember(update_id) => (false, update_id),
             JoinSignal::ServiceMessage => (true, None),
         };
+        let mut verified_signal = true;
         if from_service_message {
             if self.skip_service_join(&event).await? {
                 return Ok(());
@@ -180,7 +183,7 @@ impl Dispatcher {
                 }
                 Ok(_) => return Ok(()),
                 // Keep the synthetic member if Telegram cannot confirm the live status.
-                Err(_) => {}
+                Err(_) => verified_signal = false,
             }
         }
         let new = &event.new_chat_member;
@@ -189,14 +192,51 @@ impl Dispatcher {
         let (Some(was_in), Some(now_in)) = (membership(&event.old_chat_member), membership(new)) else {
             return Ok(());
         };
+        let profile_enabled = self.settings.bio_denylist_enabled_for(chat.id);
+        let mut check_profile = profile_enabled
+            && verified_signal
+            && event.date > 0
+            && !event.via_join_request
+            && event.raw.get("via_join_request").is_none_or(|value| value == false)
+            && new.status == "member"
+            && event.old_chat_member.user.id == user.id
+            && event.from.id == user.id
+            && !user.is_bot
+            && !event.from.is_bot
+            && event.from.raw["is_bot"] == false
+            && user.raw["is_bot"] == false;
+        let previous = if profile_enabled && !was_in && now_in {
+            self.db.get_member(chat.id, user.id).await?
+        } else {
+            None
+        };
+        let previous_join = previous.as_ref().and_then(|m| m.joined_at);
+        if previous_join.is_some_and(|at| at > event.date) {
+            return Ok(());
+        }
         if !from_service_message && !was_in && now_in {
             let origin = self
                 .join_origins
                 .lock()
                 .expect("join origins lock poisoned")
                 .observe_native((chat.id, user.id));
-            if matches!(origin, Some(JoinOrigin::Service(at)) if same_join_date(at, event.date)) {
-                // If the request update was lost, via_join_request arrives too late to prevent the service gate.
+            if let Some(JoinOrigin::Service(at, sid)) = &origin
+                && same_join_date(*at, event.date)
+            {
+                // Only the native update can establish that this was not a join request.
+                if check_profile
+                    && previous_join == Some(*at)
+                    && let Some(sid) = sid
+                    && let Some(gate) = self.db.active_session(chat.id, user.id).await?
+                    && gate.sid == *sid
+                    && gate.status == "pending"
+                    && gate.expires_at > self.clock.unix_seconds()
+                    && self.db.active_raid(chat.id).await?.is_none()
+                {
+                    self.verifier
+                        .apply_profile_gate(chat, user, *at, gate.restore_perms.as_deref(), Some(&gate))
+                        .await?;
+                }
                 return Ok(());
             }
             // A restart can lose the origin; use the active direct gate as a fallback.
@@ -213,6 +253,18 @@ impl Dispatcher {
             {
                 return Ok(());
             }
+        }
+        if previous_join == Some(event.date) {
+            check_profile = false;
+            if previous.is_some_and(|m| m.source.as_deref() == Some("join")) {
+                return Ok(());
+            }
+        }
+        if profile_enabled
+            && (was_in != now_in || crate::gate::permissions::permission_changed(&event.old_chat_member, new))
+            && self.verifier.observe_profile_event(&event, !was_in && now_in).await?
+        {
+            return Ok(());
         }
         // A replayed or older join leaves the pending review row alone.
         // A service twin carries no update ID, and its date can differ from the native join's by a few seconds.
@@ -550,6 +602,7 @@ impl Dispatcher {
         let observation = (event.date > 0).then_some(JoinObservation {
             at: event.date,
             update_id,
+            check_profile: check_profile && !from_service_message,
             queue: self.moderation.profile_queue.as_deref(),
             learner: self.learner.as_ref(),
         });
@@ -558,13 +611,16 @@ impl Dispatcher {
             .start_direct_with_outcome(chat, user, Some(new), member_language, observation, superseded_restore)
             .await?;
         if from_service_message && !matches!(outcome, DirectJoin::RestrictionFailed) {
+            let sid = if let DirectJoin::Gate(sid) = outcome {
+                tracing::info!(chat_id = chat.id, user_id = user.id, "join gated from service message");
+                check_profile.then_some(sid)
+            } else {
+                None
+            };
             self.join_origins
                 .lock()
                 .expect("join origins lock poisoned")
-                .remember((chat.id, user.id), JoinOrigin::Service(event.date));
-            if matches!(outcome, DirectJoin::Gate) {
-                tracing::info!(chat_id = chat.id, user_id = user.id, "join gated from service message");
-            }
+                .remember((chat.id, user.id), JoinOrigin::Service(event.date, sid));
         }
         Ok(())
     }

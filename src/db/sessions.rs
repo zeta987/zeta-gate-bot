@@ -160,17 +160,18 @@ pub(super) fn write_page_token(
 
 impl Db {
     pub async fn create_session(&self, session: NewSession<'_>) -> Result<(), DbError> {
-        self.create_session_with_reason(session, None).await
+        self.create_session_with_reason(session, "pending", None).await
     }
 
     pub(crate) async fn create_raid_removal_session(&self, session: NewSession<'_>) -> Result<(), DbError> {
-        self.create_session_with_reason(session, Some(RAID_REMOVAL_PENDING))
+        self.create_session_with_reason(session, "pending", Some(RAID_REMOVAL_PENDING))
             .await
     }
 
-    async fn create_session_with_reason(
+    pub(crate) async fn create_session_with_reason(
         &self,
         session: NewSession<'_>,
+        status: &'static str,
         reason: Option<&'static str>,
     ) -> Result<(), DbError> {
         let sid = session.sid.to_owned();
@@ -183,7 +184,7 @@ impl Db {
             conn.execute(
                 "INSERT INTO sessions (sid, kind, chat_id, chat_title, user_id, user_name, query_id,\
                   user_chat_id, status, created_at, expires_at, restore_perms, reason)\
-                  VALUES (?,?,?,?,?,?,?,?,'pending',?,?,?,?)",
+                  VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 params![
                     sid,
                     kind,
@@ -193,6 +194,7 @@ impl Db {
                     user_name,
                     query_id,
                     session.user_chat_id,
+                    status,
                     session.now,
                     session.expires_at,
                     restore_perms,
@@ -432,9 +434,49 @@ impl Db {
 
     pub async fn due_sessions(&self, now: i64) -> Result<Vec<Session>, DbError> {
         self.call(move |conn| {
-            conn.prepare("SELECT * FROM sessions WHERE status IN ('pending','review') AND expires_at<=?")?
-                .query_map([now], Session::from_row)?
-                .collect()
+            conn.prepare(
+                "SELECT * FROM sessions WHERE status IN ('pending','review','profile_ban_pending') AND expires_at<=?",
+            )?
+            .query_map([now], Session::from_row)?
+            .collect()
+        })
+        .await
+    }
+
+    pub(crate) async fn claim_profile_gate(
+        &self,
+        sid: &str,
+        joined: i64,
+        now: i64,
+        expires: i64,
+    ) -> Result<bool, DbError> {
+        let sid = sid.to_owned();
+        self.call(move |conn| {
+            Ok(conn.execute(
+                "UPDATE sessions SET status='profile_ban_pending',created_at=?2,expires_at=?4,reason='profile_denylist'
+                 WHERE sid=?1 AND kind='direct' AND status='pending' AND expires_at>?3 AND reason IS NULL",
+                params![sid, joined, now, expires],
+            )? == 1)
+        })
+        .await
+    }
+
+    pub(crate) async fn resume_profile_gate(
+        &self,
+        sid: &str,
+        now: i64,
+        expires: i64,
+        redeliver: bool,
+    ) -> Result<bool, DbError> {
+        let sid = sid.to_owned();
+        self.call(move |conn| {
+            Ok(conn.execute(
+                "UPDATE sessions SET status='pending',created_at=?2,expires_at=?3,reason='profile_ban_unconfirmed',
+                    prompt_message_id=CASE WHEN NOT ?4 THEN prompt_message_id END,
+                    prompt_at=CASE WHEN NOT ?4 THEN prompt_at END
+                 WHERE sid=?1 AND status='profile_ban_pending'",
+                params![sid, now, expires, redeliver],
+            )? == 1)
         })
         .await
     }

@@ -1,6 +1,7 @@
 //! Join verification lifecycle and Telegram side effects.
 
 mod join_rules;
+mod profile;
 mod raid;
 
 pub(crate) use self::join_rules::JoinObservation;
@@ -94,8 +95,9 @@ pub enum VerifierError {
 }
 
 pub(crate) enum DirectJoin {
-    Gate,
+    Gate(String),
     Raid,
+    ProfileHandled,
     RuleBanned,
     RuleBanUnknown,
     RestrictionFailed,
@@ -502,7 +504,7 @@ impl Verifier {
         let raid_chat = self.raid_chat(chat.id);
         let settlement = raid_chat.settlement.read().await;
         let (mut raid, threshold) = self.admit_raid_join(&raid_chat, chat.id, user.id).await?;
-        let (now, starts_in_baseline_second) = {
+        let (mut now, mut starts_in_baseline_second) = {
             let health = self.cap_health.lock().expect("cap health lock poisoned");
             let now = self.clock.unix_seconds();
             (now, health.starts_in_baseline_second(now))
@@ -587,7 +589,22 @@ impl Verifier {
                     )
                     .await;
                 match outcome {
-                    JoinRuleOutcome::Continue => {}
+                    JoinRuleOutcome::Continue => {
+                        if observation.check_profile && raid.is_none() && matches!(restricted, Some(Ok(true))) {
+                            self.attach_new_raid(&mut raid, chat.id, user.id).await?;
+                            if raid.is_none()
+                                && self
+                                    .apply_profile_gate(chat, user, observation.at, restore.as_deref(), None)
+                                    .await?
+                            {
+                                return Ok(DirectJoin::ProfileHandled);
+                            }
+                            // The optional profile check must not consume any of the member's PoW window.
+                            let health = self.cap_health.lock().expect("cap health lock poisoned");
+                            now = self.clock.unix_seconds();
+                            starts_in_baseline_second = health.starts_in_baseline_second(now);
+                        }
+                    }
                     JoinRuleOutcome::RolledBack => {
                         // A Telegram ban may have removed the original verification mute.
                         restricted = if raid.is_none() { Some(restrict().await) } else { None };
@@ -691,8 +708,21 @@ impl Verifier {
                 .expect("cap health lock poisoned")
                 .remember_start(sid.clone(), now);
         }
+        self.send_direct_prompt(chat.id, user.id, &name, &sid, member_language)
+            .await?;
+        Ok(DirectJoin::Gate(sid))
+    }
+
+    async fn send_direct_prompt(
+        &self,
+        chat: i64,
+        user: i64,
+        name: &str,
+        sid: &str,
+        member_language: Option<&str>,
+    ) -> Result<(), DbError> {
         self.join_language.record(member_language.is_some());
-        let group_locale = self.settings.group_language_for(chat.id);
+        let group_locale = self.settings.group_language_for(chat);
         let member_locale = match member_language {
             Some(code) => Locale::from_telegram(code, group_locale),
             None => Locale::En,
@@ -700,26 +730,26 @@ impl Verifier {
         let text = texts::join_prompt_for(
             group_locale,
             member_locale,
-            &texts::mention(user.id, &name),
+            &texts::mention(user, name),
             self.settings.verify_timeout,
         );
-        let markup = self.prompt_markup(group_locale, member_locale, &sid, true);
-        match self.bot.send_message(chat.id, &text, prompt_options(&markup)).await {
+        let markup = self.prompt_markup(group_locale, member_locale, sid, true);
+        match self.bot.send_message(chat, &text, prompt_options(&markup)).await {
             Ok(prompt) => {
                 let prompt_at = self.clock.unix_seconds();
-                self.db.set_delivered_prompt(&sid, prompt.message_id, prompt_at).await?;
+                self.db.set_delivered_prompt(sid, prompt.message_id, prompt_at).await?;
                 tracing::info!(
-                    chat_id = chat.id,
-                    user_id = user.id,
-                    sid = sid_prefix(&sid),
+                    chat_id = chat,
+                    user_id = user,
+                    sid = sid_prefix(sid),
                     kind = "direct",
                     "verification started"
                 );
             }
-            Err(error) if error.code == 429 => self.start_rate_limited_raid(chat.id, user.id).await?,
-            Err(error) => tracing::warn!(chat_id = chat.id, user_id = user.id, %error, "verification prompt failed"),
+            Err(error) if error.code == 429 => self.start_rate_limited_raid(chat, user).await?,
+            Err(error) => tracing::warn!(chat_id = chat, user_id = user, %error, "verification prompt failed"),
         }
-        Ok(DirectJoin::Gate)
+        Ok(())
     }
 
     pub async fn start_join_request(&self, req: &ChatJoinRequest) -> Result<(), VerifierError> {
@@ -2280,6 +2310,9 @@ impl Verifier {
 
     async fn expire_if_due(&self, session: &Session) -> Result<(), DbError> {
         let _guard = self.user_lock(session.chat_id, session.user_id).await;
+        if session.status == profile::PENDING {
+            return self.reconcile_profile_ban(session).await;
+        }
         if let Some(session) = self.db.get_session(&session.sid).await?.filter(Session::active)
             && session.expires_at <= self.clock.unix_seconds()
         {

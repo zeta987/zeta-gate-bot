@@ -75,6 +75,10 @@ async fn check_health_at(port: u16) -> Result<(), Error> {
 pub async fn run() -> Result<(), Error> {
     let settings = Arc::new(Settings::from_env()?);
     init_logging(&settings.log_level)?;
+    let denied_chats = settings.active_bio_denylist_chats();
+    if denied_chats > 0 {
+        tracing::info!(chats = denied_chats, "profile denylist enabled");
+    }
     let pool_sizes: Vec<_> = settings.shared_confirmation_groups.iter().map(Vec::len).collect();
     tracing::info!(pools = pool_sizes.len(), chats_per_pool = ?pool_sizes, "shared confirmation pools");
     for (index, pool) in settings.shared_confirmation_groups.iter().enumerate() {

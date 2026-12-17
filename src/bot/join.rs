@@ -192,7 +192,15 @@ impl Dispatcher {
         let (Some(was_in), Some(now_in)) = (membership(&event.old_chat_member), membership(new)) else {
             return Ok(());
         };
-        let profile_enabled = self.settings.bio_denylist_enabled_for(chat.id);
+        let judge = self
+            .moderation
+            .judge
+            .as_deref()
+            .filter(|_| self.settings.llm_bio_enabled_for(chat.id));
+        let profile_enabled = judge.is_some()
+            || self.settings.bio_denylist_enabled_for(chat.id)
+            || self.settings.llm_bio_enabled_for(chat.id) && self.settings.llm_ban_enabled_for(chat.id);
+
         let mut check_profile = profile_enabled
             && verified_signal
             && event.date > 0
@@ -234,7 +242,7 @@ impl Dispatcher {
                     && self.db.active_raid(chat.id).await?.is_none()
                 {
                     self.verifier
-                        .apply_profile_gate(chat, user, *at, gate.restore_perms.as_deref(), Some(&gate))
+                        .apply_profile_gate(chat, user, *at, judge, gate.restore_perms.as_deref(), Some(&gate))
                         .await?;
                 }
                 return Ok(());
@@ -603,6 +611,7 @@ impl Dispatcher {
             at: event.date,
             update_id,
             check_profile: check_profile && !from_service_message,
+            judge,
             queue: self.moderation.profile_queue.as_deref(),
             learner: self.learner.as_ref(),
         });
@@ -674,10 +683,12 @@ impl Dispatcher {
         let action = parts.next();
         let sid = parts.next();
         if let (Some("p" | "k"), Some(sid)) = (action, sid) {
-            let text = self
-                .verifier
-                .admin_action(sid, &query.from, action == Some("p"))
-                .await?;
+            let approve = action == Some("p");
+            let text = if let Some(sid) = sid.strip_prefix("bio:") {
+                self.verifier.profile_review_action(sid, query, approve).await?
+            } else {
+                self.verifier.admin_action(sid, &query.from, approve).await?
+            };
             self.bot
                 .answer_callback_query(&query.id, Some(text), text != texts::DONE)
                 .await?;

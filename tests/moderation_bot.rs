@@ -31,6 +31,8 @@ mod bio_gate;
 mod body_edits;
 #[path = "moderation_bot/carrier_differential.rs"]
 mod carrier_differential;
+#[path = "moderation_bot/decision_posts.rs"]
+mod decision_posts;
 #[path = "moderation_bot/join_rule_actions.rs"]
 mod join_rule_actions;
 #[path = "moderation_bot/join_rule_buttons.rs"]
@@ -101,6 +103,10 @@ struct FixtureTelegram {
 }
 
 impl TelegramApi for FixtureTelegram {
+    fn download_file<'a>(&'a self, path: &'a str) -> Pin<Box<dyn Future<Output = Option<Vec<u8>>> + Send + 'a>> {
+        self.wire.download_file(path)
+    }
+
     fn call_once_dated<'a>(
         &'a self,
         method: &'a str,

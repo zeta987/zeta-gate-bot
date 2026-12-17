@@ -10,13 +10,14 @@ use reqwest::{
 };
 use serde_json::Value;
 
-use super::{DatedTelegramResponse, TelegramApi, TgError};
+use super::{DatedTelegramResponse, TelegramApi, TgError, media};
 
 const BOT_API_URL: &str = "https://api.telegram.org";
 pub(super) const MAX_RETRY_AFTER_SECONDS: u64 = 30;
 
 pub struct HttpTelegram {
     client: Client,
+    file_client: Option<Client>,
     token: String,
     base_url: String,
 }
@@ -30,25 +31,40 @@ impl HttpTelegram {
     pub fn with_base_url(client: Client, token: impl Into<String>, base_url: &str) -> Self {
         Self {
             client,
+            // The shared client's redirect policy cannot be changed per request.
+            // Fail closed for both getFile and the file itself if this client is unavailable.
+            file_client: Client::builder()
+                .connect_timeout(Duration::from_secs(5))
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .ok(),
             token: token.into(),
             base_url: base_url.trim_end_matches('/').to_owned(),
         }
     }
 
-    fn request(&self, method: &str, body: &Value) -> RequestBuilder {
+    fn request(&self, method: &str, body: &Value) -> Result<RequestBuilder, TgError> {
         let timeout = if method.eq_ignore_ascii_case("getUpdates") {
             body["timeout"].as_u64().unwrap_or_default().saturating_add(10)
         } else {
             60
         };
-        self.client
+        let client = if method.eq_ignore_ascii_case("getFile") {
+            self.file_client
+                .as_ref()
+                .ok_or_else(|| TgError::new(0, "file downloads unavailable"))?
+        } else {
+            &self.client
+        };
+        Ok(client
             .post(format!("{}/bot{}/{method}", self.base_url, self.token))
             .timeout(Duration::from_secs(timeout))
-            .json(body)
+            .json(body))
     }
 
     async fn send(&self, method: &str, body: &Value, capture_date: bool) -> Result<DatedTelegramResponse, TgError> {
-        let response = self.request(method, body).send().await.map_err(transport_error)?;
+        let response = self.request(method, body)?.send().await.map_err(transport_error)?;
         let status = response.status();
         let server_date = if capture_date {
             official_response_date(response.url(), response.headers())
@@ -102,6 +118,36 @@ impl HttpTelegram {
 }
 
 impl TelegramApi for HttpTelegram {
+    fn download_file<'a>(&'a self, path: &'a str) -> Pin<Box<dyn Future<Output = Option<Vec<u8>>> + Send + 'a>> {
+        Box::pin(async move {
+            if !media::valid_file_path(path) {
+                return None;
+            }
+            let mut response = self
+                .file_client
+                .as_ref()?
+                .get(format!("{}/file/bot{}/{path}", self.base_url, self.token))
+                .send()
+                .await
+                .ok()?;
+            if response.status() != StatusCode::OK
+                || response
+                    .content_length()
+                    .is_some_and(|size| size > media::MAX_BYTES as u64)
+            {
+                return None;
+            }
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response.chunk().await.ok()? {
+                if chunk.len() > media::MAX_BYTES - bytes.len() {
+                    return None;
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Some(bytes)
+        })
+    }
+
     fn call_once<'a>(
         &'a self,
         method: &'a str,
@@ -252,7 +298,7 @@ mod tests {
             ("getUpdates", json!({"timeout":32}), 42),
             ("getupdates", json!({}), 10),
         ] {
-            let request = http.request(method, &body).build().unwrap();
+            let request = http.request(method, &body).unwrap().build().unwrap();
             assert_eq!(request.timeout(), Some(&Duration::from_secs(seconds)), "{method}");
         }
     }

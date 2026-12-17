@@ -5,7 +5,7 @@
 use super::guard::{Guard, Prepared};
 use super::prompt::Evidence;
 use super::provider::{Answer, BoxFuture, Failure};
-use super::{Judge, JudgeInput, JudgeOutcome};
+use super::{Judge, JudgeInput, JudgeOutcome, Supplement};
 
 fn outcome(provider: &str, result: Result<Answer, Failure>) -> JudgeOutcome {
     match result {
@@ -22,6 +22,60 @@ fn outcome(provider: &str, result: Result<Answer, Failure>) -> JudgeOutcome {
     }
 }
 
+fn assess_supplement<'a>(
+    primary: &'a Guard,
+    input: &'a JudgeInput,
+    supplement: Supplement<'a>,
+) -> BoxFuture<'a, JudgeOutcome> {
+    Box::pin(async move {
+        match primary.assess_supplement(input, supplement).await {
+            Some(result) => outcome(primary.name(), result),
+            None => JudgeOutcome::NoOpinion {
+                reason: "supplemental evidence unsupported".into(),
+            },
+        }
+    })
+}
+
+fn assess_text<'a>(
+    primary: &'a Guard,
+    secondary: Option<&'a Guard>,
+    input: &'a JudgeInput,
+    offer_scope: Option<&'a str>,
+) -> BoxFuture<'a, JudgeOutcome> {
+    Box::pin(async move {
+        let evidence = Evidence::from_input(input);
+        let prepared = match offer_scope {
+            None => Prepared::new(evidence),
+            Some(scope) => {
+                let Some(offer) = Prepared::offer(evidence, scope) else {
+                    return JudgeOutcome::NoOpinion {
+                        reason: "missing offer scope".into(),
+                    };
+                };
+                offer
+            }
+        };
+        match (primary.assess(&prepared).await, secondary) {
+            (Err(first), Some(secondary)) if first.fallback_eligible() => {
+                tracing::info!(
+                    primary = primary.name(),
+                    secondary = secondary.name(),
+                    %first,
+                    "decision judge falling back"
+                );
+                match secondary.assess(&prepared).await {
+                    Err(second) => JudgeOutcome::NoOpinion {
+                        reason: format!("{}: {first}; {}: {second}", primary.name(), secondary.name()),
+                    },
+                    result => outcome(secondary.name(), result),
+                }
+            }
+            (result, _) => outcome(primary.name(), result),
+        }
+    })
+}
+
 /// One provider.
 pub struct Single {
     guard: Guard,
@@ -34,11 +88,20 @@ impl Single {
 }
 
 impl Judge for Single {
+    fn assess_supplement<'a>(
+        &'a self,
+        input: &'a JudgeInput,
+        supplement: Supplement<'a>,
+    ) -> BoxFuture<'a, JudgeOutcome> {
+        assess_supplement(&self.guard, input, supplement)
+    }
+
     fn assess<'a>(&'a self, input: &'a JudgeInput) -> BoxFuture<'a, JudgeOutcome> {
-        Box::pin(async move {
-            let prepared = Prepared::new(Evidence::from_input(input));
-            outcome(self.guard.name(), self.guard.assess(&prepared).await)
-        })
+        assess_text(&self.guard, None, input, None)
+    }
+
+    fn assess_offer<'a>(&'a self, input: &'a JudgeInput, scope: &'a str) -> BoxFuture<'a, JudgeOutcome> {
+        assess_text(&self.guard, None, input, Some(scope))
     }
 }
 
@@ -57,26 +120,19 @@ impl Fallback {
 }
 
 impl Judge for Fallback {
+    fn assess_supplement<'a>(
+        &'a self,
+        input: &'a JudgeInput,
+        supplement: Supplement<'a>,
+    ) -> BoxFuture<'a, JudgeOutcome> {
+        assess_supplement(&self.primary, input, supplement)
+    }
+
     fn assess<'a>(&'a self, input: &'a JudgeInput) -> BoxFuture<'a, JudgeOutcome> {
-        Box::pin(async move {
-            let prepared = Prepared::new(Evidence::from_input(input));
-            match self.primary.assess(&prepared).await {
-                Err(first) if first.fallback_eligible() => {
-                    tracing::info!(
-                        primary = self.primary.name(),
-                        secondary = self.secondary.name(),
-                        %first,
-                        "decision judge falling back"
-                    );
-                    match self.secondary.assess(&prepared).await {
-                        Err(second) => JudgeOutcome::NoOpinion {
-                            reason: format!("{}: {first}; {}: {second}", self.primary.name(), self.secondary.name()),
-                        },
-                        result => outcome(self.secondary.name(), result),
-                    }
-                }
-                result => outcome(self.primary.name(), result),
-            }
-        })
+        assess_text(&self.primary, Some(&self.secondary), input, None)
+    }
+
+    fn assess_offer<'a>(&'a self, input: &'a JudgeInput, scope: &'a str) -> BoxFuture<'a, JudgeOutcome> {
+        assess_text(&self.primary, Some(&self.secondary), input, Some(scope))
     }
 }

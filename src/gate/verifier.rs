@@ -594,7 +594,14 @@ impl Verifier {
                             self.attach_new_raid(&mut raid, chat.id, user.id).await?;
                             if raid.is_none()
                                 && self
-                                    .apply_profile_gate(chat, user, observation.at, restore.as_deref(), None)
+                                    .apply_profile_gate(
+                                        chat,
+                                        user,
+                                        observation.at,
+                                        observation.judge,
+                                        restore.as_deref(),
+                                        None,
+                                    )
                                     .await?
                             {
                                 return Ok(DirectJoin::ProfileHandled);
@@ -1055,6 +1062,9 @@ impl Verifier {
         if session.status == "passed" {
             return Ok((texts::group(session_locale).already_passed.to_owned(), None));
         }
+        if session.profile_review() {
+            return Ok((texts::group(session_locale).web_waiting_review.to_owned(), None));
+        }
         if !session.active() || session.expires_at <= self.clock.unix_seconds() {
             return Ok((texts::group(global_locale).link_invalid.to_owned(), None));
         }
@@ -1481,6 +1491,11 @@ impl Verifier {
             let Some(current) = self.db.get_session(&session.sid).await?.filter(Session::active) else {
                 return Ok(false);
             };
+            // A service prompt may already have an in-flight proof when the
+            // native join changes this session into a headquarters review.
+            if current.profile_review() && (!session.profile_review() || admin.is_none()) {
+                return Ok(false);
+            }
             let (mut kind, mut payload) = plan_permissions(
                 &current,
                 admin,
@@ -1511,7 +1526,9 @@ impl Verifier {
             drop(activity);
             self.handle_join_rules_after_pass(&reviews, admin.is_some()).await;
             self.apply_pending_permission(id).await?;
-            self.capture_gate(session, now, Event::Verified).await;
+            if !current.profile_review() {
+                self.capture_gate(session, now, Event::Verified).await;
+            }
             return Ok(true);
         }
         let transition = Transition {
@@ -1654,6 +1671,10 @@ impl Verifier {
                             "raid removal refused; verification mute lifted"
                         );
                     } else {
+                        if payload.admin.is_some() && profile::review_binding(&session).is_some() {
+                            self.capture_gate(&session, now, Event::Verified).await;
+                            self.capture_gate(&session, now, Event::Reverse { min_age: 0 }).await;
+                        }
                         self.announce_direct_pass(&session, &payload).await;
                     }
                 }
@@ -1883,6 +1904,9 @@ impl Verifier {
         let Some(session) = self.db.get_session(&session.sid).await?.filter(Session::active) else {
             return Ok(0);
         };
+        if session.profile_review() {
+            return Ok(0);
+        }
         self.finalize_fail_locked(&session, reason, flags, expired, admin, deliberate_rejection)
             .await
     }
@@ -2234,24 +2258,27 @@ impl Verifier {
         Ok(claim)
     }
 
+    async fn gate_moderator(&self, chat: i64, admin: &User) -> bool {
+        admin.id > 0
+            && !admin.is_bot
+            && admin.id != self.bot.id
+            && self.bot.get_chat_member(chat, admin.id).await.is_ok_and(|member| {
+                member.user.id == admin.id
+                    && !member.user.is_bot
+                    && (member.status == "creator" || (member.status == "administrator" && member.can_restrict_members))
+            })
+    }
+
     pub async fn admin_action(&self, sid: &str, admin: &User, approve: bool) -> Result<&'static str, DbError> {
-        let Some(session) = self.db.get_session(sid).await?.filter(Session::active) else {
+        let Some(session) = self
+            .db
+            .get_session(sid)
+            .await?
+            .filter(|s| s.active() && !s.profile_review())
+        else {
             return Ok(texts::SESSION_GONE);
         };
-        if admin.id <= 0
-            || admin.is_bot
-            || admin.id == self.bot.id
-            || !self
-                .bot
-                .get_chat_member(session.chat_id, admin.id)
-                .await
-                .is_ok_and(|member| {
-                    member.user.id == admin.id
-                        && !member.user.is_bot
-                        && (member.status == "creator"
-                            || (member.status == "administrator" && member.can_restrict_members))
-                })
-        {
+        if !self.gate_moderator(session.chat_id, admin).await {
             return Ok(texts::group(self.settings.group_language_for(session.chat_id)).admin_only);
         }
         if approve {
@@ -2316,6 +2343,9 @@ impl Verifier {
         if let Some(session) = self.db.get_session(&session.sid).await?.filter(Session::active)
             && session.expires_at <= self.clock.unix_seconds()
         {
+            if session.profile_review() {
+                return self.expire_profile_review(&session).await;
+            }
             self.finalize_fail_locked(&session, "timeout", None, true, None, false)
                 .await?;
         }

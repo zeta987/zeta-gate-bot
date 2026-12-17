@@ -1,5 +1,6 @@
 use super::*;
 use zeta_gate::gate::verifier::digest;
+use zeta_gate::judge::Supplement;
 
 const DEST: &str = "t.me/+AbC_fIx-42";
 
@@ -307,4 +308,621 @@ async fn refused_ban_restores_pow_and_lost_reply_checks_membership_before_retryi
         }
         assert_eq!(fixture.calls("banChatMember").len(), 1);
     }
+}
+
+const SALE: &str = "Example Person 出售 API key，請私訊 @Example_Seller";
+const RECRUIT: &str = "拿貨討論組，同業經驗分享，禁發廣告 https://t.me/+AbC_fIx-42";
+
+struct BioJudge {
+    answer: JudgeOutcome,
+    inputs: Mutex<Vec<JudgeInput>>,
+}
+
+impl Judge for BioJudge {
+    fn assess<'a>(&'a self, _: &'a JudgeInput) -> Pin<Box<dyn Future<Output = JudgeOutcome> + Send + 'a>> {
+        panic!("a join must not submit an ordinary message")
+    }
+
+    fn assess_supplement<'a>(
+        &'a self,
+        input: &'a JudgeInput,
+        supplement: Supplement<'a>,
+    ) -> Pin<Box<dyn Future<Output = JudgeOutcome> + Send + 'a>> {
+        let Supplement::Profile { scope } = supplement else {
+            panic!("unexpected media")
+        };
+        assert_eq!(scope, digest(&format!("join-profile:{CHAT}")));
+        self.inputs.lock().unwrap().push(input.clone());
+        Box::pin(ready(self.answer.clone()))
+    }
+}
+
+fn verdict(p_spam: f32) -> JudgeOutcome {
+    JudgeOutcome::Verdict {
+        provider: "gemini".into(),
+        p_spam,
+    }
+}
+
+async fn gemini_setup(mode: &str, bio: &str, answer: JudgeOutcome) -> (Fixture, Arc<BioJudge>) {
+    let mut fixture = Fixture::open_with(
+        mode,
+        true,
+        &[
+            ("ALLOWED_CHAT_IDS", "-100123,-100321,-100456"),
+            ("SHARED_CONFIRMATION_GROUPS", "-100123,-100321"),
+            ("LLM_MODE", "assist"),
+            ("LLM_PROVIDER", "gemini"),
+            ("LLM_BIO_CHAT_IDS", "-100123"),
+            ("LLM_BAN_CHAT_IDS", "-100123"),
+        ],
+    )
+    .await;
+    let judge = Arc::new(BioJudge {
+        answer,
+        inputs: Mutex::default(),
+    });
+    fixture.bot = fixture.bot.with_judge(judge.clone());
+    queue_bio(&fixture, bio);
+    (fixture, judge)
+}
+
+fn queue_bio(fixture: &Fixture, bio: &str) {
+    fixture.api.admins.lock().unwrap().insert(BOT);
+    fixture.api.wire.push_result(
+        "getChat",
+        Ok(json!({
+            "id": SENDER, "type": "private", "bio": bio, "active_usernames": ["Example_Owner"]
+        })),
+    );
+}
+
+#[tokio::test]
+async fn strong_sale_is_muted_then_banned_before_pow_and_only_redacted_evidence_leaves() {
+    let (fixture, judge) = gemini_setup("enforce", SALE, verdict(1.0)).await;
+    fixture.db.index_message(CHAT, 101, SENDER, NOW, false).await.unwrap();
+    join(&fixture, SENDER).await;
+    assert_eq!(
+        *judge.inputs.lock().unwrap(),
+        [JudgeInput {
+            text: "出售 api key 私讯 [Telegram contact]".into(),
+            ..Default::default()
+        }]
+    );
+    let calls = fixture.api.wire.calls();
+    let index = |method: &str| calls.iter().position(|(m, _)| m == method).unwrap();
+    assert!(index("restrictChatMember") < index("getChat"));
+    assert!(index("getChat") < index("banChatMember"));
+    assert_eq!(
+        fixture.calls("banChatMember"),
+        [json!({"chat_id":CHAT,"user_id":SENDER,"revoke_messages":true})]
+    );
+    assert_eq!(fixture.calls("deleteMessages")[0]["message_ids"], json!([101]));
+    let sends = fixture.calls("sendMessage");
+    assert_eq!(sends.len(), 1);
+    assert_eq!(sends[0]["chat_id"], CARD_CHAT);
+    assert!(!sends[0]["text"].as_str().unwrap().contains("Example"));
+    assert!(fixture.db.active_session(CHAT, SENDER).await.unwrap().is_none());
+    assert!(fixture.db.ban_record(CHAT, SENDER).await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn weaker_evidence_shadow_and_invalid_judgments_leave_the_gate_intact() {
+    for (mode, bio, answer, expected) in [
+        ("shadow", SALE, verdict(1.0), 1),
+        ("confirmed", SALE, verdict(1.0), 1),
+        ("enforce", SALE, verdict(0.4), 1),
+        ("enforce", SALE, verdict(f32::NAN), 1),
+        (
+            "enforce",
+            SALE,
+            JudgeOutcome::Verdict {
+                provider: "openai".into(),
+                p_spam: 1.0,
+            },
+            1,
+        ),
+        ("enforce", RECRUIT, verdict(0.1), 1),
+        ("enforce", "普通的個人簡介", verdict(1.0), 0),
+        ("enforce", "歡迎入群 https://t.me/+AbC_fIx-42", verdict(1.0), 0),
+        ("enforce", "出售 API key，請私訊 @example_owner", verdict(1.0), 0),
+    ] {
+        let (fixture, judge) = gemini_setup(mode, bio, answer).await;
+        join(&fixture, SENDER).await;
+        assert_gate(&fixture).await;
+        assert!(fixture.calls("banChatMember").is_empty());
+        assert_eq!(judge.inputs.lock().unwrap().len(), expected, "{mode} {bio}");
+    }
+}
+
+#[tokio::test]
+async fn exempts_invited_and_approved_accounts_before_looking_up_their_bios() {
+    for actor in [0, ADMIN, ADMIN + 2, SENDER] {
+        let (fixture, _) = gemini_setup("enforce", SALE, verdict(1.0)).await;
+        if actor == SENDER {
+            fixture.db.approve_member(CHAT, SENDER).await.unwrap();
+        }
+        join(&fixture, actor).await;
+        assert!(fixture.calls("getChat").is_empty());
+        assert!(fixture.calls("banChatMember").is_empty());
+        if actor != ADMIN {
+            assert_gate(&fixture).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn refused_ban_returns_to_pow_and_ambiguous_ban_reconciles_without_repeating() {
+    for code in [403, 503] {
+        let (fixture, _) = gemini_setup("enforce", SALE, verdict(1.0)).await;
+        fixture
+            .api
+            .wire
+            .push_result("banChatMember", Err(TgError::new(code, "fixture")));
+        join(&fixture, SENDER).await;
+        if code == 503 {
+            assert!(fixture.db.active_session(CHAT, SENDER).await.unwrap().is_none());
+            assert_eq!(
+                fixture.db.last_session(CHAT, SENDER).await.unwrap().unwrap().status,
+                "profile_ban_pending"
+            );
+            assert_eq!(fixture.calls("sendMessage")[0]["chat_id"], CARD_CHAT);
+            join(&fixture, SENDER).await;
+            fixture.clock.advance(Duration::from_secs(3600));
+            fixture.verifier.sweep_once().await.unwrap();
+            let session = fixture.db.active_session(CHAT, SENDER).await.unwrap().unwrap();
+            assert_eq!(session.created_at, NOW + 3600);
+            assert_eq!(fixture.db.failures_since(CHAT, SENDER, NOW).await.unwrap(), 0);
+        }
+        assert_gate(&fixture).await;
+        assert_eq!(fixture.calls("banChatMember").len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn later_admin_ban_supersedes_uncertain_attempt_without_claiming_credit() {
+    let (fixture, _) = gemini_setup("enforce", SALE, verdict(1.0)).await;
+    fixture
+        .api
+        .wire
+        .push_result("banChatMember", Err(TgError::new(503, "fixture")));
+    join(&fixture, SENDER).await;
+    fixture.api.banned.lock().unwrap().insert(SENDER);
+    fixture
+        .dispatch(
+            "chat_member",
+            json!({
+                "chat":group(CHAT), "from":user(ADMIN), "date":NOW+1,
+                "old_chat_member":{"status":"restricted","is_member":true,"user":user(SENDER)},
+                "new_chat_member":{"status":"kicked","until_date":0,"user":user(SENDER)}
+            }),
+        )
+        .await;
+    fixture.clock.advance(Duration::from_secs(60));
+    fixture.verifier.sweep_once().await.unwrap();
+    let last = fixture.db.last_session(CHAT, SENDER).await.unwrap().unwrap();
+    assert_eq!(last.reason.as_deref(), Some("profile_ban_superseded"));
+    assert_eq!(fixture.calls("banChatMember").len(), 1);
+    assert!(fixture.calls("deleteMessages").is_empty());
+}
+
+#[tokio::test]
+async fn recruitment_requires_the_exact_locally_confirmed_destination() {
+    for (handle, hit) in [("fixture_deals_bot", true), ("fixture_other_bot", false)] {
+        let (fixture, _) = gemini_setup("enforce", "徵貨源 @fixture_deals_bot", verdict(1.0)).await;
+        fixture.seed_confirmed_handle(80, handle).await;
+        join(&fixture, SENDER).await;
+        assert_eq!(fixture.calls("banChatMember").len(), usize::from(hit));
+    }
+}
+
+#[tokio::test]
+async fn a_human_release_or_lost_rights_during_assessment_prevents_the_ban() {
+    for released in [true, false] {
+        let (fixture, _) = gemini_setup("enforce", SALE, verdict(1.0)).await;
+        if released {
+            fixture.api.admins.lock().unwrap().insert(SENDER);
+        } else {
+            fixture.api.restrict_revoked.lock().unwrap().insert(BOT);
+        }
+        join(&fixture, SENDER).await;
+        assert!(fixture.calls("banChatMember").is_empty());
+        if released {
+            assert!(fixture.calls("sendMessage").is_empty());
+        } else {
+            assert_gate(&fixture).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_service_twin_can_authorize_gemini_only_after_direct_join_confirmation() {
+    let (fixture, judge) = gemini_setup("enforce", SALE, verdict(1.0)).await;
+    service_join(&fixture).await;
+    assert!(judge.inputs.lock().unwrap().is_empty());
+    assert_gate(&fixture).await;
+    join(&fixture, SENDER).await;
+    join(&fixture, SENDER).await;
+    assert_eq!(judge.inputs.lock().unwrap().len(), 1);
+    assert_eq!(fixture.calls("banChatMember").len(), 1);
+    let last = fixture.db.last_session(CHAT, SENDER).await.unwrap().unwrap();
+    assert_eq!(last.reason.as_deref(), Some("profile_ban"));
+}
+
+#[tokio::test]
+async fn confirmed_recruitment_evidence_is_limited_to_trusted_groups() {
+    for (source, expected) in [(CHANNEL, 1), (-100456, 0)] {
+        let (fixture, _) = gemini_setup("enforce", "徵貨源 @fixture_deals_bot", verdict(1.0)).await;
+        let mut sample = message(99, 80, "@fixture_deals_bot");
+        sample["chat"] = group(source);
+        fixture
+            .moderation
+            .observe(&Message::from_raw(sample), "fixture_gate_bot", NOW)
+            .await
+            .unwrap();
+        fixture
+            .moderation
+            .learn_kick(source, 80, Some(99), ADMIN, RegistrySignal::AdminConfirmation, NOW)
+            .await
+            .unwrap();
+        assert!(fixture.db.confirmed_destination(source, "fixture_deals_bot").await);
+        join(&fixture, SENDER).await;
+        assert_eq!(fixture.calls("banChatMember").len(), expected);
+    }
+}
+
+#[tokio::test]
+async fn configured_denylist_takes_precedence_over_the_enabled_judge() {
+    let rule = digest("gate-bio-v1:example_seller");
+    let mut fixture = Fixture::open_with(
+        "enforce",
+        true,
+        &[
+            ("LLM_MODE", "assist"),
+            ("LLM_PROVIDER", "gemini"),
+            ("LLM_BIO_CHAT_IDS", "-100123"),
+            ("LLM_BAN_CHAT_IDS", "-100123"),
+            ("GATE_BIO_DENYLIST", &rule),
+        ],
+    )
+    .await;
+    let judge = Arc::new(BioJudge {
+        answer: verdict(0.0),
+        inputs: Mutex::default(),
+    });
+    fixture.bot = fixture.bot.with_judge(judge.clone());
+    queue_bio(&fixture, SALE);
+    join(&fixture, SENDER).await;
+    assert!(judge.inputs.lock().unwrap().is_empty());
+    assert_eq!(fixture.calls("banChatMember").len(), 1);
+    assert!(
+        !fixture.calls("sendMessage")[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Gemini")
+    );
+}
+
+#[tokio::test]
+async fn unbanning_a_peer_seller_revokes_its_support_for_a_recruitment_bio() {
+    let (f, _) = gemini_setup("enforce", "徵貨源 @fixture_deals_bot", verdict(1.0)).await;
+    let mut ad = message(98, 80, "@fixture_deals_bot");
+    ad["chat"] = group(CHANNEL);
+    f.moderation
+        .observe(&Message::from_raw(ad), "fixture_gate_bot", NOW)
+        .await
+        .unwrap();
+    f.moderation
+        .learn_kick(CHANNEL, 80, Some(98), ADMIN, RegistrySignal::AdminConfirmation, NOW)
+        .await
+        .unwrap();
+    assert!(f.db.confirmed_destination(CHANNEL, "fixture_deals_bot").await);
+    f.api.chat_admins.lock().unwrap().insert((CHANNEL, ADMIN));
+    f.clock.advance(Duration::from_secs(10));
+    f.dispatch(
+        "chat_member",
+        json!({
+            "chat":group(CHANNEL), "from":user(ADMIN), "date":NOW+10,
+            "old_chat_member":{"status":"kicked","user":user(80),"until_date":0},
+            "new_chat_member":{"status":"left","user":user(80)}
+        }),
+    )
+    .await;
+    f.dispatch("chat_member", native_join(SENDER, NOW + 10)).await;
+    assert!(f.calls("banChatMember").is_empty());
+    assert_eq!(f.card()["chat_id"], CARD_CHAT);
+}
+
+fn review_action(fixture: &Fixture, approve: bool) -> String {
+    let card = fixture.card();
+    assert_eq!(card["chat_id"], CARD_CHAT);
+    let index = if approve { 0 } else { 1 };
+    card["reply_markup"]["inline_keyboard"][0][index]["callback_data"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[tokio::test]
+async fn uncertain_profiles_are_private_and_only_live_source_moderators_can_decide_once() {
+    for (bio, outcome) in [
+        (RECRUIT, verdict(1.0)),
+        (SALE, verdict(0.90)),
+        (
+            SALE,
+            JudgeOutcome::Refused {
+                provider: "gemini".into(),
+            },
+        ),
+        (
+            SALE,
+            JudgeOutcome::NoOpinion {
+                reason: "fixture".into(),
+            },
+        ),
+    ] {
+        let (fixture, _) = gemini_setup("enforce", bio, outcome).await;
+        join(&fixture, SENDER).await;
+        let session = fixture.db.active_session(CHAT, SENDER).await.unwrap().unwrap();
+        assert_eq!(session.status, "review");
+        assert_eq!(session.prompt_message_id, None);
+        assert_eq!(fixture.calls("sendMessage").len(), 1);
+        let card = fixture.card();
+        let text = card["text"].as_str().unwrap();
+        assert!(text.contains("tg://user?id=50"));
+        for secret in ["Example", "AbC_fIx", "t.me/", "fixture", "討論組"] {
+            assert!(!text.contains(secret));
+        }
+        let data = review_action(&fixture, false);
+        let id = fixture.last_sent_id();
+        for (actor, chat, mid) in [
+            (CENTER_ADMIN, CARD_CHAT, id),
+            (ADMIN, CHAT, id),
+            (ADMIN, CARD_CHAT, id + 1),
+        ] {
+            fixture
+                .dispatch("callback_query", callback(&data, actor, chat, mid))
+                .await;
+        }
+        fixture.api.restrict_revoked.lock().unwrap().insert(ADMIN);
+        fixture
+            .dispatch("callback_query", callback(&data, ADMIN, CARD_CHAT, id))
+            .await;
+        assert!(fixture.calls("banChatMember").is_empty());
+        fixture.api.restrict_revoked.lock().unwrap().remove(&ADMIN);
+        for _ in 0..2 {
+            fixture
+                .dispatch("callback_query", callback(&data, ADMIN, CARD_CHAT, id))
+                .await;
+        }
+        assert_eq!(
+            fixture.calls("banChatMember"),
+            [json!({"chat_id":CHAT,"user_id":SENDER,"revoke_messages":true})]
+        );
+        assert!(fixture.db.ban_record(CHAT, SENDER).await.unwrap().is_some());
+    }
+}
+
+#[tokio::test]
+async fn service_gate_old_buttons_cannot_bypass_review_and_approval_releases_once() {
+    let (fixture, _) = gemini_setup("enforce", RECRUIT, verdict(1.0)).await;
+    service_join(&fixture).await;
+    let original = fixture.db.active_session(CHAT, SENDER).await.unwrap().unwrap();
+    let old = original.prompt_message_id.unwrap();
+    join(&fixture, SENDER).await;
+    let data = review_action(&fixture, true);
+    let id = fixture.last_sent_id();
+    for key in ["p", "k"] {
+        fixture
+            .dispatch(
+                "callback_query",
+                callback(&format!("g:{key}:{}", original.sid), ADMIN, CHAT, old),
+            )
+            .await;
+    }
+    assert_eq!(
+        fixture.db.get_session(&original.sid).await.unwrap().unwrap().status,
+        "review"
+    );
+    assert!(fixture.calls("banChatMember").is_empty());
+    for _ in 0..2 {
+        fixture
+            .dispatch("callback_query", callback(&data, ADMIN, CARD_CHAT, id))
+            .await;
+    }
+    assert_eq!(
+        fixture.db.get_session(&original.sid).await.unwrap().unwrap().status,
+        "passed"
+    );
+    assert_eq!(fixture.calls("restrictChatMember").len(), 2);
+    assert!(
+        !fixture
+            .calls("deleteMessage")
+            .iter()
+            .any(|v| v["chat_id"] == CHAT && v["message_id"] == id)
+    );
+}
+
+#[tokio::test]
+async fn expired_review_has_no_strike_resumes_pow_and_rejects_the_old_card() {
+    let (fixture, judge) = gemini_setup("enforce", SALE, verdict(0.9)).await;
+    join(&fixture, SENDER).await;
+    let data = review_action(&fixture, false);
+    let id = fixture.last_sent_id();
+    fixture.clock.advance(Duration::from_secs(3600));
+    fixture
+        .dispatch("callback_query", callback(&data, ADMIN, CARD_CHAT, id))
+        .await;
+    fixture.verifier.sweep_once().await.unwrap();
+    fixture
+        .dispatch("callback_query", callback(&data, ADMIN, CARD_CHAT, id))
+        .await;
+    join(&fixture, SENDER).await;
+    assert_gate(&fixture).await;
+    assert_eq!(fixture.db.failures_since(CHAT, SENDER, NOW).await.unwrap(), 0);
+    assert_eq!(
+        fixture
+            .db
+            .active_session(CHAT, SENDER)
+            .await
+            .unwrap()
+            .unwrap()
+            .created_at,
+        NOW + 3600
+    );
+    assert_eq!(judge.inputs.lock().unwrap().len(), 1);
+    assert!(fixture.calls("banChatMember").is_empty());
+}
+
+#[tokio::test]
+async fn failed_headquarters_delivery_preserves_direct_and_service_first_pow() {
+    for service in [true, false] {
+        let (fixture, _) = gemini_setup("enforce", SALE, verdict(0.9)).await;
+        if service {
+            service_join(&fixture).await;
+        }
+        fixture
+            .api
+            .wire
+            .push_result("sendMessage", Err(TgError::new(403, "fixture")));
+        join(&fixture, SENDER).await;
+        let session = fixture.db.active_session(CHAT, SENDER).await.unwrap().unwrap();
+        assert_eq!(session.status, "pending");
+        assert!(session.prompt_message_id.is_some());
+        assert_eq!(
+            fixture
+                .calls("sendMessage")
+                .iter()
+                .filter(|m| m["chat_id"] == CHAT)
+                .count(),
+            1
+        );
+        assert!(fixture.calls("banChatMember").is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_full_review_quota_falls_back_to_the_original_gate_without_sending_a_card() {
+    let (fixture, _) = gemini_setup("enforce", RECRUIT, verdict(1.0)).await;
+    for id in 101..=105 {
+        let sid = format!("quota-{id}");
+        fixture
+            .db
+            .create_session(NewSession {
+                sid: &sid,
+                kind: "direct",
+                chat_id: CHAT,
+                chat_title: "Example Group",
+                user_id: id,
+                user_name: "Test",
+                now: NOW,
+                expires_at: NOW + 60,
+                query_id: None,
+                user_chat_id: None,
+                restore_perms: None,
+            })
+            .await
+            .unwrap();
+        fixture
+            .db
+            .begin_review(
+                &sid,
+                zeta_gate::db::ReviewRequest {
+                    reason: "fixture",
+                    flags: &[],
+                    now: NOW,
+                    manual: false,
+                    limit: 5,
+                    timeout: 60,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    join(&fixture, SENDER).await;
+    assert_gate(&fixture).await;
+    assert_eq!(fixture.calls("sendMessage").len(), 1);
+}
+
+#[tokio::test]
+async fn only_successful_human_actions_produce_review_learning() {
+    for approve in [true, false] {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let path = dir.path().join("review.db");
+        let mut fixture = Fixture::open_at(
+            "enforce",
+            true,
+            &[
+                ("LLM_MODE", "assist"),
+                ("LLM_PROVIDER", "gemini"),
+                ("LLM_BIO_CHAT_IDS", "-100123"),
+                ("LLM_BAN_CHAT_IDS", "-100123"),
+                ("LEARNER_MODE", "on"),
+                ("JOIN_RULES", "shadow"),
+            ],
+            &path,
+        )
+        .await;
+        fixture.bot = fixture.bot.with_judge(Arc::new(BioJudge {
+            answer: verdict(0.9),
+            inputs: Mutex::default(),
+        }));
+        queue_bio(&fixture, SALE);
+        join(&fixture, SENDER).await;
+        let data = review_action(&fixture, approve);
+        let id = fixture.last_sent_id();
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let evidence = || {
+            conn.query_row(
+                "SELECT (SELECT count(*) FROM learner_feature_positive_evidence WHERE chat_id=?1 AND user_id=?2),
+                    (SELECT count(*) FROM learner_feature_reversals WHERE chat_id=?1 AND user_id=?2)",
+                [CHAT, SENDER],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .unwrap()
+        };
+        let method = if approve { "restrictChatMember" } else { "banChatMember" };
+        fixture.api.wire.push_result(method, Err(TgError::new(403, "fixture")));
+        fixture
+            .dispatch("callback_query", callback(&data, ADMIN, CARD_CHAT, id))
+            .await;
+        assert_eq!(evidence(), (0, 0));
+        if approve {
+            fixture.clock.advance(Duration::from_secs(90));
+            fixture.verifier.sweep_once().await.unwrap();
+            assert_eq!(evidence(), (0, 1));
+        } else {
+            fixture
+                .dispatch("callback_query", callback(&data, ADMIN, CARD_CHAT, id))
+                .await;
+            assert_eq!(evidence(), (1, 0));
+        }
+    }
+}
+
+#[tokio::test]
+async fn prohibiting_a_sale_cannot_reuse_the_sale_verdict() {
+    let (f, judge) = gemini_setup("enforce", SALE, verdict(1.0)).await;
+    join(&f, SENDER).await;
+    assert_eq!(f.calls("banChatMember").len(), 1);
+    f.api.wire.push_result(
+        "getChat",
+        Ok(json!({
+            "id":61, "type":"private", "bio":"禁止出售 API key，違者請私訊 @example_seller"
+        })),
+    );
+    let mut event = native_join(61, NOW);
+    event["old_chat_member"]["user"] = user(61);
+    event["new_chat_member"]["user"] = user(61);
+    f.dispatch("chat_member", event).await;
+    assert_eq!(judge.inputs.lock().unwrap().len(), 1);
+    assert_eq!(f.calls("banChatMember").len(), 1);
+    assert!(
+        f.db.active_session(CHAT, 61)
+            .await
+            .unwrap()
+            .unwrap()
+            .prompt_message_id
+            .is_some()
+    );
 }

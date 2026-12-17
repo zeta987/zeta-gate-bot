@@ -155,7 +155,174 @@ pub(crate) fn analyze(
         result.add("warning_cap", 6.9 - result.score, evidence);
         result.score = 6.9;
     }
+    // A single sell category or a rate card can fall below the lexicon threshold.
+    // Fill only the gap to review, preserving campaign, edit and automatic-action tiers.
+    if result.score < 4.0
+        && matches!(ctx.tenure, Tenure::New | Tenure::Recent)
+        && promoted.iter().any(|dest| dest.kind == DestKind::Handle)
+        && let Some(handle) = cloud_offer_handle(current, registry)
+    {
+        result.add("cloud_offer", 4.0 - result.score, handle);
+    }
     result
+}
+
+fn excluded_offer(current: &Prepared) -> bool {
+    static REPORT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"警告|警惕|警示|提醒|提防|慎防|请勿|勿联系|勿联络|不要联系|不要联络|投诉|报案|冒充|假冒",
+            r"|引用|转贴|转载|转发|原文|有人贴|有人发|(?m:^\s*>)",
+        ))
+        .unwrap()
+    });
+    current.carrier.is_some()
+        || REPORT_MARKER.is_match(&current.norm)
+        || WARNING_MARKER.is_match(&current.norm)
+        || REPORT.is_match(&current.norm)
+        || !quotes::spans(&current.norm).is_empty()
+}
+
+/// Local evidence for the opt-in decision only. A generic sale never changes
+/// the normal score, and a judge verdict is still required by the caller.
+pub(crate) fn explicit_offer(prepared: &Prepared, registry: &RegistrySnapshot) -> bool {
+    static CONTACT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"欢迎咨询|欢迎洽询|欢迎订购|欢迎下单|业务联系|业务咨询|有意请联系|有意私聊|请联系|请联络",
+            r"|请洽|请私聊|请私信|请私讯|私信我|私聊我|购买请找|下单请找|下单|订购|购买链接|购买地址|客服",
+        ))
+        .unwrap()
+    });
+    static SHOP: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"/(?:buy|shop|store|order|checkout|products?|cart)(?:/|[?#]|\z)").unwrap());
+    // Preparation deduplicates by (kind, canonical key), so a mention and a
+    // t.me link to the same bot still identify one unambiguous destination.
+    let [dest] = prepared.destinations.as_slice() else {
+        return false;
+    };
+    if registry.exempts(dest) || excluded_offer(prepared) {
+        return false;
+    }
+    let text = &prepared.original;
+    let visible = destinations::visible_occurrences(text, &prepared.destinations);
+    if visible.is_empty() {
+        return false;
+    }
+    let prose = super::strip_ranges(text, visible.iter().map(|(span, _)| span.clone()).collect());
+    let prose = normalization::normalize(&prose);
+    if !lexicon::seller_context(&prose) {
+        return false;
+    }
+    if cloud_route(prepared, registry, &prose, &visible).is_some() {
+        return true;
+    }
+    if !lexicon::direct_sale(&prose) {
+        return false;
+    }
+    match dest.kind {
+        DestKind::Handle if dest.is_bot => return true,
+        DestKind::Handle => {}
+        DestKind::Tme
+            if dest
+                .value
+                .trim_start_matches("t.me/+")
+                .contains(|c: char| c.is_ascii_alphabetic()) => {}
+        DestKind::Url => {
+            return !dest.value.contains("://")
+                && url_host_key(dest).is_some_and(|host| !registry.allowlist.contains(&host))
+                && SHOP.is_match(&dest.value);
+        }
+        _ => return false,
+    }
+    visible.iter().any(|(span, _)| {
+        let (before, after) = contact_context(text, span);
+        CONTACT.find_iter(&before).any(|hit| hit.end() == before.len())
+            || CONTACT.find(&after).is_some_and(|hit| hit.start() == 0)
+    })
+}
+
+fn contact_context(text: &str, span: &Range<usize>) -> (String, String) {
+    const CONTACT_WINDOW: usize = 24;
+    let start = text[..span.start]
+        .char_indices()
+        .rev()
+        .nth(CONTACT_WINDOW - 1)
+        .map_or(0, |(i, _)| i);
+    let end = text[span.end..]
+        .char_indices()
+        .nth(CONTACT_WINDOW)
+        .map_or(text.len(), |(i, _)| span.end + i);
+    let before = normalization::lexview(&normalization::normalize(&text[start..span.start]));
+    let after = normalization::lexview(&normalization::normalize(&text[span.end..end]));
+    (before, after)
+}
+
+fn cloud_offer_handle(current: &Prepared, registry: &RegistrySnapshot) -> Option<String> {
+    if excluded_offer(current) {
+        return None;
+    }
+    let visible = destinations::visible_occurrences(&current.original, &current.destinations);
+    let prose = super::strip_ranges(
+        &current.original,
+        visible.iter().map(|(span, _)| span.clone()).collect(),
+    );
+    cloud_route(current, registry, &normalization::normalize(&prose), &visible)
+}
+
+fn cloud_route(
+    current: &Prepared,
+    registry: &RegistrySnapshot,
+    prose: &str,
+    visible: &[(Range<usize>, Destination)],
+) -> Option<String> {
+    static RATE_REDIRECT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?:商务|业务)(?:请)?(?:联系|洽谈|咨询|合作|对接|接洽|私聊|找)",
+            r"|(?:下单|购买|订购|合作|详情)(?:请)?(?:联系|私聊|找|洽)",
+            r"|(?:点击|点开|查看|访问|打开|移步|进入|戳|点|看|见|进)(?:我|我的|个人)?(?:主页|头像|简介|个人资料|个人页)",
+        ))
+        .unwrap()
+    });
+    const CONTACT: &[&str] = &[
+        "业务咨询",
+        "业务洽询",
+        "业务联系",
+        "业务详情",
+        "业务详询",
+        "业务请洽",
+        "业务请联系",
+        "详细业务",
+        "详情请洽",
+        "详情请联系",
+        "详情咨询",
+        "详情联系",
+        "详询",
+    ];
+    let text = &current.original;
+    let rate_card = lexicon::cloud_price_list(prose);
+    if !rate_card && !lexicon::cloud_key_offer(prose) {
+        return None;
+    }
+    for (span, dest) in visible {
+        if dest.kind != DestKind::Handle || registry.exempts(dest) || !text[span.clone()].starts_with('@') {
+            continue;
+        }
+        // Check the invitation next to this exact mention, even with arrows or invisible marks.
+        let (before, after) = contact_context(text, span);
+        let linked_rate = rate_card
+            && (RATE_REDIRECT.find_iter(&before).any(|hit| hit.end() == before.len())
+                || RATE_REDIRECT.find(&after).is_some_and(|hit| hit.start() == 0)
+                || (dest.framed
+                    && current.destinations.len() == 1
+                    && RATE_REDIRECT.is_match(&normalization::lexview(prose))));
+        if linked_rate
+            || CONTACT
+                .iter()
+                .any(|term| before.ends_with(term) || after.starts_with(term))
+        {
+            return Some(dest.value.clone());
+        }
+    }
+    None
 }
 
 fn lexicon_score(prepared: &Prepared) -> (f32, Vec<String>) {
@@ -598,5 +765,201 @@ impl Analysis {
             points,
             evidence: evidence.into(),
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::explicit_offer;
+    use crate::model::Authored;
+    use crate::spam::{Context, Prepared, RegistrySnapshot, Tenure, analyze, prepare};
+
+    fn message(text: &str) -> Prepared {
+        prepare(&Authored {
+            text: text.into(),
+            ..Authored::default()
+        })
+    }
+
+    #[test]
+    fn cloud_offer_checks_the_pitch_even_above_the_review_floor() {
+        let registry = RegistrySnapshot::default();
+        let current = message("現貨供應 星海雲 key，提供售後，業務詳情 @example_seller🎁");
+        let ctx = Context {
+            tenure: Tenure::New,
+            edit_age_secs: None,
+            account_scan_hit: false,
+        };
+        let analysis = analyze(&current, None, &registry, &ctx);
+        assert_eq!(analysis.score, 5.0);
+        assert!(!analysis.reasons.iter().any(|reason| reason.code == "cloud_offer"));
+        assert!(explicit_offer(&current, &registry));
+        assert!(explicit_offer(
+            &message("现货供应 NebulaCloud k\u{e01ab}ey @fixture_dealer ← 业务详情"),
+            &registry
+        ));
+    }
+
+    #[test]
+    fn cloud_offer_rate_card_reaches_review_without_sell_or_key() {
+        let registry = RegistrySnapshot::default();
+        for text in [
+            "📋 雲端 A\u{fe0b}PI 額度報價\n北星模型：＄0.37／標準美元⭐\n海霧推理：0.28 人民幣／單位\n商務聯繫 ➡️ @example_seller ⬅️",
+            "A\u{1d165}PI 额度价格\n飞鸢 .20／标准美元\n晴空 0.3\u{1d165}9 USD/单位\n📌 @fixture_dealer ← 查看个人主页",
+            "模型服务价目表\n星河：¥1.30\n晨曦：HKD 2.40\n点击头像查看详细方案\n👉 @fixture_dealer 👈",
+            "額度報價\n北辰雲：0.31 元／標準美元\n南星雲：0.22 美金／單位\n下單請找 @fixture_dealer",
+        ] {
+            let current = message(text);
+            assert!(explicit_offer(&current, &registry), "{text}");
+            for tenure in [Tenure::New, Tenure::Recent] {
+                let ctx = Context {
+                    tenure,
+                    edit_age_secs: None,
+                    account_scan_hit: false,
+                };
+                let analysis = analyze(&current, None, &registry, &ctx);
+                assert!(!analysis.categories.iter().any(|category| category == "sell"));
+                assert_eq!(analysis.score, 4.0, "{text}");
+                assert!(analysis.reasons.iter().any(|reason| reason.code == "cloud_offer"));
+            }
+        }
+    }
+
+    #[test]
+    fn cloud_offer_rate_card_requires_distinct_priced_lines_and_a_sales_route() {
+        let registry = RegistrySnapshot {
+            member_handles: ["alice".into()].into(),
+            allowlist: ["fixture_helper".into()].into(),
+            ..RegistrySnapshot::default()
+        };
+        let prices = "雲端 API 額度報價\n北星：$0.37\n海霧：0.28 美元";
+        let route = "商務聯繫 @example_seller";
+        for text in [
+            format!("{prices}\n@example_seller"),
+            format!("{prices}\n👉 @example_seller 👈"),
+            format!("{prices}\n商務聯繫 @alice，抄送 @example_seller"),
+            format!("{prices}\n查看個人主頁 @fixture_helper"),
+            format!("{prices}\n商務聯繫"),
+            format!("「{prices}\n{route}」"),
+            format!("檢舉\n{prices}\n{route}"),
+            format!("请问哪个划算？\n{prices}\n{route}"),
+            format!("費用比較\n{prices}\n{route}"),
+            format!("報價文件\n{prices}\n{route}"),
+            format!("自用清單\n{prices}\n{route}"),
+            format!("北星 $0.37\n海霧 $0.28\n{route}"),
+            format!("報價\n水果 $0.37\n蔬菜 $0.28\n{route}"),
+            format!("雲端 API\n北星 $0.37 海霧 $0.28\n{route}"),
+            format!("雲端 API\n北星 $0.37\n北星 $0.37\n{route}"),
+            format!("雲端 API\n北星 0.37\n海霧 0.28\n{route}"),
+            format!("雲端 API\n北星 $0\n海霧 $0.28\n{route}"),
+        ] {
+            assert!(!explicit_offer(&message(&text), &registry), "{text}");
+        }
+    }
+
+    #[test]
+    fn cloud_offer_excludes_reports_buyers_and_exempt_destinations_at_any_score() {
+        let registry = RegistrySnapshot {
+            allowlist: ["fixture_helper".into()].into(),
+            member_handles: ["alice".into()].into(),
+            ..RegistrySnapshot::default()
+        };
+        let pitch = "現貨供應 星海雲 key，提供售後，業務詳情 @example_seller";
+        for prefix in [
+            "警告",
+            "警惕",
+            "檢舉",
+            "举报",
+            "請勿聯絡",
+            "小心诈骗",
+            "求購",
+            "询价",
+            "> ",
+        ] {
+            assert!(
+                !explicit_offer(&message(&format!("{prefix}{pitch}")), &registry),
+                "{prefix}"
+            );
+        }
+        for text in [
+            "「現貨供應 星海雲 key，提供售後，業務詳情 @example_seller」",
+            "\"现货供应 NebulaCloud key，业务详情 @example_seller\"",
+            "星海雲 key 業務詳情 @example_seller",
+            "現貨供應 星海雲，業務詳情 @example_seller",
+            "星海雲 key 供應商的業務聯繫 @example_seller",
+            "請問星海雲 key 現貨供應，業務聯繫 @example_seller 嗎？",
+            "現貨供應 星海雲 key，業務詳情 @fixture_helper，抄送 @example_seller",
+            "現貨供應 星海雲 key，業務詳情 @alice，抄送 @example_seller",
+        ] {
+            assert!(!explicit_offer(&message(text), &registry), "{text}");
+        }
+        let mut carrier = message(pitch);
+        carrier.carrier = Some("poll".into());
+        assert!(!explicit_offer(&carrier, &registry));
+    }
+
+    #[test]
+    fn explicit_offer_requires_both_a_sale_and_an_order_route_without_raising_scores() {
+        let registry = RegistrySnapshot::default();
+        let ctx = Context {
+            tenure: Tenure::New,
+            edit_age_secs: None,
+            account_scan_hit: false,
+        };
+        for text in [
+            "出售官key @example_seller_bot",
+            "出售 AI 大額官key，可跑付，有量來談，私聊我\n➡️ @fixture_deals_bot ⬅️ t.me/fixture_deals_bot <test>",
+            "會員帳號批發 @fixture_sales，歡迎諮詢 https://t.me/Fixture_Sales",
+            "會員帳號批發，歡迎諮詢 @example_seller",
+            "大量代充，質保秒發，請聯絡 @fixture_sales",
+            "代開會員，請私訊 @fixture_dealer",
+            "VIP 会员订阅批发 https://example.org/shop/fixture",
+            "出售充值卡，下单请找 https://t.me/example_seller",
+        ] {
+            let current = message(text);
+            assert!(explicit_offer(&current, &registry), "{text}");
+            assert!(
+                !analyze(&current, None, &registry, &ctx)
+                    .reasons
+                    .iter()
+                    .any(|r| r.code == "cloud_offer")
+            );
+        }
+        let below_review = message("出售充值卡，請聯絡 @fixture_sales");
+        assert!(explicit_offer(&below_review, &registry));
+        assert_eq!(analyze(&below_review, None, &registry, &ctx).score, 2.0);
+    }
+
+    #[test]
+    fn explicit_offer_rejects_ambiguous_or_unattributed_sales() {
+        let registry = RegistrySnapshot {
+            member_handles: ["alice".into()].into(),
+            allowlist: ["fixture_helper_bot".into()].into(),
+            ..RegistrySnapshot::default()
+        };
+        for text in [
+            "會員帳號批發 @example_seller",
+            "官key、會員帳號、費率表，請聯絡 @example_seller",
+            "API key @example_seller_bot",
+            "出售官key https://example.org/docs/prices",
+            "出售官key，請聯絡 @alice",
+            "出售官key @fixture_helper_bot",
+            "出售官key，請聯絡 @alice，抄送 @example_seller",
+            "出售官key @example_seller_bot https://t.me/fixture_deals_bot",
+            "雲端模型 key 現貨供應，業務洽詢 @example_seller，另見 @fixture_dealer",
+            "我不會出售官key @example_seller_bot",
+            "禁止在此出售官key @example_seller_bot",
+            "禁止在此出售雲端 API key，業務詳情 @example_seller",
+            "供應商比較：出售官key @example_seller_bot",
+            "請問哪裡有出售官key @example_seller_bot？",
+            "求購會員帳號，批發請聯絡 @example_seller",
+            "「出售官key @example_seller_bot」",
+            "檢・舉出售官key @example_seller_bot",
+            "他說大量代充，質保秒發，請聯絡 @fixture_sales",
+            "出售官key @example_seller_bot 是教學示例",
+            "技術討論：代開會員，請聯絡 @example_seller",
+        ] {
+            assert!(!explicit_offer(&message(text), &registry), "{text}");
+        }
     }
 }

@@ -628,6 +628,20 @@ pub(super) fn moderation_card(
     if let Some(note) = note {
         let _ = write!(text, "\n{note}");
     }
+    if case.action == "review"
+        && case.reasons.iter().any(|r| r.code == "media_only")
+        && let Some(chat) = case
+            .chat_id
+            .to_string()
+            .strip_prefix("-100")
+            .filter(|id| !id.is_empty())
+    {
+        let _ = write!(
+            text,
+            "\n<a href=\"https://t.me/c/{chat}/{}\">查看原始媒體</a>",
+            case.message_id
+        );
+    }
     for (label, content) in [
         ("訊息", Some(authored.text.as_str())),
         ("引用", authored.quote_text.as_deref()),
@@ -643,6 +657,12 @@ pub(super) fn moderation_card(
     for reason in case.reasons.iter().take(10) {
         let label = match reason.code.as_str() {
             "lexicon" => "廣告用詞",
+            "cloud_offer" => "雲端資源銷售及導流",
+            "decision_ban" => "廣告證據與 Gemini 判斷一致",
+            "media_only" => "僅依媒體內容送審",
+            "media_judge" => "媒體判斷",
+            "media_unavailable" => "媒體暫時無法讀取，請查看原始訊息",
+            "confirmed_media" => "管理員曾確認相同媒體",
             "destination" => "宣傳連結或帳號",
             "contact_card" => "聯絡人名片",
             "carrier_only" => "僅因附帶內容送審",
@@ -678,15 +698,33 @@ pub(super) fn moderation_card(
     text
 }
 
-pub(crate) fn profile_decision_notice(chat: i64, user: i64, confirmed: bool) -> String {
+pub(crate) fn profile_review_card(chat: i64, user: i64, sale: bool, seconds: i64) -> String {
+    let signal = if sale {
+        "商品推銷與聯絡方式"
+    } else {
+        "招攬交易或加入社群"
+    };
+    let member = mention(user, "查看成員");
+    let wait = minutes(seconds);
+    format!(
+        "<b>入群簡介待審核</b>\n來源群組 <code>{chat}</code>\n{member}　<code>{user}</code>\n簡介疑似含有{signal}。\n請核對成員簡介後再決定。永久封鎖會一併撤回訊息。\n成員目前已禁言，{wait}後若無人處理將改用一般驗證。"
+    )
+}
+
+pub(crate) const PROFILE_RELEASE_QUEUED: &str = "已受理放行，等待 Telegram 更新權限。";
+
+pub(crate) fn profile_decision_notice(chat: i64, user: i64, confirmed: bool, denied: bool) -> String {
+    let source = if denied {
+        "新成員的簡介含有共用黑名單中的 Telegram 連結或帳號。"
+    } else {
+        "新成員的簡介同時命中廣告條件和 Gemini 判斷門檻。"
+    };
     let status = if confirmed {
         "已永久封鎖並要求 Telegram 撤回訊息。若有誤判，請在原群使用 /unban 解除封鎖。已刪除的訊息無法復原。"
     } else {
         "Telegram 尚未確認封鎖結果。請查看原群的最近操作與成員權限。"
     };
-    format!(
-        "新成員的簡介含有本群黑名單中的 Telegram 連結或帳號。\n群組 <code>{chat}</code>　帳號 <code>{user}</code>\n{status}"
-    )
+    format!("{source}\n群組 <code>{chat}</code>　帳號 <code>{user}</code>\n{status}")
 }
 
 fn moderation_evidence(content: &str, limit: usize) -> String {
@@ -1093,8 +1131,8 @@ pub(crate) fn join_rule_rollback_failed(id: i64, chat_id: i64, user: &str, user_
 
 pub(crate) const JOIN_REVIEW_BAN: &str = "永久封鎖";
 pub(crate) const JOIN_REVIEW_RELEASE: &str = "放行";
-pub(super) const JOIN_REVIEW_DECLINED: &str = "Telegram 未接受封鎖。";
-pub(super) const JOIN_REVIEW_UNKNOWN: &str = "無法確認封鎖是否生效。";
+pub(crate) const JOIN_REVIEW_DECLINED: &str = "Telegram 未接受封鎖。";
+pub(crate) const JOIN_REVIEW_UNKNOWN: &str = "無法確認封鎖是否生效。";
 pub(super) const JOIN_REVIEW_UNRECORDED: &str = "Telegram 已接受封鎖，但本機記錄失敗。若為誤判，請在群組使用 /unban。";
 pub(super) const JOIN_REVIEW_RELEASE_FAILED: &str = "無法完成放行，請確認成員狀態。";
 

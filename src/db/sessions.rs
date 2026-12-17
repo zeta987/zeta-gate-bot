@@ -52,6 +52,10 @@ impl Session {
         self.reason.as_deref() == Some(RAID_REMOVAL_PENDING)
     }
 
+    pub(crate) fn profile_review(&self) -> bool {
+        self.kind == "direct" && self.status == "review" && self.reason.as_deref() == Some("profile_review")
+    }
+
     pub(super) fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
             sid: row.get("sid")?,
@@ -449,13 +453,16 @@ impl Db {
         joined: i64,
         now: i64,
         expires: i64,
+        reason: &'static str,
     ) -> Result<bool, DbError> {
         let sid = sid.to_owned();
         self.call(move |conn| {
             Ok(conn.execute(
-                "UPDATE sessions SET status='profile_ban_pending',created_at=?2,expires_at=?4,reason='profile_denylist'
-                 WHERE sid=?1 AND kind='direct' AND status='pending' AND expires_at>?3 AND reason IS NULL",
-                params![sid, joined, now, expires],
+                "UPDATE sessions SET status='profile_ban_pending',created_at=?2,expires_at=?4,reason=?5
+                 WHERE sid=?1 AND kind='direct' AND expires_at>?3 AND
+                    ((?5='profile_manual' AND status='review' AND reason='profile_review') OR
+                     (?5<>'profile_manual' AND status='pending' AND reason IS NULL))",
+                params![sid, joined, now, expires, reason],
             )? == 1)
         })
         .await
@@ -471,10 +478,10 @@ impl Db {
         let sid = sid.to_owned();
         self.call(move |conn| {
             Ok(conn.execute(
-                "UPDATE sessions SET status='pending',created_at=?2,expires_at=?3,reason='profile_ban_unconfirmed',
+                "UPDATE sessions SET status='pending',created_at=?2,expires_at=?3,reason='profile_ban_unconfirmed',flags=NULL,
                     prompt_message_id=CASE WHEN NOT ?4 THEN prompt_message_id END,
                     prompt_at=CASE WHEN NOT ?4 THEN prompt_at END
-                 WHERE sid=?1 AND status='profile_ban_pending'",
+                 WHERE sid=?1 AND (status='profile_ban_pending' OR (status='review' AND reason='profile_review'))",
                 params![sid, now, expires, redeliver],
             )? == 1)
         })

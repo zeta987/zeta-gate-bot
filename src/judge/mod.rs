@@ -20,6 +20,20 @@ pub struct JudgeInput {
     pub group_messages: u32,
 }
 
+/// Additional context for a single Gemini assessment. The opaque, chat-specific scope
+/// is local to the cache. The caller redacts profile text before building the input.
+#[derive(Clone, Copy)]
+pub enum Supplement<'a> {
+    Profile {
+        scope: &'a str,
+    },
+    Media {
+        scope: &'a str,
+        mime_type: &'static str,
+        bytes: &'a [u8],
+    },
+}
+
 /// The judge's answer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum JudgeOutcome {
@@ -35,6 +49,25 @@ pub enum JudgeOutcome {
 pub trait Judge: Send + Sync + 'static {
     fn assess<'a>(&'a self, input: &'a JudgeInput) -> Pin<Box<dyn Future<Output = JudgeOutcome> + Send + 'a>>;
 
+    /// Opted-in commercial offers require an exact, chat-scoped verdict. A judge without
+    /// this cache boundary must abstain, even if it can assess ordinary messages.
+    fn assess_offer<'a>(&'a self, _input: &'a JudgeInput, _scope: &'a str) -> provider::BoxFuture<'a, JudgeOutcome> {
+        Box::pin(std::future::ready(JudgeOutcome::NoOpinion {
+            reason: "scoped offer assessment unsupported".into(),
+        }))
+    }
+
+    /// Supplemental evidence must never fall back to the ordinary text path.
+    fn assess_supplement<'a>(
+        &'a self,
+        _input: &'a JudgeInput,
+        _supplement: Supplement<'a>,
+    ) -> provider::BoxFuture<'a, JudgeOutcome> {
+        Box::pin(std::future::ready(JudgeOutcome::NoOpinion {
+            reason: "supplemental evidence unsupported".into(),
+        }))
+    }
+
     /// The full carrier view may use a judge that keeps its state independent of authored messages.
     fn assess_carrier<'a>(&'a self, _input: &'a JudgeInput) -> Pin<Box<dyn Future<Output = JudgeOutcome> + Send + 'a>> {
         Box::pin(std::future::ready(JudgeOutcome::NoOpinion {
@@ -43,7 +76,7 @@ pub trait Judge: Send + Sync + 'static {
     }
 }
 
-// ---- Adapters and wiring (judge slice). The seam items above are unchanged.
+// ---- Adapters and wiring.
 
 pub mod combine;
 pub mod gemini;

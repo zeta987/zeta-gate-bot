@@ -1,6 +1,7 @@
 //! Post-join moderation: score revisions and record decisions for the bot to apply.
 
 mod decision;
+mod media;
 pub(crate) mod profile_pointer;
 
 pub use self::decision::{Action, decide, decide_with};
@@ -18,7 +19,7 @@ use crate::db::moderation::{Case, MemberMeta, REVISION_RETENTION, Revision};
 use crate::db::registry::RegistrySignal;
 use crate::db::{Db, DbError};
 use crate::gate::verifier::digest;
-use crate::judge::{Judge, JudgeInput};
+use crate::judge::{Judge, JudgeInput, JudgeOutcome};
 use crate::model::Authored;
 use crate::spam::{
     self, Analysis, CampaignEvidence, ConfirmationMatches, Context, DestKind, Destination, Prepared, Reason,
@@ -29,6 +30,22 @@ use crate::tg::{extract, types::Message};
 use self::decision::{apply_judgment, body_edit_fingerprint, cap_action, judge_eligible, young};
 
 const DAY: i64 = 86_400;
+pub(crate) const BAN_FLOOR: f32 = 0.98;
+
+#[derive(Clone, Copy)]
+enum JudgeView {
+    Text,
+    Carrier,
+    CentralReview,
+    Seller(i64),
+}
+
+/// A permanent action also needs independent local evidence and per-chat opt-in.
+pub(crate) fn strong_decision(settings: &Settings, outcome: &JudgeOutcome) -> bool {
+    matches!(outcome, JudgeOutcome::Verdict { provider, p_spam }
+        if provider == crate::judge::gemini::NAME
+            && (settings.llm_delete_threshold.max(BAN_FLOOR)..=1.0).contains(p_spam))
+}
 
 /// Private learning data for a flagged revision.
 #[derive(Serialize, Deserialize)]
@@ -124,7 +141,8 @@ impl StoredSnapshot {
 pub struct Moderation {
     db: Db,
     settings: Arc<Settings>,
-    judge: Option<Arc<dyn Judge>>,
+    pub(crate) judge: Option<Arc<dyn Judge>>,
+    media_slots: Arc<tokio::sync::Semaphore>,
     bot_id: Option<i64>,
     learner_enabled: bool,
     pub(crate) profile_queue: Option<Arc<crate::learner_features::ProfileQueue>>,
@@ -152,10 +170,13 @@ struct ProfileObservation {
 }
 
 #[derive(Serialize)]
-struct ProfileSnapshot {
+struct Snapshot<'a, T> {
     #[serde(flatten)]
-    message: RevisionSnapshot,
-    profile_pointer: ProfileObservation,
+    message: T,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile_pointer: Option<ProfileObservation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    media_hmac: Option<&'a str>,
 }
 
 #[derive(Deserialize)]
@@ -185,6 +206,7 @@ impl Moderation {
             db,
             settings,
             judge: None,
+            media_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             bot_id: None,
             learner_enabled,
             profile_queue: None,
@@ -310,8 +332,17 @@ impl Moderation {
         };
         let (previous, last_number) = self.db.observation_history(chat_id, message.message_id).await?;
         let revision_number = last_number.saturating_add(1);
+        let attachment = if carrier.is_none() && authored.has_media {
+            self.attachment(message, now).await
+        } else {
+            None
+        };
+        let media_hmac = attachment.as_ref().map(|media| media.tag.as_str());
         if previous.as_ref().is_some_and(|old| {
-            old.digest == head_digest || message.edit_date.unwrap_or(message.date) < old.edit_date.unwrap_or(old.date)
+            message.edit_date.unwrap_or(message.date) < old.edit_date.unwrap_or(old.date)
+                || old.digest == head_digest
+                    && (!self.settings.llm_media_enabled_for(chat_id)
+                        || media::same_attachment(&old.snapshot, media_hmac))
         }) {
             return Ok((None, None));
         }
@@ -471,19 +502,74 @@ impl Moderation {
             Some(StoredSnapshot::Flagged(snapshot)) if carrier.is_some() => Some(snapshot.norm.as_str()),
             _ => previous_head_text,
         };
+        let own_post = message.sender_chat.is_none()
+            && message.from.as_ref().is_some_and(|user| !user.is_bot)
+            && !authored.forwarded
+            && authored.via_bot.is_none()
+            && authored.carrier.is_none()
+            && authored.quote_text.is_none()
+            && authored.external_reply_text.is_none()
+            && !authored
+                .entities
+                .iter()
+                .any(|e| matches!(e.kind.as_str(), "blockquote" | "expandable_blockquote" | "code" | "pre"));
+        let managed = self.settings.llm_ban_enabled_for(chat_id);
+        let can_ban = managed
+            && tenure == Tenure::New
+            && joined_at.is_some_and(|at| at > 0 && at <= message.date)
+            && member.clean_msgs < 3
+            && own_post
+            && !analysis.warning_context;
+        let text_view = if managed {
+            JudgeView::CentralReview
+        } else {
+            JudgeView::Text
+        };
+        let view = if carrier.is_some() {
+            JudgeView::Carrier
+        } else if can_ban && spam::explicit_offer(&prepared, &registry) {
+            JudgeView::Seller(chat_id)
+        } else {
+            text_view
+        };
         let mut action = self
             .judge_revision(
                 decide_with(&analysis, tenure, recent, body_edit),
                 &mut analysis,
                 tenure,
-                carrier.is_some(),
+                view,
                 || judge_input(&prepared, previous_full_text),
             )
             .await;
+        if !own_post && analysis.reasons.iter().any(|reason| reason.code == "cloud_offer") {
+            action = action.min(Action::Review);
+        }
+        let mut media_only = false;
+        if action <= Action::Review
+            && young(tenure)
+            && !analysis.warning_context
+            && let Some(file) = &attachment
+            && let Some(proposed) = self
+                .judge_media(
+                    file,
+                    &judge_input(&prepared, previous_full_text),
+                    message,
+                    now,
+                    &mut analysis,
+                    can_ban,
+                )
+                .await
+        {
+            media_only = action == Action::None;
+            if media_only {
+                prepend_reason(&mut analysis, None, "media_only", "Gemini".into());
+            }
+            action = action.max(proposed);
+        }
         let mut uses_floor = false;
         if let (Some(kind), Some(floor)) = (carrier, &mut floor_analysis) {
             let floor = self
-                .judge_revision(decide(floor, tenure, recent), floor, tenure, false, || {
+                .judge_revision(decide(floor, tenure, recent), floor, tenure, text_view, || {
                     judge_input(head_view, previous_head_text)
                 })
                 .await;
@@ -496,6 +582,9 @@ impl Moderation {
                     evidence: kind.into(),
                 });
             }
+        }
+        if managed && matches!(action, Action::DeleteMute(_)) {
+            action = Action::Review;
         }
         let enforced_before = action.enforced(mode);
         let edit_introduced = floor_analysis
@@ -652,6 +741,8 @@ impl Moderation {
         let head_analysis = floor_analysis.as_ref().unwrap_or(&analysis);
         let head_flagged = flagged_analysis(head_analysis);
         let flagged = profile.is_some()
+            || media_only
+            || managed && action != Action::None
             || body_ban.is_some()
             || (carrier.is_some() && action != Action::None)
             || flagged_analysis(&analysis)
@@ -692,15 +783,13 @@ impl Moderation {
                 learnable_contact,
                 carrier_context(flagged),
             );
-            match profile {
-                Some(profile_pointer) => serde_json::to_string(&ProfileSnapshot {
-                    message,
-                    profile_pointer,
-                })?,
-                None => serde_json::to_string(&message)?,
-            }
+            serde_json::to_string(&Snapshot {
+                message,
+                profile_pointer: profile,
+                media_hmac,
+            })?
         } else {
-            serde_json::to_string(&CleanSnapshot {
+            let message = CleanSnapshot {
                 categories: head_analysis.categories.clone(),
                 allowlist: allowlist
                     .iter()
@@ -713,6 +802,11 @@ impl Moderation {
                     .cloned()
                     .collect(),
                 carrier_context: carrier_context(flagged),
+            };
+            serde_json::to_string(&Snapshot {
+                message,
+                profile_pointer: None,
+                media_hmac,
             })?
         };
         let mut rev = Revision {
@@ -787,6 +881,7 @@ impl Moderation {
             .await?;
         if message.edit_date.is_none()
             && previous.is_none()
+            && !media_only
             && message.sender_chat.is_none()
             && head_view.dense_len >= 20
             && head_analysis.score < 2.0
@@ -988,25 +1083,52 @@ impl Moderation {
         action: Action,
         analysis: &mut Analysis,
         tenure: Tenure,
-        carrier_view: bool,
+        view: JudgeView,
         input: impl FnOnce() -> JudgeInput,
     ) -> Action {
-        if let Some(judge) = self.judge.as_ref().filter(|_| self.settings.llm_mode != LlmMode::Off)
-            && judge_eligible(analysis, tenure)
-        {
-            // The deadline covers both the primary call and any configured fallback.
-            let deadline = crate::judge::assess_deadline(&self.settings);
-            let input = input();
-            let assessment = if carrier_view {
-                judge.assess_carrier(&input)
-            } else {
-                judge.assess(&input)
-            };
-            if let Ok(outcome) = tokio::time::timeout(deadline, assessment).await {
-                return apply_judgment(action, analysis, &self.settings, outcome);
-            }
+        let seller = matches!(view, JudgeView::Seller(_));
+        let central = seller || matches!(view, JudgeView::CentralReview);
+        if central && action == Action::Ban || !seller && !judge_eligible(analysis, tenure) {
+            return action;
         }
-        action
+        let fallback = if seller || central && analysis.lexicon >= 4.0 {
+            action.max(Action::Review)
+        } else {
+            action
+        };
+        let Some(judge) = self.judge.as_ref().filter(|_| self.settings.llm_mode != LlmMode::Off) else {
+            return fallback;
+        };
+        let input = input();
+        let scope;
+        let assessment = match view {
+            JudgeView::Carrier => judge.assess_carrier(&input),
+            JudgeView::Seller(chat) => {
+                scope = digest(&format!("cloud-offer:{chat}"));
+                judge.assess_offer(&input, &scope)
+            }
+            _ => judge.assess(&input),
+        };
+        let Ok(outcome) = tokio::time::timeout(crate::judge::assess_deadline(&self.settings), assessment).await else {
+            return fallback;
+        };
+        let ban = seller && strong_decision(&self.settings, &outcome);
+        let review = central
+            && match &outcome {
+                JudgeOutcome::Verdict { provider, p_spam } => crate::judge::cuts_for(&self.settings, provider)
+                    .is_some_and(|cuts| (cuts.review..=1.0).contains(p_spam)),
+                JudgeOutcome::Refused { .. } => true,
+                JudgeOutcome::NoOpinion { .. } => return fallback,
+            };
+        let judged = apply_judgment(action, analysis, &self.settings, outcome);
+        if ban {
+            prepend_reason(analysis, None, "decision_ban", "Gemini + seller offer".into());
+            return Action::Ban;
+        }
+        if central && (seller || review || matches!(judged, Action::DeleteMute(_))) {
+            return Action::Review;
+        }
+        judged
     }
 
     pub async fn learn_kick(
@@ -1198,6 +1320,9 @@ impl Moderation {
         signal: RegistrySignal,
         now: i64,
     ) -> Result<(), DbError> {
+        if rev.reasons.iter().any(|reason| reason.code == "media_only") {
+            return Ok(());
+        }
         let mut revision = Cow::Borrowed(rev);
         let explicit_admin = explicit_revision && admin_signal(signal);
         let allowlist = match serde_json::from_str(&rev.snapshot)? {
@@ -1359,7 +1484,7 @@ fn classify(joined_at: Option<i64>, meta: &MemberMeta, now: i64) -> (Tenure, Ten
     (tenure, if graduated { tenure } else { Tenure::New })
 }
 
-fn allowlist(group: Option<&str>, bot: &str) -> HashSet<String> {
+pub(crate) fn allowlist(group: Option<&str>, bot: &str) -> HashSet<String> {
     ["botfather", "stickers", "gif", "vote", group.unwrap_or_default(), bot]
         .into_iter()
         .map(|name| name.trim_start_matches('@'))

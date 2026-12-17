@@ -152,6 +152,13 @@ pub(super) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
     if !super::migrate::has_column(&tx, "learner_member_features", "join_profile_claimed_at")? {
         super::learner_features::migrate_join_profile_claim(&tx)?;
     }
+    if !super::migrate::has_column(&tx, "learner_member_features", "join_destination_hmac")? {
+        tx.execute_batch("ALTER TABLE learner_member_features ADD COLUMN join_destination_hmac TEXT")?;
+    }
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS learner_features_join_destination
+         ON learner_member_features(chat_id,join_destination_hmac) WHERE join_destination_hmac IS NOT NULL",
+    )?;
     super::passer_history::migrate(&tx)?;
     tx.execute_batch(super::feature_rules::PASSER_INDEXES)?;
     super::join_rules::migrate(&tx)?;
@@ -170,7 +177,7 @@ fn backfill_cases(conn: &Connection, after: i64, through: i64) -> rusqlite::Resu
          WHERE c.id>?1 AND c.id<=?2 AND NOT {CARRIER_ONLY_CASE}
            AND NOT EXISTS (
              SELECT 1 FROM json_each(COALESCE(a.revision_data->'reasons',r.reasons)) reason
-             WHERE reason.value->>'code'='carrier_only'
+             WHERE reason.value->>'code' IN ('carrier_only','media_only')
            )
            AND (c.state IN ('confirmed','legit','undone','deleted_legit') OR (
              c.state='learned_ban' AND EXISTS (
@@ -597,8 +604,11 @@ impl Db {
         kick_epoch: Option<i64>,
     ) -> Result<(), DbError> {
         let text = if case.is_carrier_only()
-            || revision.is_some_and(|rev| rev.reasons.iter().any(|reason| reason.code == "carrier_only"))
-        {
+            || revision.is_some_and(|rev| {
+                rev.reasons
+                    .iter()
+                    .any(|reason| matches!(reason.code.as_str(), "carrier_only" | "media_only"))
+            }) {
             None
         } else if source == "admin_kick" {
             reply_norm.and_then(example_text)

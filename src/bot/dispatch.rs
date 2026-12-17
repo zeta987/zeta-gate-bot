@@ -246,7 +246,8 @@ impl Dispatcher {
             targets::command(message, &self.bot.username)
         };
         if message.chat.kind == "supergroup"
-            && let Some(authored) = moderation_authored(message, command)
+            && let Some(authored) =
+                moderation_authored(message, command, self.settings.llm_media_enabled_for(message.chat.id))
         {
             match self.observe_moderation(message, &authored, edited).await {
                 Ok(Some(id)) => self.sync_learner_review(id).await,
@@ -426,7 +427,7 @@ pub(super) fn is_group(chat: &Chat) -> bool {
     matches!(chat.kind.as_str(), "group" | "supergroup")
 }
 
-fn moderation_authored(message: &Message, command: Option<(&str, &str)>) -> Option<Authored> {
+fn moderation_authored(message: &Message, command: Option<(&str, &str)>, check_media: bool) -> Option<Authored> {
     let mut authored = extract::authored(&message.raw);
     let Some((name @ ("kick" | "unban" | "help" | "start" | "raid"), args)) = command else {
         return Some(authored);
@@ -440,7 +441,7 @@ fn moderation_authored(message: &Message, command: Option<(&str, &str)>) -> Opti
     } else {
         args
     };
-    if remaining.is_empty() {
+    if remaining.is_empty() && !(check_media && crate::tg::media::MediaRef::from_message(&message.raw).is_some()) {
         return None;
     }
     let removed_bytes = authored.text.len() - remaining.len();

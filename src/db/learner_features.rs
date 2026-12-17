@@ -1,5 +1,7 @@
 //! Learner v7. This storage never receives raw profile or message text.
 
+mod decision;
+
 use std::collections::{BTreeSet, HashMap};
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};

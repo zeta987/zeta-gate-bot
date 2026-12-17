@@ -2,6 +2,7 @@
 
 pub mod extract;
 pub mod http;
+pub mod media;
 pub mod poll;
 mod rich;
 #[cfg(any(test, feature = "lab"))]
@@ -44,6 +45,11 @@ impl TgError {
 }
 
 pub trait TelegramApi: Send + Sync + 'static {
+    /// Read a Telegram file, or refuse if this transport does not support bounded downloads.
+    fn download_file<'a>(&'a self, _path: &'a str) -> Pin<Box<dyn Future<Output = Option<Vec<u8>>> + Send + 'a>> {
+        Box::pin(async { None })
+    }
+
     fn call_raw<'a>(
         &'a self,
         method: &'a str,

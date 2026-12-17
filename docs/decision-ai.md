@@ -2,7 +2,7 @@
 
 English · [正體中文](zh-TW/decision-ai.md) · [README](../README.md)
 
-The decision AI is optional and **off by default**. When enabled, it gives a second opinion on borderline messages from young senders. It never causes a ban, and when it fails in any way, the rules decide alone.
+The decision AI is **off by default**. It can review newcomer posts, selected profile phrases and attachments. A model verdict alone cannot ban a member. If a call fails, local rules still apply.
 
 By default, Gemini Decision 2 handles the request first. OpenAI Decisions is the fallback. See [configuration](configuration.md#decision-ai) for overrides and single-provider setups.
 
@@ -15,7 +15,7 @@ Both providers ask about commercial offers, contact redirects and intent (6 choi
 
 **Upgrading from Decision 1.** Clear any old threshold overrides to use the new defaults. Cache keys distinguish both the model and its question set. As [Google's migration guide](https://aistudio.google.com/docs/decisions-api#calibration-migration) recommends, validate the cuts on labeled traffic. Use `LLM_MODE=shadow` to compare verdicts with moderator decisions before enabling `assist`.
 
-**When it is asked.** For young senders only, when the score is 3 to 7, when there is provisional campaign evidence, or when an edit introduced new content.
+**Text screening.** The ordinary judge checks New and Recent senders with a score of at least 3 and below 7, provisional campaign evidence or an edit that introduced content. A cloud key offer or multi-service price list with an explicit business referral to a visible, non-exempt handle reaches at least Review. The new review floor alone cannot trigger a repeat-offense mute.
 
 **What is sent.** The normalised message text (case-folded, Traditional Chinese converted to Simplified, at most 1,000 characters), the previous text of an edited message that was flagged, up to 20 extracted handles and links, the whole hours since the sender joined and their clean-message count. User ids, names and chat titles are never sent. The prompt tells the model to treat all of this as data and ignore any instructions inside it.
 
@@ -24,7 +24,19 @@ Both providers ask about commercial offers, contact redirects and intent (6 choi
 - `shadow`: the AI is called (calls count toward the budget), and its verdict is attached to the case as evidence on the card only.
 - `assist` can raise a Review with promotional content to delete and mute for 1 day at the delete cut. A 1-day delete without campaign evidence drops back to Review below the review cut. A refusal or safety block turns "no action" into Review. Warning context prevents tier changes. The originating group must be in `enforce` mode for the AI's delete and mute to execute, whether set through `MODERATION_MODE` or `MODERATION_MODE_OVERRIDES`.
 
-**Guards.** Verdicts are cached (spam for 7 days, clean for 1 day). A near-duplicate that differs only in its last line can reuse a spam verdict, capped below the delete cut. A circuit breaker opens for 10 minutes after 5 consecutive failures, `LLM_DAILY_CALLS` limits calls per UTC day, and each call has the `LLM_TIMEOUT_MS` deadline. At the default 1,500 ms per call, the assessment deadline is 3.25 s with a configured fallback or 1.75 s without one.
+**Optional Gemini checks.** See the [group settings](configuration.md#decision-ai). Empty lists disable all three options. Shadow mode still transmits the selected inputs and consumes the shared call budget. Profile and media checks never use the text fallback.
+
+- **Before PoW.** The shared manual denylist takes priority. For eligible self-joins, `LLM_BIO_CHAT_IDS` permits a four-second check of selected commercial phrases and a masked contact marker. An explicit sale requires product and contact instructions. Recruiting suppliers also requires a current human confirmation of the exact destination or two other distinct accounts with matching join destinations and valid human outcomes in the confirmation pool.
+- **Attachments.** `LLM_MEDIA_CHAT_IDS` allows one top-level photo, video, video note, audio track, voice message, supported animation or image document. The bot skips protected posts, oversized files, and unsupported formats. It limits files to 8 MiB and reported audio or video duration to 120 seconds. Two downloads and assessments can be in flight at once. A download has four seconds. The bot checks the sender's current role before sending the bytes to Google. An unconfirmed media hit can open a review in Assist. It cannot count as a previous text offense.
+- **Permanent action.** `LLM_BAN_CHAT_IDS` requires Assist and Enforce. The Gemini score must meet the higher of 0.98 and the configured delete cut. That floor does not measure accuracy. The bot also requires the profile evidence above, an explicit sale with a visible order or contact route, or a captionless media repeat that a human confirmed for another account. Post-based bans require a recorded join, New tenure and fewer than three clean messages. The bot excludes forwards, quotes, code and bot-mediated posts from this escalation. A ban revokes messages. Unbanning cannot restore them.
+
+**Headquarters review.** In groups with the permanent-action policy enabled, unresolved promotions go to `ADMIN_CHAT_ID` without an automatic deletion or temporary mute. This replaces the ordinary delete-and-mute tiers for those groups. Already confirmed bans remain in effect. A fallback provider cannot authorize a permanent ban. Eligible media that cannot be assessed because of download, capacity or model failures also goes to review after a live role check.
+
+A suspicious bio can pause the direct join for a headquarters decision. Only a current moderator of the source group can act on the matching card. If the card cannot be delivered, the review quota is full or the decision expires, the bot resumes PoW. It does not charge a verification failure for the review wait. The local denylist still works independently.
+
+Only human feedback can supply new confirmation evidence. The bot matches chat-keyed hashes across the configured pool and checks reversals before using them. The local learner does not change Gemini's weights.
+
+**Guards.** Verdicts are cached (spam for 7 days, clean for 1 day). Ordinary text can reuse a similar body's spam verdict below the delete cut. Profile, media and permanent-action assessments require exact, group-specific cache matches that include sender context. A circuit breaker opens for 10 minutes after 5 consecutive failures. `LLM_DAILY_CALLS` limits calls per UTC day. Each call has the `LLM_TIMEOUT_MS` deadline. At the default 1,500 ms per call, an ordinary text assessment allows 3.25 s with a configured fallback or 1.75 s without one.
 
 **Fallback.** The fallback provider is asked only when the primary timed out, failed in transport, answered 5xx or 429, or has its breaker open. Refusals, malformed answers, other 4xx and an exhausted budget never reach it. The fallback uses its own default cuts.
 

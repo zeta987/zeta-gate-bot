@@ -588,7 +588,12 @@ impl Dispatcher {
     }
 
     pub(super) async fn ban_member(&self, chat_id: i64, target: &User, actor_id: Option<i64>) -> Result<bool, DbError> {
-        match self.bot.ban_chat_member(chat_id, target.id, None).await {
+        let result = if actor_id == Some(self.bot.id) && self.settings.llm_ban_enabled_for(chat_id) {
+            self.bot.ban_and_revoke(chat_id, target.id).await
+        } else {
+            self.bot.ban_chat_member(chat_id, target.id, None).await
+        };
+        match result {
             Ok(true) => {}
             Ok(false) => return Ok(false),
             Err(error) => {

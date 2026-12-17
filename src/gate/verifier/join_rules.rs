@@ -18,6 +18,7 @@ pub(crate) struct JoinObservation<'a> {
     pub at: i64,
     pub update_id: Option<i64>,
     pub check_profile: bool,
+    pub judge: Option<&'a dyn crate::judge::Judge>,
     pub queue: Option<&'a ProfileQueue>,
     pub learner: Option<&'a mpsc::Sender<Trigger>>,
 }

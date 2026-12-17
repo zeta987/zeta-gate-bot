@@ -336,7 +336,7 @@ impl Db {
             tx.execute(
                 "UPDATE sessions SET status=?, reason=?, flags=?, decided_at=coalesce(?, decided_at), \
                  review_requested=CASE WHEN ? THEN 1 ELSE review_requested END, \
-                 expires_at=MAX(expires_at,COALESCE(?,expires_at)) WHERE sid=?",
+                 expires_at=CASE WHEN ?2='profile_review' THEN ?6 ELSE MAX(expires_at,COALESCE(?6,expires_at)) END WHERE sid=?7",
                 params![status, reason, flags, decided_at, manual, review_until, sid],
             )?;
             tx.commit()?;

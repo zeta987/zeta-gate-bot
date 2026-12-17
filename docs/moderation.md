@@ -15,7 +15,7 @@ English · [正體中文](zh-TW/moderation.md) · [README](../README.md)
 
 An automatic ban audit card is headed `🔨 廣告來源已封鎖` and contains an Undo button. A case the bot did not act on produces a review card, headed `🛡️ 廣告審核（影子模式）` in `shadow` and `confirmed` mode and `🛡️ 廣告審核` in `enforce` mode. With the defaults (`confirmed`, no `ADMIN_CHAT_ID`), review cases are stored without a card and automatic bans post a short group notice that is deleted after 60 s. A post-and-leave ban also posts its Undo audit card in the group.
 
-In `confirmed` and `enforce` modes, a qualifying first-message post-and-leave can trigger a ban at any score. The other ban tiers require evidence an admin has confirmed. See [Learning](#learning).
+In `confirmed` and `enforce` modes, a qualifying first-message post-and-leave can trigger a ban at any score. The ordinary campaign ban requires [confirmed evidence](#learning). The optional [Gemini policy](decision-ai.md) can also ban in explicitly enabled `enforce` groups when a strong verdict agrees with independent evidence.
 
 ## What is scored
 
@@ -42,6 +42,7 @@ Points from the reasons below are added up. Card labels are shown in zh-TW.
 | Reason | Card label | Points |
 |---|---|---|
 | Ad lexicon (selling, calls to action, guarantees, resale, payment services, gambling, porn, jobs, crypto, VPN, plus weak signals) | 廣告用詞 | +2 at lexicon score 4, +3 at 6 |
+| An offer to sell cloud keys or a multi-service rate card with explicit business directions to a visible seller handle | 雲端資源銷售及導流 | Raises a lower score to 4 for review |
 | Promoted handle or link that is not a known member or allowlisted | 宣傳連結或帳號 | +1 |
 | Shared contact card used as the message text (`contact_card`) | 聯絡人名片 | +2 |
 | Bot handle or `t.me` invite, with lexicon 4 or more | 機器人連結 | +1 |
@@ -102,7 +103,7 @@ In `confirmed` and `enforce`, a successful ban purges the sender's recent messag
 
 ### Guards against automatic actions
 
-After the rules and optional decision AI run, these guards reduce a proposed action to Review only when the group's moderation mode would enforce it. Both guards are bypassed for channel senders, for any edit regardless of age, and when the analysis includes `edit_introduced`. Each account gets one pass per group. An existing moderation case on any other message in the group disables both guards for that sender. Cases marked `carrier_only` are excluded from both the prior-case guard check and repeat-offense escalation in every state.
+After the rules and optional decision AI run, these guards reduce a proposed action to Review only when the group's moderation mode would enforce it. Both guards are bypassed for channel senders, for any edit regardless of age, and when the analysis includes `edit_introduced`. Each account gets one pass per group. An existing moderation case on any other message in the group disables both guards for that sender. Cases marked `carrier_only` or `media_only` are excluded from both the prior-case guard check and repeat-offense escalation in every state.
 
 - **Discussion replies.** The sender needs at least one clean message credit in the chat and must reply to a message by a different user or channel in the same chat. The target qualifies if it has a moderation case without `reply_discussion` or `active_member` in its reasons. A target with no case qualifies if a stored revision scored at least 4.
 - **Active members.** The sender needs at least three clean message credits in the chat. The bot must either have no record of the sender joining or have first seen them at least 24 hours ago.

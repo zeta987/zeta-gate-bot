@@ -20,9 +20,18 @@ pub struct FakeTelegram {
 struct State {
     calls: Vec<(String, Value)>,
     results: HashMap<String, VecDeque<CallResult>>,
+    downloads: VecDeque<Option<Vec<u8>>>,
 }
 
 impl FakeTelegram {
+    pub fn push_download(&self, result: Option<Vec<u8>>) {
+        self.state
+            .lock()
+            .expect("fake Telegram lock poisoned")
+            .downloads
+            .push_back(result);
+    }
+
     pub fn push_result(&self, method: &str, result: Result<Value, TgError>) {
         self.state
             .lock()
@@ -39,6 +48,17 @@ impl FakeTelegram {
 }
 
 impl TelegramApi for FakeTelegram {
+    fn download_file<'a>(&'a self, _path: &'a str) -> Pin<Box<dyn Future<Output = Option<Vec<u8>>> + Send + 'a>> {
+        Box::pin(async move {
+            self.state
+                .lock()
+                .expect("fake Telegram lock poisoned")
+                .downloads
+                .pop_front()
+                .flatten()
+        })
+    }
+
     fn call_raw<'a>(
         &'a self,
         method: &'a str,
@@ -51,7 +71,12 @@ impl TelegramApi for FakeTelegram {
                 .get_mut(method)
                 .and_then(VecDeque::pop_front)
                 .unwrap_or_else(|| Ok(default_result(method, &body)));
-            state.calls.push((method.to_owned(), body));
+            let recorded = if method.eq_ignore_ascii_case("getFile") {
+                Value::Null
+            } else {
+                body
+            };
+            state.calls.push((method.to_owned(), recorded));
             result
         })
     }
@@ -69,5 +94,34 @@ fn default_result(method: &str, body: &Value) -> Value {
         "getUpdates" | "getUserPersonalChatMessages" => json!([]),
         "getUserProfilePhotos" => json!({"total_count": 0, "photos": []}),
         _ => json!(true),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::tg::Bot;
+
+    #[tokio::test]
+    async fn ban_and_revoke_requests_permanent_ban_without_changing_regular_bans() {
+        let api = Arc::new(FakeTelegram::default());
+        let bot = Bot::new(api.clone(), 1, "test");
+        assert!(bot.ban_and_revoke(-10, 42).await.unwrap());
+        assert!(bot.ban_chat_member(-10, 42, Some(123)).await.unwrap());
+        assert_eq!(
+            api.calls(),
+            [
+                (
+                    "banChatMember".to_owned(),
+                    json!({"chat_id":-10,"user_id":42,"revoke_messages":true})
+                ),
+                (
+                    "banChatMember".to_owned(),
+                    json!({"chat_id":-10,"user_id":42,"until_date":123})
+                ),
+            ]
+        );
     }
 }

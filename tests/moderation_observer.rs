@@ -16,6 +16,8 @@ use zeta_gate::tg::types::Message;
 
 #[path = "moderation_observer/body_edits.rs"]
 mod body_edits;
+#[path = "moderation_observer/cloud_offers.rs"]
+mod cloud_offers;
 
 const CHAT: i64 = -1001234567890;
 const USER: i64 = 42;

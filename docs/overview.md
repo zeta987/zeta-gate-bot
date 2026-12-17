@@ -31,7 +31,7 @@ English · [正體中文](zh-TW/overview.md) · [README](../README.md)
 
 **Optional decision AI**
 
-- OpenAI Decisions or Gemini Decisions as a second opinion on borderline newcomer messages, with a fallback provider, a verdict cache, a circuit breaker and a daily call budget. Off by default; it never causes a ban.
+- OpenAI or Gemini can review borderline newcomer posts. Gemini can also assess profile phrases and attachments in groups you enable. A model verdict alone cannot ban a member. See [Decision AI](decision-ai.md) for controls and evidence requirements.
 
 **Attack lab**
 

@@ -3,11 +3,12 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use sha2::{Digest, Sha256};
 use xxhash_rust::xxh3::xxh3_128;
 
-use super::Cuts;
 use super::prompt::{Evidence, cache_texts};
-use super::provider::{Answer, Failure, Provider};
+use super::provider::{Answer, BoxFuture, Failure, Provider};
+use super::{Cuts, JudgeInput, Supplement, gemini};
 use crate::clock::Clock;
 use crate::db::Db;
 use crate::db::judge::CachedVerdict;
@@ -34,6 +35,7 @@ pub struct Limits {
 #[derive(Debug, Clone)]
 pub struct Prepared {
     pub evidence: Evidence,
+    namespace: &'static str,
     cache_full: String,
     cache_body: Option<String>,
 }
@@ -43,9 +45,25 @@ impl Prepared {
         let (cache_full, cache_body) = cache_texts(&evidence);
         Self {
             evidence,
+            namespace: "full",
             cache_full,
             cache_body,
         }
+    }
+
+    pub(super) fn offer(evidence: Evidence, scope: &str) -> Option<Self> {
+        if scope.is_empty() {
+            return None;
+        }
+        // Serialize the exact provider evidence, including both sender fields. Keep the
+        // opaque scope out of the prepared input and the provider request.
+        let material = serde_json::to_vec(&(scope, &evidence)).expect("serialising judge cache material cannot fail");
+        Some(Self {
+            evidence,
+            namespace: "offer-v1",
+            cache_full: hex::encode(Sha256::digest(material)),
+            cache_body: None,
+        })
     }
 }
 
@@ -93,10 +111,56 @@ impl Guard {
 
     /// Cache, then breaker, then budget, then one timed call.
     pub async fn assess(&self, prepared: &Prepared) -> Result<Answer, Failure> {
+        let full_key = self.key(prepared.namespace, &prepared.cache_full);
+        let body_key = prepared.cache_body.as_deref().map(|body| self.key("body", body));
+        self.guarded(full_key, body_key, || self.provider.call(&prepared.evidence))
+            .await
+    }
+
+    pub(super) async fn assess_supplement(
+        &self,
+        input: &JudgeInput,
+        supplement: Supplement<'_>,
+    ) -> Option<Result<Answer, Failure>> {
+        if self.name() != gemini::NAME {
+            return None;
+        }
+        let (scope, media) = match supplement {
+            Supplement::Profile { scope } => (scope, None),
+            Supplement::Media {
+                scope,
+                mime_type,
+                bytes,
+            } => (scope, Some((mime_type, bytes))),
+        };
+        if scope.is_empty() {
+            return None;
+        }
+        let evidence = Evidence::from_input(input);
+        let call = self.provider.call_supplement(&evidence, media)?;
+        // A typed tuple separates profile (null) from media and preserves exact evidence,
+        // including sender context. Only the digest is persisted and there is no body key.
+        let key = serde_json::to_vec(&(
+            self.name(),
+            self.provider.model(),
+            self.provider.prompt_version(),
+            gemini::SUPPLEMENT_VERSION,
+            scope,
+            &evidence,
+            media.map(|(mime, bytes)| (mime, hex::encode(Sha256::digest(bytes)))),
+        ))
+        .expect("serialising judge cache material cannot fail");
+        Some(self.guarded(hex::encode(Sha256::digest(key)), None, || call).await)
+    }
+
+    async fn guarded<'a>(
+        &self,
+        full_key: String,
+        body_key: Option<String>,
+        call: impl FnOnce() -> BoxFuture<'a, Result<Answer, Failure>>,
+    ) -> Result<Answer, Failure> {
         let name = self.provider.name();
         let now = self.clock.unix_seconds();
-        let full_key = self.key("full", &prepared.cache_full);
-        let body_key = prepared.cache_body.as_deref().map(|body| self.key("body", body));
         if let Some((hit, from_body)) = self.cached(&full_key, body_key.as_deref(), now).await {
             // A body-key hit reuses another message's verdict (only its last line differed),
             // so it may raise a message to review but never reach the delete cut on its own.
@@ -133,7 +197,7 @@ impl Guard {
             armed: true,
         };
         let started = Instant::now();
-        let result = tokio::time::timeout(self.limits.timeout, self.provider.call(&prepared.evidence))
+        let result = tokio::time::timeout(self.limits.timeout, call())
             .await
             .unwrap_or(Err(Failure::Timeout));
         pending.armed = false;

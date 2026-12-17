@@ -38,6 +38,12 @@ Everything is stored in the SQLite file at `DB_PATH`. Pruning runs at most every
 
 Unflagged revisions keep only a digest, destinations, the score and a category list, never their text. capd keeps its own analytics for 30 days and anonymises them after 7 days (set by the bot). The decision AI receives message text only when it is enabled.
 
+The shared profile denylist compares hashes locally. An optional Gemini bio check sends only selected phrases and a placeholder for the contact. The bot can store a chat-keyed HMAC of the destination with its existing membership episode.
+
+Opting into media assessment sends the actual attachment bytes and caption to Google, even in shadow mode. A file may contain faces, voices, text or metadata that identifies someone. The bot does not store the bytes, download link or Telegram file ID in moderation records. It stores a chat-keyed HMAC of the media identity with the revision. An archived case can retain that snapshot for 30 days. A matching verdict cache entry contains a digest and a score.
+
+Before enabling these checks, notify members and review [Google’s API data terms](https://aistudio.google.com/docs/terms) for the project you use. The bot cannot redact speech or content inside a file.
+
 A member's Telegram `language_code` — including the `language_code` carried in signed Mini App `initData` — is used only in memory to pick display text for gate prompts, private replies and the initial Mini App language; it is never written to SQLite, logs or pattern-learner features. An in-memory counter tracks how many gated join updates carried a `language_code` out of total gated joins since process start and is shown to admins in `/digest`; it never records which language was reported. If a member changes language with the Mini App's in-page switch, the choice is kept only in browser `sessionStorage` for that verification session and sent in the `X-Gate-Lang` header without any server-side storage.
 
 Join-rule mining and shadow checks run locally. Mining uses captured flags and chat-keyed HMACs from the learner

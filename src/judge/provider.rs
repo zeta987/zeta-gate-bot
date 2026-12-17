@@ -83,6 +83,16 @@ pub trait Provider: Send + Sync + 'static {
     }
     /// One HTTP call without timeout, cache, budget or breaker (the guard adds those).
     fn call<'a>(&'a self, evidence: &'a Evidence) -> BoxFuture<'a, Result<Answer, Failure>>;
+
+    /// Prepare a lazy call for a redacted profile (None) or inline media. No cache scope
+    /// crosses this boundary. Unsupported inputs must be rejected before reserving a call.
+    fn call_supplement<'a>(
+        &'a self,
+        _evidence: &'a Evidence,
+        _media: Option<(&'static str, &'a [u8])>,
+    ) -> Option<BoxFuture<'a, Result<Answer, Failure>>> {
+        None
+    }
 }
 
 /// An API key header value marked sensitive; it has no `Debug` output of its own.

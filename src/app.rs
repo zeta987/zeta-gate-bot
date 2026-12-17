@@ -153,6 +153,26 @@ pub async fn run() -> Result<(), Error> {
         Some((sender, task)) => (dispatcher.with_learner(sender), Some(task)),
         None => (dispatcher, None),
     };
+    let sources: Vec<_> = settings
+        .allowed_chat_ids
+        .iter()
+        .copied()
+        .filter(|&chat| chat < 0 && Some(chat) != settings.admin_chat_id)
+        .collect();
+    let active = |enabled: fn(&Settings, i64) -> bool| sources.iter().filter(|&&id| enabled(&settings, id)).count();
+    tracing::info!(
+        sources = sources.len(),
+        enforce = active(|s, id| s.moderation_mode_for(id) == crate::config::ModerationMode::Enforce),
+        hq_off = settings.admin_chat_id.is_some_and(|chat| settings.moderation_mode_for(chat) == crate::config::ModerationMode::Off),
+        bio = active(Settings::llm_bio_enabled_for),
+        media = active(Settings::llm_media_enabled_for),
+        ban = active(Settings::llm_ban_enabled_for),
+        ban_floor = settings.llm_delete_threshold.max(crate::moderation::BAN_FLOOR),
+        join_rules = ?settings.join_rules,
+        learner = learner_task.is_some(),
+        profile_worker = profile_task.is_some(),
+        "decision policy active"
+    );
     let (router, limiter) = crate::web::router_and_limiter(settings.clone(), verifier.clone(), cap, db.clone(), clock);
     let (stop, shutdown) = watch::channel(false);
     let (first_batch_ready, first_batch) = oneshot::channel();

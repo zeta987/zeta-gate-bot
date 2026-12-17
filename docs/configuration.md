@@ -126,6 +126,9 @@ The verification Mini App chooses its initial language from the signed `initData
 |---|---|---|
 | `LLM_MODE` | `off` | `off`, `shadow` or `assist`; see [Decision AI](decision-ai.md). |
 | `LLM_PROVIDER` | `gemini` | Primary provider, either `gemini` or `openai`. If you specify only a fallback, the other provider becomes primary. |
+| `LLM_BIO_CHAT_IDS` | empty | Groups where Gemini may assess selected, redacted profile phrases before the direct join prompt. Requires `ACCOUNT_SCAN=true`. |
+| `LLM_MEDIA_CHAT_IDS` | empty | Groups where Gemini may receive the original attachment bytes with a caption. Shadow mode also sends data. See [privacy](privacy.md). |
+| `LLM_BAN_CHAT_IDS` | empty | Groups that permit permanent removal with both strong Gemini evidence and independent corroboration. Requires `LLM_MODE=assist` and effective `enforce` moderation. |
 | `LLM_FALLBACK_PROVIDER` | `openai` when both settings are omitted | Must differ from the primary. An empty value or specifying only the primary disables fallback. |
 | `LLM_DELETE_THRESHOLD` | `0.7942142` (gemini), `0.72` (openai) | Delete cut from 0 to 1 for the primary provider. Leave empty to use the calibrated default. |
 | `LLM_REVIEW_THRESHOLD` | `0.60` | Review cut for the primary provider; must not exceed the delete cut. The fallback always uses its own defaults. |
@@ -134,6 +137,8 @@ The verification Mini App chooses its initial language from the signed `initData
 | `LLM_DAILY_CALLS` | `300` | Outbound calls per UTC day, all providers together. Cache hits are free. `0` or less makes no calls. |
 | `LLM_TIMEOUT_MS` | `1500` | Per-call deadline in milliseconds, clamped to 1 to 60000. One assessment allows one deadline per configured provider plus 250 ms in total for local work. |
 | `LLM_COMBINE` | `single` | Accepts `single`, `and`, `or` and `mean`, but only `single` is implemented; any other value logs a warning and runs one provider (plus the fallback). |
+
+The three optional group lists take comma-separated negative IDs. Each feature requires Gemini as primary, an allowed source group with moderation and the judge enabled, and a separate admin chat. The lists control data transfer and actions independently. They do not control the shared manual denylist.
 
 To switch an existing installation, set `LLM_PROVIDER=gemini` and `LLM_FALLBACK_PROVIDER=openai`. Review any custom thresholds because they apply to the new primary. Set `LLM_FALLBACK_PROVIDER=` if the OpenAI key is for the learner only.
 

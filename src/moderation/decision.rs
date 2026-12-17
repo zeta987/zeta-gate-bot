@@ -97,7 +97,7 @@ pub fn decide_with(analysis: &Analysis, tenure: Tenure, recent_actionable: bool,
     if below_review_threshold {
         return Action::None;
     }
-    if !has_promotional_content(analysis) {
+    if !has_promotional_content(analysis) || analysis.reasons.iter().any(|r| r.code == "cloud_offer") {
         return Action::Review;
     }
     if analysis.score >= 7.0 {
@@ -139,7 +139,11 @@ pub(super) fn apply_judgment(
                 && !analysis.warning_context
                 && let Some(cuts) = cuts_for(settings, &provider)
             {
-                if action == Action::Review && p_spam >= cuts.delete && has_promotional_content(analysis) {
+                // Cloud offers need a positive verdict even for a repeat sender.
+                if action == Action::Review
+                    && p_spam >= cuts.delete
+                    && (has_promotional_content(analysis) || analysis.reasons.iter().any(|r| r.code == "cloud_offer"))
+                {
                     action = Action::DeleteMute(86_400);
                 } else if matches!(action, Action::DeleteMute(86_400))
                     && analysis.campaign == CampaignEvidence::None
@@ -223,6 +227,88 @@ mod tests {
             text: text.into(),
             ..Authored::default()
         })
+    }
+
+    #[test]
+    fn cloud_offer_only_fills_the_review_gap() {
+        for text in [
+            "現貨 Vertex AI k\u{e01ab}ey，業務諮詢 ➡ @example_seller🎁",
+            "供應雲端模型金鑰 @example_seller ← 業\u{fe0b}務詳情🧰",
+            "雲端模型 key 現貨供應，按需求提供，業務洽詢 @example_seller",
+        ] {
+            let current = prepare(text);
+            for tenure in [Tenure::New, Tenure::Recent] {
+                let ctx = Context {
+                    tenure,
+                    edit_age_secs: None,
+                    account_scan_hit: false,
+                };
+                let mut registry = RegistrySnapshot::default();
+                let offer = spam::analyze(&current, None, &registry, &ctx);
+                assert_eq!(offer.categories, ["sell"]);
+                assert_eq!(offer.score, 4.0);
+                assert!(offer.reasons.iter().any(|r| r.code == "cloud_offer"));
+                assert!(judge_eligible(&offer, tenure));
+                assert_eq!(decide(&offer, tenure, false), Action::Review);
+                assert_eq!(decide(&offer, tenure, true), Action::Review);
+
+                registry.confirmed_destinations.insert("example_seller".into());
+                let confirmed = spam::analyze(&current, None, &registry, &ctx);
+                assert_eq!(confirmed.score, if tenure == Tenure::New { 7.0 } else { 6.0 });
+                assert!(!confirmed.reasons.iter().any(|r| r.code == "cloud_offer"));
+                assert_eq!(decide(&confirmed, tenure, false), Action::Review);
+            }
+        }
+    }
+
+    #[test]
+    fn confirmed_cloud_offer_body_keeps_its_original_ban_tier() {
+        let current = prepare("雲端模型 API key 現貨供應，每週都有不同方案可選\n業務洽詢 @example_seller");
+        let registry = RegistrySnapshot {
+            confirmed_destinations: ["example_seller".into()].into(),
+            fingerprints: fingerprints(&current, true),
+            ..RegistrySnapshot::default()
+        };
+        let ctx = Context {
+            tenure: Tenure::New,
+            edit_age_secs: None,
+            account_scan_hit: false,
+        };
+        let analysis = spam::analyze(&current, None, &registry, &ctx);
+        assert_eq!(analysis.score, 7.0);
+        assert!(analysis.fp_content);
+        assert_eq!(decide(&analysis, ctx.tenure, false), Action::Ban);
+    }
+
+    #[test]
+    fn cloud_offer_requires_an_authored_pitch_to_the_visible_non_exempt_handle() {
+        let registry = RegistrySnapshot {
+            member_handles: ["alice".into()].into(),
+            allowlist: ["fixture_helper".into()].into(),
+            ..RegistrySnapshot::default()
+        };
+        let ctx = Context {
+            tenure: Tenure::New,
+            edit_age_secs: None,
+            account_scan_hit: false,
+        };
+        for text in [
+            "請問雲端 API key 有現貨嗎？業務詳情 @example_seller",
+            "想買雲端 API key，有現貨的請報價，業務詳情 @example_seller",
+            "求雲端 API key 現貨，業務詳情 @example_seller",
+            "雲端 API key 現貨多少錢，業務詳情 @example_seller",
+            "雲端模型有現貨，業務詳情 @api_key",
+            "現貨 API key，業務詳情 @azure_deals",
+            "現貨，雲端 API key，@example_seller 這個服務能用嗎",
+            "注意！現貨雲端 API key，業務詳情 @example_seller",
+            "有人貼了「現貨雲端 API key，業務詳情 @example_seller」",
+            "雲端 key 現貨，業務詳情 @alice，抄送 @example_seller",
+            "雲端 key 現貨，業務詳情 @fixture_helper，抄送 @example_seller",
+            "雲端 key 現貨，業務詳情 t.me/example_seller",
+        ] {
+            let analysis = spam::analyze(&prepare(text), None, &registry, &ctx);
+            assert!(!analysis.reasons.iter().any(|r| r.code == "cloud_offer"), "{text}");
+        }
     }
 
     #[test]

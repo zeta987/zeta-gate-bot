@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::model::Authored;
 
 pub(crate) use destinations::{contact_link, contact_text};
-pub(crate) use scoring::body_edit_text_allowed;
+pub(crate) use scoring::{body_edit_text_allowed, explicit_offer};
 
 pub(crate) const MIN_BODY_GRAMS: usize = 30;
 
@@ -23,6 +23,7 @@ pub mod learned;
 mod lexicon;
 pub(crate) mod normalization;
 pub mod probe_question;
+pub(crate) mod profile_offer;
 pub(crate) mod profile_pointer;
 mod public_suffix;
 mod quotes;

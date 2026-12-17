@@ -7,28 +7,47 @@ use tokio::time::timeout;
 
 use super::{
     Chat, ChatMember, ChatMemberUpdated, DbError, NewSession, Session, TgError, Transition, User, Verifier,
-    VerifierError, is_verification_mute, random_token, safe, texts, user_name,
+    VerifierError, digest, is_verification_mute, random_token, safe, texts, user_name,
 };
+use crate::db::{ReviewClaim, ReviewRequest};
+use crate::judge::{Judge, JudgeInput, JudgeOutcome, Supplement};
 use crate::model::Authored;
-use crate::spam;
+use crate::tg::types::CallbackQuery;
+use crate::{learner_features, moderation, spam};
 
 pub(super) const PENDING: &str = "profile_ban_pending";
 const CHECK_TIMEOUT: Duration = Duration::from_secs(4);
 const RECHECK_SECS: i64 = 30;
 const DENIED: &str = "profile_denylist";
+const REVIEW: &str = "profile_review";
 
 enum Decision {
     Verify,
     Changed,
-    Ban,
+    Review { sale: bool },
+    Ban { denied: bool },
 }
 
 fn muted(member: &ChatMember) -> bool {
     member.is_member && member.raw["can_send_messages"] == false && is_verification_mute(member)
 }
 
+pub(super) fn review_binding(session: &Session) -> Option<(i64, i64, i64)> {
+    let [kind, chat, message, joined] = serde_json::from_str::<[String; 4]>(session.flags.as_deref()?).ok()?;
+    if kind != REVIEW {
+        return None;
+    }
+    Some((chat.parse().ok()?, message.parse().ok()?, joined.parse().ok()?))
+}
+
 impl Verifier {
-    async fn assess_join_profile(&self, chat: &Chat, user: &User, at: i64) -> Result<Decision, DbError> {
+    async fn assess_join_profile(
+        &self,
+        chat: &Chat,
+        user: &User,
+        at: i64,
+        judge: Option<&dyn Judge>,
+    ) -> Result<Decision, DbError> {
         let (group, id) = (chat.id, user.id);
         if self.db.join_rule_exempt(group, id, at).await? {
             return Ok(Decision::Verify);
@@ -54,9 +73,78 @@ impl Verifier {
                     && self.settings.denied_bio_destination(group, &d.value)
             })
             .collect();
-        if denied.is_empty() {
+        if denied.is_empty() && (!self.settings.llm_bio_enabled_for(group) || prepared.destinations.len() != 1) {
             return Ok(Decision::Verify);
         }
+        let mut allowed = moderation::allowlist(chat.username.as_deref(), &self.bot.username);
+        for name in user.username.iter().chain(&profile.username).map(String::as_str).chain(
+            profile.raw["active_usernames"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str()),
+        ) {
+            allowed.insert(name.trim_start_matches('@').to_ascii_lowercase());
+        }
+        let peers = self.settings.shared_confirmation_peers(group);
+        let snapshot = || {
+            self.db.pooled_registry_snapshot(
+                group,
+                &prepared,
+                allowed.clone(),
+                self.clock.unix_seconds(),
+                None,
+                &peers,
+            )
+        };
+        let learning = learner_features::enabled(&self.settings, group);
+        // An operator-listed destination takes precedence and never waits for the model.
+        let offer = if denied.is_empty() {
+            let registry = snapshot().await?;
+            let Some(candidate) = spam::profile_offer::candidate(&prepared, &registry) else {
+                return Ok(Decision::Verify);
+            };
+            if learning {
+                self.db
+                    .remember_join_destination(group, id, at, &candidate.destination)
+                    .await?;
+            }
+            let input = JudgeInput {
+                text: candidate.text,
+                ..Default::default()
+            };
+            let scope = digest(&format!("join-profile:{group}"));
+            // Reserve part of the gate deadline for the live membership and rights checks.
+            let verdict = match judge {
+                Some(judge) => timeout(
+                    Duration::from_secs(3),
+                    judge.assess_supplement(&input, Supplement::Profile { scope: &scope }),
+                )
+                .await
+                .ok(),
+                None => None,
+            };
+            if !self.settings.llm_ban_enabled_for(group) || !candidate.explicit_sale && !candidate.recruitment {
+                return Ok(Decision::Verify);
+            }
+            let strong = match &verdict {
+                Some(outcome @ JudgeOutcome::Verdict { provider, p_spam })
+                    if provider == crate::judge::gemini::NAME
+                        && (self.settings.llm_review_threshold..=1.0).contains(p_spam) =>
+                {
+                    moderation::strong_decision(&self.settings, outcome)
+                }
+                Some(JudgeOutcome::Refused { .. } | JudgeOutcome::NoOpinion { .. }) | None
+                    if candidate.explicit_sale =>
+                {
+                    false
+                }
+                _ => return Ok(Decision::Verify),
+            };
+            Some((candidate.destination, candidate.explicit_sale, strong))
+        } else {
+            None
+        };
         // Bypass cached administrator checks. Never let a lost permission or a
         // release during the lookup turn into a ban.
         let (rights, live) = tokio::join!(
@@ -80,26 +168,29 @@ impl Verifier {
         {
             return Ok(Decision::Verify);
         }
-        let allowed = ["botfather", "stickers", "gif", "vote", &self.bot.username]
-            .into_iter()
-            .chain(chat.username.as_deref())
-            .chain(user.username.as_deref())
-            .chain(profile.username.as_deref())
-            .chain(
-                profile.raw["active_usernames"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|v| v.as_str()),
-            )
-            .map(|s| s.trim_start_matches('@').to_ascii_lowercase())
-            .collect();
-        let registry = self
-            .db
-            .registry_snapshot(group, &prepared, allowed, self.clock.unix_seconds(), None)
-            .await?;
-        if denied.into_iter().any(|destination| !registry.exempts(destination)) {
-            return Ok(Decision::Ban);
+        let current = snapshot().await?;
+        if let Some((destination, explicit_sale, strong)) = offer {
+            if current.exempts(&prepared.destinations[0]) {
+                return Ok(Decision::Verify);
+            }
+            if strong
+                && (explicit_sale
+                    || current.confirmed_destinations.contains(&destination)
+                        && self
+                            .db
+                            .confirmed_profile_destination(group, id, self.clock.unix_seconds(), &destination, &peers)
+                            .await?
+                    || learning
+                        && self
+                            .db
+                            .known_join_destination(group, id, at, &destination, &peers)
+                            .await?)
+            {
+                return Ok(Decision::Ban { denied: false });
+            }
+            return Ok(Decision::Review { sale: explicit_sale });
+        } else if denied.into_iter().any(|destination| !current.exempts(destination)) {
+            return Ok(Decision::Ban { denied: true });
         }
         Ok(Decision::Verify)
     }
@@ -111,10 +202,11 @@ impl Verifier {
         chat: &Chat,
         user: &User,
         at: i64,
+        judge: Option<&dyn Judge>,
         restore: Option<&str>,
         gate: Option<&Session>,
     ) -> Result<bool, VerifierError> {
-        match timeout(CHECK_TIMEOUT, self.assess_join_profile(chat, user, at)).await {
+        let decision = match timeout(CHECK_TIMEOUT, self.assess_join_profile(chat, user, at, judge)).await {
             Ok(Ok(Decision::Verify)) | Err(_) => return Ok(false),
             Ok(Ok(Decision::Changed)) => {
                 if let Some(gate) = gate {
@@ -132,42 +224,47 @@ impl Verifier {
                 tracing::warn!(chat_id=chat.id, user_id=user.id, %error, "profile gate unavailable");
                 return Ok(false);
             }
-            Ok(Ok(Decision::Ban)) => {}
-        }
+            Ok(Ok(decision)) => decision,
+        };
+        let denied = matches!(decision, Decision::Ban { denied: true });
+        let reason = if denied { DENIED } else { "profile_ban" };
         let (group, id) = (chat.id, user.id);
         let sid = match gate {
             Some(gate) => gate.sid.clone(),
             None => random_token::<18>()?,
         };
         let name = user_name(user);
+        let intent = NewSession {
+            sid: &sid,
+            kind: "direct",
+            chat_id: group,
+            chat_title: chat.title.as_deref().unwrap_or_default(),
+            user_id: id,
+            user_name: &name,
+            now: at,
+            expires_at: self.clock.unix_seconds().saturating_add(RECHECK_SECS),
+            query_id: None,
+            user_chat_id: None,
+            restore_perms: restore,
+        };
+        if let Decision::Review { sale } = decision {
+            return Ok(self.request_profile_review(intent, gate, sale).await?);
+        }
         {
             let state = self.raid_chat(group);
             let _joins = state.joins.lock().await;
             if self.db.active_raid(group).await?.is_some() {
                 return Ok(false);
             }
-            let intent = NewSession {
-                sid: &sid,
-                kind: "direct",
-                chat_id: group,
-                chat_title: chat.title.as_deref().unwrap_or_default(),
-                user_id: id,
-                user_name: &name,
-                now: at,
-                expires_at: self.clock.unix_seconds().saturating_add(RECHECK_SECS),
-                query_id: None,
-                user_chat_id: None,
-                restore_perms: restore,
-            };
             if gate.is_some() {
                 if !self
                     .db
-                    .claim_profile_gate(&sid, at, self.clock.unix_seconds(), intent.expires_at)
+                    .claim_profile_gate(&sid, at, self.clock.unix_seconds(), intent.expires_at, reason)
                     .await?
                 {
                     return Ok(false);
                 }
-            } else if let Err(error) = self.db.create_session_with_reason(intent, PENDING, Some(DENIED)).await {
+            } else if let Err(error) = self.db.create_session_with_reason(intent, PENDING, Some(reason)).await {
                 tracing::warn!(chat_id=group, user_id=id, %error, "profile ban intent unavailable");
                 return Ok(false);
             }
@@ -192,7 +289,7 @@ impl Verifier {
                 if let Some(gate) = gate {
                     self.delete_prompt(gate).await;
                 }
-                self.profile_notice(group, id, false).await;
+                self.profile_notice(group, id, false, denied).await;
                 // Membership can prove a ban exists but cannot identify who issued it.
                 if self.bot.get_chat_member(group, id).await.is_ok_and(|m| {
                     m.user.id == id && m.user.raw["is_bot"] == false && m.status == "kicked" && m.until_date == Some(0)
@@ -206,17 +303,274 @@ impl Verifier {
         if let Some(gate) = gate {
             self.delete_prompt(gate).await;
         }
-        self.confirm_profile_ban(&sid, group, user, at).await?;
+        self.confirm_profile_ban(&sid, group, user, at, denied).await?;
         Ok(true)
     }
 
-    async fn profile_notice(&self, group: i64, id: i64, confirmed: bool) {
+    async fn request_profile_review(
+        &self,
+        intent: NewSession<'_>,
+        gate: Option<&Session>,
+        sale: bool,
+    ) -> Result<bool, DbError> {
+        let (chat, user, sid) = (intent.chat_id, intent.user_id, intent.sid);
+        let Some(admin) = self.settings.admin_chat_id.filter(|&id| id != 0 && id != chat) else {
+            return Ok(false);
+        };
+        let now = self.clock.unix_seconds();
+        let claim = {
+            let state = self.raid_chat(chat);
+            let _joins = state.joins.lock().await;
+            if self.db.active_raid(chat).await?.is_some() {
+                return Ok(false);
+            }
+            if gate.is_none() {
+                self.db.create_session(intent).await?;
+            }
+            self.db
+                .begin_review(
+                    sid,
+                    ReviewRequest {
+                        reason: REVIEW,
+                        flags: &[],
+                        now,
+                        manual: false,
+                        limit: self.settings.review_cards_per_chat_per_10min,
+                        timeout: self.settings.review_timeout,
+                    },
+                )
+                .await?
+        };
+        if claim == ReviewClaim::Started {
+            let text = texts::profile_review_card(chat, user, sale, self.settings.review_timeout);
+            let action = |key| super::ButtonAction::CallbackData(format!("g:{key}:bio:{sid}"));
+            let markup = super::InlineKeyboardMarkup {
+                inline_keyboard: vec![vec![
+                    super::button(texts::JOIN_REVIEW_RELEASE, action("p")),
+                    super::button(texts::JOIN_REVIEW_BAN, action("k")),
+                ]],
+            };
+            if let Ok(card) = self
+                .bot
+                .send_message(admin, &text, super::prompt_options(&markup))
+                .await
+                && card.chat.id == admin
+                && card.message_id > 0
+            {
+                // The source prompt and headquarters card belong to different chats.
+                let binding = [
+                    REVIEW.to_owned(),
+                    admin.to_string(),
+                    card.message_id.to_string(),
+                    intent.now.to_string(),
+                ];
+                if self
+                    .db
+                    .transition(
+                        sid,
+                        Transition {
+                            allowed_from: &["review"],
+                            flags: Some(&binding),
+                            ..Transition::to("review")
+                        },
+                    )
+                    .await?
+                {
+                    if let Some(gate) = gate {
+                        self.delete_prompt(gate).await;
+                    }
+                    return Ok(true);
+                }
+            }
+        }
+        if let Some(gate) = gate {
+            if claim == ReviewClaim::Started {
+                self.db
+                    .resume_profile_gate(sid, gate.created_at, gate.expires_at, false)
+                    .await?;
+            }
+        } else {
+            // The caller creates a fresh PoW session with its full timeout.
+            self.db
+                .transition(
+                    sid,
+                    super::transition_at("cancelled", now, "profile_review_unavailable"),
+                )
+                .await?;
+        }
+        Ok(false)
+    }
+
+    pub(crate) async fn profile_review_action(
+        &self,
+        sid: &str,
+        query: &CallbackQuery,
+        approve: bool,
+    ) -> Result<&'static str, DbError> {
+        let Some(card) = query.message.as_ref() else {
+            return Ok(texts::SESSION_GONE);
+        };
+        let Some(session) = self.db.get_session(sid).await?.filter(Session::profile_review) else {
+            return Ok(texts::SESSION_GONE);
+        };
+        let (chat, user) = (session.chat_id, session.user_id);
+        let _guard = self.user_lock(chat, user).await;
+        let Some(session) = self
+            .db
+            .active_session(chat, user)
+            .await?
+            .filter(|s| s.sid == sid && s.profile_review())
+        else {
+            return Ok(texts::SESSION_GONE);
+        };
+        let Some((admin, message, joined)) = review_binding(&session) else {
+            return Ok(texts::SESSION_GONE);
+        };
+        if !self.settings.llm_bio_enabled_for(chat)
+            || !self.settings.llm_ban_enabled_for(chat)
+            || self.settings.admin_chat_id != Some(admin)
+            || card.chat.id != admin
+            || card.message_id != message
+            || session.expires_at <= self.clock.unix_seconds()
+            || self.db.get_member(chat, user).await?.and_then(|m| m.joined_at) != Some(joined)
+        {
+            return Ok(texts::SESSION_GONE);
+        }
+        let actor = &query.from;
+        if actor.id == user || actor.raw["is_bot"] != false || !self.gate_moderator(chat, actor).await {
+            return Ok(texts::group(self.settings.group_language_for(chat)).admin_only);
+        }
+        let Ok(live) = self.bot.get_chat_member(chat, user).await else {
+            return Ok(texts::SESSION_GONE);
+        };
+        if live.user.id != user
+            || live.user.raw["is_bot"] != false
+            || !muted(&live)
+            || session.expires_at <= self.clock.unix_seconds()
+        {
+            return Ok(texts::SESSION_GONE);
+        }
+        let result = if approve {
+            if !self.finalize_pass_locked(&session, None, Some(actor), true).await? {
+                return Ok(texts::SESSION_GONE);
+            }
+            if self.db.verification_action_unapplied(chat, user, sid).await? {
+                texts::PROFILE_RELEASE_QUEUED
+            } else {
+                texts::DONE
+            }
+        } else {
+            let now = self.clock.unix_seconds();
+            if self.db.join_rule_exempt(chat, user, joined).await?
+                || !self
+                    .db
+                    .claim_profile_gate(sid, joined, now, now.saturating_add(RECHECK_SECS), "profile_manual")
+                    .await?
+            {
+                return Ok(texts::SESSION_GONE);
+            }
+            match self.bot.ban_and_revoke(chat, user).await {
+                Ok(true) => {
+                    let at = self.clock.unix_seconds();
+                    self.db
+                        .record_ban(
+                            chat,
+                            user,
+                            &user_name(&live.user),
+                            live.user.username.as_deref(),
+                            at,
+                            Some(actor.id),
+                        )
+                        .await?;
+                    self.finish_profile_intent(sid, "failed", &format!("admin:{}", actor.id))
+                        .await?;
+                    self.capture_gate(&session, at, learner_features::Event::Outcome("admin_kick"))
+                        .await;
+                    self.purge_profile_posts(chat, user, joined).await?;
+                    texts::DONE
+                }
+                Ok(false)
+                | Err(TgError {
+                    code: 400 | 403 | 429, ..
+                }) => {
+                    self.db
+                        .transition(
+                            sid,
+                            Transition {
+                                allowed_from: &[PENDING],
+                                reason: Some(REVIEW),
+                                expires_at: Some(session.expires_at),
+                                ..Transition::to("review")
+                            },
+                        )
+                        .await?;
+                    return Ok(texts::JOIN_REVIEW_DECLINED);
+                }
+                Err(_) => texts::JOIN_REVIEW_UNKNOWN,
+            }
+        };
+        safe(
+            self.bot.edit_message_text(admin, message, result, None),
+            "close profile review",
+        )
+        .await;
+        Ok(result)
+    }
+
+    pub(super) async fn expire_profile_review(&self, session: &Session) -> Result<(), DbError> {
+        let (chat, user) = (session.chat_id, session.user_id);
+        if !self.settings.chat_allowed(chat) || self.db.active_raid(chat).await?.is_some() {
+            return Ok(());
+        }
+        let Ok(member) = self.bot.get_chat_member(chat, user).await else {
+            return Ok(());
+        };
+        if member.user.id != user || member.user.raw["is_bot"] != false {
+            return Ok(());
+        }
+        if !muted(&member) {
+            if matches!(
+                member.status.as_str(),
+                "left" | "kicked" | "administrator" | "creator" | "member" | "restricted"
+            ) {
+                self.db
+                    .transition(
+                        &session.sid,
+                        super::transition_at("cancelled", self.clock.unix_seconds(), "profile_changed"),
+                    )
+                    .await?;
+            }
+            return Ok(());
+        }
+        if let Some((admin, card, _)) = review_binding(session)
+            && self.settings.admin_chat_id == Some(admin)
+        {
+            safe(self.bot.delete_message(admin, card), "expire profile review").await;
+        }
+        let now = self.clock.unix_seconds();
+        if self
+            .db
+            .resume_profile_gate(
+                &session.sid,
+                now,
+                now.saturating_add(self.settings.verify_timeout),
+                true,
+            )
+            .await?
+        {
+            self.send_direct_prompt(session.chat_id, session.user_id, &session.user_name, &session.sid, None)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn profile_notice(&self, group: i64, id: i64, confirmed: bool, denied: bool) {
         if let Some(admin) = self
             .settings
             .admin_chat_id
             .filter(|&admin| admin != 0 && admin != group)
         {
-            let text = texts::profile_decision_notice(group, id, confirmed);
+            let text = texts::profile_decision_notice(group, id, confirmed, denied);
             safe(
                 self.bot.send_message(admin, &text, Default::default()),
                 "profile ban notice",
@@ -238,7 +592,14 @@ impl Verifier {
         Ok(())
     }
 
-    async fn confirm_profile_ban(&self, sid: &str, chat: i64, user: &User, at: i64) -> Result<(), DbError> {
+    async fn confirm_profile_ban(
+        &self,
+        sid: &str,
+        chat: i64,
+        user: &User,
+        at: i64,
+        denied: bool,
+    ) -> Result<(), DbError> {
         self.db
             .record_ban(
                 chat,
@@ -249,9 +610,14 @@ impl Verifier {
                 None,
             )
             .await?;
-        self.finish_profile_intent(sid, "failed", DENIED).await?;
-        self.profile_notice(chat, user.id, true).await;
-        let posts = self.db.user_messages(chat, user.id, at, 100).await?;
+        self.finish_profile_intent(sid, "failed", if denied { DENIED } else { "profile_ban" })
+            .await?;
+        self.profile_notice(chat, user.id, true, denied).await;
+        self.purge_profile_posts(chat, user.id, at).await
+    }
+
+    async fn purge_profile_posts(&self, chat: i64, user: i64, at: i64) -> Result<(), DbError> {
+        let posts = self.db.user_messages(chat, user, at, 100).await?;
         if !posts.is_empty() && safe(self.bot.delete_messages(chat, &posts), "purge profile spam").await == Some(true) {
             self.db.forget_messages(chat, &posts).await?;
         }
@@ -274,7 +640,11 @@ impl Verifier {
         };
         if joining
             && event.date <= last.created_at
-            && (last.status == PENDING || matches!(last.reason.as_deref(), Some("profile_ban_unconfirmed" | DENIED)))
+            && (last.status == PENDING
+                || matches!(
+                    last.reason.as_deref(),
+                    Some("profile_ban_unconfirmed" | "profile_ban" | DENIED)
+                ))
         {
             return Ok(true);
         }

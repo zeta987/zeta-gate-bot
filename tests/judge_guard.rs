@@ -14,7 +14,7 @@ use zeta_gate::judge::combine::{Fallback, Single};
 use zeta_gate::judge::gemini::Gemini;
 use zeta_gate::judge::guard::{Guard, Limits};
 use zeta_gate::judge::openai::OpenAi;
-use zeta_gate::judge::{Cuts, Judge, JudgeInput, JudgeOutcome};
+use zeta_gate::judge::{Cuts, Judge, JudgeInput, JudgeOutcome, Supplement};
 
 const DAY: u64 = 86_400;
 /// 2026-12-04T10:00:00Z.
@@ -153,6 +153,208 @@ async fn closing_server() -> String {
         }
     });
     format!("http://{address}")
+}
+
+#[tokio::test]
+async fn a_text_only_judge_abstains_on_supplements() {
+    struct TextOnly;
+    impl Judge for TextOnly {
+        fn assess<'a>(&'a self, _: &'a JudgeInput) -> zeta_gate::judge::provider::BoxFuture<'a, JudgeOutcome> {
+            panic!("a supplement reached the text-only path")
+        }
+    }
+    no_opinion(TextOnly.assess_offer(&input("offer"), "group-a").await);
+    no_opinion(
+        TextOnly
+            .assess_supplement(&input("bio"), Supplement::Profile { scope: "local" })
+            .await,
+    );
+}
+
+#[tokio::test]
+async fn offers_ignore_ordinary_cache_and_require_the_same_scope_and_complete_evidence() {
+    let h = Harness::new(100, 2_000).await;
+    let high = gemini_server(ResponseTemplate::new(200).set_body_json(gemini_body(0.99))).await;
+    let low = gemini_server(ResponseTemplate::new(200).set_body_json(gemini_body(0.03))).await;
+    let shadow = Single::new(h.gemini(&high.uri()));
+    let judge = Single::new(h.gemini(&low.uri()));
+    let message = input(&format!("{BODY}\n私聊 @example_seller"));
+    // Same provider, model and database, with a previous high ordinary verdict.
+    assert_eq!(p_of(&shadow.assess(&message).await), 0.99);
+    no_opinion(judge.assess_offer(&message, "").await);
+    assert_eq!(p_of(&judge.assess_offer(&message, "group-b").await), 0.03);
+    assert_eq!(p_of(&shadow.assess_offer(&message, "group-a").await), 0.99);
+    assert_eq!(p_of(&judge.assess_offer(&message, "group-a").await), 0.99);
+    assert_eq!(p_of(&judge.assess_offer(&message, "group-b").await), 0.03);
+    assert_eq!(p_of(&judge.assess(&message).await), 0.99);
+    assert_eq!((hits(&high).await, hits(&low).await), (2, 1));
+    // Neither scope nor cache namespace belongs in the wire request.
+    let requests = high.received_requests().await.unwrap();
+    assert_eq!(requests[0].body, requests[1].body);
+    assert_eq!(requests[0].body, low.received_requests().await.unwrap()[0].body);
+
+    for variant in [
+        JudgeInput {
+            group_messages: 2,
+            ..message.clone()
+        },
+        JudgeInput {
+            hours_since_join: None,
+            ..message.clone()
+        },
+        JudgeInput {
+            previous_text: Some("before".into()),
+            ..message.clone()
+        },
+        JudgeInput {
+            destinations: vec!["example_seller".into()],
+            ..message.clone()
+        },
+        input(&format!("{BODY}\n私聊 @example_shop")),
+        input(&message.text.to_lowercase()),
+    ] {
+        assert_eq!(p_of(&judge.assess_offer(&variant, "group-a").await), 0.03);
+    }
+    assert_eq!(hits(&low).await, 7);
+}
+
+#[tokio::test]
+async fn offer_fallback_is_also_scoped_and_shares_the_daily_cap() {
+    let h = Harness::new(6, 2_000).await;
+    let high = openai_server(ResponseTemplate::new(200).set_body_json(openai_body(0.99))).await;
+    let primary = gemini_server(ResponseTemplate::new(503)).await;
+    let secondary = openai_server(ResponseTemplate::new(200).set_body_json(openai_body(0.04))).await;
+    let message = input("出售官 key 私訊 @example_seller");
+    let shadow = Single::new(h.openai(&high.uri()));
+    assert_eq!(p_of(&shadow.assess(&message).await), 0.99);
+    let judge = Fallback::new(h.gemini(&primary.uri()), h.openai(&secondary.uri()));
+    no_opinion(judge.assess_offer(&message, "").await);
+    for scope in ["group-a", "group-a", "group-b"] {
+        let verdict = judge.assess_offer(&message, scope).await;
+        assert_eq!(p_of(&verdict), 0.04);
+        assert!(matches!(verdict, JudgeOutcome::Verdict { provider, .. } if provider == "openai"));
+    }
+    assert_eq!(
+        no_opinion(judge.assess_offer(&message, "group-c").await),
+        "gemini: daily call cap reached"
+    );
+    assert_eq!((hits(&primary).await, hits(&secondary).await), (3, 2));
+    assert_eq!(h.usage().await, [("gemini".to_owned(), 3), ("openai".to_owned(), 3)]);
+    let plain = high.received_requests().await.unwrap();
+    for request in secondary.received_requests().await.unwrap() {
+        assert_eq!(request.body, plain[0].body);
+    }
+}
+
+#[tokio::test]
+async fn supplements_cache_only_exact_scoped_evidence_and_share_the_text_budget() {
+    let h = Harness::new(10, 2_000).await;
+    let server = gemini_server(ResponseTemplate::new(200).set_body_json(gemini_body(0.97))).await;
+    let judge = Single::new(h.gemini(&server.uri()));
+    let message = input(&format!("{BODY}\n私聊"));
+    let profile = Supplement::Profile { scope: "group-a" };
+    let media = |scope, mime_type, bytes| Supplement::Media {
+        scope,
+        mime_type,
+        bytes,
+    };
+    let photo = media("group-a", "image/jpeg", b"abc");
+    assert_eq!(p_of(&judge.assess(&message).await), 0.97);
+    for supplement in [
+        profile,
+        Supplement::Profile { scope: "group-b" },
+        photo,
+        media("group-b", "image/jpeg", b"abc"),
+        media("group-a", "image/jpeg", b"xyz"),
+        media("group-a", "image/png", b"abc"),
+    ] {
+        assert_eq!(p_of(&judge.assess_supplement(&message, supplement).await), 0.97);
+    }
+    assert_eq!(hits(&server).await, 7);
+    let mut changed = message.clone();
+    changed.group_messages += 1;
+    assert_eq!(p_of(&judge.assess_supplement(&changed, profile).await), 0.97);
+    changed.previous_text = Some("previous".into());
+    assert_eq!(p_of(&judge.assess_supplement(&changed, profile).await), 0.97);
+    let last_line = input(&format!("{BODY}\n私訊"));
+    assert_eq!(p_of(&judge.assess_supplement(&last_line, photo).await), 0.97);
+    assert_eq!(hits(&server).await, 10);
+    for supplement in [profile, photo] {
+        assert_eq!(p_of(&judge.assess_supplement(&message, supplement).await), 0.97);
+        let exhausted = judge.assess_supplement(&input("new"), supplement).await;
+        assert_eq!(no_opinion(exhausted), "gemini: daily call cap reached");
+    }
+    assert_eq!(
+        no_opinion(judge.assess(&input("new")).await),
+        "gemini: daily call cap reached"
+    );
+    assert_eq!(h.usage().await, [("gemini".to_owned(), 10)]);
+    assert_eq!(hits(&server).await, 10);
+}
+
+#[tokio::test]
+async fn supplements_reject_unsupported_inputs_without_spending_budget_or_using_openai() {
+    let h = Harness::new(100, 2_000).await;
+    let google = gemini_server(ResponseTemplate::new(503)).await;
+    let openai = openai_server(ResponseTemplate::new(200).set_body_json(openai_body(0.9))).await;
+    let single = Single::new(h.openai(&openai.uri()));
+    let reverse = Fallback::new(h.openai(&openai.uri()), h.gemini(&google.uri()));
+    let judge = Fallback::new(h.gemini(&google.uri()), h.openai(&openai.uri()));
+    let message = input("example");
+    let scope = "local";
+    let profile = Supplement::Profile { scope };
+    let photo = Supplement::Media {
+        scope,
+        mime_type: "image/jpeg",
+        bytes: b"abc",
+    };
+    for supplement in [profile, photo] {
+        no_opinion(single.assess_supplement(&message, supplement).await);
+        no_opinion(reverse.assess_supplement(&message, supplement).await);
+    }
+    for supplement in [
+        Supplement::Profile { scope: "" },
+        Supplement::Media {
+            scope,
+            mime_type: "image/jpeg",
+            bytes: b"",
+        },
+        Supplement::Media {
+            scope,
+            mime_type: "application/pdf",
+            bytes: b"abc",
+        },
+    ] {
+        no_opinion(judge.assess_supplement(&message, supplement).await);
+    }
+    assert!(h.usage().await.is_empty());
+    assert_eq!((hits(&google).await, hits(&openai).await), (0, 0));
+    for supplement in [profile, photo, profile, photo, profile] {
+        assert_eq!(
+            no_opinion(judge.assess_supplement(&message, supplement).await),
+            "gemini: http 503"
+        );
+    }
+    assert_eq!(
+        no_opinion(judge.assess_supplement(&message, photo).await),
+        "gemini: breaker open"
+    );
+    assert_eq!((hits(&google).await, hits(&openai).await), (5, 0));
+    // Ordinary text still uses the same primary breaker and its own fallback.
+    assert_eq!(p_of(&judge.assess(&message).await), 0.9);
+    assert_eq!((hits(&google).await, hits(&openai).await), (5, 1));
+}
+
+#[tokio::test]
+async fn supplements_use_the_guard_timeout() {
+    let h = Harness::new(1, 100).await;
+    let server = gemini_server(ResponseTemplate::new(503).set_delay(Duration::from_secs(2))).await;
+    let judge = Single::new(h.gemini(&server.uri()));
+    let result = judge
+        .assess_supplement(&input("bio"), Supplement::Profile { scope: "local" })
+        .await;
+    assert_eq!(no_opinion(result), "gemini: timeout");
+    assert_eq!(h.usage().await, [("gemini".to_owned(), 1)]);
 }
 
 #[tokio::test]

@@ -15,7 +15,7 @@ const POST_LEAVE_WINDOW: i64 = 10;
 pub(super) const CASE_RETENTION: i64 = 30 * 86400;
 
 pub(super) const CARRIER_ONLY_CASE: &str =
-    "EXISTS(SELECT 1 FROM json_each(c.reasons) AS r WHERE r.value->>'code'='carrier_only')";
+    "EXISTS(SELECT 1 FROM json_each(c.reasons) AS r WHERE r.value->>'code' IN ('carrier_only','media_only'))";
 pub(super) const PROFILE_POINTER_ONLY_CASE: &str = "(c.state='open' AND EXISTS(SELECT 1 FROM json_each(c.reasons) AS r
         WHERE r.value->>'code'='profile_pointer_review_only'))";
 
@@ -133,7 +133,9 @@ pub struct Case {
 
 impl Case {
     pub(crate) fn is_carrier_only(&self) -> bool {
-        self.reasons.iter().any(|reason| reason.code == "carrier_only")
+        self.reasons
+            .iter()
+            .any(|reason| matches!(reason.code.as_str(), "carrier_only" | "media_only"))
     }
 
     fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {

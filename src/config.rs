@@ -168,6 +168,9 @@ pub struct Settings {
     profile_attribution_test_chat_id: Option<i64>,
     pub llm_mode: LlmMode,
     pub llm_provider: LlmProvider,
+    pub llm_bio_chats: BTreeSet<i64>,
+    pub llm_media_chats: BTreeSet<i64>,
+    pub llm_ban_chats: BTreeSet<i64>,
     pub llm_combine: LlmCombine,
     /// Asked only when the primary times out, fails in transport, or answers 5xx or 429.
     pub llm_fallback_provider: Option<LlmProvider>,
@@ -311,6 +314,29 @@ impl Settings {
                 .contains(&crate::gate::verifier::digest(&format!("gate-bio-v1:{destination}")))
     }
 
+    fn gemini_enabled_for(&self, chat_id: i64, chats: &BTreeSet<i64>) -> bool {
+        chats.contains(&chat_id)
+            && self.chat_allowed(chat_id)
+            && self.moderation_mode_for(chat_id) != ModerationMode::Off
+            && self.llm_provider == LlmProvider::Gemini
+            && self.llm_mode != LlmMode::Off
+            && self.admin_chat_id.is_some_and(|admin| admin != 0 && admin != chat_id)
+    }
+
+    pub fn llm_bio_enabled_for(&self, chat_id: i64) -> bool {
+        self.account_scan && self.gemini_enabled_for(chat_id, &self.llm_bio_chats)
+    }
+
+    pub fn llm_media_enabled_for(&self, chat_id: i64) -> bool {
+        self.gemini_enabled_for(chat_id, &self.llm_media_chats)
+    }
+
+    pub fn llm_ban_enabled_for(&self, chat_id: i64) -> bool {
+        self.llm_mode == LlmMode::Assist
+            && self.moderation_mode_for(chat_id) == ModerationMode::Enforce
+            && self.gemini_enabled_for(chat_id, &self.llm_ban_chats)
+    }
+
     pub fn moderation_mode_for(&self, chat_id: i64) -> ModerationMode {
         self.moderation_mode_overrides
             .get(&chat_id)
@@ -438,6 +464,22 @@ impl Settings {
             .filter(|part| !part.is_empty())
             .map(|part| integer("ALLOWED_CHAT_IDS", part))
             .collect::<Result<_, _>>()?;
+        let llm_chats = |name| -> Result<BTreeSet<i64>, SettingsError> {
+            let raw = lookup(name)?.unwrap_or_default();
+            if raw.trim().is_empty() {
+                return Ok(BTreeSet::new());
+            }
+            raw.split(',')
+                .map(|part| {
+                    parse_decimal_i64(part)
+                        .filter(|&id| id < 0)
+                        .ok_or(SettingsError::Invalid {
+                            name,
+                            expected: "comma-separated negative chat IDs",
+                        })
+                })
+                .collect()
+        };
         let admin_chat_id = optional("ADMIN_CHAT_ID")?
             .map(|value| integer("ADMIN_CHAT_ID", &value))
             .transpose()?;
@@ -625,6 +667,9 @@ impl Settings {
                 "off, shadow or assist",
             )?,
             llm_provider,
+            llm_bio_chats: llm_chats("LLM_BIO_CHAT_IDS")?,
+            llm_media_chats: llm_chats("LLM_MEDIA_CHAT_IDS")?,
+            llm_ban_chats: llm_chats("LLM_BAN_CHAT_IDS")?,
             llm_combine: mode(
                 "LLM_COMBINE",
                 optional("LLM_COMBINE")?,
@@ -1341,6 +1386,74 @@ mod tests {
     }
 
     #[test]
+    fn llm_feature_lists_require_explicit_negative_ids() {
+        for key in ["LLM_BIO_CHAT_IDS", "LLM_MEDIA_CHAT_IDS", "LLM_BAN_CHAT_IDS"] {
+            for invalid in ["*", "0", "42", "-1001,*", "-1001,0", "-1001,, -1002", "-1001,"] {
+                assert!(matches!(
+                    load(&[(key, invalid)]),
+                    Err(SettingsError::Invalid { name, .. }) if name == key
+                ));
+            }
+        }
+        let settings = load(&[
+            ("ADMIN_CHAT_ID", "42"),
+            ("LLM_MODE", "assist"),
+            ("MODERATION_MODE", "enforce"),
+            ("LLM_BIO_CHAT_IDS", " -1001, -1002 "),
+            ("LLM_MEDIA_CHAT_IDS", "-1002"),
+            ("LLM_BAN_CHAT_IDS", "-1003"),
+        ])
+        .unwrap();
+        assert!(settings.llm_bio_enabled_for(-1001));
+        assert!(!settings.llm_media_enabled_for(-1001));
+        assert!(settings.llm_bio_enabled_for(-1002));
+        assert!(settings.llm_media_enabled_for(-1002));
+        assert!(!settings.llm_ban_enabled_for(-1002));
+        assert!(!settings.llm_bio_enabled_for(-1003));
+        assert!(settings.llm_ban_enabled_for(-1003));
+    }
+
+    #[test]
+    fn llm_features_respect_effective_modes_and_admin_boundaries() {
+        let base = [
+            ("LLM_MODE", "assist"),
+            ("MODERATION_MODE", "off"),
+            ("MODERATION_MODE_OVERRIDES", "-1001:enforce"),
+            ("ADMIN_CHAT_ID", "-2001"),
+            ("LLM_BIO_CHAT_IDS", "-1001"),
+            ("LLM_MEDIA_CHAT_IDS", "-1001"),
+            ("LLM_BAN_CHAT_IDS", "-1001"),
+        ];
+        for (key, value, expected) in [
+            ("LLM_PROVIDER", "gemini", [true; 3]),
+            ("LLM_PROVIDER", "openai", [false; 3]),
+            ("LLM_MODE", "off", [false; 3]),
+            ("LLM_MODE", "shadow", [true, true, false]),
+            ("ACCOUNT_SCAN", "false", [false, true, true]),
+            ("ADMIN_CHAT_ID", "", [false; 3]),
+            ("ADMIN_CHAT_ID", "0", [false; 3]),
+            ("ADMIN_CHAT_ID", "-1001", [false; 3]),
+            ("ALLOWED_CHAT_IDS", "-1002", [false; 3]),
+            ("MODERATION_MODE_OVERRIDES", "-1001:off", [false; 3]),
+            ("MODERATION_MODE_OVERRIDES", "-1001:shadow", [true, true, false]),
+            ("MODERATION_MODE_OVERRIDES", "-1001:confirmed", [true, true, false]),
+        ] {
+            let mut pairs = vec![(key, value)];
+            pairs.extend(base);
+            let settings = load(&pairs).unwrap();
+            assert_eq!(
+                [
+                    settings.llm_bio_enabled_for(-1001),
+                    settings.llm_media_enabled_for(-1001),
+                    settings.llm_ban_enabled_for(-1001),
+                ],
+                expected,
+                "{key}={value}"
+            );
+        }
+    }
+
+    #[test]
     fn profile_attribution_targets_only_the_configured_shadow_chat() {
         assert!(!load(&[]).unwrap().is_profile_attribution_test_chat(-1001));
         assert!(
@@ -1558,6 +1671,9 @@ mod tests {
         assert!(settings.group_language_overrides.is_empty());
         assert_eq!(settings.admin_chat_id, None);
         assert_eq!(settings.llm_mode, LlmMode::Off);
+        assert!(settings.llm_bio_chats.is_empty());
+        assert!(settings.llm_media_chats.is_empty());
+        assert!(settings.llm_ban_chats.is_empty());
         assert_eq!(settings.llm_provider, LlmProvider::Gemini);
         assert_eq!(settings.llm_combine, LlmCombine::Single);
         assert_eq!(settings.llm_daily_calls, 300);

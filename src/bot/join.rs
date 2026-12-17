@@ -515,7 +515,7 @@ impl Dispatcher {
                     && new.status == "left";
                 if voluntary && chat.kind == "supergroup" && !user.is_bot {
                     self.db.record_voluntary_departure(chat.id, user.id, event.date).await?;
-                    self.moderate_departure(chat.id, user.id, event.date).await?;
+                    self.moderate_departure(chat, user.id, event.date).await?;
                 }
             }
             return Ok(());

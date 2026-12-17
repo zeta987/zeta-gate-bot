@@ -181,6 +181,122 @@ async fn weak_sales_signal_without_destination_gets_review_but_chatter_stays_qui
 }
 
 #[tokio::test]
+async fn review_and_completed_card_keep_the_source_group_and_author() {
+    let f = Fixture::open("shadow", true).await;
+    let mut post = message(101, SENDER, OFFER);
+    post["chat"]["title"] = json!("Example Group");
+    post["from"]["first_name"] = json!("Alice");
+    post["from"]["last_name"] = json!("Fixture");
+    f.dispatch("message", post).await;
+    let card = f.card();
+    let text = card["text"].as_str().unwrap();
+    assert!(text.contains(&format!("群組 Example Group <code>{CHAT}</code>")));
+    assert!(text.contains(&format!(
+        "對象 <a href=\"tg://user?id={SENDER}\">Alice Fixture</a> <code>{SENDER}</code>"
+    )));
+    let data = Fixture::callback_data(&card, ":legit");
+    let case = f.case_for(&data).await;
+    let mut click = callback(&data, ADMIN, CARD_CHAT, case.card_message_id.unwrap());
+    click["from"]["first_name"] = json!("Moderator");
+    click["message"]["chat"]["title"] = json!("Headquarters");
+    // Telegram sends the visible text, without the outbound HTML formatting.
+    let identity = format!("群組 Example Group {CHAT}\n對象 Alice Fixture {SENDER}");
+    click["message"]["text"] = json!(format!("審核\n{identity}"));
+    let calls = f.api.wire.calls().len();
+    f.dispatch("callback_query", click).await;
+    assert!(
+        !f.api.wire.calls()[calls..]
+            .iter()
+            .any(|(method, body)| { method == "getChat" || method == "getChatMember" && body["user_id"] == SENDER })
+    );
+    let edits = f.calls("editMessageText");
+    let completed = edits.last().unwrap()["text"].as_str().unwrap();
+    assert!(completed.contains(&identity));
+    assert!(!completed.contains("Moderator"));
+    assert!(!completed.contains("Headquarters"));
+}
+
+#[tokio::test]
+async fn legacy_review_completion_restores_source_names_and_preserves_evidence() {
+    let f = Fixture::open("shadow", true).await;
+    f.dispatch("message", message(101, SENDER, OFFER)).await;
+    let data = Fixture::callback_data(&f.card(), ":legit");
+    let case = f.case_for(&data).await;
+    let card_id = case.card_message_id.unwrap();
+    f.db.note_chat(CHAT, "Example & Group", NOW).await.unwrap();
+    f.db.record_join(CHAT, SENDER, NOW - 60, "join", None, "Alice <Fixture>")
+        .await
+        .unwrap();
+    let mut click = callback(&data, ADMIN, CARD_CHAT, card_id);
+    click["from"]["first_name"] = json!("Moderator");
+    click["message"]["chat"]["title"] = json!("Headquarters");
+    let heading = format!("🛡️ 廣告審核（影子模式） #{}", case.id);
+    click["message"]["text"] = json!(format!(
+        "{heading}\n群組 {CHAT}　訊息 101\n對象 {SENDER}　新成員　分數 6.0\n\n訊息\n<sample> & text"
+    ));
+    f.dispatch("callback_query", click).await;
+    assert_eq!(f.case_for(&data).await.state, "legit");
+    let edits = f.calls("editMessageText");
+    let edit = edits.last().unwrap();
+    assert_eq!(edit["chat_id"], CARD_CHAT);
+    assert_eq!(edit["message_id"], card_id);
+    let text = edit["text"].as_str().unwrap();
+    assert!(text.contains(&heading));
+    assert!(text.contains(&format!("群組 Example &amp; Group <code>{CHAT}</code>")));
+    assert!(text.contains(&format!(
+        "對象 <a href=\"tg://user?id={SENDER}\">Alice &lt;Fixture&gt;</a> <code>{SENDER}</code>"
+    )));
+    assert!(text.contains("訊息 <code>101</code>　新成員　分數 6.0\n\n訊息\n&lt;sample&gt; &amp; text"));
+    assert!(text.ends_with(&format!("<b>{}</b>", texts::DONE)));
+    assert!(!text.contains("Headquarters"));
+    assert!(!text.contains("Moderator"));
+}
+
+#[tokio::test]
+async fn legacy_card_at_a_former_headquarters_completes_without_new_identity_lookups() {
+    let f = Fixture::open("shadow", true).await;
+    f.dispatch("message", message(101, SENDER, OFFER)).await;
+    let data = Fixture::callback_data(&f.card(), ":legit");
+    let case = f.case_for(&data).await;
+    let card_id = case.card_message_id.unwrap();
+    f.db.set_case_card(case.id, CHANNEL, card_id).await.unwrap();
+    let mut click = callback(&data, ADMIN, CHANNEL, card_id);
+    let original = format!(
+        "🛡️ 廣告審核（影子模式） #{}\n群組 {CHAT}　訊息 101\n對象 {SENDER}　新成員　分數 6.0",
+        case.id
+    );
+    click["message"]["text"] = json!(original);
+    let before = f.api.wire.calls().len();
+    f.dispatch("callback_query", click).await;
+    assert_eq!(f.case_for(&data).await.state, "legit");
+    let calls = f.api.wire.calls();
+    assert!(
+        !calls[before..]
+            .iter()
+            .any(|(method, body)| { method == "getChat" || method == "getChatMember" && body["user_id"] == SENDER })
+    );
+    let edits = f.calls("editMessageText");
+    let edit = edits.last().unwrap();
+    assert_eq!(edit["chat_id"], CHANNEL);
+    assert_eq!(edit["message_id"], card_id);
+    assert_eq!(edit["text"], format!("{original}\n\n<b>{}</b>", texts::DONE));
+}
+
+#[tokio::test]
+async fn channel_card_uses_the_sender_chat_title_without_a_user_mention() {
+    let f = Fixture::open("shadow", true).await;
+    let mut post = message(101, SENDER, OFFER);
+    post["from"]["first_name"] = json!("Proxy Author");
+    post["sender_chat"] = json!({"id":CHANNEL,"type":"channel","title":"Example Channel"});
+    f.dispatch("message", post).await;
+    let card = f.card();
+    let text = card["text"].as_str().unwrap();
+    assert!(text.contains(&format!("對象 Example Channel <code>{CHANNEL}</code>")));
+    assert!(!text.contains("tg://user"));
+    assert!(!text.contains("Proxy Author"));
+}
+
+#[tokio::test]
 async fn opted_in_gemini_ban_revokes_and_cleans_up_indexed_posts() {
     let (f, judge) = setup("enforce", "assist", &[BAN], "gemini", 0.99).await;
     f.dispatch("message", message(101, SENDER, "嗨")).await;
@@ -263,7 +379,13 @@ async fn media_only_verdict_opens_review_without_punishment_or_repeat_evidence()
         f.dispatch("message", attachment(kind, mime, "b")).await;
         assert_eq!(*judge.media.lock().unwrap(), [(mime, bytes.to_vec())], "{kind}");
         assert_eq!(judge.text_calls.load(Ordering::Relaxed), 0);
-        assert!(f.card()["text"].as_str().unwrap().contains("https://t.me/c/123/101"));
+        let card = f.card();
+        let text = card["text"].as_str().unwrap();
+        assert!(text.contains("https://t.me/c/123/101"));
+        assert!(text.contains(&format!("群組 Test <code>{CHAT}</code>")));
+        assert!(text.contains(&format!(
+            "對象 <a href=\"tg://user?id={SENDER}\">Test</a> <code>{SENDER}</code>"
+        )));
         let case = f.case_for(&Fixture::callback_data(&f.card(), ":confirm")).await;
         assert_eq!((case.message_id, case.action.as_str()), (101, "review"));
         assert!(!f.db.recent_actionable(CHAT, SENDER, 102, NOW).await.unwrap());

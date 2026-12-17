@@ -243,6 +243,47 @@ impl Db {
         .await
     }
 
+    /// Source group title and target name for a delayed card. Either may be missing.
+    pub(crate) async fn card_names(&self, chat_id: i64, user_id: i64) -> Result<(String, String), DbError> {
+        self.call(move |conn| {
+            conn.query_row(
+                "SELECT c.title, s.chat_title, m.full_name, b.name, s.user_name, m.username, b.username
+                 FROM (SELECT ?1 AS chat_id, ?2 AS user_id)
+                 LEFT JOIN chats c USING(chat_id)
+                 LEFT JOIN members m USING(chat_id,user_id)
+                 LEFT JOIN bans b USING(chat_id,user_id)
+                 LEFT JOIN sessions s USING(chat_id,user_id)
+                 ORDER BY s.created_at DESC, s.rowid DESC LIMIT 1",
+                [chat_id, user_id],
+                |row| {
+                    let first = |columns: &[usize], id: i64| -> rusqlite::Result<String> {
+                        for &column in columns {
+                            if let Some(value) = row.get::<_, Option<String>>(column)? {
+                                let name = value.trim();
+                                // A channel ban can store the bare ID when Telegram gave no title.
+                                if !name.is_empty() && name.parse::<i64>().ok() != Some(id) {
+                                    return Ok(name.to_owned());
+                                }
+                            }
+                        }
+                        Ok(String::new())
+                    };
+                    let title = first(&[0, 1], chat_id)?;
+                    let mut name = first(&[2, 3, 4], user_id)?;
+                    if name.is_empty() {
+                        let username = first(&[5, 6], user_id)?;
+                        let handle = username.trim_start_matches('@');
+                        if !handle.is_empty() {
+                            name = format!("@{handle}");
+                        }
+                    }
+                    Ok((title, name))
+                },
+            )
+        })
+        .await
+    }
+
     /// Reserve a cooldown. Returns zero on success or the seconds remaining on the current reservation.
     pub async fn reserve_cooldown(&self, chat_id: i64, user_id: i64, seconds: i64, now: i64) -> Result<i64, DbError> {
         self.call(move |conn| {
@@ -523,5 +564,83 @@ impl Db {
             )
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Db;
+    use crate::db::NewSession;
+
+    const CHAT: i64 = -100111;
+    const OTHER: i64 = -100112;
+
+    #[tokio::test]
+    async fn card_names_never_borrow_from_another_chat_or_target() {
+        let db = Db::open(":memory:").await.unwrap();
+        db.note_chat(OTHER, "Other Group", 1).await.unwrap();
+        db.record_seen(OTHER, 42, Some("alice"), "Alice", 1).await.unwrap();
+        db.record_ban(CHAT, 43, "Bob", None, 1, None).await.unwrap();
+        assert_eq!(db.card_names(CHAT, 42).await.unwrap(), (String::new(), String::new()));
+        db.note_chat(CHAT, "  Example Group  ", 2).await.unwrap();
+        assert_eq!(
+            db.card_names(CHAT, 43).await.unwrap(),
+            ("Example Group".into(), "Bob".into())
+        );
+        db.record_ban(CHAT, -123, "-123", None, 3, None).await.unwrap();
+        assert_eq!(db.card_names(CHAT, -123).await.unwrap().1, "");
+    }
+
+    #[tokio::test]
+    async fn card_names_prefer_full_names_then_ban_names_then_handles() {
+        let db = Db::open(":memory:").await.unwrap();
+        db.note_chat(CHAT, " \t ", 1).await.unwrap();
+        db.record_seen(CHAT, 42, Some("alice"), " Alice ", 1).await.unwrap();
+        db.record_ban(CHAT, 42, "Ban Name", Some("example_seller"), 2, None)
+            .await
+            .unwrap();
+        assert_eq!(db.card_names(CHAT, 42).await.unwrap(), (String::new(), "Alice".into()));
+        db.record_seen(CHAT, 42, Some("alice"), "\u{3000}", 3).await.unwrap();
+        assert_eq!(db.card_names(CHAT, 42).await.unwrap().1, "Ban Name");
+        db.record_ban(CHAT, 42, " ", Some("example_seller"), 4, None)
+            .await
+            .unwrap();
+        assert_eq!(db.card_names(CHAT, 42).await.unwrap().1, "@alice");
+        db.record_seen(CHAT, 42, None, "", 5).await.unwrap();
+        assert_eq!(db.card_names(CHAT, 42).await.unwrap().1, "@example_seller");
+    }
+
+    #[tokio::test]
+    async fn card_names_fall_back_to_the_latest_session_of_this_member() {
+        let db = Db::open(":memory:").await.unwrap();
+        for (sid, now, user_name) in [("old", 1, "Old Name"), ("new", 2, "Alice")] {
+            db.create_session(NewSession {
+                sid,
+                kind: "direct",
+                chat_id: CHAT,
+                chat_title: "Example Group",
+                user_id: 42,
+                user_name,
+                now,
+                expires_at: now + 60,
+                query_id: None,
+                user_chat_id: None,
+                restore_perms: None,
+            })
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            db.card_names(CHAT, 42).await.unwrap(),
+            ("Example Group".into(), "Alice".into())
+        );
+        assert_eq!(db.card_names(OTHER, 42).await.unwrap(), (String::new(), String::new()));
+        assert_eq!(db.card_names(CHAT, 43).await.unwrap(), (String::new(), String::new()));
+        db.note_chat(CHAT, "Current Group", 3).await.unwrap();
+        db.record_ban(CHAT, 42, "Ban Name", None, 3, None).await.unwrap();
+        assert_eq!(
+            db.card_names(CHAT, 42).await.unwrap(),
+            ("Current Group".into(), "Ban Name".into())
+        );
     }
 }

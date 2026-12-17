@@ -286,7 +286,7 @@ async fn unrecordable_join_rule_ban_is_compensated_before_any_fallback() {
             assert_eq!(
                 alert["text"],
                 format!(
-                    "⚠️ 入群規則 #{rule} 在群組 <code>{CHAT}</code> 封鎖了 {}，但無法記錄也無法自動解除，請用 /unban {ACCOUNT} 手動處理。",
+                    "⚠️ 入群規則 #{rule} 已封鎖成員\n群組 Test <code>{CHAT}</code>\n對象 {} <code>{ACCOUNT}</code>\n無法記錄也無法自動解除，請用 /unban {ACCOUNT} 手動處理。",
                     texts::mention(ACCOUNT, "Test")
                 )
             );
@@ -556,6 +556,7 @@ async fn join_rule_notice_retries_once_at_retry_after_without_retrying_the_ban()
         let rule = seed_rule(&conn, IDENTITY_RULE, ACCOUNT, "active");
         fixture.start_join_rule_learner();
         let mut throttled = TgError::new(429, "fixture notice rate limit");
+        fixture.db.note_chat(CHAT, "Test", NOW).await.unwrap();
         throttled.retry_after = Some(35);
         fixture.api.wire.push_result("sendMessage", Err(throttled.clone()));
         if reject_retry {
@@ -574,6 +575,10 @@ async fn join_rule_notice_retries_once_at_retry_after_without_retrying_the_ban()
         assert_eq!(notices.len(), 2);
         assert_eq!(notices[0], notices[1]);
         assert_eq!(notices[1]["chat_id"], CARD_CHAT);
+        assert!(notices[1]["text"].as_str().unwrap().contains(&format!(
+            "群組 Test <code>{CHAT}</code>\n對象 {} <code>{ACCOUNT}</code>",
+            texts::mention(ACCOUNT, "Test")
+        )));
         let payload = format!("ju:{rule}:{CHAT}:{ACCOUNT}");
         assert_eq!(Fixture::callback_data(&notices[1], &payload), payload);
         let bulk_payload = format!("jb:{rule}");

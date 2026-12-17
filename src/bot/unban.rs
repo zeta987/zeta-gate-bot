@@ -191,19 +191,23 @@ impl Dispatcher {
                 return Ok(());
             };
             let ban = prefix == "jx:b:";
-            let failure = if ban {
-                self.ban_from_join_review(row.ban, query.from.id).await
+            let (failure, name) = if ban {
+                (self.ban_from_join_review(row.ban, query.from.id).await, String::new())
             } else {
-                let (status, _) = self.release_ban(chat_id, user_id, true, Some(row.owns_mute)).await?;
-                matches!(status, UnbanStatus::Failed).then_some(texts::JOIN_REVIEW_RELEASE_FAILED)
+                let (status, name) = self.release_ban(chat_id, user_id, true, Some(row.owns_mute)).await?;
+                (
+                    matches!(status, UnbanStatus::Failed).then_some(texts::JOIN_REVIEW_RELEASE_FAILED),
+                    name,
+                )
             };
             drop(guard);
             if let Some(text) = failure {
                 return self.join_rule_callback(query, text).await;
             }
-            let text = texts::join_rule_review_decided(&actor, ban);
             let clear = InlineKeyboardMarkup::default();
             let answer = self.bot.answer_callback_query(&query.id, None, false).await;
+            let identity = texts::CardIdentity::resolve(&self.db, &self.bot, chat_id, "", user_id, &name).await;
+            let text = texts::join_rule_review_decided(&identity, &actor, ban);
             self.bot
                 .edit_message_text(message.chat.id, message.message_id, &text, Some(&clear))
                 .await?;
@@ -220,7 +224,7 @@ impl Dispatcher {
         if prefix == "jp:" && !self.db.has_join_rule_appeal(ban, card_banned_at).await? {
             return self.join_rule_callback(query, texts::LEARNER_STALE).await;
         }
-        let (status, target) = self
+        let (status, name) = self
             .release_ban(chat_id, user_id, source == JoinRuleBanSource::Pending, None)
             .await?;
         drop(guard);
@@ -231,12 +235,13 @@ impl Dispatcher {
             return Ok(());
         }
         let answer = self.bot.answer_callback_query(&query.id, None, false).await;
+        let identity = texts::CardIdentity::resolve(&self.db, &self.bot, chat_id, "", user_id, &name).await;
         let edit = self
             .bot
             .edit_message_text(
                 message.chat.id,
                 message.message_id,
-                &texts::join_rule_notice_unbanned(rule_id, &target),
+                &texts::join_rule_notice_unbanned(rule_id, &identity),
                 Some(&InlineKeyboardMarkup::default()),
             )
             .await;
@@ -393,8 +398,13 @@ impl Dispatcher {
     async fn unban(&self, chat: &Chat, user_id: i64, actor: &str) -> Result<String, DbError> {
         let chat_id = chat.id;
         let guard = self.verifier.user_lock(chat_id, user_id).await;
-        let (status, label) = self.release_ban(chat_id, user_id, false, None).await?;
+        let (status, name) = self.release_ban(chat_id, user_id, false, None).await?;
         drop(guard);
+        let label = if name.is_empty() {
+            format!("<code>{user_id}</code>")
+        } else {
+            texts::mention(user_id, &name)
+        };
         Ok(match status {
             UnbanStatus::Failed => texts::unban_failed(&label),
             UnbanStatus::AlreadyReleased => texts::unban_not_banned(&label),
@@ -416,28 +426,26 @@ impl Dispatcher {
         review_owns_mute: Option<bool>,
     ) -> Result<(UnbanStatus, String), DbError> {
         let ban = self.db.ban_record(chat_id, user_id).await?;
-        let label = ban
-            .as_ref()
-            .and_then(|ban| ban.name.as_deref())
-            .filter(|name| !name.is_empty())
-            .map_or_else(
-                || format!("<code>{user_id}</code>"),
-                |name| texts::mention(user_id, name),
-            );
+        // Return plain text so the command and identity cards each escape the name once.
+        let has_record = ban.is_some();
+        let mut name = ban.and_then(|ban| ban.name).unwrap_or_default();
         let (banned, verification_mute) = if user_id < 0 {
             (true, false)
         } else if let Some(member) = self.release_target_member(chat_id, user_id).await {
+            if pending_rule && name.is_empty() {
+                name = full_name(&member.user);
+            }
             let banned = member.status == "kicked";
             let verification_mute = member.is_member && crate::gate::permissions::is_verification_mute(&member);
             let foreign = review_owns_mute.is_some_and(|owns| !owns || !verification_mute);
             if (pending_rule && banned && member.until_date != Some(0))
                 || (foreign && member.is_member && member.status == "restricted")
             {
-                return Ok((UnbanStatus::Failed, label));
+                return Ok((UnbanStatus::Failed, name));
             }
             (banned, verification_mute)
         } else {
-            return Ok((UnbanStatus::Failed, label));
+            return Ok((UnbanStatus::Failed, name));
         };
         let track_moderation = banned
             && self.settings.moderation_mode_for(chat_id) != ModerationMode::Off
@@ -448,7 +456,7 @@ impl Dispatcher {
             None
         };
         if banned && !self.unban_target(chat_id, user_id).await? {
-            return Ok((UnbanStatus::Failed, label));
+            return Ok((UnbanStatus::Failed, name));
         }
         if !banned {
             self.settle_unban(chat_id, user_id, verification_mute).await?;
@@ -457,7 +465,7 @@ impl Dispatcher {
             .undo_user_registry_evidence(chat_id, user_id, self.clock.unix_seconds())
             .await?;
         if !banned {
-            if ban.is_some() {
+            if has_record {
                 self.relabel_unbanned_kicks(chat_id, user_id).await;
             }
             self.capture_feature(
@@ -467,7 +475,7 @@ impl Dispatcher {
                 Event::Reverse { min_age: 0 },
             )
             .await;
-            return Ok((UnbanStatus::AlreadyReleased, label));
+            return Ok((UnbanStatus::AlreadyReleased, name));
         }
         if track_moderation
             && let Err(error) = self
@@ -478,7 +486,7 @@ impl Dispatcher {
             tracing::warn!(chat_id, user_id, %error, "could not retract moderation learning from unban");
         }
         tracing::info!(chat_id, user_id, "unban completed");
-        Ok((UnbanStatus::Released, label))
+        Ok((UnbanStatus::Released, name))
     }
 
     pub(super) async fn unban_target(&self, chat_id: i64, user_id: i64) -> Result<bool, DbError> {

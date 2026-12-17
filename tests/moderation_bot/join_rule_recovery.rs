@@ -145,6 +145,12 @@ async fn join_rule_notice_can_release_a_disabled_rules_ban_after_100_days() {
     let (_dir, fixture, conn) = fixture("enforce", "auto").await;
     let rule = seed_rule(&conn, "disabled", SENDER);
     rule_ban(&fixture, &conn, rule, CHAT, SENDER, NOW, NOW).await;
+    fixture.db.note_chat(CHAT, "Example <Group>", NOW).await.unwrap();
+    conn.execute(
+        "UPDATE bans SET name='Alice & Bob' WHERE chat_id=? AND user_id=?",
+        params![CHAT, SENDER],
+    )
+    .unwrap();
     conn.execute(
         "INSERT INTO join_rule_ban_notices(rule_id,chat_id,user_id,banned_at,retry_at) VALUES (?1,?2,?3,?4,?4)",
         params![rule, CHAT, SENDER, NOW],
@@ -155,6 +161,11 @@ async fn join_rule_notice_can_release_a_disabled_rules_ban_after_100_days() {
     let notice_id = fixture.last_sent_id();
     let button = format!("ju:{rule}:{CHAT}:{SENDER}");
     assert_eq!(notice["reply_markup"]["inline_keyboard"][0][0]["callback_data"], button);
+    let identity = format!(
+        "群組 Example &lt;Group&gt; <code>{CHAT}</code>\n對象 {} <code>{SENDER}</code>",
+        texts::mention(SENDER, "Alice & Bob")
+    );
+    assert!(notice["text"].as_str().unwrap().contains(&identity));
 
     let provenance_counts = || {
         conn.query_row(
@@ -176,6 +187,12 @@ async fn join_rule_notice_can_release_a_disabled_rules_ban_after_100_days() {
         .await;
     assert_eq!(fixture.calls("unbanChatMember").len(), 1);
     assert_eq!(fixture.calls("editMessageText")[0]["message_id"], notice_id);
+    assert!(
+        fixture.calls("editMessageText")[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(&identity)
+    );
     assert_eq!(exemption(&conn, rule, SENDER), Some(now + DAY));
     assert_eq!(state(&conn, rule), "disabled");
     fixture.db.prune(now).await.unwrap();
@@ -559,6 +576,9 @@ async fn join_rule_appeal_card_deduplicates_and_unbans_only_its_current_rule() {
     );
 
     let mut dm = pm(306, SENDER, pitch);
+    fixture.db.note_chat(CHAT, "Example & Group", NOW).await.unwrap();
+    dm["from"]["first_name"] = json!("Alice");
+    dm["from"]["last_name"] = json!("<Example>");
     dm["from"]["language_code"] = json!("ja");
     fixture.dispatch("message", dm).await;
     fixture
@@ -579,12 +599,10 @@ async fn join_rule_appeal_card_deduplicates_and_unbans_only_its_current_rule() {
             .unwrap()
             .starts_with(&format!("📨 入群規則 #{rule} 封鎖的帳號提出申訴\n"))
     );
-    assert!(
-        card["text"]
-            .as_str()
-            .unwrap()
-            .contains(&format!("｜群組 <code>{CHAT}</code>\n條件："))
-    );
+    assert!(card["text"].as_str().unwrap().contains(&format!(
+        "群組 Example &amp; Group <code>{CHAT}</code>\n對象 {} <code>{SENDER}</code>\n條件：",
+        texts::mention(SENDER, "Alice <Example>")
+    )));
     assert!(
         !messages
             .iter()
@@ -622,6 +640,12 @@ async fn join_rule_appeal_card_deduplicates_and_unbans_only_its_current_rule() {
     assert_eq!(fixture.calls("unbanChatMember").len(), 1);
     assert_eq!(state(&conn, rule), "suspended");
     assert_eq!(exemption(&conn, rule, SENDER), Some(NOW + DAY));
+    let edit = fixture.calls("editMessageText").pop().unwrap();
+    assert_eq!(edit["message_id"], card_id);
+    assert!(edit["text"].as_str().unwrap().contains(&format!(
+        "群組 Example &amp; Group <code>{CHAT}</code>\n對象 {} <code>{SENDER}</code>",
+        texts::mention(SENDER, "Test")
+    )));
     let no_card_but_quota_remains: (i64, i64) = conn
         .query_row(
             "SELECT (SELECT count(*) FROM join_rule_appeals),(SELECT at FROM join_rule_appeal_rate WHERE user_id=?1)",

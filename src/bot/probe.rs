@@ -97,18 +97,16 @@ impl Dispatcher {
 
     async fn process_probe(&self, probe: Probe, destination: i64) -> HandlerResult {
         let now = self.clock.unix_seconds();
-        let (probe, outcome) = if let Some(outcome) = probe.outcome {
-            (probe, outcome)
+        let (probe, outcome, name) = if let Some(outcome) = probe.outcome {
+            (probe, outcome, String::new())
         } else {
             let Some(probe) = self.db.claim_probe_check(probe.id, now).await? else {
                 return Ok(());
             };
-            if self.verifier.is_joining(probe.chat_id, probe.user_id)
-                || !self.is_ordinary_probe_member(probe.chat_id, probe.user_id).await
-            {
+            let Some(name) = self.probe_member_name(probe.chat_id, probe.user_id).await else {
                 self.db.retire_probe(probe.id).await?;
                 return Ok(());
-            }
+            };
             let outcome = self.check_probe_source(&probe, destination).await?;
             if !self
                 .db
@@ -117,7 +115,7 @@ impl Dispatcher {
             {
                 return Ok(());
             }
-            (probe, outcome)
+            (probe, outcome, name)
         };
         match outcome {
             ProbeOutcome::Unavailable
@@ -135,13 +133,13 @@ impl Dispatcher {
                     KickResult::NotAttempted => KICK_NOT_ATTEMPTED,
                     KickResult::Unconfirmed => KICK_UNCONFIRMED,
                 };
-                let text = format!("{}\n\n{notice}", card_text(&probe, outcome));
+                let text = format!("{}\n\n{notice}", self.probe_card_text(&probe, outcome, &name).await);
                 self.bot
                     .send_plain_message(destination, &text, SendMessageOptions::default())
                     .await?;
             }
             ProbeOutcome::Present | ProbeOutcome::Unavailable | ProbeOutcome::UnavailableForReview => {
-                self.send_probe_card(&probe, outcome, destination).await?;
+                self.send_probe_card(&probe, outcome, destination, &name).await?;
             }
             ProbeOutcome::Indeterminate => {}
         }
@@ -256,7 +254,33 @@ impl Dispatcher {
         }
     }
 
-    async fn send_probe_card(&self, probe: &Probe, outcome: ProbeOutcome, destination: i64) -> HandlerResult {
+    async fn probe_card_text(&self, probe: &Probe, outcome: ProbeOutcome, name: &str) -> String {
+        let identity = texts::CardIdentity::resolve(&self.db, &self.bot, probe.chat_id, "", probe.user_id, name).await;
+        let header = match outcome {
+            ProbeOutcome::Present => "🔎 低優先審核｜首則產品提問仍在群組",
+            ProbeOutcome::UnavailableForReview => "🛡️ 審核｜目前無法存取首則產品提問，原因未確認",
+            ProbeOutcome::Unavailable | ProbeOutcome::Indeterminate => "🛡️ 審核｜找不到首則產品提問",
+        };
+        let chat = identity.chat_plain();
+        let user = identity.user_plain();
+        let message = probe.message_id;
+        let mut text = format!("{header}\n來源群組 {chat}\n成員 {user}\n訊息 {message}");
+        if outcome == ProbeOutcome::Present
+            && let Some(chat) = probe.chat_id.to_string().strip_prefix("-100")
+        {
+            text.push_str(&format!("\nhttps://t.me/c/{chat}/{message}"));
+        }
+        text
+    }
+
+    async fn send_probe_card(
+        &self,
+        probe: &Probe,
+        outcome: ProbeOutcome,
+        destination: i64,
+        name: &str,
+    ) -> HandlerResult {
+        let text = format!("{}\n\n{KICK_NOTE}", self.probe_card_text(probe, outcome, name).await);
         if self
             .db
             .claim_probe_card(probe.id, self.clock.unix_seconds())
@@ -272,7 +296,6 @@ impl Dispatcher {
         let markup = InlineKeyboardMarkup {
             inline_keyboard: vec![buttons],
         };
-        let text = format!("{}\n\n{KICK_NOTE}", card_text(probe, outcome));
         let options = SendMessageOptions {
             reply_markup: Some(&markup),
             ..SendMessageOptions::default()
@@ -359,7 +382,30 @@ impl Dispatcher {
             }
         };
         let answered = self.answer_probe_button(query, note, alert).await;
-        let text = format!("{}\n\n{note}", card.text.as_deref().unwrap_or_default());
+        let mut text = card.text.clone().unwrap_or_default();
+        // Only upgrade the ID-only header of the already authorized, bound probe.
+        let legacy = format!(
+            "來源群組 {}\n成員 {}\n訊息 {}",
+            probe.chat_id, probe.user_id, probe.message_id
+        );
+        if text.trim().is_empty()
+            && let Some(outcome) = probe.outcome
+        {
+            text = self.probe_card_text(&probe, outcome, "").await;
+        } else if let Some((header, body)) = text.split_once('\n')
+            && let Some(rest) = body.strip_prefix(&legacy)
+            && (rest.is_empty() || rest.starts_with('\n'))
+        {
+            let identity =
+                texts::CardIdentity::resolve(&self.db, &self.bot, probe.chat_id, "", probe.user_id, "").await;
+            text = format!(
+                "{header}\n來源群組 {}\n成員 {}\n訊息 {}{rest}",
+                identity.chat_plain(),
+                identity.user_plain(),
+                probe.message_id
+            );
+        }
+        text.push_str(&format!("\n\n{note}"));
         let _ = self
             .bot
             .edit_plain_message(card.chat.id, card.message_id, &text, &InlineKeyboardMarkup::default())
@@ -417,13 +463,12 @@ impl Dispatcher {
         }
     }
 
-    async fn is_ordinary_probe_member(&self, chat: i64, user: i64) -> bool {
-        user > 0
-            && self
-                .bot
-                .get_chat_member(chat, user)
-                .await
-                .is_ok_and(|member| ordinary_probe_member(&member, user))
+    async fn probe_member_name(&self, chat: i64, user: i64) -> Option<String> {
+        if self.verifier.is_joining(chat, user) || user <= 0 {
+            return None;
+        }
+        let member = self.bot.get_chat_member(chat, user).await.ok()?;
+        ordinary_probe_member(&member, user).then(|| super::targets::full_name(&member.user))
     }
 
     async fn answer_probe_button(&self, query: &CallbackQuery, note: &str, alert: bool) -> HandlerResult {
@@ -468,24 +513,6 @@ fn parse_callback(data: &str) -> Option<(i64, ProbeAction)> {
         _ => return None,
     };
     Some((id, action))
-}
-
-fn card_text(probe: &Probe, outcome: ProbeOutcome) -> String {
-    let header = match outcome {
-        ProbeOutcome::Present => "🔎 低優先審核｜首則產品提問仍在群組",
-        ProbeOutcome::UnavailableForReview => "🛡️ 審核｜目前無法存取首則產品提問，原因未確認",
-        ProbeOutcome::Unavailable | ProbeOutcome::Indeterminate => "🛡️ 審核｜找不到首則產品提問",
-    };
-    let chat = probe.chat_id;
-    let user = probe.user_id;
-    let message = probe.message_id;
-    let mut text = format!("{header}\n來源群組 {chat}\n成員 {user}\n訊息 {message}");
-    if outcome == ProbeOutcome::Present
-        && let Some(chat) = chat.to_string().strip_prefix("-100")
-    {
-        text.push_str(&format!("\nhttps://t.me/c/{chat}/{message}"));
-    }
-    text
 }
 
 fn bad_request(error: &TgError) -> bool {

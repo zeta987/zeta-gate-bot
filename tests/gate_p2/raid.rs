@@ -1165,7 +1165,10 @@ async fn refused_raid_pending_expiry_suppresses_group_notice_queues_restore_and_
     );
     assert_eq!(
         admin_sends.last().unwrap()["text"],
-        texts::raid_removal_failed(CHAT_ID, &texts::mention(1_000_001, "Example"))
+        format!(
+            "⚠️ 群組 Example Group <code>{CHAT_ID}</code> 無法移出突襲期間待處理的 {} <code>1000001</code>，我已嘗試解除禁言，請管理員手動確認。",
+            texts::mention(1_000_001, "Example")
+        )
     );
 
     let queued = fx
@@ -1484,7 +1487,11 @@ async fn refused_raid_pending_expiry_on_preexisting_prompt_deletes_prompt_lifts_
     assert_eq!(admin_sends.len(), admin_sends_before + 1);
     assert_eq!(
         admin_sends.last().unwrap()["text"],
-        texts::raid_removal_failed(CHAT_ID, &texts::mention(USER_ID, &session.user_name))
+        format!(
+            "⚠️ 群組 {} <code>{CHAT_ID}</code> 無法移出突襲期間待處理的 {} <code>{USER_ID}</code>，我已嘗試解除禁言，請管理員手動確認。",
+            texts::escape(&session.chat_title),
+            texts::mention(USER_ID, &session.user_name)
+        )
     );
     let lifted = fx.last_call("restrictChatMember");
     assert_eq!(lifted["user_id"], USER_ID);

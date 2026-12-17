@@ -460,7 +460,8 @@ impl Verifier {
                     button(texts::JOIN_REVIEW_RELEASE, callback("r")),
                 ]],
             };
-            let text = texts::join_rule_review(ban.rule_id, ban.chat, ban.user);
+            let identity = texts::CardIdentity::resolve(&self.db, &self.bot, ban.chat, "", ban.user, "").await;
+            let text = texts::join_rule_review(ban.rule_id, &identity);
             match self.bot.send_message(destination, &text, prompt_options(&markup)).await {
                 Ok(msg) if msg.message_id > 0 && msg.chat.id == destination => {
                     return self.db.set_review_delivery(ban, -1).await;
@@ -563,17 +564,23 @@ impl Verifier {
         self.settings.admin_chat_id.filter(|&chat| chat != 0 && chat != source)
     }
 
-    pub(super) async fn send_join_rule_rollback_alert(&self, rule: i64, chat: i64, user: &User) {
+    pub(super) async fn send_join_rule_rollback_alert(&self, rule: i64, chat: i64, user: &User, title: &str) {
         if let Some(destination) = self.join_rule_notice_destination(chat) {
-            let mention = texts::mention(user.id, &user_name(user));
-            let text = texts::join_rule_rollback_failed(rule, chat, &mention, user.id);
+            let identity = texts::CardIdentity::new(chat, title, user.id, &user_name(user));
+            let text = texts::join_rule_rollback_failed(rule, &identity);
             if let Err(error) = self.bot.send_message(destination, &text, Default::default()).await {
                 tracing::warn!(rule, chat_id = chat, user_id = user.id, %error, "join rule rollback alert failed");
             }
         }
     }
 
-    pub(super) async fn send_join_rule_notice(&self, rule: i64, chat: i64, user: i64) -> Result<(), DbError> {
+    pub(super) async fn send_join_rule_notice(
+        &self,
+        rule: i64,
+        chat: i64,
+        user: i64,
+        title: &str,
+    ) -> Result<(), DbError> {
         let Some(destination) = self.join_rule_notice_destination(chat) else {
             return Ok(());
         };
@@ -584,12 +591,9 @@ impl Verifier {
         else {
             return Ok(());
         };
-        let text = texts::join_rule_ban_notice(
-            notice.rule_id,
-            &texts::mention(notice.user, &notice.name),
-            notice.chat,
-            &notice.rule.label(),
-        );
+        let identity =
+            texts::CardIdentity::resolve(&self.db, &self.bot, notice.chat, title, notice.user, &notice.name).await;
+        let text = texts::join_rule_ban_notice(notice.rule_id, &identity, &notice.rule.label());
         let markup = InlineKeyboardMarkup {
             inline_keyboard: vec![vec![
                 button(
@@ -615,7 +619,7 @@ impl Verifier {
 
     pub(super) async fn sweep_join_rule_notices(&self) -> Result<(), DbError> {
         for (rule, chat, user) in self.db.due_join_rule_notices(self.clock.unix_seconds()).await? {
-            if let Err(error) = self.send_join_rule_notice(rule, chat, user).await {
+            if let Err(error) = self.send_join_rule_notice(rule, chat, user, "").await {
                 tracing::warn!(id = rule, chat_id = chat, user_id = user, %error, "could not process join rule ban notice");
             }
         }

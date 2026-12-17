@@ -644,6 +644,89 @@ fn review_action(fixture: &Fixture, approve: bool) -> String {
 }
 
 #[tokio::test]
+async fn review_and_decision_keep_the_escaped_source_and_original_member_identity() {
+    for approve in [true, false] {
+        let (fixture, _) = gemini_setup("enforce", RECRUIT, verdict(1.0)).await;
+        let mut event = native_join(SENDER, NOW);
+        event["chat"]["title"] = json!("開發 <A> & B");
+        event["new_chat_member"]["user"]["first_name"] = json!("小明 <b>");
+        event["new_chat_member"]["user"]["last_name"] = json!("陳 & 李");
+        fixture.dispatch("chat_member", event).await;
+        let data = review_action(&fixture, approve);
+        let id = fixture.last_sent_id();
+        fixture
+            .dispatch("callback_query", callback(&data, ADMIN, CARD_CHAT, id))
+            .await;
+        let edits = fixture.calls("editMessageText");
+        let edit = edits
+            .iter()
+            .find(|v| v["chat_id"] == CARD_CHAT && v["message_id"] == id)
+            .unwrap();
+        let initial = fixture.card();
+        for card in [&initial, edit] {
+            let text = card["text"].as_str().unwrap();
+            assert!(text.contains("群組 開發 &lt;A&gt; &amp; B <code>-100123</code>\n對象 <a href=\"tg://user?id=50\">小明 &lt;b&gt; 陳 &amp; 李</a> <code>50</code>"), "{text}");
+            for private in [DEST, "AbC_fIx", "t.me/", "討論組"] {
+                assert!(!text.contains(private));
+            }
+        }
+        assert!(edit["text"].as_str().unwrap().contains(texts::DONE));
+        assert_eq!(
+            fixture.calls("answerCallbackQuery").last().unwrap()["text"],
+            texts::DONE
+        );
+    }
+}
+
+#[tokio::test]
+async fn shared_list_and_gemini_notices_identify_the_source_without_disclosing_the_bio() {
+    for denied in [true, false] {
+        let fixture = if denied {
+            setup("enforce", DEST).await
+        } else {
+            gemini_setup("enforce", SALE, verdict(1.0)).await.0
+        };
+        let mut event = native_join(SENDER, NOW);
+        event["chat"]["title"] = json!("測試 & 討論");
+        event["new_chat_member"]["user"]["first_name"] = json!("Alice");
+        event["new_chat_member"]["user"]["last_name"] = json!("<Chen>");
+        fixture.dispatch("chat_member", event).await;
+        let sends = fixture.calls("sendMessage");
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0]["chat_id"], CARD_CHAT);
+        let text = sends[0]["text"].as_str().unwrap();
+        assert!(text.contains("群組 測試 &amp; 討論 <code>-100123</code>\n對象 <a href=\"tg://user?id=50\">Alice &lt;Chen&gt;</a> <code>50</code>"), "{text}");
+        for private in [DEST, "AbC_fIx", "Example", "@Example_Seller", "歡迎交流"] {
+            assert!(!text.contains(private));
+        }
+        assert_eq!(text.contains("Gemini"), !denied);
+    }
+}
+
+#[tokio::test]
+async fn uncertain_ban_notice_uses_explicit_placeholders_when_names_are_missing() {
+    let fixture = setup("enforce", DEST).await;
+    fixture
+        .api
+        .wire
+        .push_result("banChatMember", Err(TgError::new(503, "fixture")));
+    let mut event = native_join(SENDER, NOW);
+    event["chat"]["title"] = Value::Null;
+    event["new_chat_member"]["user"]["first_name"] = json!("");
+    fixture.dispatch("chat_member", event).await;
+    let sends = fixture.calls("sendMessage");
+    assert_eq!(sends[0]["chat_id"], CARD_CHAT);
+    let text = sends[0]["text"].as_str().unwrap();
+    assert!(
+        text.contains(
+            "群組 未知群組 <code>-100123</code>\n對象 <a href=\"tg://user?id=50\">未知成員</a> <code>50</code>"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains(DEST));
+}
+
+#[tokio::test]
 async fn uncertain_profiles_are_private_and_only_live_source_moderators_can_decide_once() {
     for (bio, outcome) in [
         (RECRUIT, verdict(1.0)),

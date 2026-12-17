@@ -7,7 +7,7 @@ use crate::gate::verifier::Verifier;
 use crate::learner_features::Event;
 use crate::moderation::confirmed_learner_case;
 use crate::tg::Bot;
-use crate::tg::types::{CallbackQuery, InlineKeyboardMarkup, SendMessageOptions};
+use crate::tg::types::{CallbackQuery, InlineKeyboardMarkup, Message, SendMessageOptions};
 
 use super::commands::{accessible_callback_message, callback_button};
 use super::dispatch::{Dispatcher, HandlerError};
@@ -24,9 +24,10 @@ pub(crate) async fn flush_learner_reviews(
     db: &Db,
     settings: &Settings,
     clock: &dyn Clock,
-    id: Option<i64>,
+    single: Option<(i64, Option<&Message>)>,
 ) {
-    if let Err(error) = deliver(verifier, bot, db, settings, clock, id).await {
+    let (id, source) = single.map_or((None, None), |(id, message)| (Some(id), message));
+    if let Err(error) = deliver(verifier, bot, db, settings, clock, id, source).await {
         tracing::warn!(%error, "could not synchronize learner review cards");
     }
 }
@@ -38,6 +39,7 @@ async fn deliver(
     settings: &Settings,
     clock: &dyn Clock,
     id: Option<i64>,
+    source: Option<&Message>,
 ) -> Result<(), HandlerError> {
     let Ok(_delivery) = db.learner_delivery.try_lock() else {
         // The periodic sender will pick up rows that arrived while Telegram was busy.
@@ -47,7 +49,7 @@ async fn deliver(
     let mut after = 0;
     loop {
         let now = clock.unix_seconds();
-        let Some(card) = db.learner_next_card(id, after, now, destination.is_some()).await? else {
+        let Some(mut card) = db.learner_next_card(id, after, now, destination.is_some()).await? else {
             return Ok(());
         };
         after = card.id;
@@ -56,6 +58,39 @@ async fn deliver(
             continue;
         };
         drop(sender);
+        // A previously bound card still needs status and expiry edits at its
+        // original location, but may no longer be entitled to display names.
+        let may_name = settings.chat_allowed(card.chat_id)
+            && settings.moderation_mode_for(card.chat_id) != ModerationMode::Off
+            && destination.is_some_and(|chat| card.binding.is_none_or(|(bound, _)| bound == chat));
+        if card.binding.is_none()
+            && (!card.retained
+                || !may_name
+                || !db
+                    .learner_review_has_capacity(card.chat_id, now, settings.learner_cards_per_hour)
+                    .await?)
+        {
+            continue;
+        }
+        if card.retained && may_name {
+            let source = source.filter(|message| message.message_id == card.message_id);
+            let identity = texts::CardIdentity::from_message(db, bot, card.chat_id, card.user_id, source).await;
+            // A lookup can outlive the snapshot. Read the current outbox row before
+            // rendering names, and never revive an expired body or its buttons.
+            let Some(fresh) = db
+                .learner_next_card(Some(card.id), 0, clock.unix_seconds(), destination.is_some())
+                .await?
+            else {
+                continue;
+            };
+            if fresh.binding != card.binding || (fresh.retained && fresh.version != card.version) {
+                continue;
+            }
+            card = fresh;
+            if card.retained {
+                card.rendered = texts::named_learner_card(&identity, card.message_id, &card.rendered);
+            }
+        }
         let mut markup = InlineKeyboardMarkup::default();
         if card.pending {
             markup.inline_keyboard.push(vec![
@@ -71,13 +106,7 @@ async fn deliver(
                 }
                 Err(error) => Err(error),
             }
-        } else if let Some(chat) = destination
-            && settings.chat_allowed(card.chat_id)
-            && settings.moderation_mode_for(card.chat_id) != ModerationMode::Off
-            && db
-                .learner_review_has_capacity(card.chat_id, now, settings.learner_cards_per_hour)
-                .await?
-        {
+        } else if let Some(chat) = destination {
             let options = SendMessageOptions {
                 reply_markup: Some(&markup),
                 ..Default::default()
@@ -119,14 +148,14 @@ async fn deliver(
 }
 
 impl Dispatcher {
-    pub(super) async fn sync_learner_review(&self, id: i64) {
+    pub(super) async fn sync_learner_review(&self, id: i64, source: Option<&Message>) {
         flush_learner_reviews(
             &self.verifier,
             &self.bot,
             &self.db,
             &self.settings,
             self.clock.as_ref(),
-            Some(id),
+            Some((id, source)),
         )
         .await;
     }
@@ -143,7 +172,7 @@ impl Dispatcher {
             tracing::warn!(code = error.code, "could not answer learner review callback");
         }
         for id in edits {
-            self.sync_learner_review(id).await;
+            self.sync_learner_review(id, None).await;
         }
     }
 

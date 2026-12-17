@@ -53,9 +53,14 @@ mining time, input fingerprint, and aggregate gate diagnostics across restarts. 
 chat's server-side learner HMAC key from SQLite with a versioned holdout label and the group and account IDs.
 The bot computes the holdout digest in memory and stores the resulting hit when applicable.
 
-Pending join-rule ban records omit names and raw profile data. The admin review card shows the group, account
-and rule IDs. The delivery sweep only sends the card. An administrator's Release action checks the account's
-live membership status with Telegram.
+For review cards, the bot uses names from the current event when available. It can fill gaps from the same
+group's chat, member, ban or verification records, including a saved username. If a name is still missing,
+the bot may call Telegram's `getChat` or `getChatMember` with a 750 ms timeout per call. The bot does not add
+these display labels to model inputs or learner storage.
+
+Pending join-rule ban records omit names and raw profile data. At delivery, the admin card shows the group
+and member names when available, along with the group, account and rule IDs. When an administrator chooses
+Release, the bot checks live membership with Telegram separately.
 
 The bot does not store or forward an appeal message's contents. It looks up the current ban and sends the admin chat
 the account, group and rule criteria. The appeal record is tied to the current rule ban in that group and is cleared

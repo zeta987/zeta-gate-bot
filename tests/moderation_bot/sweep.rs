@@ -70,6 +70,7 @@ async fn sweep_reports_an_out_of_scope_source_before_checking_moderator_permissi
 
 async fn ready_sweep(fixture: &Fixture, database: &Path, targets: &[i64]) -> (Value, i64) {
     fixture.seed_confirmed().await;
+    fixture.db.note_chat(CHAT, "Example Group", NOW).await.unwrap();
     fixture.api.admins.lock().unwrap().insert(BOT);
     queue_admin_chat(fixture, false);
     for &target in targets {
@@ -119,6 +120,15 @@ async fn sweep_accepts_a_member_lookup_that_exceeds_the_old_deadline() {
 
     let (card, _) = ready_sweep(&fixture, &database, &[BANNED_TARGET]).await;
     assert!(card["text"].as_str().unwrap().contains("已確認的目的地"));
+    let batch = Fixture::callback_data(&card, ":all");
+    let id = batch.split(':').nth(1).unwrap();
+    queue_admin_chat(&fixture, false);
+    let mut status = message(202, ADMIN, &format!("/sweepstatus {id}"));
+    status["chat"] = group(CARD_CHAT);
+    fixture.dispatch("message", status).await;
+    let notices = fixture.calls("sendMessage");
+    assert_eq!(notices.len(), 2);
+    assert_eq!(notices[1]["text"], card["text"]);
     assert!(fixture.calls("banChatMember").is_empty());
 }
 
@@ -164,6 +174,10 @@ async fn sweep_binds_the_card_rechecks_trust_and_records_each_target_once() {
     fixture.api.admins.lock().unwrap().insert(CENTER_ADMIN);
 
     assert_eq!(card["chat_id"], CARD_CHAT);
+    let source = format!("來源群組 Example Group（{CHAT}）");
+    let member = format!("Test（{BANNED_TARGET}）");
+    assert!(card["text"].as_str().unwrap().contains(&source));
+    assert!(card["text"].as_str().unwrap().contains(&member));
     assert!(!card["text"].as_str().unwrap().contains("fixture_deals_bot"));
     assert!(fixture.calls("banChatMember").is_empty());
     for (actor, chat, message_id) in [
@@ -218,6 +232,10 @@ async fn sweep_binds_the_card_rechecks_trust_and_records_each_target_once() {
     })
     .await;
     assert_eq!(finished["message_id"], card_id);
+    for edit in fixture.calls("editMessageText") {
+        assert!(edit["text"].as_str().unwrap().contains(&source));
+        assert!(edit["text"].as_str().unwrap().contains(&member));
+    }
 
     queue_admin_chat(&fixture, false);
     fixture.dispatch("callback_query", apply).await;
@@ -285,6 +303,12 @@ async fn sweep_kick_needs_a_trusted_date_and_applies_only_a_sixty_second_ban() {
     })
     .await;
     assert_eq!(finished["message_id"], card_id);
+    assert!(
+        finished["text"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("來源群組 Test（{CHAT}）"))
+    );
     assert_eq!(
         fixture.calls("banChatMember"),
         vec![json!({"chat_id": CHAT, "user_id": dated_target, "until_date": NOW + 60})]

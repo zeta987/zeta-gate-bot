@@ -8,7 +8,7 @@ use crate::model::Authored;
 use crate::moderation::profile_pointer::ProfileCandidateSource;
 use crate::moderation::{Action, Observed};
 use crate::tg::extract;
-use crate::tg::types::{CallbackQuery, ChatMember, InlineKeyboardMarkup, Message, SendMessageOptions, User};
+use crate::tg::types::{CallbackQuery, Chat, ChatMember, InlineKeyboardMarkup, Message, SendMessageOptions, User};
 
 use super::commands::{accessible_callback_message, callback_button};
 use super::dispatch::{Dispatcher, HandlerError, HandlerResult};
@@ -21,6 +21,11 @@ const LEARNING_UNAVAILABLE: &str = "已封鎖來源，但原始訊息資料已�
 const LEARNING_FAILED: &str = "已封鎖來源，但寫入廣告特徵失敗。";
 const PROFILE_LEARNING_SKIPPED: &str = "已處置來源。個人檔案帳號未加入學習。";
 const PROFILE_CARD_CHAT_TIMEOUT: Duration = Duration::from_millis(750);
+
+enum CardSource<'a> {
+    Post(&'a Message),
+    Departure(&'a Chat, &'a User),
+}
 
 #[derive(Clone, Copy)]
 enum CardAction {
@@ -176,7 +181,7 @@ impl Dispatcher {
             && message.from.as_ref().is_some_and(|user| !user.is_bot)
             && self
                 .moderate_post_leave(
-                    chat_id,
+                    &message.chat,
                     sender,
                     Some(message.message_id),
                     None,
@@ -189,7 +194,7 @@ impl Dispatcher {
         if let Some(observed) = observed {
             let (audit, note) = self.apply_moderation(message, &observed).await?;
             let authored = extract::authored(&message.raw);
-            self.send_moderation_card(Some(message), &authored, &observed, audit, note)
+            self.send_moderation_card(CardSource::Post(message), &authored, &observed, audit, note)
                 .await?;
         } else if review.is_none() && candidate {
             self.db
@@ -199,8 +204,8 @@ impl Dispatcher {
         Ok(review)
     }
 
-    pub(super) async fn moderate_departure(&self, chat_id: i64, user_id: i64, left_at: i64) -> HandlerResult {
-        self.moderate_post_leave(chat_id, user_id, None, Some(left_at), None)
+    pub(super) async fn moderate_departure(&self, chat: &Chat, user_id: i64, left_at: i64) -> HandlerResult {
+        self.moderate_post_leave(chat, user_id, None, Some(left_at), None)
             .await?;
         Ok(())
     }
@@ -208,12 +213,13 @@ impl Dispatcher {
     // Both callers hold the sender lock, including through the Telegram action.
     async fn moderate_post_leave(
         &self,
-        chat_id: i64,
+        chat: &Chat,
         user_id: i64,
         message_id: Option<i64>,
         departure_at: Option<i64>,
         new_case_id: Option<i64>,
     ) -> Result<bool, HandlerError> {
+        let chat_id = chat.id;
         if self.settings.moderation_mode_for(chat_id) == ModerationMode::Off {
             return Ok(false);
         }
@@ -267,8 +273,14 @@ impl Dispatcher {
             text: revision.excerpt.unwrap_or_default(),
             ..Authored::default()
         };
-        self.send_moderation_card(None, &authored, &observed, audit, note)
-            .await?;
+        self.send_moderation_card(
+            CardSource::Departure(chat, &member.user),
+            &authored,
+            &observed,
+            audit,
+            note,
+        )
+        .await?;
         Ok(true)
     }
 
@@ -367,16 +379,7 @@ impl Dispatcher {
         }
     }
 
-    async fn send_moderation_card(
-        &self,
-        message: Option<&Message>,
-        authored: &Authored,
-        observed: &Observed,
-        audit: bool,
-        note: Option<&str>,
-    ) -> HandlerResult {
-        let case = &observed.case;
-        let mode = self.settings.moderation_mode_for(case.chat_id);
+    fn moderation_card_destination(&self, case: &Case, mode: ModerationMode, audit: bool) -> Option<i64> {
         let fallback = (mode == ModerationMode::Enforce
             || (audit
                 && case
@@ -384,7 +387,20 @@ impl Dispatcher {
                     .first()
                     .is_some_and(|reason| reason.code == "post_and_leave")))
         .then_some(case.chat_id);
-        let Some(destination) = self.settings.admin_chat_id.or(fallback) else {
+        self.settings.admin_chat_id.or(fallback)
+    }
+
+    async fn send_moderation_card(
+        &self,
+        source: CardSource<'_>,
+        authored: &Authored,
+        observed: &Observed,
+        audit: bool,
+        note: Option<&str>,
+    ) -> HandlerResult {
+        let case = &observed.case;
+        let mode = self.settings.moderation_mode_for(case.chat_id);
+        let Some(destination) = self.moderation_card_destination(case, mode, audit) else {
             return Ok(());
         };
         let attribution_test = self.settings.is_profile_attribution_test_chat(case.chat_id);
@@ -401,7 +417,26 @@ impl Dispatcher {
         } else {
             texts::MOD_REVIEW_HEADER
         };
-        let mut body = texts::moderation_card(case, authored, observed.tenure, observed.edit_age_secs, heading, note);
+        let identity = match source {
+            CardSource::Post(message) => {
+                texts::CardIdentity::from_message(&self.db, &self.bot, case.chat_id, case.user_id, Some(message)).await
+            }
+            CardSource::Departure(chat, user) => texts::CardIdentity::new(
+                case.chat_id,
+                chat.title.as_deref().unwrap_or_default(),
+                case.user_id,
+                &targets::full_name(user),
+            ),
+        };
+        let mut body = texts::moderation_card(
+            case,
+            &identity,
+            authored,
+            observed.tenure,
+            observed.edit_age_secs,
+            heading,
+            note,
+        );
         let profile_candidate = if !audit
             && observed.profile_candidate.as_ref().is_some_and(|candidate| {
                 !attribution_test || matches!(candidate.source, ProfileCandidateSource::PersonalChannel(_))
@@ -459,7 +494,7 @@ impl Dispatcher {
         }
         let sent = if destination == case.chat_id
             && !audit
-            && let Some(message) = message
+            && let CardSource::Post(message) = source
         {
             // The original can already have been deleted by the lower action tier.
             self.send_moderation_reply(message, &body, &markup).await?
@@ -620,7 +655,18 @@ impl Dispatcher {
         {
             tracing::debug!(case_id = case.id, %error, "could not acknowledge moderation callback");
         }
-        let mut completed = texts::moderation_done(message.text.as_deref().unwrap_or_default());
+        let original = message.text.as_deref().unwrap_or_default();
+        // A bound card may still be actionable after the admin chat has changed.
+        let mode = self.settings.moderation_mode_for(case.chat_id);
+        let audit = case.state == "banned" && mode == ModerationMode::Confirmed;
+        let mut completed = if self.moderation_card_destination(&case, mode, audit) == Some(message.chat.id)
+            && let Some((heading, tail)) = texts::legacy_moderation_body(original, &case)
+        {
+            let identity = texts::CardIdentity::resolve(&self.db, &self.bot, case.chat_id, "", case.user_id, "").await;
+            texts::legacy_moderation_done(heading, tail, case.message_id, &identity)
+        } else {
+            texts::moderation_done(original)
+        };
         if let Some(note) = learning_note {
             completed.push('\n');
             completed.push_str(note);

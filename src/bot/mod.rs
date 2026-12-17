@@ -1,5 +1,6 @@
 //! Telegram update dispatch, join flow, /kick /unban /help, admin cards and zh-TW texts.
 
+mod card_identity;
 mod cards;
 mod commands;
 mod dispatch;

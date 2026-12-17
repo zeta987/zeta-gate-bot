@@ -112,6 +112,10 @@ A message can earn a clean credit only from its first revision, when it arrives 
 
 ## Admin cards
 
+Individual review cards show the source group title and the member's display name or sending channel's title,
+each alongside its numeric ID. If a name is unavailable, the card keeps the ID and shows `未知群組`, `未知成員`
+or `未知頻道`. Check the IDs before acting. Names can change and never determine a button's target or permissions.
+
 A card shows the message (defanged so it cannot be clicked: `@` becomes `＠`, `.` becomes `[.]`), any quote or reply preview, the sender's tenure, the score and up to 10 reasons. Buttons:
 
 - `🔨 確認廣告`: ban, delete 48 h of messages, learn as admin-confirmed spam.
@@ -188,7 +192,8 @@ A definite rollback refusal sends the existing rollback alert.
 
 The sweep delivers an ambiguous-ban review card to the separate `ADMIN_CHAT_ID`, including during a raid and
 after restart. Only card delivery is retried, starting at 60 seconds and doubling up to one hour. The sweep
-waits longer if Telegram requests a longer delay. It makes no membership lookup or member changes. A lost
+waits longer if Telegram requests a longer delay. It may look up missing names for display but never changes
+membership or permissions during delivery. A lost
 delivery acknowledgement can produce duplicate cards. They share one review, and a click on an already
 handled card returns an “Already handled” notification.
 Changing `ADMIN_CHAT_ID` makes cards already delivered to the old chat inactive. Resolve affected reviews with

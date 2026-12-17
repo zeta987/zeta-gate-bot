@@ -71,6 +71,34 @@ async fn assert_single_ban(fixture: &Fixture, delay: i64) -> zeta_gate::db::mode
 }
 
 #[tokio::test]
+async fn departure_refresh_uses_the_originating_group_and_checked_member() {
+    let fixture = setup("confirmed").await;
+    post(&fixture, SALES).await;
+    fixture.api.left.lock().unwrap().insert(SENDER);
+    fixture
+        .dispatch(
+            "chat_member",
+            json!({
+                "chat":{"id":CHAT,"type":"supergroup","title":"Example Group"},
+                "from":user(SENDER),"date":NOW + 1,
+                "old_chat_member":{"status":"member","user":user(SENDER)},
+                "new_chat_member":{"status":"left","user":user(SENDER)}
+            }),
+        )
+        .await;
+    assert_single_ban(&fixture, 1).await;
+    let edits = fixture.calls("editMessageText");
+    let audit = edits.last().unwrap();
+    assert_eq!(audit["chat_id"], CARD_CHAT);
+    let text = audit["text"].as_str().unwrap();
+    assert!(text.contains(&format!("群組 Example Group <code>{CHAT}</code>")));
+    assert!(text.contains(&format!(
+        "對象 <a href=\"tg://user?id={SENDER}\">Test</a> <code>{SENDER}</code>"
+    )));
+    assert!(fixture.calls("getChat").is_empty());
+}
+
+#[tokio::test]
 async fn harmless_first_post_bans_once_in_either_order_even_with_later_sales_edit() {
     for leave_first in [true, false] {
         for sales_edit in [false, true] {

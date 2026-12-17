@@ -113,12 +113,10 @@ impl Dispatcher {
             );
             let catalog = texts::group(locale);
             if claimed {
-                let text = texts::join_rule_appeal(
-                    ban.rule_id,
-                    &texts::mention(user.id, &targets::full_name(user)),
-                    ban.chat,
-                    &appeal.rule.label(),
-                );
+                let identity =
+                    texts::CardIdentity::resolve(&self.db, &self.bot, ban.chat, "", user.id, &targets::full_name(user))
+                        .await;
+                let text = texts::join_rule_appeal(ban.rule_id, &identity, &appeal.rule.label());
                 let markup = InlineKeyboardMarkup {
                     inline_keyboard: vec![vec![callback_button(
                         texts::JOIN_RULE_APPEAL_UNBAN_BUTTON,

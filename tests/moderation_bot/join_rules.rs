@@ -166,8 +166,8 @@ async fn active_identity_rule_bans_before_prompt_and_notifies_admins() {
         assert_eq!(
             sends[0]["text"],
             format!(
-                "🚫 入群規則 #{rule} 已封鎖 {}\n群組 <code>{CHAT}</code>｜條件：{IDENTITY_LABEL}\n若為誤判，請按下方按鈕解除封鎖；解除後這條規則會立即暫停。",
-                texts::mention(ACCOUNT, "Test"),
+                "🚫 入群規則 #{rule} 已封鎖成員\n群組 Test <code>{CHAT}</code>\n對象 {} <code>{ACCOUNT}</code>\n條件：{IDENTITY_LABEL}\n若為誤判，請按下方按鈕解除封鎖；解除後這條規則會立即暫停。",
+                texts::mention(ACCOUNT, "Test")
             )
         );
         let button = &sends[0]["reply_markup"]["inline_keyboard"][0][0];

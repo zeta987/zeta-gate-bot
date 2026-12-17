@@ -147,7 +147,8 @@ impl Fixture {
             settings.clone(),
             clock.clone(),
         ));
-        db.record_seen(CHAT, SENDER, None, "", POSTED).await.unwrap();
+        db.note_chat(CHAT, "Example Group", POSTED).await.unwrap();
+        db.record_seen(CHAT, SENDER, None, "Stored Name", POSTED).await.unwrap();
         db.observe_member(CHAT, SENDER, POSTED).await.unwrap();
         db.index_message(CHAT, MESSAGE, SENDER, POSTED, false).await.unwrap();
         db.save_revision(&Revision {
@@ -198,7 +199,7 @@ impl Fixture {
     fn target(&self, status: &str, is_bot: bool) {
         self.result(
             "getChatMember",
-            json!({"user":{"id":SENDER,"is_bot":is_bot},"status":status}),
+            json!({"user":{"id":SENDER,"is_bot":is_bot,"first_name":"Alice","last_name":"Example"},"status":status}),
         );
     }
 
@@ -234,14 +235,51 @@ impl Fixture {
     }
 
     async fn click(&self, action: &str, actor: i64, card: i64) {
+        let sent = self.calls("sendMessage");
+        self.click_with_text(action, actor, card, sent[0]["text"].as_str().unwrap())
+            .await;
+    }
+
+    async fn click_with_text(&self, action: &str, actor: i64, card: i64, text: &str) {
         let query = CallbackQuery::from_raw(json!({
             "id":"callback", "from":{"id":actor,"is_bot":false},
-            "message":{"message_id":card,"chat":{"id":ADMIN_CHAT,"type":"supergroup"},"date":DUE,"text":"Review"},
+            "message":{"message_id":card,"chat":{"id":ADMIN_CHAT,"type":"supergroup"},"date":DUE,"text":text},
         }));
         self.dispatcher
             .on_probe_button(&query, &format!("pd:{}:{action}", self.id))
             .await
             .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn only_an_exact_legacy_probe_header_is_upgraded_on_pass() {
+    for (chat, user, message) in [
+        (CHAT, SENDER, MESSAGE),
+        (CHAT - 1, SENDER, MESSAGE),
+        (CHAT, SENDER + 1, MESSAGE),
+        (CHAT, SENDER, MESSAGE * 10),
+    ] {
+        let f = Fixture::open("reaction", "review").await;
+        f.make_due();
+        f.private_destination();
+        f.target("member", false);
+        f.dispatcher.sweep_probes().await;
+        f.current_moderator();
+        f.private_destination();
+        let header = "🔎 低優先審核｜首則產品提問仍在群組";
+        let suffix = format!("https://t.me/c/123/{MESSAGE}\n\n{KICK_NOTE}");
+        let legacy = format!("{header}\n來源群組 {chat}\n成員 {user}\n訊息 {message}\n{suffix}");
+        f.click_with_text("p", ADMIN, CARD, &legacy).await;
+        let expected = if (chat, user, message) == (CHAT, SENDER, MESSAGE) {
+            format!(
+                "{header}\n來源群組 Example Group（{CHAT}）\n成員 Stored Name（{SENDER}）\n訊息 {MESSAGE}\n{suffix}"
+            )
+        } else {
+            legacy
+        };
+        assert_eq!(f.calls("editMessageText")[0]["text"], format!("{expected}\n\n{PASSED}"));
+        assert!(f.calls("banChatMember").is_empty());
     }
 }
 
@@ -276,6 +314,11 @@ async fn surviving_source_copy_is_silent_protected_and_retried_for_cleanup() {
     assert_eq!(cards.len(), 1);
     assert_eq!(cards[0]["chat_id"], ADMIN_CHAT);
     assert_eq!(cards[0]["disable_notification"], true);
+    let text = cards[0]["text"].as_str().unwrap();
+    assert!(text.contains(&format!("來源群組 Example Group（{CHAT}）")));
+    assert!(text.contains(&format!("成員 Alice Example（{SENDER}）")));
+    assert!(text.contains(&format!("https://t.me/c/123/{MESSAGE}")));
+    assert_eq!(f.calls("getChatMember").len(), 1);
     let buttons = cards[0]["reply_markup"]["inline_keyboard"][0].as_array().unwrap();
     assert_eq!(buttons.len(), 2);
     assert_eq!(buttons[0]["text"], "Kick");
@@ -289,6 +332,7 @@ async fn surviving_source_copy_is_silent_protected_and_retried_for_cleanup() {
     f.private_destination();
     f.click("p", ADMIN, CARD).await;
     assert_eq!(f.calls("answerCallbackQuery")[0]["text"], PASSED);
+    assert_eq!(f.calls("editMessageText")[0]["text"], format!("{text}\n\n{PASSED}"));
     assert!(f.calls("banChatMember").is_empty());
 }
 
@@ -326,6 +370,10 @@ async fn unavailable_source_requires_bound_card_and_live_moderator_and_kicks_onc
         [json!({"chat_id":CHAT,"user_id":SENDER,"until_date":DUE+60})]
     );
     assert!(f.calls("unbanChatMember").is_empty());
+    assert_eq!(
+        f.calls("editMessageText")[0]["text"],
+        format!("{}\n\n{KICKED}", cards[0]["text"].as_str().unwrap())
+    );
     assert!(f.dispatcher.db.ban_record(CHAT, SENDER).await.unwrap().is_none());
     assert!(f.dispatcher.db.is_probe_kick(CHAT, SENDER, DUE + 60).await.unwrap());
 }
@@ -461,6 +509,12 @@ async fn recovered_review_only_outcome_stays_manual_after_auto_kick_is_enabled()
     assert!(f.calls("banChatMember").is_empty());
     let cards = f.calls("sendMessage");
     assert_eq!(cards.len(), 1);
+    assert!(
+        cards[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("成員 Stored Name（{SENDER}）"))
+    );
     assert_eq!(cards[0]["reply_markup"]["inline_keyboard"][0][0]["text"], "Kick");
 }
 
@@ -536,6 +590,9 @@ async fn auto_kick_falls_back_to_copy_on_unavailable_reactions_and_never_retries
     assert_eq!(cards.len(), 1);
     assert!(cards[0]["reply_markup"].is_null());
     assert!(cards[0]["text"].as_str().unwrap().contains(KICK_UNCONFIRMED));
+    assert!(cards[0]["text"].as_str().unwrap().contains(&format!(
+        "來源群組 Example Group（{CHAT}）\n成員 Alice Example（{SENDER}）"
+    )));
 }
 
 #[tokio::test]

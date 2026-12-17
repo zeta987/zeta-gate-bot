@@ -1,3 +1,5 @@
+use crate::bot::card_identity::clean_name;
+use crate::bot::texts::CardIdentity;
 use crate::db::sweep_scoring::{
     SWEEP_BIO_DEST, SWEEP_CHANNEL_DEST, SWEEP_CONFIRMED_DEST, SWEEP_NAME_LATIN, SWEEP_NAME_STYLED,
     SWEEP_REPEAT_REJECTION, SWEEP_SHARED_AVATAR,
@@ -41,8 +43,8 @@ pub(super) fn parse(data: &str) -> Option<(i64, i64, SweepChoice)> {
     Some((id, version, choice))
 }
 
-pub(super) fn render(batch: &SweepBatch) -> (String, InlineKeyboardMarkup) {
-    let mut text = format!("成員巡查 #{}\n來源群組 {}\n", batch.id, batch.source_chat_id);
+pub(super) fn render(batch: &SweepBatch, source: &str) -> (String, InlineKeyboardMarkup) {
+    let mut text = format!("成員巡查 #{}\n來源群組 {source}\n", batch.id);
     let prefix = format!("sw:{}:{}", batch.id, batch.version);
     let mut keyboard = Vec::new();
     let selected = batch
@@ -57,12 +59,15 @@ pub(super) fn render(batch: &SweepBatch) -> (String, InlineKeyboardMarkup) {
     }
     for (index, entry) in batch.entries.iter().enumerate() {
         let candidate = &entry.candidate;
-        let name: String = candidate
-            .name
+        let name: String = clean_name(&candidate.name, candidate.user_id)
             .chars()
-            .filter(|c| !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
             .take(36)
             .collect();
+        let label = if name.is_empty() {
+            CardIdentity::new(batch.source_chat_id, "", candidate.user_id, "").user_plain()
+        } else {
+            format!("{name}（{}）", candidate.user_id)
+        };
         let reasons: Vec<_> = [
             (SWEEP_NAME_LATIN, "拉丁文字名稱"),
             (SWEEP_NAME_STYLED, "特殊字體名稱"),
@@ -87,15 +92,14 @@ pub(super) fn render(batch: &SweepBatch) -> (String, InlineKeyboardMarkup) {
             None => "待審",
         };
         text.push_str(&format!(
-            "\n{}. {}（{}） · {} 分 · {}\n{}",
+            "\n{}. {label} · {} 分 · {}\n{}",
             index + 1,
-            name,
-            candidate.user_id,
             candidate.score,
             status,
             reasons.join("、")
         ));
         if batch.state == SweepState::Open && entry.result.is_none() {
+            let name = if name.is_empty() { &label } else { &name };
             keyboard.push(vec![callback_button(
                 format!("{} {}. {}", if entry.selected { "☑" } else { "☐" }, index + 1, name),
                 format!("{prefix}:t{index},{}", u8::from(!entry.selected)),
@@ -125,6 +129,53 @@ pub(super) fn render(batch: &SweepBatch) -> (String, InlineKeyboardMarkup) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::sweep_state::{SweepCandidate, SweepEntry};
+
+    #[test]
+    fn candidate_names_are_single_line_and_defanged_in_text_and_buttons() {
+        let mut batch = SweepBatch {
+            id: 1,
+            source_chat_id: -100123,
+            actor_id: 9,
+            card_chat_id: -100999,
+            card_message_id: None,
+            created_at: 1,
+            expires_at: 2,
+            version: 0,
+            state: SweepState::Open,
+            entries: vec![SweepEntry {
+                candidate: SweepCandidate {
+                    user_id: 42,
+                    name: String::new(),
+                    joined_at: None,
+                    generation: 1,
+                    score: 1,
+                    reasons: SWEEP_NAME_LATIN,
+                },
+                selected: false,
+                attempted: false,
+                result: None,
+            }],
+        };
+        for (raw, body_name, button_name) in [
+            (
+                "Alice\u{2028}\u{202e}@test\u{2066} https://example.org",
+                "Alice ＠test https：//example．org（42）",
+                "Alice ＠test https：//example．org",
+            ),
+            (
+                "0123456789abcdefghijklmnopqrstuvwxyz-more",
+                "0123456789abcdefghijklmnopqrstuvwxyz（42）",
+                "0123456789abcdefghijklmnopqrstuvwxyz",
+            ),
+            ("\u{2067}\u{2028}", "未知成員（42）", "未知成員（42）"),
+        ] {
+            batch.entries[0].candidate.name = raw.to_owned();
+            let (text, keyboard) = render(&batch, "Example Group（-100123）");
+            assert!(text.contains(&format!("\n1. {body_name} · 1 分 · 待審\n")));
+            assert_eq!(keyboard.inline_keyboard[0][0].text, format!("☐ 1. {button_name}"));
+        }
+    }
 
     #[test]
     fn callback_rejects_invalid_action_and_version() {

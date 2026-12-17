@@ -75,8 +75,10 @@ pub(crate) enum ReviewClaim {
 pub(crate) struct ReviewCard {
     pub(crate) id: i64,
     pub(crate) chat_id: i64,
+    pub(crate) message_id: i64,
     pub(crate) version: i64,
     pub(crate) pending: bool,
+    pub(crate) retained: bool,
     pub(crate) binding: Option<(i64, i64)>,
     pub(crate) rendered: String,
     pub(crate) user_id: i64,
@@ -85,14 +87,17 @@ pub(crate) struct ReviewCard {
 fn card(row: &Row<'_>) -> rusqlite::Result<ReviewCard> {
     let chat: Option<i64> = row.get(4)?;
     let message: Option<i64> = row.get(5)?;
+    let rendered: Option<String> = row.get(6)?;
     Ok(ReviewCard {
         id: row.get(0)?,
         chat_id: row.get(1)?,
         version: row.get(2)?,
-        pending: row.get(3)?,
+        pending: rendered.is_some() && row.get::<_, bool>(3)?,
+        retained: rendered.is_some(),
         binding: chat.zip(message),
-        rendered: row.get(6)?,
+        rendered: rendered.unwrap_or_else(|| EXPIRED_TEXT.to_owned()),
         user_id: row.get(7)?,
+        message_id: row.get(8)?,
     })
 }
 
@@ -356,20 +361,15 @@ impl Db {
     ) -> Result<Option<ReviewCard>, DbError> {
         self.call(move |conn| {
             conn.query_row(
-                "SELECT id,chat_id,version,state='pending',card_chat_id,card_message_id,COALESCE(rendered,?5),user_id
+                "SELECT id,chat_id,version,state='pending',card_chat_id,card_message_id,
+                CASE WHEN state<>'expired' AND last_hit_at>?5 AND revision_data IS NOT NULL THEN rendered END,user_id,message_id
              FROM learner_reviews WHERE dirty=1 AND id>?1 AND (?2 IS NULL OR id=?2)
-               AND (card_message_id IS NOT NULL OR (state='pending' AND last_hit_at>?6 AND ?3
+               AND (card_message_id IS NOT NULL OR (state='pending' AND last_hit_at>?5 AND ?3
+                   AND rendered IS NOT NULL AND revision_data IS NOT NULL
                    AND (SELECT paused=0 FROM learner_state WHERE id=1)))
                AND state<>'processing' AND (SELECT review_send_after FROM learner_state WHERE id=1)<=?4
              ORDER BY id LIMIT 1",
-                params![
-                    after,
-                    filter,
-                    allow_new,
-                    now,
-                    EXPIRED_TEXT,
-                    now.saturating_sub(REVIEW_WINDOW)
-                ],
+                params![after, filter, allow_new, now, now.saturating_sub(REVIEW_WINDOW)],
                 card,
             )
             .optional()

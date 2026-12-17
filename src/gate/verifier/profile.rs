@@ -289,7 +289,7 @@ impl Verifier {
                 if let Some(gate) = gate {
                     self.delete_prompt(gate).await;
                 }
-                self.profile_notice(group, id, false, denied).await;
+                self.profile_notice(intent, false, denied).await;
                 // Membership can prove a ban exists but cannot identify who issued it.
                 if self.bot.get_chat_member(group, id).await.is_ok_and(|m| {
                     m.user.id == id && m.user.raw["is_bot"] == false && m.status == "kicked" && m.until_date == Some(0)
@@ -303,7 +303,7 @@ impl Verifier {
         if let Some(gate) = gate {
             self.delete_prompt(gate).await;
         }
-        self.confirm_profile_ban(&sid, group, user, at, denied).await?;
+        self.confirm_profile_ban(intent, user, denied).await?;
         Ok(true)
     }
 
@@ -342,7 +342,8 @@ impl Verifier {
                 .await?
         };
         if claim == ReviewClaim::Started {
-            let text = texts::profile_review_card(chat, user, sale, self.settings.review_timeout);
+            let identity = texts::CardIdentity::new(chat, intent.chat_title, user, intent.user_name);
+            let text = texts::profile_review_card(&identity, sale, self.settings.review_timeout);
             let action = |key| super::ButtonAction::CallbackData(format!("g:{key}:bio:{sid}"));
             let markup = super::InlineKeyboardMarkup {
                 inline_keyboard: vec![vec![
@@ -509,8 +510,10 @@ impl Verifier {
                 Err(_) => texts::JOIN_REVIEW_UNKNOWN,
             }
         };
+        let identity = texts::CardIdentity::new(chat, &session.chat_title, user, &session.user_name);
+        let text = texts::profile_decision_result(&identity, result);
         safe(
-            self.bot.edit_message_text(admin, message, result, None),
+            self.bot.edit_message_text(admin, message, &text, None),
             "close profile review",
         )
         .await;
@@ -564,13 +567,15 @@ impl Verifier {
         Ok(())
     }
 
-    async fn profile_notice(&self, group: i64, id: i64, confirmed: bool, denied: bool) {
+    async fn profile_notice(&self, intent: NewSession<'_>, confirmed: bool, denied: bool) {
         if let Some(admin) = self
             .settings
             .admin_chat_id
-            .filter(|&admin| admin != 0 && admin != group)
+            .filter(|&admin| admin != 0 && admin != intent.chat_id)
         {
-            let text = texts::profile_decision_notice(group, id, confirmed, denied);
+            let identity =
+                texts::CardIdentity::new(intent.chat_id, intent.chat_title, intent.user_id, intent.user_name);
+            let text = texts::profile_decision_notice(&identity, confirmed, denied);
             safe(
                 self.bot.send_message(admin, &text, Default::default()),
                 "profile ban notice",
@@ -592,28 +597,21 @@ impl Verifier {
         Ok(())
     }
 
-    async fn confirm_profile_ban(
-        &self,
-        sid: &str,
-        chat: i64,
-        user: &User,
-        at: i64,
-        denied: bool,
-    ) -> Result<(), DbError> {
+    async fn confirm_profile_ban(&self, intent: NewSession<'_>, user: &User, denied: bool) -> Result<(), DbError> {
         self.db
             .record_ban(
-                chat,
+                intent.chat_id,
                 user.id,
-                &user_name(user),
+                intent.user_name,
                 user.username.as_deref(),
                 self.clock.unix_seconds(),
                 None,
             )
             .await?;
-        self.finish_profile_intent(sid, "failed", if denied { DENIED } else { "profile_ban" })
+        self.finish_profile_intent(intent.sid, "failed", if denied { DENIED } else { "profile_ban" })
             .await?;
-        self.profile_notice(chat, user.id, true, denied).await;
-        self.purge_profile_posts(chat, user.id, at).await
+        self.profile_notice(intent, true, denied).await;
+        self.purge_profile_posts(intent.chat_id, user.id, intent.now).await
     }
 
     async fn purge_profile_posts(&self, chat: i64, user: i64, at: i64) -> Result<(), DbError> {

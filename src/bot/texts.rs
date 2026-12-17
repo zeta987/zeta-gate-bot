@@ -7,6 +7,9 @@ use crate::locale::Locale;
 use crate::model::Authored;
 use crate::spam::Tenure;
 
+pub(crate) use super::card_identity::CardIdentity;
+use super::card_identity::clean_name;
+
 mod catalog;
 mod duration;
 mod en;
@@ -45,6 +48,52 @@ pub fn mention(user_id: i64, name: &str) -> String {
         escape(name)
     };
     format!("<a href=\"tg://user?id={user_id}\">{label}</a>")
+}
+
+fn display_title(title: &str) -> &str {
+    if title.is_empty() { "未知群組" } else { title }
+}
+
+pub(super) fn card_chat_plain(chat_id: i64, title: &str) -> String {
+    format!("{}（{chat_id}）", display_title(&clean_name(title, chat_id)))
+}
+
+impl CardIdentity {
+    fn display_name(&self) -> &str {
+        if !self.name.is_empty() {
+            &self.name
+        } else if self.user_id < 0 {
+            "未知頻道"
+        } else {
+            "未知成員"
+        }
+    }
+
+    pub(super) fn chat_plain(&self) -> String {
+        format!("{}（{}）", display_title(&self.title), self.chat_id)
+    }
+
+    pub(super) fn user_plain(&self) -> String {
+        format!("{}（{}）", self.display_name(), self.user_id)
+    }
+
+    fn user_html(&self) -> String {
+        let user = if self.user_id > 0 {
+            mention(self.user_id, self.display_name())
+        } else {
+            escape(self.display_name())
+        };
+        format!("{user} <code>{}</code>", self.user_id)
+    }
+
+    fn html(&self) -> String {
+        format!(
+            "群組 {} <code>{}</code>\n對象 {}",
+            escape(display_title(&self.title)),
+            self.chat_id,
+            self.user_html()
+        )
+    }
 }
 
 pub fn minutes(seconds: i64) -> String {
@@ -91,9 +140,20 @@ pub fn raid_end_card(chat_id: i64, duration_seconds: i64, joins: i64, removals: 
 }
 
 pub fn raid_removal_failed(chat_id: i64, user_mention: &str) -> String {
-    format!(
-        "⚠️ 群組 <code>{chat_id}</code> 無法移出突襲期間待處理的 {user_mention}，我已嘗試解除禁言，請管理員手動確認。"
-    )
+    raid_removal_notice(&format!("<code>{chat_id}</code>"), user_mention)
+}
+
+pub(crate) fn raid_removal_review(identity: &CardIdentity) -> String {
+    let group = format!(
+        "{} <code>{}</code>",
+        escape(display_title(&identity.title)),
+        identity.chat_id
+    );
+    raid_removal_notice(&group, &identity.user_html())
+}
+
+fn raid_removal_notice(group: &str, user_mention: &str) -> String {
+    format!("⚠️ 群組 {group} 無法移出突襲期間待處理的 {user_mention}，我已嘗試解除禁言，請管理員手動確認。")
 }
 
 pub(crate) fn raid_interim_card(raid: &crate::db::Raid, now: i64) -> String {
@@ -605,6 +665,7 @@ pub(super) const MOD_UNDO: &str = "🔓 誤判解封";
 
 pub(super) fn moderation_card(
     case: &Case,
+    identity: &CardIdentity,
     authored: &Authored,
     tenure: Tenure,
     edit_age_secs: Option<i64>,
@@ -619,8 +680,12 @@ pub(super) fn moderation_card(
         Tenure::Unknown => "入群時間未知",
     };
     let mut text = format!(
-        "<b>{heading}</b> #{}\n群組 <code>{}</code>　訊息 <code>{}</code>\n對象 <code>{}</code>　{}　分數 <b>{:.1}</b>",
-        case.id, case.chat_id, case.message_id, case.user_id, tenure, case.score,
+        "<b>{heading}</b> #{}\n{}\n訊息 <code>{}</code>　{}　分數 <b>{:.1}</b>",
+        case.id,
+        identity.html(),
+        case.message_id,
+        tenure,
+        case.score,
     );
     if let Some(seconds) = edit_age_secs {
         let _ = write!(text, "\n發出後 {seconds} 秒編輯");
@@ -698,22 +763,26 @@ pub(super) fn moderation_card(
     text
 }
 
-pub(crate) fn profile_review_card(chat: i64, user: i64, sale: bool, seconds: i64) -> String {
+pub(crate) fn profile_review_card(identity: &CardIdentity, sale: bool, seconds: i64) -> String {
     let signal = if sale {
         "商品推銷與聯絡方式"
     } else {
         "招攬交易或加入社群"
     };
-    let member = mention(user, "查看成員");
     let wait = minutes(seconds);
     format!(
-        "<b>入群簡介待審核</b>\n來源群組 <code>{chat}</code>\n{member}　<code>{user}</code>\n簡介疑似含有{signal}。\n請核對成員簡介後再決定。永久封鎖會一併撤回訊息。\n成員目前已禁言，{wait}後若無人處理將改用一般驗證。"
+        "<b>入群簡介待審核</b>\n{}\n簡介疑似含有{signal}。\n請核對成員簡介後再決定。永久封鎖會一併撤回訊息。\n成員目前已禁言，{wait}後若無人處理將改用一般驗證。",
+        identity.html()
     )
 }
 
 pub(crate) const PROFILE_RELEASE_QUEUED: &str = "已受理放行，等待 Telegram 更新權限。";
 
-pub(crate) fn profile_decision_notice(chat: i64, user: i64, confirmed: bool, denied: bool) -> String {
+pub(crate) fn profile_decision_result(identity: &CardIdentity, result: &str) -> String {
+    format!("{}\n{result}", identity.html())
+}
+
+pub(crate) fn profile_decision_notice(identity: &CardIdentity, confirmed: bool, denied: bool) -> String {
     let source = if denied {
         "新成員的簡介含有共用黑名單中的 Telegram 連結或帳號。"
     } else {
@@ -724,7 +793,7 @@ pub(crate) fn profile_decision_notice(chat: i64, user: i64, confirmed: bool, den
     } else {
         "Telegram 尚未確認封鎖結果。請查看原群的最近操作與成員權限。"
     };
-    format!("{source}\n群組 <code>{chat}</code>　帳號 <code>{user}</code>\n{status}")
+    format!("{source}\n{}\n{status}", identity.html())
 }
 
 fn moderation_evidence(content: &str, limit: usize) -> String {
@@ -739,8 +808,26 @@ fn moderation_evidence(content: &str, limit: usize) -> String {
 }
 
 pub(super) fn moderation_done(original: &str) -> String {
-    let original: String = original.chars().take(4000).collect();
-    format!("{}\n\n<b>{DONE}</b>", escape(&original))
+    format!("{}\n\n<b>{DONE}</b>", escape(utf16_prefix(original, 4000)))
+}
+
+/// Recognize only the original ID-only header, using the already authorized case.
+pub(super) fn legacy_moderation_body<'a>(original: &'a str, case: &Case) -> Option<(&'a str, &'a str)> {
+    let (heading, body) = original.split_once('\n')?;
+    let prefix = format!(
+        "群組 {}　訊息 {}\n對象 {}　",
+        case.chat_id, case.message_id, case.user_id
+    );
+    Some((heading, body.strip_prefix(&prefix)?))
+}
+
+pub(super) fn legacy_moderation_done(heading: &str, tail: &str, message_id: i64, identity: &CardIdentity) -> String {
+    format!(
+        "{}\n{}\n訊息 <code>{message_id}</code>　{}\n\n<b>{DONE}</b>",
+        escape(utf16_prefix(heading, 100)),
+        identity.html(),
+        escape(utf16_prefix(tail, 3600)),
+    )
 }
 
 pub(crate) const COMMAND_DIGEST: &str = "產生廣告模式學習摘要";
@@ -1123,9 +1210,11 @@ pub(crate) fn join_rule_bulk_unban(id: i64, raid_scoped: bool, n: usize, kept: u
     text
 }
 
-pub(crate) fn join_rule_rollback_failed(id: i64, chat_id: i64, user: &str, user_id: i64) -> String {
+pub(crate) fn join_rule_rollback_failed(id: i64, identity: &CardIdentity) -> String {
     format!(
-        "⚠️ 入群規則 #{id} 在群組 <code>{chat_id}</code> 封鎖了 {user}，但無法記錄也無法自動解除，請用 /unban {user_id} 手動處理。"
+        "⚠️ 入群規則 #{id} 已封鎖成員\n{}\n無法記錄也無法自動解除，請用 /unban {} 手動處理。",
+        identity.html(),
+        identity.user_id
     )
 }
 
@@ -1136,31 +1225,37 @@ pub(crate) const JOIN_REVIEW_UNKNOWN: &str = "無法確認封鎖是否生效。"
 pub(super) const JOIN_REVIEW_UNRECORDED: &str = "Telegram 已接受封鎖，但本機記錄失敗。若為誤判，請在群組使用 /unban。";
 pub(super) const JOIN_REVIEW_RELEASE_FAILED: &str = "無法完成放行，請確認成員狀態。";
 
-pub(crate) fn join_rule_review(rule: i64, chat: i64, user: i64) -> String {
+pub(crate) fn join_rule_review(rule: i64, identity: &CardIdentity) -> String {
     format!(
-        "入群規則封鎖待處理\n群組 <code>{chat}</code>｜成員 <code>{user}</code>｜規則 #<code>{rule}</code>\n請確認是否永久封鎖或放行。"
+        "入群規則封鎖待處理\n{}\n規則 #<code>{rule}</code>\n請確認是否永久封鎖或放行。",
+        identity.html()
     )
 }
 
-pub(super) fn join_rule_review_decided(actor: &str, ban: bool) -> String {
-    match ban {
+pub(super) fn join_rule_review_decided(identity: &CardIdentity, actor: &str, ban: bool) -> String {
+    let result = match ban {
         true => format!("{actor} 已永久封鎖此成員。"),
         false => format!("{actor} 已放行此成員，並給予 24 小時豁免。"),
-    }
+    };
+    format!("{}\n{result}", identity.html())
 }
 
-pub(crate) fn join_rule_appeal(id: i64, user: &str, chat_id: i64, labels: &str) -> String {
-    format!("📨 入群規則 #{id} 封鎖的帳號提出申訴\n對象 {user}｜群組 <code>{chat_id}</code>\n條件：{labels}")
-}
-
-pub(crate) fn join_rule_ban_notice(id: i64, user: &str, chat_id: i64, labels: &str) -> String {
+pub(crate) fn join_rule_appeal(id: i64, identity: &CardIdentity, labels: &str) -> String {
     format!(
-        "🚫 入群規則 #{id} 已封鎖 {user}\n群組 <code>{chat_id}</code>｜條件：{labels}\n若為誤判，請按下方按鈕解除封鎖；解除後這條規則會立即暫停。"
+        "📨 入群規則 #{id} 封鎖的帳號提出申訴\n{}\n條件：{labels}",
+        identity.html()
     )
 }
 
-pub(crate) fn join_rule_notice_unbanned(id: i64, user: &str) -> String {
-    format!("🔓 已解除 {user} 的封鎖，入群規則 #{id} 已暫停。")
+pub(crate) fn join_rule_ban_notice(id: i64, identity: &CardIdentity, labels: &str) -> String {
+    format!(
+        "🚫 入群規則 #{id} 已封鎖成員\n{}\n條件：{labels}\n若為誤判，請按下方按鈕解除封鎖；解除後這條規則會立即暫停。",
+        identity.html()
+    )
+}
+
+pub(crate) fn join_rule_notice_unbanned(id: i64, identity: &CardIdentity) -> String {
+    format!("🔓 已解除封鎖，入群規則 #{id} 已暫停。\n{}", identity.html())
 }
 
 pub(crate) fn join_rule_activated(id: i64, labels: &str, hits: i64, removed: i64, mature_passers: i64) -> String {
@@ -1227,6 +1322,23 @@ pub(crate) fn join_rules_diagnostics(shadow: i64, diagnostics: &crate::join_rule
     )
 }
 
+fn stored_learner_header(chat: i64, message: i64, sender: i64) -> String {
+    format!("學習規則審查\n群組 {chat}　訊息 {message}\n對象 {sender}\n\n")
+}
+
+/// Keep names out of the learner outbox, including for existing queued cards.
+pub(super) fn named_learner_card(identity: &CardIdentity, message: i64, rendered: &str) -> String {
+    let header = stored_learner_header(identity.chat_id, message, identity.user_id);
+    let Some(body) = rendered.strip_prefix(&header) else {
+        return rendered.to_owned();
+    };
+    format!(
+        "學習規則審查\n群組 {}\n對象 {}\n訊息 {message}\n\n{body}",
+        identity.chat_plain(),
+        identity.user_plain()
+    )
+}
+
 pub(crate) fn learner_review_card(
     chat: i64,
     message: i64,
@@ -1236,8 +1348,8 @@ pub(crate) fn learner_review_card(
     count: usize,
 ) -> String {
     let excerpt = learner_evidence(excerpt, 300);
-    let mut text =
-        format!("學習規則審查\n群組 {chat}　訊息 {message}\n對象 {sender}\n\n訊息\n{excerpt}\n\n命中學習規則");
+    let mut text = stored_learner_header(chat, message, sender);
+    let _ = write!(text, "訊息\n{excerpt}\n\n命中學習規則");
     for (id, pattern) in rules {
         let _ = write!(text, "\n• #{id} {}", learner_evidence(pattern, 48));
     }

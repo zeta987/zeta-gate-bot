@@ -182,17 +182,57 @@ async fn review_card_ambiguous_ban_keeps_the_mute_and_only_retries_delivery() {
 
 #[tokio::test]
 async fn review_card_restart_after_intent_commit_delivers_without_enforcement() {
-    let (dir, fixture, conn, _) = setup().await;
+    let (dir, fixture, conn, rule) = setup().await;
     interrupt_in_flight_ban(&fixture).await;
+    fixture.db.note_chat(CHAT, "Example & Group", NOW).await.unwrap();
     assert_eq!(pending_count(&conn), 1);
     drop(fixture);
 
     let restarted = reopen(&dir, false).await;
     restarted.verifier.sweep_once().await.unwrap();
     assert_eq!(review_cards(&restarted).len(), 1);
+    assert_eq!(
+        review_cards(&restarted)[0]["text"],
+        format!(
+            "入群規則封鎖待處理\n群組 Example &amp; Group <code>{CHAT}</code>\n對象 {} <code>{ACCOUNT}</code>\n規則 #<code>{rule}</code>\n請確認是否永久封鎖或放行。",
+            texts::mention(ACCOUNT, "alice")
+        )
+    );
     assert!(restarted.calls("banChatMember").is_empty());
     assert_eq!(member_checks(&restarted), 0);
     assert_eq!(pending_count(&conn), 1);
+}
+
+#[tokio::test]
+async fn pending_review_missing_name_checks_only_for_display_and_never_repeats_the_ban() {
+    for unavailable in [false, true] {
+        let (_dir, fixture, conn, _) = setup().await;
+        interrupt_in_flight_ban(&fixture).await;
+        conn.execute(
+            "UPDATE members SET full_name='',username=NULL WHERE chat_id=? AND user_id=?",
+            [CHAT, ACCOUNT],
+        )
+        .unwrap();
+        fixture.db.note_chat(CHAT, "Example Group", NOW).await.unwrap();
+        assert_eq!(member_checks(&fixture), 0);
+        if unavailable {
+            fixture
+                .api
+                .wire
+                .push_result("getChatMember", Err(TgError::new(403, "display lookup refused")));
+        }
+        let (card, _) = deliver_review(&fixture).await;
+        let name = if unavailable { "未知成員" } else { "Test" };
+        assert!(card["text"].as_str().unwrap().contains(&format!(
+            "群組 Example Group <code>{CHAT}</code>\n對象 {} <code>{ACCOUNT}</code>",
+            texts::mention(ACCOUNT, name)
+        )));
+        assert_eq!(member_checks(&fixture), 1);
+        assert!(fixture.calls("banChatMember").is_empty());
+        assert!(fixture.calls("unbanChatMember").is_empty());
+        assert_eq!(pending_count(&conn), 1);
+        assert_eq!(pending_delivery(&conn).0, -1);
+    }
 }
 
 fn pending_delivery(conn: &Connection) -> (i64, i64) {
@@ -389,6 +429,7 @@ async fn review_card_human_ban_consumes_row_without_rule_attribution() {
     let (_dir, fixture, conn, _) = setup().await;
     fixture.verifier.raid_on(CHAT).await.unwrap();
     interrupt_in_flight_ban(&fixture).await;
+    fixture.db.note_chat(CHAT, "Example Group", NOW).await.unwrap();
     let before = rule_ban_counters(&conn);
     let (card, id) = deliver_review(&fixture).await;
     let data = review_button(&card, "b");
@@ -408,6 +449,11 @@ async fn review_card_human_ban_consumes_row_without_rule_attribution() {
     assert_eq!(attribution, (Some(ADMIN), None));
     assert_eq!(rule_ban_counters(&conn), before);
     assert_card_edited(&fixture, id, "已永久封鎖");
+    let edited = fixture.calls("editMessageText").pop().unwrap();
+    assert!(edited["text"].as_str().unwrap().contains(&format!(
+        "群組 Example Group <code>{CHAT}</code>\n對象 {} <code>{ACCOUNT}</code>",
+        texts::mention(ACCOUNT, "alice")
+    )));
 }
 
 #[tokio::test]
@@ -524,6 +570,7 @@ async fn review_card_release_settles_the_mute_or_permanent_ban_and_current_rules
         let (_dir, fixture, conn, rule) = setup().await;
         interrupt_in_flight_ban(&fixture).await;
         let (sibling, reobserved) = seed_pending_siblings(&conn);
+        fixture.db.note_chat(CHAT, "Example Group", NOW).await.unwrap();
         if kicked {
             fixture.api.banned.lock().unwrap().insert(ACCOUNT);
             fixture.api.banned_until.lock().unwrap().insert(ACCOUNT, Some(0));
@@ -544,6 +591,11 @@ async fn review_card_release_settles_the_mute_or_permanent_ban_and_current_rules
             .unwrap();
         assert_eq!(until, NOW + 60 + 86_400);
         assert_card_edited(&fixture, id, "已放行此成員，並給予 24 小時豁免");
+        let edited = fixture.calls("editMessageText").pop().unwrap();
+        assert!(edited["text"].as_str().unwrap().contains(&format!(
+            "群組 Example Group <code>{CHAT}</code>\n對象 {} <code>{ACCOUNT}</code>",
+            texts::mention(ACCOUNT, "Test")
+        )));
         if kicked {
             assert_released(&fixture, &conn, rule);
         } else {

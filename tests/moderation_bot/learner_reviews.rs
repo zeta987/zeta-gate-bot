@@ -59,6 +59,51 @@ fn learner_cards(f: &Fixture, method: &str) -> Vec<Value> {
 }
 
 #[tokio::test]
+async fn learner_review_names_are_display_only_on_send_and_resolution() {
+    let (_dir, f, db) = setup("enforce", &[]).await;
+    rule(&db, TERM, "active");
+    let mut raw = message(199, SENDER, TERM);
+    raw["chat"]["title"] = json!("Example Group");
+    raw["from"]["first_name"] = json!("Example Member");
+    f.dispatch("message", raw).await;
+
+    let check = |card: &Value| {
+        let text = card["text"].as_str().unwrap();
+        assert!(card["parse_mode"].is_null());
+        let header =
+            format!("學習規則審查\n群組 Example Group（{CHAT}）\n對象 Example Member（{SENDER}）\n訊息 199\n\n訊息\n");
+        assert!(text.starts_with(&header) && text.contains(TERM), "{text}");
+        let (rendered, snapshot): (String, String) = db
+            .query_row(
+                "SELECT rendered,revision_data FROM learner_reviews WHERE message_id=199",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert!(rendered.contains(&format!("群組 {CHAT}　訊息 199\n對象 {SENDER}")));
+        for stored in [rendered, snapshot] {
+            assert!(!stored.contains("Example Group") && !stored.contains("Example Member"));
+        }
+    };
+    let card = &learner_cards(&f, "sendMessage")[0];
+    check(card);
+    let sent = review_card_id(&db);
+    // Callback delivery has no source message and must use the same chat's records.
+    f.db.note_chat(CHAT, "Example Group", NOW).await.unwrap();
+    let action = Fixture::callback_data(card, ":n");
+    f.dispatch("callback_query", callback(&action, ADMIN, CARD_CHAT, sent))
+        .await;
+    let edit = f
+        .calls("editMessageText")
+        .into_iter()
+        .find(|body| body["message_id"] == sent)
+        .unwrap();
+    check(&edit);
+    assert!(edit["text"].as_str().unwrap().contains("已標記為非廣告"));
+    assert_eq!(edit["reply_markup"]["inline_keyboard"], json!([]));
+}
+
+#[tokio::test]
 async fn learner_review_confirms_once_with_captured_revision() {
     let (_dir, f, db) = setup("enforce", &[]).await;
     rule(&db, TERM, "active");
@@ -628,6 +673,79 @@ async fn learner_not_an_ad_suspends_all_hits_preserves_member_meta_and_negatives
 }
 
 #[tokio::test]
+async fn learner_bound_card_syncs_without_identity_after_configuration_changes() {
+    for change in [
+        ("ADMIN_CHAT_ID", "-100456"),
+        ("LEARNER_MODE", "off"),
+        ("ALLOWED_CHAT_IDS", "-100999,-100456"),
+        ("MODERATION_MODE", "off"),
+    ] {
+        let (dir, initial, db) = setup("enforce", &[]).await;
+        rule(&db, TERM, "active");
+        let mut post = message(268, SENDER, TERM);
+        post["from"]["first_name"] = json!("Example Member");
+        initial.dispatch("message", post).await;
+        let sent = review_card_id(&db);
+        // The member name is local, but the missing title would require a Telegram lookup.
+        initial.db.note_chat(CHAT, "", NOW).await.unwrap();
+        drop(initial);
+        db.execute(
+            "UPDATE learner_reviews SET state='not_ad',dirty=1,version=version+1,
+             rendered=rendered||char(10)||'已標記為非廣告。' WHERE message_id=268",
+            [],
+        )
+        .unwrap();
+        let stored: String = db
+            .query_row("SELECT rendered FROM learner_reviews WHERE message_id=268", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let options: Vec<_> = ENABLED.into_iter().chain([change]).collect();
+        let f = Fixture::open_at("enforce", true, &options, &dir.path().join("reviews.db")).await;
+        let verifier = f.verifier.clone();
+        let sweep = tokio::spawn(async move { verifier.run_sweeper(Duration::from_millis(10)).await });
+        learner::wait_for(|| {
+            (number(&db, "SELECT dirty FROM learner_reviews WHERE message_id=268") == 0).then_some(())
+        })
+        .await;
+        sweep.abort();
+        let edits = f.calls("editMessageText");
+        assert_eq!(edits.len(), 1, "{change:?}");
+        assert_eq!(edits[0]["chat_id"], CARD_CHAT);
+        assert_eq!(edits[0]["message_id"], sent);
+        assert_eq!(edits[0]["text"], stored);
+        assert!(!stored.contains("Example Member"));
+        assert_eq!(edits[0]["reply_markup"]["inline_keyboard"], json!([]));
+        for method in ["getChat", "getChatMember", "sendMessage"] {
+            assert!(f.calls(method).is_empty(), "{change:?} {method}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn learner_cleared_resolution_never_looks_up_names_or_restores_an_old_render() {
+    let (_dir, f, db) = setup("enforce", &[]).await;
+    rule(&db, TERM, "active");
+    f.dispatch("message", message(269, SENDER, TERM)).await;
+    let sent = review_card_id(&db);
+    // A processed card can still have a queued edit when the snapshot is gone.
+    db.execute(
+        "UPDATE learner_reviews SET state='not_ad',revision_data=NULL,dirty=1,version=version+1",
+        [],
+    )
+    .unwrap();
+    let lookups = (f.calls("getChat").len(), f.calls("getChatMember").len());
+    let verifier = f.verifier.clone();
+    let sweep = tokio::spawn(async move { verifier.run_sweeper(Duration::from_millis(10)).await });
+    let edit = learner::wait_for(|| f.calls("editMessageText").pop()).await;
+    sweep.abort();
+    assert_eq!(edit["message_id"], sent);
+    assert_eq!(edit["text"], "學習規則審查已逾期。");
+    assert_eq!(edit["reply_markup"]["inline_keyboard"], json!([]));
+    assert_eq!((f.calls("getChat").len(), f.calls("getChatMember").len()), lookups);
+}
+
+#[tokio::test]
 async fn learner_expiry_edits_the_card_and_scrubs_the_snapshot_after_processing_recovery() {
     let (_dir, f, db) = setup("enforce", &[]).await;
     rule(&db, TERM, "active");
@@ -642,6 +760,7 @@ async fn learner_expiry_edits_the_card_and_scrubs_the_snapshot_after_processing_
         1
     );
     f.clock.advance(Duration::from_secs(48 * HOUR));
+    let lookups = (f.calls("getChat").len(), f.calls("getChatMember").len());
     let verifier = f.verifier.clone();
     let sweep = tokio::spawn(async move { verifier.run_sweeper(Duration::from_millis(10)).await });
     let edit = learner::wait_for(|| f.calls("editMessageText").pop()).await;
@@ -649,6 +768,7 @@ async fn learner_expiry_edits_the_card_and_scrubs_the_snapshot_after_processing_
     assert_eq!(edit["message_id"], sent);
     assert_eq!(edit["text"], "學習規則審查已逾期。");
     assert_eq!(edit["reply_markup"]["inline_keyboard"], json!([]));
+    assert_eq!((f.calls("getChat").len(), f.calls("getChatMember").len()), lookups);
     assert_eq!(
         number(
             &db,
@@ -691,7 +811,9 @@ async fn learner_429_defers_sends_without_retrying_under_the_sender_lock() {
     let mut throttled = TgError::new(429, "fixture");
     throttled.retry_after = Some(35);
     f.api.wire.push_result("sendMessage", Err(throttled));
-    f.dispatch("message", message(280, SENDER, TERM)).await;
+    let mut queued = message(280, SENDER, TERM);
+    queued["from"]["first_name"] = json!("Queued Member");
+    f.dispatch("message", queued).await;
     f.clock.advance(Duration::from_secs(34));
     f.dispatch("message", message(281, SENDER + 1, TERM)).await;
     assert_eq!(learner_cards(&f, "sendMessage").len(), 1);
@@ -703,6 +825,7 @@ async fn learner_429_defers_sends_without_retrying_under_the_sender_lock() {
         ),
         0
     );
+    f.db.note_chat(CHAT, "Queued Group", NOW).await.unwrap();
     f.clock.advance(Duration::from_secs(1));
     let sender = f.verifier.user_lock(CHAT, SENDER).await;
     let verifier = f.verifier.clone();
@@ -732,7 +855,14 @@ async fn learner_429_defers_sends_without_retrying_under_the_sender_lock() {
     })
     .await;
     sweep.abort();
-    assert_eq!(learner_cards(&f, "sendMessage").len(), 3);
+    let cards = learner_cards(&f, "sendMessage");
+    assert_eq!(cards.len(), 3);
+    let retried = cards[2]["text"].as_str().unwrap();
+    assert!(
+        retried.contains("Queued Group") && retried.contains("Queued Member"),
+        "{retried}"
+    );
+    assert!(retried.contains(&CHAT.to_string()) && retried.contains(&SENDER.to_string()));
 }
 
 #[tokio::test]

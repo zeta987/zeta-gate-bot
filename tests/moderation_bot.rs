@@ -1289,9 +1289,23 @@ async fn contact_text_is_digit_free_from_extraction_through_observation_and_card
         let card = fixture.card();
         let body = card["text"].as_str().unwrap();
         assert!(body.contains("聯絡人名片"), "{body}");
-        // The header contains generated case/chat/message IDs and the score.
+        // Check the author explicitly: the attached contact must never supply the name.
+        let mut lines = body.lines().skip(1);
+        assert_eq!(lines.next().unwrap(), format!("群組 Test <code>{CHAT}</code>"));
+        assert_eq!(
+            lines.next().unwrap(),
+            format!("對象 {} <code>{SENDER}</code>", texts::mention(SENDER, "Test"))
+        );
+        let metadata = lines.next().unwrap();
+        let (tenure, score) = metadata
+            .strip_prefix(&format!("訊息 <code>{}</code>　", mid + 1))
+            .unwrap()
+            .split_once("　分數 <b>")
+            .unwrap();
+        assert_safe(tenure);
+        assert!(score.strip_suffix("</b>").unwrap().parse::<f64>().unwrap().is_finite());
         // Reason prefixes have generated point values. Check all rendered evidence.
-        for line in body.lines().skip(3) {
+        for line in lines {
             assert_safe(if line.starts_with("• ") {
                 line.split_once('　').unwrap().1
             } else {

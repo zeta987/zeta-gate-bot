@@ -628,14 +628,15 @@ impl Verifier {
                             self.announce_raid_start_admin(raid, Some(count)).await;
                         }
                         drop(settlement);
+                        let title = chat.title.as_deref().unwrap_or_default();
                         match outcome {
                             JoinRuleOutcome::Banned(rule) => {
-                                if let Err(error) = self.send_join_rule_notice(rule, chat.id, user.id).await {
+                                if let Err(error) = self.send_join_rule_notice(rule, chat.id, user.id, title).await {
                                     tracing::warn!(chat_id = chat.id, user_id = user.id, %error, "join rule ban notice failed");
                                 }
                             }
                             JoinRuleOutcome::RollbackFailed(rule) => {
-                                self.send_join_rule_rollback_alert(rule, chat.id, user).await;
+                                self.send_join_rule_rollback_alert(rule, chat.id, user, title).await;
                             }
                             _ => unreachable!(),
                         }
@@ -2106,8 +2107,13 @@ impl Verifier {
                 let id = self.enqueue_raid_removal_lift(session, now).await?;
                 self.apply_pending_permission(id).await?;
                 if let Some(chat) = self.settings.admin_chat_id.filter(|&chat| chat != 0) {
-                    let user_link = texts::mention(session.user_id, &session.user_name);
-                    let text = texts::raid_removal_failed(session.chat_id, &user_link);
+                    let identity = texts::CardIdentity::new(
+                        session.chat_id,
+                        &session.chat_title,
+                        session.user_id,
+                        &session.user_name,
+                    );
+                    let text = texts::raid_removal_review(&identity);
                     safe(
                         self.bot.send_message(chat, &text, SendMessageOptions::default()),
                         "raid removal failed notice",

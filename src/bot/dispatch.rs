@@ -250,7 +250,7 @@ impl Dispatcher {
                 moderation_authored(message, command, self.settings.llm_media_enabled_for(message.chat.id))
         {
             match self.observe_moderation(message, &authored, edited).await {
-                Ok(Some(id)) => self.sync_learner_review(id).await,
+                Ok(Some(id)) => self.sync_learner_review(id, Some(message)).await,
                 Ok(None) => {}
                 Err(error) => tracing::warn!(chat_id = message.chat.id, message_id = message.message_id, %error,
                     "could not process moderation observation"),

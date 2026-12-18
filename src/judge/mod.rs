@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 /// What the judge may see: untrusted message data only, never ids, names or chat titles.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct JudgeInput {
-    /// Authored text as sent, at most 1,000 characters.
+    /// Authored text as sent. Ordinary assessments use up to 1,000 characters.
     pub text: String,
     /// Previous revision for edits.
     pub previous_text: Option<String>,
@@ -48,6 +48,18 @@ pub enum JudgeOutcome {
 /// A decision-AI provider or a combination of providers.
 pub trait Judge: Send + Sync + 'static {
     fn assess<'a>(&'a self, input: &'a JudgeInput) -> Pin<Box<dyn Future<Output = JudgeOutcome> + Send + 'a>>;
+
+    /// One owner-selected sample after command removal. Only its current text, explicit
+    /// destinations and optional attachment may be sent, and only to a Gemini primary.
+    fn assess_teaching<'a>(
+        &'a self,
+        _input: &'a JudgeInput,
+        _media: Option<(&'static str, &'a [u8])>,
+    ) -> provider::BoxFuture<'a, JudgeOutcome> {
+        Box::pin(std::future::ready(JudgeOutcome::NoOpinion {
+            reason: "teaching samples unsupported".into(),
+        }))
+    }
 
     /// Opted-in commercial offers require an exact, chat-scoped verdict. A judge without
     /// this cache boundary must abstain, even if it can assess ordinary messages.

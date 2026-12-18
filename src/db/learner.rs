@@ -229,6 +229,11 @@ fn flagged_example(snapshot: &str) -> Option<String> {
 }
 
 fn example_text(norm: &str) -> Option<String> {
+    // Neither a later moderator decision nor historical adoption authorizes
+    // sending a teaching command to the pattern learner.
+    if crate::moderation::is_teaching_command(norm) {
+        return None;
+    }
     let text: String = view(norm).chars().take(1000).collect();
     (!text.trim().is_empty()).then_some(text)
 }
@@ -1669,6 +1674,17 @@ fn advance_watermark(conn: &Connection, watermark: i64) -> rusqlite::Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn teaching_commands_are_never_provider_examples() {
+        for norm in ["/teach selected", "  /blacklist@gate_bot selected"] {
+            assert!(example_text(norm).is_none());
+            assert!(flagged_example(&serde_json::json!({"norm":norm}).to_string()).is_none());
+        }
+        for norm in ["/help selected", "how to use /teach", "/teacher notes"] {
+            assert!(example_text(norm).is_some());
+        }
+    }
 
     #[tokio::test]
     async fn learner_upgrades_v9_and_earlier_v10_schemas_idempotently() {

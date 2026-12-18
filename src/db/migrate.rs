@@ -543,6 +543,7 @@ pub(super) fn apply(conn: &mut Connection) -> rusqlite::Result<()> {
     tx.execute_batch(POST_AND_LEAVE)?;
     super::probe::migrate(&tx)?;
     super::sweep_state::migrate(&tx)?;
+    tx.execute_batch(super::teaching::SCHEMA)?;
     if version < 4 {
         tx.pragma_update(None, "user_version", 4)?;
     }

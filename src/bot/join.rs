@@ -192,6 +192,8 @@ impl Dispatcher {
         let (Some(was_in), Some(now_in)) = (membership(&event.old_chat_member), membership(new)) else {
             return Ok(());
         };
+        let member_changed =
+            was_in != now_in || crate::gate::permissions::permission_changed(&event.old_chat_member, new);
         let judge = self
             .moderation
             .judge
@@ -199,7 +201,11 @@ impl Dispatcher {
             .filter(|_| self.settings.llm_bio_enabled_for(chat.id));
         let profile_enabled = judge.is_some()
             || self.settings.bio_denylist_enabled_for(chat.id)
-            || self.settings.llm_bio_enabled_for(chat.id) && self.settings.llm_ban_enabled_for(chat.id);
+            || self.settings.llm_bio_enabled_for(chat.id) && self.settings.llm_ban_enabled_for(chat.id)
+            || chat.kind == "supergroup"
+                && !user.is_bot
+                && member_changed
+                && crate::teaching::has_bio_rules(&self.db, &self.settings, chat.id).await;
 
         let mut check_profile = profile_enabled
             && verified_signal
@@ -268,10 +274,7 @@ impl Dispatcher {
                 return Ok(());
             }
         }
-        if profile_enabled
-            && (was_in != now_in || crate::gate::permissions::permission_changed(&event.old_chat_member, new))
-            && self.verifier.observe_profile_event(&event, !was_in && now_in).await?
-        {
+        if profile_enabled && member_changed && self.verifier.observe_profile_event(&event, !was_in && now_in).await? {
             return Ok(());
         }
         // A replayed or older join leaves the pending review row alone.
@@ -285,10 +288,7 @@ impl Dispatcher {
         {
             return Ok(());
         }
-        if !from_service_message
-            && self.settings.probe_delete_enabled_for(chat.id)
-            && (was_in != now_in || crate::gate::permissions::permission_changed(&event.old_chat_member, new))
-        {
+        if !from_service_message && self.settings.probe_delete_enabled_for(chat.id) && member_changed {
             self.db.retire_member_probes(chat.id, user.id).await?;
         }
         self.verifier.observe_permission_change(&event).await?;

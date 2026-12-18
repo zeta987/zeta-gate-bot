@@ -18,6 +18,7 @@ pub mod registry;
 mod sessions;
 pub(crate) mod sweep_scoring;
 pub(crate) mod sweep_state;
+mod teaching;
 
 use std::path::Path;
 
@@ -54,6 +55,8 @@ pub struct Db {
     learner_matcher: std::sync::Arc<tokio::sync::Mutex<learner::MatcherCache>>,
     join_rule_matcher: std::sync::Arc<tokio::sync::Mutex<Option<std::sync::Arc<[join_rules::LiveJoinRule]>>>>,
     pub(crate) learner_delivery: std::sync::Arc<tokio::sync::Mutex<()>>,
+    teaching_cache: std::sync::Arc<tokio::sync::Mutex<teaching::Cache>>,
+    pub(crate) teaching_guard: std::sync::Arc<tokio::sync::RwLock<()>>,
 }
 
 impl Db {
@@ -70,6 +73,8 @@ impl Db {
             learner_matcher: Default::default(),
             join_rule_matcher: Default::default(),
             learner_delivery: Default::default(),
+            teaching_cache: Default::default(),
+            teaching_guard: Default::default(),
         };
         db.call(migrate::apply).await?;
         if let Err(error) = db.call(learner::migrate).await {

@@ -47,6 +47,7 @@ pub struct Dispatcher {
     seen: Arc<Mutex<HashMap<(i64, i64), Instant>>>,
     pub(super) join_origins: Arc<Mutex<JoinOrigins>>,
     pub(super) throttle: Arc<Mutex<CommandThrottle>>,
+    pub(super) teaching_removals: Arc<Mutex<CommandThrottle>>,
     pub(super) learner_throttle: Arc<Mutex<CommandThrottle>>,
     pub(super) learner: Option<tokio::sync::mpsc::Sender<crate::learner::Trigger>>,
     pub(super) learner_edits: Arc<tokio::sync::Mutex<()>>,
@@ -71,6 +72,7 @@ impl Dispatcher {
             seen: Arc::default(),
             join_origins: Arc::default(),
             throttle: Arc::default(),
+            teaching_removals: Arc::default(),
             learner_throttle: Arc::default(),
             learner: None,
             learner_edits: Arc::default(),
@@ -184,6 +186,19 @@ impl Dispatcher {
     async fn on_message(&self, message: &Message, edited: bool) -> HandlerResult {
         if message.chat.id == 0 || message.message_id == 0 {
             return Ok(());
+        }
+        if self.settings.admin_chat_id == Some(message.chat.id)
+            && let Some((name @ ("blacklist" | "teach"), args)) = targets::command(message, &self.bot.username)
+        {
+            // Never let a rejected or edited teaching command enter the ordinary judge.
+            if edited {
+                return Ok(());
+            }
+            let mode = match name {
+                "blacklist" => crate::teaching::Mode::Blacklist,
+                _ => crate::teaching::Mode::Teach,
+            };
+            return self.cmd_teaching(message, mode, args).await;
         }
         if !edited
             && self.settings.admin_chat_id == Some(message.chat.id)

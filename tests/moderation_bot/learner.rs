@@ -943,10 +943,10 @@ pub(super) fn table_snapshot(db: &Connection) -> BTreeMap<String, Vec<Vec<SqlVal
             } else {
                 ""
             };
-            let order = if name == "join_rule_holdout_reviews" {
-                "rule_id, session_id"
-            } else {
-                "rowid"
+            let order = match name.as_str() {
+                "join_rule_holdout_reviews" => "rule_id, session_id",
+                "teaching_commands" => "admin, command_id",
+                _ => "rowid",
             };
             let mut statement = db
                 .prepare(&format!("SELECT * FROM \"{name}\"{filter} ORDER BY {order}"))

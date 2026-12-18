@@ -1,10 +1,13 @@
 use std::time::Duration;
 
 use serde::Deserialize;
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::timeout;
 
 use super::{Action, Analysis, JudgeInput, JudgeOutcome, LlmMode, Moderation, Reason, digest, strong_decision};
 use crate::judge::{Supplement, call_timeout, gemini};
+use crate::model::Authored;
+use crate::teaching::{Hit, Matcher, Quality};
 use crate::tg::{
     media::{DownloadError, MediaRef},
     types::Message,
@@ -13,6 +16,9 @@ use crate::tg::{
 pub(super) struct Attachment {
     file: MediaRef,
     pub(super) tag: String,
+    // Local matching and the optional judge share one bounded download, including failures.
+    download: Option<Result<Vec<u8>, DownloadError>>,
+    permit: Option<OwnedSemaphorePermit>,
 }
 
 #[derive(Deserialize)]
@@ -26,42 +32,82 @@ pub(super) fn same_attachment(snapshot: &str, tag: Option<&str>) -> bool {
 }
 
 impl Moderation {
-    pub(super) async fn attachment(&self, message: &Message, now: i64) -> Option<Attachment> {
-        if !self.settings.llm_media_enabled_for(message.chat.id)
-            || self.judge.is_none()
-            || self.profile_lookup.is_none()
-            || message.sender_chat.is_some()
-            || message.from.as_ref().is_none_or(|user| user.is_bot)
+    pub(super) async fn attachment(&self, message: &Message, now: i64, matching: bool) -> Option<Attachment> {
+        let judge = self.settings.llm_media_enabled_for(message.chat.id)
+            && self.judge.is_some()
+            && self.profile_lookup.is_some();
+        if !matching && !judge || message.sender_chat.is_some() || message.from.as_ref().is_none_or(|user| user.is_bot)
         {
             return None;
         }
         let file = MediaRef::from_message(&message.raw)?;
         let tag = self.db.media_hmac(message.chat.id, now, file.identity()).await.ok()?;
-        Some(Attachment { file, tag })
+        Some(Attachment {
+            file,
+            tag,
+            download: None,
+            permit: None,
+        })
+    }
+
+    async fn fetch(&self, attachment: &mut Attachment) {
+        if attachment.download.is_some() {
+            return;
+        }
+        attachment.permit = self.media_slots.clone().try_acquire_owned().ok();
+        attachment.download = Some(match (&self.profile_lookup, &attachment.permit) {
+            (Some((bot, _)), Some(_)) => timeout(Duration::from_secs(4), attachment.file.download(bot))
+                .await
+                .unwrap_or(Err(DownloadError::Unavailable)),
+            _ => Err(DownloadError::Unavailable),
+        });
+    }
+
+    pub(super) async fn inspect_sample(
+        &self,
+        matcher: &Matcher,
+        authored: &Authored,
+        attachment: Option<&mut Attachment>,
+    ) -> Option<Hit> {
+        let Some(attachment) = attachment else {
+            return matcher.inspect(authored, None);
+        };
+        let hit = matcher.inspect(authored, Some(&attachment.file));
+        if hit.is_some_and(|h| h.quality == Quality::Exact) || !matcher.has_media(&attachment.file) {
+            return hit;
+        }
+        self.fetch(attachment).await;
+        let Some(Ok(bytes)) = &mut attachment.download else {
+            return hit;
+        };
+        let (matched, original) = matcher
+            .inspect_bytes(authored, &attachment.file, std::mem::take(bytes))
+            .await;
+        *bytes = original;
+        matched.or(hit)
     }
 
     pub(super) async fn judge_media(
         &self,
-        attachment: &Attachment,
+        mut attachment: Attachment,
         input: &JudgeInput,
         message: &Message,
         now: i64,
         analysis: &mut Analysis,
         can_ban: bool,
     ) -> Option<Action> {
+        let chat = message.chat.id;
+        if !self.settings.llm_media_enabled_for(chat) {
+            return None;
+        }
         let (bot, _) = self.profile_lookup.as_ref()?;
         let judge = self.judge.as_ref()?;
-        let permit = self.media_slots.try_acquire().ok();
-        let bytes = if permit.is_some() {
-            match timeout(Duration::from_secs(4), attachment.file.download(bot)).await {
-                Ok(Ok(bytes)) => Some(bytes),
-                Ok(Err(DownloadError::Invalid)) => return None,
-                Ok(Err(DownloadError::Unavailable)) | Err(_) => None,
-            }
-        } else {
-            None
+        self.fetch(&mut attachment).await;
+        let bytes = match attachment.download? {
+            Ok(bytes) if !bytes.is_empty() => Some(bytes),
+            Ok(_) | Err(DownloadError::Invalid) => return None,
+            Err(DownloadError::Unavailable) => None,
         };
-        let chat = message.chat.id;
         let sender = message.from.as_ref()?.id;
         let member = timeout(Duration::from_secs(2), bot.get_chat_member(chat, sender))
             .await

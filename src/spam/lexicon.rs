@@ -136,7 +136,7 @@ pub(super) fn has_ad_term(norm: &str) -> bool {
 
 /// This guard applies only to independent evidence for the opt-in action. Do not
 /// change the ordinary lexicon or the cloud review floor for reported speech.
-pub(super) fn seller_context(norm: &str) -> bool {
+pub(crate) fn seller_context(norm: &str) -> bool {
     static NON_SELLER: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r"禁止|严禁|禁售|勿售|不得|不许|不准|不允许|违规|违者|违法|举报|检举|抵制|劝阻|慎防|骗|小心|提防",

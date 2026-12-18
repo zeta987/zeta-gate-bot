@@ -65,6 +65,8 @@ mod profile_sweep;
 mod shared_confirmations;
 #[path = "moderation_bot/sweep.rs"]
 mod sweep;
+#[path = "moderation_bot/teaching.rs"]
+mod teaching;
 
 const CHAT: i64 = -100_123;
 const CARD_CHAT: i64 = -100_999;

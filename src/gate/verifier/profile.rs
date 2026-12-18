@@ -13,7 +13,7 @@ use crate::db::{ReviewClaim, ReviewRequest};
 use crate::judge::{Judge, JudgeInput, JudgeOutcome, Supplement};
 use crate::model::Authored;
 use crate::tg::types::CallbackQuery;
-use crate::{learner_features, moderation, spam};
+use crate::{learner_features, moderation, spam, teaching};
 
 pub(super) const PENDING: &str = "profile_ban_pending";
 const CHECK_TIMEOUT: Duration = Duration::from_secs(4);
@@ -24,8 +24,9 @@ const REVIEW: &str = "profile_review";
 enum Decision {
     Verify,
     Changed,
-    Review { sale: bool },
-    Ban { denied: bool },
+    Review(texts::ProfileSignal),
+    Ban,
+    Denylist { sample: Option<i64> },
 }
 
 fn muted(member: &ChatMember) -> bool {
@@ -73,7 +74,8 @@ impl Verifier {
                     && self.settings.denied_bio_destination(group, &d.value)
             })
             .collect();
-        if denied.is_empty() && (!self.settings.llm_bio_enabled_for(group) || prepared.destinations.len() != 1) {
+        let judge_candidate = self.settings.llm_bio_enabled_for(group) && prepared.destinations.len() == 1;
+        if denied.is_empty() && !judge_candidate && !teaching::has_bio_rules(&self.db, &self.settings, group).await {
             return Ok(Decision::Verify);
         }
         let mut allowed = moderation::allowlist(chat.username.as_deref(), &self.bot.username);
@@ -97,10 +99,28 @@ impl Verifier {
                 &peers,
             )
         };
+        let registry = snapshot().await?;
+        let listed = denied.iter().any(|dest| !registry.exempts(dest));
+        // Match the original text before the single-destination model gate. The
+        // registry's URL keys may discard the path or query of a specific page.
+        let sample = if listed {
+            None
+        } else {
+            teaching::blacklisted_bio(
+                &self.db,
+                &self.settings,
+                group,
+                &prepared.original,
+                &registry,
+                self.clock.unix_seconds(),
+            )
+            .await
+        };
         let learning = learner_features::enabled(&self.settings, group);
-        // An operator-listed destination takes precedence and never waits for the model.
-        let offer = if denied.is_empty() {
-            let registry = snapshot().await?;
+        let offer = if !listed && sample.is_none() {
+            if !judge_candidate {
+                return Ok(Decision::Verify);
+            }
             let Some(candidate) = spam::profile_offer::candidate(&prepared, &registry) else {
                 return Ok(Decision::Verify);
             };
@@ -186,11 +206,33 @@ impl Verifier {
                             .known_join_destination(group, id, at, &destination, &peers)
                             .await?)
             {
-                return Ok(Decision::Ban { denied: false });
+                return Ok(Decision::Ban);
             }
-            return Ok(Decision::Review { sale: explicit_sale });
-        } else if denied.into_iter().any(|destination| !current.exempts(destination)) {
-            return Ok(Decision::Ban { denied: true });
+            return Ok(Decision::Review(if explicit_sale {
+                texts::ProfileSignal::Sale
+            } else {
+                texts::ProfileSignal::Recruitment
+            }));
+        }
+        if listed && denied.into_iter().any(|destination| !current.exempts(destination)) {
+            return Ok(Decision::Denylist { sample: None });
+        }
+        if let Some(sample) = sample
+            && teaching::blacklisted_bio(
+                &self.db,
+                &self.settings,
+                group,
+                &prepared.original,
+                &current,
+                self.clock.unix_seconds(),
+            )
+            .await
+                == Some(sample)
+        {
+            if moderation::manual_caution(&prepared.original) {
+                return Ok(Decision::Review(texts::ProfileSignal::ListedReference));
+            }
+            return Ok(Decision::Denylist { sample: Some(sample) });
         }
         Ok(Decision::Verify)
     }
@@ -226,7 +268,7 @@ impl Verifier {
             }
             Ok(Ok(decision)) => decision,
         };
-        let denied = matches!(decision, Decision::Ban { denied: true });
+        let denied = matches!(decision, Decision::Denylist { .. });
         let reason = if denied { DENIED } else { "profile_ban" };
         let (group, id) = (chat.id, user.id);
         let sid = match gate {
@@ -249,9 +291,20 @@ impl Verifier {
         };
         let identity = texts::CardIdentity::new(group, intent.chat_title, id, intent.user_name)
             .with_group_username(chat.username.as_deref());
-        if let Decision::Review { sale } = decision {
-            return Ok(self.request_profile_review(intent, gate, sale, &identity).await?);
+        if let Decision::Review(signal) = decision {
+            return Ok(self.request_profile_review(intent, gate, signal, &identity).await?);
         }
+        // Withdrawal and enforcement serialize here. A withdrawn match leaves
+        // the ordinary gate untouched, including a service-first prompt.
+        let guard = if let Decision::Denylist { sample: Some(sample) } = decision {
+            let guard = self.db.teaching_guard.clone().read_owned().await;
+            if !teaching::still_active(&self.db, &self.settings, group, sample).await {
+                return Ok(false);
+            }
+            Some(guard)
+        } else {
+            None
+        };
         {
             let state = self.raid_chat(group);
             let _joins = state.joins.lock().await;
@@ -271,7 +324,9 @@ impl Verifier {
                 return Ok(false);
             }
         }
-        match self.bot.ban_and_revoke(group, id).await {
+        let result = self.bot.ban_and_revoke(group, id).await;
+        drop(guard);
+        match result {
             Ok(true) => {}
             Ok(false)
             | Err(TgError {
@@ -313,7 +368,7 @@ impl Verifier {
         &self,
         intent: NewSession<'_>,
         gate: Option<&Session>,
-        sale: bool,
+        signal: texts::ProfileSignal,
         identity: &texts::CardIdentity,
     ) -> Result<bool, DbError> {
         let (chat, sid) = (intent.chat_id, intent.sid);
@@ -345,7 +400,7 @@ impl Verifier {
                 .await?
         };
         if claim == ReviewClaim::Started {
-            let text = texts::profile_review_card(identity, sale, self.settings.review_timeout);
+            let text = texts::profile_review_card(identity, signal, self.settings.review_timeout);
             let action = |key| super::ButtonAction::CallbackData(format!("g:{key}:bio:{sid}"));
             let markup = super::InlineKeyboardMarkup {
                 inline_keyboard: vec![vec![

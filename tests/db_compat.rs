@@ -179,6 +179,20 @@ async fn adopts_python_fixture_in_place_with_additive_columns_and_preserves_lega
         for (table, expected_columns) in [
             ("session_ips", &["sid", "bucket", "stage", "at"][..]),
             ("session_meta", &["sid", "env", "redeems", "account_flag"][..]),
+            ("teaching_commands", &["admin", "command_id", "sample_id"][..]),
+            (
+                "teaching_samples",
+                &[
+                    "id",
+                    "scope",
+                    "mode",
+                    "identity",
+                    "signature",
+                    "score",
+                    "command_id",
+                    "created_at",
+                ][..],
+            ),
             (
                 "permission_actions",
                 &[

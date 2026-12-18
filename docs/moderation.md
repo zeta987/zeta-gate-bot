@@ -137,6 +137,39 @@ The bot cannot detect manual changes it missed on Telegram. Unstamped buttons re
 moderator checks. If the bot cannot verify a button, the review group owner can check the current ban and send
 `/unban <negative-group-ID> <positive-user-ID>` privately or in any group where the bot receives commands.
 
+## Manual examples
+
+Send commands from your own account in the private group designated by `ADMIN_CHAT_ID`. The bot checks the
+current human owner, so control follows ownership transfers. Anonymous, forwarded or edited commands do not qualify.
+Configure exactly one `SHARED_CONFIRMATION_GROUPS` pool of at least two groups listed in `ALLOWED_CHAT_IDS`,
+excluding the review group. Samples belong to that review group and exact set of groups. Changing either selects
+a different collection. Restoring the old settings reactivates its samples.
+
+- Send `/blacklist https://example.org/offer` for a single destination or `/teach Example offer, order now` for text.
+  Both commands accept either format. For a photo, video or audio file, start its caption with the command.
+  Submit one attachment at a time, up to 8 MiB and, for audio and video, 120 seconds.
+- Alternatively, post or forward one sample into the review group and reply with just `/blacklist` or `/teach`.
+  Text or media on the command itself takes precedence over the reply. Protected content is rejected.
+  A partial quote cannot select a sample. To submit only part of a post, paste that text after the command.
+- Use `/teach list`, `/teach list 2`, `/teach remove 7` or `/teach help`. Substitute `/blacklist` to manage its
+  separate collection. Use the sample ID shown in the list. Removing a sample stops future matches and leaves
+  earlier bans and `GATE_BIO_DENYLIST` unchanged.
+
+**`/blacklist`** stores a local fingerprint without sending the sample to Google. An exact repeat can trigger a
+permanent ban. If you submitted a link or handle alone, the bot can also match that destination in a bio with
+`ACCOUNT_SCAN` enabled in `confirmed` or `enforce`. Warnings and quoted references in a bio go to review.
+A promotional post with other wording can match a single listed destination, including a link behind text.
+The URL path, query and fragment matter. Listing a page does not block the whole domain.
+
+**`/teach`** requests a [Gemini assessment](decision-ai.md) of the selected sample. Only a full repeat with a saved
+score of at least `max(0.98, LLM_DELETE_THRESHOLD)` can trigger a permanent ban under this rule. The source group
+must also qualify for `LLM_BAN_CHAT_IDS` with Gemini, `assist` and `enforce`. A missing or lower score allows review
+only. A new submission can fill in a missing score. Otherwise a duplicate retains the first valid score.
+Neither command fine-tunes Gemini.
+
+Similar wording or lightly modified media can prompt review only. Re-encoding or cropping may evade matching.
+Existing moderation modes, exemptions and independent rules still apply.
+
 ## Learning
 
 Spam that has been labelled teaches two registries per group: destinations and message fingerprints.

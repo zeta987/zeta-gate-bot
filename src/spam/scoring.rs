@@ -167,7 +167,7 @@ pub(crate) fn analyze(
     result
 }
 
-fn excluded_offer(current: &Prepared) -> bool {
+pub(crate) fn excluded_offer(current: &Prepared) -> bool {
     static REPORT: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r"警告|警惕|警示|提醒|提防|慎防|请勿|勿联系|勿联络|不要联系|不要联络|投诉|报案|冒充|假冒",

@@ -1,0 +1,476 @@
+//! Moderator-supplied examples. The command ledger survives withdrawal without retaining a fingerprint.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+
+use super::{Db, DbError, learner_features::ensure_chat_key};
+use crate::teaching::{Mode, Sample, Scope, Signature};
+
+pub(super) type Cache = HashMap<String, Arc<Vec<Sample>>>;
+
+pub(super) const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS teaching_samples (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope TEXT NOT NULL,
+    mode TEXT NOT NULL CHECK(mode IN ('blacklist','teach')),
+    identity TEXT NOT NULL,
+    signature TEXT NOT NULL,
+    score REAL CHECK(score BETWEEN 0 AND 1),
+    command_id INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    UNIQUE(scope,mode,identity)
+);
+CREATE TABLE IF NOT EXISTS teaching_commands (
+    admin INTEGER NOT NULL,
+    command_id INTEGER NOT NULL,
+    sample_id INTEGER REFERENCES teaching_samples(id) ON DELETE SET NULL,
+    PRIMARY KEY(admin,command_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS teaching_commands_sample ON teaching_commands(sample_id) WHERE sample_id IS NOT NULL;
+";
+
+impl Db {
+    pub(crate) async fn teaching_key(&self, scope: &Scope, now: i64) -> Result<Vec<u8>, DbError> {
+        let admin = scope.admin;
+        self.call(move |conn| ensure_chat_key(conn, admin, now)).await
+    }
+
+    pub(crate) async fn teaching_samples(&self, scope: &Scope) -> Result<Arc<Vec<Sample>>, DbError> {
+        let key = scope.key();
+        let mut cache = self.teaching_cache.lock().await;
+        if let Some(samples) = cache.get(&key) {
+            return Ok(Arc::clone(samples));
+        }
+        let scope = key.clone();
+        let samples = self.call(move |conn| {
+            conn.prepare_cached(
+                "SELECT id,mode,signature,score,created_at,command_id FROM teaching_samples WHERE scope=? ORDER BY id DESC",
+            )?
+            .query_map([scope], |row| {
+                let mode = match row.get::<_, String>(1)?.as_str() {
+                    "blacklist" => Mode::Blacklist,
+                    "teach" => Mode::Teach,
+                    _ => return Err(rusqlite::Error::InvalidQuery),
+                };
+                let signature = serde_json::from_str(&row.get::<_, String>(2)?).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(error))
+                })?;
+                Ok(Sample {
+                    id: row.get(0)?,
+                    mode,
+                    signature,
+                    score: row.get(3)?,
+                    created_at: row.get(4)?,
+                    command_id: row.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+        }).await?;
+        let samples = Arc::new(samples);
+        cache.insert(key, Arc::clone(&samples));
+        Ok(samples)
+    }
+
+    pub(crate) async fn seen_teaching_command(&self, admin: i64, command_id: i64) -> Result<bool, DbError> {
+        self.call(move |conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM teaching_commands WHERE admin=? AND command_id=?)",
+                [admin, command_id],
+                |row| row.get(0),
+            )
+        })
+        .await
+    }
+
+    /// The enforcing caller holds teaching_guard for reading from this check through the action.
+    pub(crate) async fn teaching_active(&self, scope: &Scope, id: i64) -> Result<bool, DbError> {
+        let key = scope.key();
+        self.call(move |conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM teaching_samples WHERE scope=? AND id=?)",
+                params![key, id],
+                |row| row.get(0),
+            )
+        })
+        .await
+    }
+
+    /// Reserve the writer before rechecking ownership. No query or cache lock is held during that check.
+    pub(crate) async fn teaching_change(&self) -> TeachingChange<'_> {
+        TeachingChange {
+            db: self,
+            guard: self.teaching_guard.clone().write_owned().await,
+        }
+    }
+}
+
+pub(crate) struct TeachingChange<'a> {
+    db: &'a Db,
+    guard: tokio::sync::OwnedRwLockWriteGuard<()>,
+}
+
+impl TeachingChange<'_> {
+    // Let the SQLite worker own both guards so a cancelled caller cannot expose a stale cache during commit.
+    async fn change_teaching<T, F>(self, scope: &Scope, change: F) -> Result<T, DbError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection, &str) -> rusqlite::Result<T> + Send + 'static,
+    {
+        let key = scope.key();
+        let Self { db, guard } = self;
+        let mut cache = db.teaching_cache.clone().lock_owned().await;
+        db.call(move |conn| {
+            let _guard = guard;
+            cache.remove(&key);
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let result = change(&tx, &key)?;
+            tx.commit()?;
+            Ok(result)
+        })
+        .await
+    }
+
+    pub(crate) async fn save_teaching(
+        self,
+        scope: &Scope,
+        mode: Mode,
+        command_id: i64,
+        now: i64,
+        signature: Signature,
+        score: Option<f32>,
+    ) -> Result<Option<(i64, bool)>, DbError> {
+        let admin = scope.admin;
+        self.change_teaching(scope, move |conn, key| {
+            if score.is_some_and(|value| !(0.0..=1.0).contains(&value)) {
+                return Err(rusqlite::Error::ToSqlConversionFailure("invalid teaching score".into()));
+            }
+            let prior = conn
+                .query_row(
+                    "SELECT s.id FROM teaching_commands c LEFT JOIN teaching_samples s
+                   ON s.id=c.sample_id AND s.scope=?3 AND s.mode=?4
+                 WHERE c.admin=?1 AND c.command_id=?2",
+                    params![admin, command_id, key, mode.as_str()],
+                    |row| row.get::<_, Option<i64>>(0),
+                )
+                .optional()?;
+            if let Some(id) = prior {
+                return Ok(id.map(|id| (id, false)));
+            }
+
+            let identity = signature.identity();
+            let existing = conn
+                .query_row(
+                    "SELECT id FROM teaching_samples WHERE scope=? AND mode=? AND identity=?",
+                    params![key, mode.as_str(), identity],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?;
+            let id = if let Some(id) = existing {
+                if mode == Mode::Teach
+                    && let Some(value) = score
+                {
+                    conn.execute(
+                        "UPDATE teaching_samples SET score=? WHERE id=? AND score IS NULL",
+                        params![value, id],
+                    )?;
+                }
+                id
+            } else {
+                let data = serde_json::to_string(&signature)
+                    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+                conn.execute(
+                    "INSERT INTO teaching_samples(scope,mode,identity,signature,score,command_id,created_at)
+                     VALUES(?,?,?,?,?,?,?)",
+                    params![key, mode.as_str(), identity, data, score, command_id, now],
+                )?;
+                conn.last_insert_rowid()
+            };
+            conn.execute(
+                "INSERT INTO teaching_commands(admin,command_id,sample_id) VALUES(?,?,?)",
+                [admin, command_id, id],
+            )?;
+            Ok(Some((id, existing.is_none())))
+        })
+        .await
+    }
+
+    pub(crate) async fn remove_teaching(self, scope: &Scope, mode: Mode, id: i64) -> Result<bool, DbError> {
+        self.change_teaching(scope, move |conn, key| {
+            Ok(conn.execute(
+                "DELETE FROM teaching_samples WHERE scope=? AND mode=? AND id=?",
+                params![key, mode.as_str(), id],
+            )? != 0)
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scope() -> Scope {
+        Scope {
+            admin: -100111,
+            chats: vec![-100112, -100113],
+        }
+    }
+
+    #[tokio::test]
+    async fn duplicate_commands_and_withdrawal_survive_restart_without_restoring_deleted_fingerprints() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("gate.db");
+        let db = Db::open(&path).await.unwrap();
+        let scope = scope();
+        let key = db.teaching_key(&scope, 100).await.unwrap();
+        let signature = Signature::fixture();
+        let (first, added) = db
+            .teaching_change()
+            .await
+            .save_teaching(&scope, Mode::Teach, 10, 100, signature.clone(), None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(added);
+        let saved = db.teaching_samples(&scope).await.unwrap();
+        assert!(Arc::ptr_eq(&saved, &db.clone().teaching_samples(&scope).await.unwrap()));
+        assert_eq!(saved[0].score, None);
+        assert_eq!(saved[0].signature.identity(), signature.identity());
+        assert_eq!(
+            db.teaching_change()
+                .await
+                .save_teaching(&scope, Mode::Teach, 11, 101, signature.clone(), Some(0.75))
+                .await
+                .unwrap(),
+            Some((first, false))
+        );
+        db.close().await.unwrap();
+
+        let db = Db::open(&path).await.unwrap();
+        assert_eq!(db.teaching_key(&scope, 110).await.unwrap(), key);
+        let samples = db.teaching_samples(&scope).await.unwrap();
+        assert_eq!(samples.len(), 1);
+        assert_eq!(
+            (samples[0].command_id, samples[0].created_at, samples[0].score),
+            (10, 100, Some(0.75))
+        );
+        assert!(
+            db.teaching_change()
+                .await
+                .remove_teaching(&scope, Mode::Teach, first)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !db.teaching_change()
+                .await
+                .remove_teaching(&scope, Mode::Teach, first)
+                .await
+                .unwrap()
+        );
+        assert!(db.teaching_samples(&scope).await.unwrap().is_empty());
+        assert!(!db.teaching_active(&scope, saved[0].id).await.unwrap());
+        db.close().await.unwrap();
+
+        let db = Db::open(&path).await.unwrap();
+        assert!(db.teaching_samples(&scope).await.unwrap().is_empty());
+        for command in [10, 11] {
+            assert!(db.seen_teaching_command(scope.admin, command).await.unwrap());
+            assert_eq!(
+                db.teaching_change()
+                    .await
+                    .save_teaching(&scope, Mode::Teach, command, 120, signature.clone(), None)
+                    .await
+                    .unwrap(),
+                None
+            );
+        }
+        let (next, added) = db
+            .teaching_change()
+            .await
+            .save_teaching(&scope, Mode::Teach, 12, 120, signature, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(added && next > first);
+        assert!(!db.teaching_active(&scope, first).await.unwrap());
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn matching_samples_remain_separate_by_mode_and_scope() {
+        let db = Db::open(":memory:").await.unwrap();
+        let scope = scope();
+        let other = Scope {
+            admin: scope.admin,
+            chats: vec![-100112],
+        };
+        let (blocked, _) = db
+            .teaching_change()
+            .await
+            .save_teaching(&scope, Mode::Blacklist, 10, 100, Signature::fixture(), None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(db.teaching_samples(&other).await.unwrap().is_empty());
+        assert!(!db.teaching_active(&other, blocked).await.unwrap());
+        assert!(!db.seen_teaching_command(-100114, 10).await.unwrap());
+        assert_eq!(
+            db.teaching_change()
+                .await
+                .save_teaching(&other, Mode::Blacklist, 10, 101, Signature::fixture(), None)
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(
+            !db.teaching_change()
+                .await
+                .remove_teaching(&other, Mode::Blacklist, blocked)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !db.teaching_change()
+                .await
+                .remove_teaching(&scope, Mode::Teach, blocked)
+                .await
+                .unwrap()
+        );
+
+        let (teach, added) = db
+            .teaching_change()
+            .await
+            .save_teaching(&scope, Mode::Teach, 11, 102, Signature::fixture(), Some(0.0))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(added);
+        let samples = db.teaching_samples(&scope).await.unwrap();
+        assert_eq!((samples[0].id, samples[1].id), (teach, blocked));
+        assert!(samples[0].mode == Mode::Teach && samples[1].mode == Mode::Blacklist);
+        assert!(
+            db.teaching_change()
+                .await
+                .remove_teaching(&scope, Mode::Teach, teach)
+                .await
+                .unwrap()
+        );
+        assert!(db.teaching_active(&scope, blocked).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn invalid_scores_leave_no_command_or_sample_and_concurrent_replays_add_only_once() {
+        let db = Db::open(":memory:").await.unwrap();
+        let scope = scope();
+        for score in [f32::NAN, f32::INFINITY, -0.1, 1.1] {
+            assert!(
+                db.teaching_change()
+                    .await
+                    .save_teaching(&scope, Mode::Teach, 10, 100, Signature::fixture(), Some(score))
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(!db.seen_teaching_command(scope.admin, 10).await.unwrap());
+        assert!(db.teaching_samples(&scope).await.unwrap().is_empty());
+        let save = || async {
+            db.teaching_change()
+                .await
+                .save_teaching(&scope, Mode::Teach, 10, 100, Signature::fixture(), Some(1.0))
+                .await
+        };
+        let (a, b) = tokio::join!(save(), save());
+        let (id, added) = a.unwrap().unwrap();
+        assert_eq!(b.unwrap(), Some((id, !added)));
+        let samples = db.teaching_samples(&scope).await.unwrap();
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].score, Some(1.0));
+    }
+
+    #[tokio::test]
+    async fn cancelling_before_authorization_leaves_the_cache_and_database_free() {
+        let db = Db::open(":memory:").await.unwrap();
+        let scope = scope();
+        let cached = db.teaching_samples(&scope).await.unwrap();
+        let change = db.teaching_change().await;
+        assert!(db.teaching_guard.try_read().is_err());
+        assert!(db.teaching_cache.try_lock().is_ok());
+        assert!(!db.seen_teaching_command(scope.admin, 10).await.unwrap());
+        drop(change);
+        assert!(db.teaching_guard.try_write().is_ok());
+        assert!(Arc::ptr_eq(&cached, &db.teaching_samples(&scope).await.unwrap()));
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_queued_write_leaves_the_permit_and_cache_with_the_worker() {
+        let db = Db::open(":memory:").await.unwrap();
+        let scope = scope();
+        assert!(db.teaching_samples(&scope).await.unwrap().is_empty());
+        let change = db.teaching_change().await;
+
+        // Keep the SQLite worker busy until the caller has dropped its queued request.
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let worker = db.clone();
+        let blocker = tokio::spawn(async move {
+            worker
+                .call(move |_| {
+                    let _ = ready.send(());
+                    let _ = wait.recv();
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        });
+        started.await.unwrap();
+        let mut save = Box::pin(change.save_teaching(&scope, Mode::Blacklist, 10, 100, Signature::fixture(), None));
+        tokio::select! {
+            biased;
+            result = &mut save => panic!("write bypassed the SQLite queue: {result:?}"),
+            () = tokio::task::yield_now() => {}
+        }
+        drop(save);
+        assert!(db.teaching_guard.try_read().is_err());
+        assert!(db.teaching_cache.try_lock().is_err());
+        release.send(()).unwrap();
+        blocker.await.unwrap();
+        let _guard = db.teaching_guard.read().await;
+        let samples = db.teaching_samples(&scope).await.unwrap();
+        assert_eq!(samples.len(), 1);
+        assert!(db.teaching_active(&scope, samples[0].id).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn withdrawal_waits_for_an_in_progress_enforcement_check() {
+        let db = Db::open(":memory:").await.unwrap();
+        let scope = scope();
+        let (id, _) = db
+            .teaching_change()
+            .await
+            .save_teaching(&scope, Mode::Blacklist, 10, 100, Signature::fixture(), None)
+            .await
+            .unwrap()
+            .unwrap();
+        let guard = db.teaching_guard.read().await;
+        let remove = async {
+            let change = db.teaching_change().await;
+            assert!(db.teaching_guard.try_read().is_err());
+            change.remove_teaching(&scope, Mode::Blacklist, id).await
+        };
+        tokio::pin!(remove);
+        tokio::select! {
+            biased;
+            result = &mut remove => panic!("withdrawal bypassed the reader: {result:?}"),
+            () = tokio::task::yield_now() => {}
+        }
+        // A queued writer prevents a new reader, but the current reader can still check the database.
+        assert!(db.teaching_guard.try_read().is_err());
+        assert!(db.teaching_active(&scope, id).await.unwrap());
+        drop(guard);
+        assert!(remove.await.unwrap());
+        assert!(!db.teaching_active(&scope, id).await.unwrap());
+    }
+}

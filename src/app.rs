@@ -32,11 +32,11 @@ const POLL_SECONDS: u64 = 10;
 const SHUTDOWN_LIMIT: Duration = Duration::from_secs(30);
 
 pub(crate) fn http_client() -> Result<Client, Error> {
-    Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .no_proxy()
-        .build()
-        .map_err(Error::HttpClient)
+    http_builder().build().map_err(Error::HttpClient)
+}
+
+fn http_builder() -> reqwest::ClientBuilder {
+    Client::builder().connect_timeout(Duration::from_secs(5)).no_proxy()
 }
 
 fn web_port(port: Option<i64>) -> Result<u16, SettingsError> {
@@ -122,7 +122,12 @@ pub async fn run() -> Result<(), Error> {
         clock.clone(),
     );
     // The judge stays off (and logs why) unless LLM_MODE is on and the provider key is present.
-    let dispatcher = match crate::judge::build(&settings, db.clone(), clock.clone(), http_client()?) {
+    // Never forward manually selected samples or the API key to a redirect target.
+    let judge_http = http_builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(Error::HttpClient)?;
+    let dispatcher = match crate::judge::build(&settings, db.clone(), clock.clone(), judge_http) {
         Some(judge) => dispatcher.with_judge(judge),
         None => dispatcher,
     };
@@ -340,6 +345,19 @@ async fn configure_bot(bot: &Bot, settings: &Settings) {
     }
     if let Some(chat_id) = settings.admin_chat_id.filter(|&id| id != 0) {
         let mut admin = if chat_id < 0 { group.to_vec() } else { private.to_vec() };
+        let teaching = crate::teaching::Scope::configured(settings);
+        if teaching.is_some() {
+            admin.extend([
+                BotCommand {
+                    command: "blacklist",
+                    description: texts::COMMAND_BLACKLIST,
+                },
+                BotCommand {
+                    command: "teach",
+                    description: texts::COMMAND_TEACH,
+                },
+            ]);
+        }
         if settings.learner_on {
             admin.extend([
                 BotCommand {
@@ -363,7 +381,11 @@ async fn configure_bot(bot: &Bot, settings: &Settings) {
             },
         ]);
         match bot.set_my_commands(&admin, BotCommandScope::Chat { chat_id }).await {
-            Ok(true) => {}
+            Ok(true) => {
+                if let Some(scope) = teaching {
+                    tracing::info!(sources = scope.chats.len(), "review teaching commands registered");
+                }
+            }
             Ok(false) => tracing::warn!(chat_id, "Telegram declined admin-chat command registration"),
             Err(error) => {
                 tracing::warn!(chat_id, error = %error.code, "Telegram admin-chat command registration failed")
@@ -554,6 +576,40 @@ mod tests {
                     json!({"description": chinese, "language_code": "zh"}),
                 ]
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn teaching_commands_are_scoped_to_the_review_group_with_one_explicit_pool() {
+        let api = Arc::new(FakeTelegram::default());
+        let bot = Bot::new(api.clone(), 5, "ExampleBot");
+        let settings = Settings::from_pairs([
+            ("BOT_TOKEN", "example"),
+            ("CAP_ADMIN_KEY", "example"),
+            ("PUBLIC_BASE_URL", "https://example.test"),
+            ("ADMIN_CHAT_ID", "-100789"),
+            ("ALLOWED_CHAT_IDS", "-100111,-100112,-100113,-100114,-100789"),
+            ("SHARED_CONFIRMATION_GROUPS", "-100111,-100112,-100113,-100114"),
+        ])
+        .unwrap();
+        configure_bot(&bot, &settings).await;
+        let commands: Vec<_> = api
+            .calls()
+            .into_iter()
+            .filter(|(method, _)| method == "setMyCommands")
+            .collect();
+        assert_eq!(commands.len(), 3);
+        for (_, body) in commands {
+            let hq = body["scope"] == json!({"type":"chat","chat_id":-100789});
+            for key in ["blacklist", "teach"] {
+                let matches = body["commands"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|item| item["command"] == key)
+                    .count();
+                assert_eq!(matches, usize::from(hq));
+            }
         }
     }
 

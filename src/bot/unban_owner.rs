@@ -1,4 +1,4 @@
-//! Live authorization for the review group owner's cross-group unban.
+//! Live authorization for the review group owner and cross-group unban targets.
 
 use std::time::Duration;
 
@@ -20,12 +20,19 @@ impl Dispatcher {
     }
 
     pub(super) async fn is_unban_owner(&self, actor_id: i64) -> bool {
+        self.is_review_owner(actor_id, false).await
+    }
+
+    pub(super) async fn is_review_owner(&self, actor_id: i64, require_private: bool) -> bool {
         let Some(review) = self.settings.admin_chat_id else {
             return false;
         };
         actor_id > 0
             && actor_id != self.bot.id
-            && self.unban_group(review).await.is_some()
+            && self
+                .unban_group(review)
+                .await
+                .is_some_and(|chat| !require_private || super::probe::private_admin_chat(&chat))
             && matches!(
                 timeout(LOOKUP_TIMEOUT, self.bot.get_chat_owner(review)).await,
                 Ok(Ok(Some(owner))) if owner == actor_id
@@ -138,6 +145,27 @@ mod tests {
 
     fn bot_admin() -> Value {
         json!({"status":"administrator", "user":{"id":BOT,"is_bot":true}, "can_restrict_members":true})
+    }
+
+    #[tokio::test]
+    async fn teaching_requires_a_private_review_group_without_changing_unban_rights() {
+        let (d, api) = fixture().await;
+        let public = json!({"id":REVIEW,"type":"supergroup","username":"example_group"});
+        for chat in [
+            public.clone(),
+            json!({"id":REVIEW,"type":"supergroup","active_usernames":["example_group"]}),
+            json!({"id":REVIEW,"type":"private"}),
+        ] {
+            api.push_result("getChat", Ok(chat));
+            assert!(!d.is_review_owner(7, true).await);
+        }
+        assert!(api.calls().iter().all(|(method, _)| method == "getChat"));
+        api.push_result("getChat", Ok(public));
+        api.push_result("getChatAdministrators", Ok(json!([owner(7)])));
+        assert!(d.is_unban_owner(7).await);
+        api.push_result("getChat", Ok(json!({"id":REVIEW,"type":"group"})));
+        api.push_result("getChatAdministrators", Ok(json!([owner(7)])));
+        assert!(d.is_review_owner(7, true).await);
     }
 
     #[tokio::test]

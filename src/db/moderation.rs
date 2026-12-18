@@ -18,6 +18,8 @@ pub(super) const CARRIER_ONLY_CASE: &str =
     "EXISTS(SELECT 1 FROM json_each(c.reasons) AS r WHERE r.value->>'code' IN ('carrier_only','media_only'))";
 pub(super) const PROFILE_POINTER_ONLY_CASE: &str = "(c.state='open' AND EXISTS(SELECT 1 FROM json_each(c.reasons) AS r
         WHERE r.value->>'code'='profile_pointer_review_only'))";
+const OPEN_MANUAL_CASE: &str = "(c.state='open' AND EXISTS(SELECT 1 FROM json_each(c.reasons) AS r
+        WHERE r.value->>'code' IN ('manual_blacklist','manual_teach','manual_similar')))";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Revision {
@@ -132,6 +134,15 @@ pub struct Case {
 }
 
 impl Case {
+    pub(crate) fn is_manual_sample(&self) -> bool {
+        self.reasons.first().is_some_and(|reason| {
+            matches!(
+                reason.code.as_str(),
+                "manual_blacklist" | "manual_teach" | "manual_similar"
+            )
+        })
+    }
+
     pub(crate) fn is_carrier_only(&self) -> bool {
         self.reasons
             .iter()
@@ -298,7 +309,7 @@ impl Db {
             conn.query_row(
                 &format!(
                     "SELECT EXISTS(SELECT 1 FROM cases AS c WHERE chat_id=? AND user_id=? AND message_id<>?
-                     AND NOT {CARRIER_ONLY_CASE} AND NOT {PROFILE_POINTER_ONLY_CASE})"
+                     AND NOT {CARRIER_ONLY_CASE} AND NOT {PROFILE_POINTER_ONLY_CASE} AND NOT {OPEN_MANUAL_CASE})"
                 ),
                 [chat_id, user_id, message_id],
                 |row| row.get(0),
@@ -621,7 +632,7 @@ impl Db {
                      AND state IN ('open','banned','muted','confirmed','deleted')
                      AND NOT EXISTS(SELECT 1 FROM json_each(c.reasons) AS r
                        WHERE r.value->>'code' IN ('reply_discussion','active_member'))
-                     AND NOT {CARRIER_ONLY_CASE} AND NOT {PROFILE_POINTER_ONLY_CASE})"
+                     AND NOT {CARRIER_ONLY_CASE} AND NOT {PROFILE_POINTER_ONLY_CASE} AND NOT {OPEN_MANUAL_CASE})"
                 ),
                 [chat_id, user_id, message_id, now.saturating_sub(ACTIONABLE_WINDOW), now],
                 |row| row.get(0),
@@ -752,6 +763,9 @@ fn post_leave_case(
         )
         .optional()?;
     if let Some(case) = &current {
+        if case.is_manual_sample() {
+            return Ok(None);
+        }
         let open = case.state == "open"
             && case.decided_by.is_none()
             && (matches!(case.action.as_str(), "review" | "delete_mute") || new_case_id == Some(case.id));

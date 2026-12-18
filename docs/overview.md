@@ -32,6 +32,8 @@ English · [正體中文](zh-TW/overview.md) · [README](../README.md)
 - Each time, the bot checks Telegram for the sole current human `creator` of the group configured in `ADMIN_CHAT_ID`. No separate owner ID is needed. Other review group admins gain no extra rights, and failed checks grant none. The target must be a different managed group where the bot is an administrator with permission to restrict members. This exception covers [individual unbans](moderation.md#admin-cards) only.
 - After an unban, the bot tries to notify the user privately and includes a rejoin button when a link is available.
 
+**[Manual examples](moderation.md#manual-examples)** — The private review group owner can use `/blacklist` for local matching or `/teach` to request a Gemini assessment of one selected example.
+
 **Optional decision AI**
 
 - OpenAI or Gemini can review borderline newcomer posts. Gemini can also assess profile phrases and attachments in groups you enable. A model verdict alone cannot ban a member. See [Decision AI](decision-ai.md) for controls and evidence requirements.

@@ -22,6 +22,21 @@ fn outcome(provider: &str, result: Result<Answer, Failure>) -> JudgeOutcome {
     }
 }
 
+fn assess_teaching<'a>(
+    primary: &'a Guard,
+    input: &'a JudgeInput,
+    media: Option<(&'static str, &'a [u8])>,
+) -> BoxFuture<'a, JudgeOutcome> {
+    Box::pin(async move {
+        match primary.assess_teaching(input, media).await {
+            Some(result) => outcome(primary.name(), result),
+            None => JudgeOutcome::NoOpinion {
+                reason: "teaching sample unsupported".into(),
+            },
+        }
+    })
+}
+
 fn assess_supplement<'a>(
     primary: &'a Guard,
     input: &'a JudgeInput,
@@ -88,6 +103,14 @@ impl Single {
 }
 
 impl Judge for Single {
+    fn assess_teaching<'a>(
+        &'a self,
+        input: &'a JudgeInput,
+        media: Option<(&'static str, &'a [u8])>,
+    ) -> BoxFuture<'a, JudgeOutcome> {
+        assess_teaching(&self.guard, input, media)
+    }
+
     fn assess_supplement<'a>(
         &'a self,
         input: &'a JudgeInput,
@@ -120,6 +143,14 @@ impl Fallback {
 }
 
 impl Judge for Fallback {
+    fn assess_teaching<'a>(
+        &'a self,
+        input: &'a JudgeInput,
+        media: Option<(&'static str, &'a [u8])>,
+    ) -> BoxFuture<'a, JudgeOutcome> {
+        assess_teaching(&self.primary, input, media)
+    }
+
     fn assess_supplement<'a>(
         &'a self,
         input: &'a JudgeInput,

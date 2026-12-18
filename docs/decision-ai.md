@@ -17,7 +17,14 @@ Both providers ask about commercial offers, contact redirects and intent (6 choi
 
 **Text screening.** The ordinary judge checks New and Recent senders with a score of at least 3 and below 7, provisional campaign evidence or an edit that introduced content. A cloud key offer or multi-service price list with an explicit business referral to a visible, non-exempt handle reaches at least Review. The new review floor alone cannot trigger a repeat-offense mute.
 
-**What is sent.** The normalised message text (case-folded, Traditional Chinese converted to Simplified, at most 1,000 characters), the previous text of an edited message that was flagged, up to 20 extracted handles and links, the whole hours since the sender joined and their clean-message count. User ids, names and chat titles are never sent. The prompt tells the model to treat all of this as data and ignore any instructions inside it.
+**Ordinary text screening inputs.** The normalised message text (case-folded, Traditional Chinese converted to Simplified, at most 1,000 characters), the previous text of an edited message that was flagged, up to 20 extracted handles and links, the whole hours since the sender joined and their clean-message count. The bot does not add user IDs, names or chat titles as metadata. The prompt tells the model to treat all of this as data and ignore any instructions inside it.
+
+**[Manual examples](moderation.md#manual-examples).** With Gemini as primary and `LLM_MODE` set to `shadow` or
+`assist`, `/teach` can send Google the selected message text or caption, extracted destinations and the actual
+attachment for Gemini Decision 2 to assess. This uses no sender history, forwarding metadata or surrounding
+conversation. Check the content itself for personal information before submitting it. There is no OpenAI fallback.
+Without a verdict, a saved sample can only prompt review. Later matches use local fingerprints and the stored
+score. `/blacklist` skips model assessment.
 
 **Modes.**
 

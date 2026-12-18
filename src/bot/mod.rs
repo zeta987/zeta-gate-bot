@@ -12,6 +12,7 @@ mod probe;
 mod profile_attribution_test;
 mod sweep;
 pub(crate) mod targets;
+mod teaching;
 pub mod texts;
 mod unban;
 mod unban_owner;

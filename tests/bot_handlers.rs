@@ -21,6 +21,8 @@ use zeta_gate::tg::{Bot, TelegramApi, TgError, testing::FakeTelegram, update::Up
 mod join_gate;
 #[path = "bot_handlers/owner_unban.rs"]
 mod owner_unban;
+#[path = "bot_handlers/teaching.rs"]
+mod teaching;
 
 const CHAT: i64 = -100111;
 const ADMIN: i64 = 7;
@@ -39,6 +41,10 @@ struct TestTelegram {
 }
 
 impl TelegramApi for TestTelegram {
+    fn download_file<'a>(&'a self, path: &'a str) -> Pin<Box<dyn Future<Output = Option<Vec<u8>>> + Send + 'a>> {
+        self.transport.download_file(path)
+    }
+
     fn call_raw<'a>(
         &'a self,
         method: &'a str,

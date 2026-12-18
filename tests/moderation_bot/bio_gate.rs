@@ -126,6 +126,121 @@ async fn assert_gate(fixture: &Fixture) {
     assert!(fixture.db.ban_record(CHAT, SENDER).await.unwrap().is_none());
 }
 
+async fn manual_gate(command: &str) -> Fixture {
+    let fixture = Fixture::open_with(
+        "enforce",
+        true,
+        &[
+            ("ALLOWED_CHAT_IDS", "-100123,-100321,-100456,-100789,-100999"),
+            ("SHARED_CONFIRMATION_GROUPS", "-100123,-100321,-100456,-100789"),
+        ],
+    )
+    .await;
+    fixture.enable_review_owner(CENTER_ADMIN);
+    fixture
+        .dispatch("message", learner::admin_command(301, CENTER_ADMIN, command))
+        .await;
+    fixture
+}
+
+#[tokio::test]
+async fn manual_bio_url_checks_the_whole_page_in_a_multi_link_profile_without_a_judge() {
+    for (page, hit) in [
+        ("https://example.org/offers?a=1", true),
+        ("https://example.org/offers?a=2", false),
+        ("https://example.org/other?a=1", false),
+    ] {
+        let fixture = manual_gate("/blacklist https://example.org/offers?a=1").await;
+        queue_bio(&fixture, &format!("https://example.com/news {page}"));
+        join(&fixture, SENDER).await;
+        assert_eq!(fixture.calls("banChatMember").len(), usize::from(hit), "{page}");
+        if hit {
+            assert_eq!(
+                fixture.calls("banChatMember")[0],
+                json!({"chat_id":CHAT,"user_id":SENDER,"revoke_messages":true})
+            );
+            assert!(fixture.db.active_session(CHAT, SENDER).await.unwrap().is_none());
+            assert!(fixture.calls("sendMessage").iter().all(|msg| msg["chat_id"] != CHAT));
+        } else {
+            assert_gate(&fixture).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_teaching_example_or_full_ad_never_enables_bio_lookups_for_an_embedded_link() {
+    for command in [
+        "/teach @example_seller",
+        "/blacklist 低價出售 API key，請私訊 @example_seller",
+    ] {
+        let fixture = manual_gate(command).await;
+        queue_bio(&fixture, "@example_seller");
+        join(&fixture, SENDER).await;
+        assert!(!fixture.calls("getChat").iter().any(|body| body["chat_id"] == SENDER));
+        assert_gate(&fixture).await;
+    }
+}
+
+#[tokio::test]
+async fn a_warning_or_quotation_in_a_bio_must_not_trigger_a_manual_destination_ban() {
+    for bio in [
+        "小心詐騙，請勿聯絡 @example_seller",
+        "引用原文：@example_seller",
+        "Beware of @example_seller",
+    ] {
+        let fixture = manual_gate("/blacklist @example_seller").await;
+        queue_bio(&fixture, bio);
+        join(&fixture, SENDER).await;
+        assert!(fixture.calls("banChatMember").is_empty(), "{bio}");
+        let card = fixture.card();
+        assert_eq!(card["chat_id"], CARD_CHAT);
+        let text = card["text"].as_str().unwrap();
+        assert!(text.contains("防詐提醒") && !text.contains("@example_seller"), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn manual_bio_checks_respect_known_members_own_aliases_and_builtin_exemptions() {
+    for handle in ["fixture_friend", "example_owner", "botfather"] {
+        let fixture = manual_gate(&format!("/blacklist @{handle}")).await;
+        fixture
+            .db
+            .record_join(CHAT, 61, NOW - 60, "join", Some("fixture_friend"), "Friend")
+            .await
+            .unwrap();
+        fixture.db.approve_member(CHAT, 61).await.unwrap();
+        queue_bio(&fixture, &format!("@{handle}"));
+        join(&fixture, SENDER).await;
+        assert!(fixture.calls("banChatMember").is_empty(), "{handle}");
+        assert_gate(&fixture).await;
+    }
+}
+
+#[tokio::test]
+async fn withdrawing_a_manual_bio_match_during_live_checks_preserves_pow() {
+    let fixture = manual_gate("/blacklist @example_seller").await;
+    queue_bio(&fixture, "@example_seller");
+    let (entered, waiting) = tokio::sync::oneshot::channel();
+    let (release, paused) = tokio::sync::oneshot::channel();
+    *fixture.api.pause_member_check.lock().unwrap() = Some((entered, paused));
+    let withdraw = async {
+        tokio::time::timeout(Duration::from_secs(3), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        fixture
+            .dispatch(
+                "message",
+                learner::admin_command(302, CENTER_ADMIN, "/blacklist remove 1"),
+            )
+            .await;
+        release.send(()).unwrap();
+    };
+    tokio::join!(join(&fixture, SENDER), withdraw);
+    assert!(fixture.calls("banChatMember").is_empty());
+    assert_gate(&fixture).await;
+}
+
 #[tokio::test]
 async fn exact_invite_mutes_then_permanently_bans_before_pow() {
     for mode in ["enforce", "confirmed"] {

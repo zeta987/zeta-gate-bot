@@ -117,6 +117,37 @@ impl Guard {
             .await
     }
 
+    pub(super) async fn assess_teaching(
+        &self,
+        input: &JudgeInput,
+        media: Option<(&'static str, &[u8])>,
+    ) -> Option<Result<Answer, Failure>> {
+        if self.name() != gemini::NAME
+            || (media.is_none() && input.text.trim().is_empty())
+            || input.text.chars().count() > 4_096
+        {
+            return None;
+        }
+        // Do not build ordinary Evidence: it includes sender history and truncates both
+        // text and destinations. Reject an oversized sample instead of judging a prefix.
+        let sample = serde_json::json!({"message": input.text, "destinations": input.destinations}).to_string();
+        if sample.len() > 64 * 1024 {
+            return None;
+        }
+        let call = self.provider.call_teaching(&sample, media)?;
+        let key = serde_json::to_vec(&(
+            "teaching-v1",
+            self.name(),
+            self.provider.model(),
+            self.provider.prompt_version(),
+            gemini::SUPPLEMENT_VERSION,
+            &sample,
+            media.map(|(mime, bytes)| (mime, hex::encode(Sha256::digest(bytes)))),
+        ))
+        .expect("serialising teaching cache material cannot fail");
+        Some(self.guarded(hex::encode(Sha256::digest(key)), None, || call).await)
+    }
+
     pub(super) async fn assess_supplement(
         &self,
         input: &JudgeInput,

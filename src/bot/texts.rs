@@ -6,6 +6,7 @@ use crate::db::moderation::Case;
 use crate::locale::Locale;
 use crate::model::Authored;
 use crate::spam::Tenure;
+use crate::teaching::{Format, Mode, Sample, Scope};
 
 pub(crate) use super::card_identity::CardIdentity;
 use super::card_identity::{clean_name, group_url};
@@ -699,6 +700,141 @@ pub(super) const MOD_DELETE: &str = "🗑 只刪除";
 pub(super) const MOD_MUTE: &str = "🔇 禁言 1 天";
 pub(super) const MOD_UNDO: &str = "🔓 誤判解封";
 
+pub(crate) const COMMAND_BLACKLIST: &str = "新增共用黑名單，精確命中時直接處分";
+pub(crate) const COMMAND_TEACH: &str = "交給 Gemini 分析一則樣本，供各群比對";
+pub(super) const TEACHING_DENIED: &str = "限私密審核群的現任群主以本人帳號操作。無法核對身分時不會加入樣本。";
+pub(super) const TEACHING_SCOPE: &str = "尚未指定唯一的共用群組清單，無法管理樣本。";
+pub(super) const TEACHING_INVALID: &str =
+    "沒有可用的樣本，或指令格式有誤。請把指令寫在文案或媒體說明開頭，也可以回覆一則未受保護的廣告。";
+pub(super) const TEACHING_MEDIA_ERROR: &str =
+    "這次無法讀取附件，沒有加入樣本。請確認檔案不超過 8 MiB，影片或聲音不超過 120 秒。";
+pub(super) const TEACHING_REPLAY: &str = "這則指令已處理過，未重複加入。";
+pub(super) const TEACHING_QUOTE: &str =
+    "這則回覆只引用了部分內容，沒有加入樣本。請把要提交的段落直接貼在指令後面，或回覆整則訊息。";
+pub(super) const TEACHING_FAILED: &str = "無法確認樣本狀態，請稍後查看清單。";
+pub(super) const TEACHING_BUSY: &str = "指令過於頻繁，請稍後再試。";
+pub(super) const TEACHING_WITHDRAWN: &str = "無法確認這筆共用樣本仍有效，本次沒有自動處分。";
+
+fn sample_type(format: Format) -> &'static str {
+    match format {
+        Format::Text => "文案",
+        Format::Destination => "連結或帳號",
+        Format::Image => "圖片",
+        Format::Video => "影片",
+        Format::Audio => "語音或音訊",
+    }
+}
+
+fn teaching_label(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Blacklist => "共用黑名單",
+        Mode::Teach => "共用教學樣本",
+    }
+}
+
+pub(super) fn teaching_help(mode: Mode) -> String {
+    let cmd = mode.as_str();
+    let policy = match mode {
+        Mode::Blacklist => {
+            "只在本機比對。精確命中的廣告會刪文並永久封鎖。若要攔截簡介裡的網址或帳號，請單獨提交該目的地。"
+        }
+        Mode::Teach => "只把選定的這則素材送 Google 分析。完整重複且 Gemini 判定為明確廣告才可能自動封鎖。",
+    };
+    format!(
+        "<b>{}</b>\n{policy}\n相似樣本送審。提交時不處分任何人。\n\n\
+         • 傳送 <code>/{cmd} 廣告文案或網址</code>\n\
+         • 在圖片、影片或語音的說明開頭加 <code>/{cmd}</code>，或回覆該則素材並傳送 <code>/{cmd}</code>\n\
+         • 查看清單 <code>/{cmd} list</code>\n\
+         • 依編號移除 <code>/{cmd} remove 12</code>\n\n\
+         每次一則。附件上限 8 MiB，影音最長 120 秒。",
+        teaching_label(mode)
+    )
+}
+
+pub(super) fn teaching_saved(
+    mode: Mode,
+    id: i64,
+    inserted: bool,
+    format: Format,
+    score: Option<f32>,
+    groups: usize,
+    strong: bool,
+) -> String {
+    let state = if inserted { "已加入" } else { "已在清單中" };
+    let mut text = format!(
+        "<b>{} #{id}</b>　{state}\n{} · {groups} 群共用\n",
+        teaching_label(mode),
+        sample_type(format)
+    );
+    match (mode, score) {
+        (Mode::Blacklist, _) => {
+            text.push_str("精確命中的廣告會刪文並永久封鎖。");
+            if format == Format::Destination {
+                text.push_str("入群簡介也會比對。");
+            }
+        }
+        (Mode::Teach, Some(score)) => {
+            let _ = write!(text, "Gemini 樣本分數 {score:.4}。");
+            text.push_str(if strong {
+                "完整重複的廣告會刪文並永久封鎖。"
+            } else {
+                "這筆樣本只用於送審。"
+            });
+        }
+        (Mode::Teach, None) => text.push_str("Gemini 沒有提供有效判斷，已保留本機特徵，這筆樣本只用於送審。"),
+    }
+    let _ = write!(text, "相似內容送審。\n移除 <code>/{} remove {id}</code>", mode.as_str());
+    text
+}
+
+pub(super) fn teaching_list(mode: Mode, scope: &Scope, samples: &[Sample], page: usize, now: i64) -> String {
+    const PAGE: usize = 8;
+    let filtered = || samples.iter().filter(|s| s.mode == mode);
+    let count = filtered().count();
+    let label = teaching_label(mode);
+    if count == 0 {
+        return format!("{label}目前沒有樣本。");
+    }
+    let pages = count.div_ceil(PAGE);
+    if page == 0 || page > pages {
+        return format!("{label}共有 {pages} 頁，請輸入有效頁碼。");
+    }
+    let mut text = format!("<b>{label}</b> · {count} 筆 · 第 {page}/{pages} 頁");
+    for sample in filtered().skip((page - 1) * PAGE).take(PAGE) {
+        let _ = write!(text, "\n#{}　{}", sample.id, sample_type(sample.signature.format));
+        match now.saturating_sub(sample.created_at).max(0) / 86_400 {
+            0 => text.push_str(" · 24 小時內"),
+            days => {
+                let _ = write!(text, " · {days} 天前");
+            }
+        }
+        if mode == Mode::Teach {
+            if let Some(p) = sample.score {
+                let _ = write!(text, " · Gemini {p:.4}");
+            } else {
+                text.push_str(" · 未評分");
+            }
+        }
+        if let Some(url) = group_url(scope.admin, None, Some(sample.command_id)) {
+            let _ = write!(text, " · <a href=\"{url}\">原指令</a>");
+        }
+    }
+    if page < pages {
+        let _ = write!(text, "\n\n下一頁 <code>/{} list {}</code>", mode.as_str(), page + 1);
+    }
+    let _ = write!(text, "\n移除 <code>/{} remove 編號</code>", mode.as_str());
+    text
+}
+
+pub(super) fn teaching_removed(mode: Mode, id: i64, removed: bool) -> String {
+    let label = teaching_label(mode);
+    if removed {
+        format!("已從{label}移除 #{id}，各群停止使用這筆樣本。先前的封鎖需另行解除。")
+    } else {
+        format!("{label}中找不到 #{id}，未變更其他樣本。")
+    }
+}
+
 pub(super) fn moderation_card(
     case: &Case,
     identity: &CardIdentity,
@@ -730,7 +866,10 @@ pub(super) fn moderation_card(
         let _ = write!(text, "\n{note}");
     }
     if case.action == "review"
-        && case.reasons.iter().any(|r| r.code == "media_only")
+        && case
+            .reasons
+            .iter()
+            .any(|r| r.code == "media_only" || (authored.has_media && r.code.starts_with("manual_")))
         && let Some(chat) = case
             .chat_id
             .to_string()
@@ -760,6 +899,9 @@ pub(super) fn moderation_card(
             "lexicon" => "廣告用詞",
             "cloud_offer" => "雲端資源銷售及導流",
             "decision_ban" => "廣告證據與 Gemini 判斷一致",
+            "manual_blacklist" => "命中共用黑名單，編號",
+            "manual_teach" => "命中群主提供的教學樣本，編號",
+            "manual_similar" => "與群主提供的樣本相似，編號",
             "media_only" => "僅依媒體內容送審",
             "media_judge" => "媒體判斷",
             "media_unavailable" => "媒體暫時無法讀取，請查看原始訊息",
@@ -799,15 +941,21 @@ pub(super) fn moderation_card(
     text
 }
 
-pub(crate) fn profile_review_card(identity: &CardIdentity, sale: bool, seconds: i64) -> String {
-    let signal = if sale {
-        "商品推銷與聯絡方式"
-    } else {
-        "招攬交易或加入社群"
+pub(crate) enum ProfileSignal {
+    Sale,
+    Recruitment,
+    ListedReference,
+}
+
+pub(crate) fn profile_review_card(identity: &CardIdentity, signal: ProfileSignal, seconds: i64) -> String {
+    let reason = match signal {
+        ProfileSignal::Sale => "簡介疑似含有商品推銷與聯絡方式。",
+        ProfileSignal::Recruitment => "簡介疑似含有招攬交易或加入社群。",
+        ProfileSignal::ListedReference => "簡介提及黑名單中的連結或帳號，但可能只是引用或防詐提醒。",
     };
     let wait = minutes(seconds);
     format!(
-        "<b>入群簡介待審核</b>\n{}\n簡介疑似含有{signal}。\n請核對成員簡介後再決定。永久封鎖會一併撤回訊息。\n成員目前已禁言，{wait}後若無人處理將改用一般驗證。",
+        "<b>入群簡介待審核</b>\n{}\n{reason}\n請核對成員簡介後再決定。永久封鎖會一併撤回訊息。\n成員目前已禁言，{wait}後若無人處理將改用一般驗證。",
         identity.html()
     )
 }
@@ -820,7 +968,7 @@ pub(crate) fn profile_decision_result(identity: &CardIdentity, result: &str) -> 
 
 pub(crate) fn profile_decision_notice(identity: &CardIdentity, confirmed: bool, denied: bool) -> String {
     let source = if denied {
-        "新成員的簡介含有共用黑名單中的 Telegram 連結或帳號。"
+        "新成員的簡介含有共用黑名單中的連結或帳號。"
     } else {
         "新成員的簡介同時命中廣告條件和 Gemini 判斷門檻。"
     };

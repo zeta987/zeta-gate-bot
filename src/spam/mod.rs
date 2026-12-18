@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 use crate::model::Authored;
 
 pub(crate) use destinations::{contact_link, contact_text};
-pub(crate) use scoring::{body_edit_text_allowed, explicit_offer};
+pub(crate) use lexicon::seller_context;
+pub(crate) use scoring::{body_edit_text_allowed, excluded_offer, explicit_offer};
 
 pub(crate) const MIN_BODY_GRAMS: usize = 30;
 
@@ -344,14 +345,14 @@ fn authored_dense(current: &Prepared) -> String {
     fingerprint::dense_text(&norm)
 }
 
-fn visible_destination_ranges(text: &str, destinations: &[Destination]) -> Vec<Range<usize>> {
+pub(crate) fn visible_destination_ranges(text: &str, destinations: &[Destination]) -> Vec<Range<usize>> {
     destinations::visible_occurrences(text, destinations)
         .into_iter()
         .map(|(range, _)| range)
         .collect()
 }
 
-fn strip_ranges(text: &str, mut excluded: Vec<Range<usize>>) -> String {
+pub(crate) fn strip_ranges(text: &str, mut excluded: Vec<Range<usize>>) -> String {
     excluded.sort_unstable_by_key(|range| range.start);
     let mut authored = String::new();
     let mut offset = 0;

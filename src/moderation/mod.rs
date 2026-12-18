@@ -3,8 +3,10 @@
 mod decision;
 mod media;
 pub(crate) mod profile_pointer;
+mod teaching;
 
 pub use self::decision::{Action, decide, decide_with};
+pub(crate) use self::teaching::{caution as manual_caution, is_command as is_teaching_command};
 
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -25,6 +27,7 @@ use crate::spam::{
     self, Analysis, CampaignEvidence, ConfirmationMatches, Context, DestKind, Destination, Prepared, Reason,
     RegistryAsset, RegistrySnapshot, Tenure,
 };
+use crate::teaching::Matcher;
 use crate::tg::{extract, types::Message};
 
 use self::decision::{apply_judgment, body_edit_fingerprint, cap_action, judge_eligible, young};
@@ -315,7 +318,10 @@ impl Moderation {
                 .await;
             return Ok((None, None));
         }
+        // Only the owner command handler may submit a selected teaching example.
+        // Everywhere else these messages still pass through local moderation.
         let carrier = authored.carrier.as_deref();
+        let local_only = carrier.is_none() && is_teaching_command(&authored.text);
         let head = carrier.map(|_| spam::prepare_with_origin(&extract::head_authored(&message.raw), username));
         let head_view = head.as_ref().unwrap_or(&prepared);
         let profile_sender = self
@@ -323,25 +329,46 @@ impl Moderation {
             .as_ref()
             .filter(|_| self.settings.admin_chat_id.is_some_and(|admin| admin != chat_id))
             .and_then(|_| profile_pointer::eligible_sender(message, authored));
+        let (previous, last_number) = self.db.observation_history(chat_id, message.message_id).await?;
+        let revision_number = last_number.saturating_add(1);
+        let matcher = if carrier.is_none()
+            && !authored.has_rich_message
+            && message.sender_chat.is_none()
+            && message.from.as_ref().is_some_and(|user| user.id > 0 && !user.is_bot)
+            && !message.is_service()
+        {
+            Matcher::load(&self.db, &self.settings, chat_id, now).await
+        } else {
+            None
+        };
         let head_identity = (&head_view.original, &head_view.destinations);
-        // An edit that changes quotation metadata can change what the sender is promoting.
-        let head_digest = if profile_sender.is_some() {
+        // The registry folds URL paths and omits fragments. Retain the distinction
+        // in the digest for edits to hidden links or quotation boundaries.
+        let head_digest = if matcher.is_some()
+            && authored.entities.iter().any(|e| {
+                matches!(
+                    e.kind.as_str(),
+                    "text_link" | "text_mention" | "blockquote" | "expandable_blockquote" | "code" | "pre"
+                )
+            }) {
+            digest(&serde_json::to_string(&(head_identity, &authored.entities))?)
+        } else if profile_sender.is_some() {
             digest(&serde_json::to_string(&(head_identity, "profile_pointer"))?)
         } else {
             digest(&serde_json::to_string(&head_identity)?)
         };
-        let (previous, last_number) = self.db.observation_history(chat_id, message.message_id).await?;
-        let revision_number = last_number.saturating_add(1);
-        let attachment = if carrier.is_none() && authored.has_media {
-            self.attachment(message, now).await
+        let mut attachment = if carrier.is_none() && authored.has_media {
+            self.attachment(message, now, matcher.is_some()).await
         } else {
             None
         };
-        let media_hmac = attachment.as_ref().map(|media| media.tag.as_str());
+        let tag = attachment.as_ref().map(|media| media.tag.clone());
+        let media_hmac = tag.as_deref();
         if previous.as_ref().is_some_and(|old| {
             message.edit_date.unwrap_or(message.date) < old.edit_date.unwrap_or(old.date)
+                || matcher.is_some() && message.edit_date.is_none()
                 || old.digest == head_digest
-                    && (!self.settings.llm_media_enabled_for(chat_id)
+                    && (matcher.is_none() && !self.settings.llm_media_enabled_for(chat_id)
                         || media::same_attachment(&old.snapshot, media_hmac))
         }) {
             return Ok((None, None));
@@ -487,7 +514,9 @@ impl Moderation {
         };
         let judge_input = |view: &Prepared, previous_text: Option<&str>| JudgeInput {
             text: view.norm.chars().take(1000).collect(),
-            previous_text: previous_text.map(|text| text.chars().take(1000).collect()),
+            previous_text: previous_text
+                .filter(|text| !is_teaching_command(text))
+                .map(|text| text.chars().take(1000).collect()),
             destinations: view
                 .destinations
                 .iter()
@@ -532,23 +561,45 @@ impl Moderation {
         } else {
             text_view
         };
-        let mut action = self
-            .judge_revision(
-                decide_with(&analysis, tenure, recent, body_edit),
-                &mut analysis,
-                tenure,
-                view,
-                || judge_input(&prepared, previous_full_text),
-            )
-            .await;
+        let rules = decide_with(&analysis, tenure, recent, body_edit);
+        // Keep independent human-confirmed bans. For a sample-led decision the
+        // stored assessment is authoritative, including a refusal or missing answer.
+        let manual = if let Some(matcher) = matcher
+            && !member.approved
+            && rules != Action::Ban
+        {
+            self.inspect_sample(&matcher, authored, attachment.as_mut()).await
+        } else {
+            None
+        };
+        let mut action = if let Some(hit) = manual {
+            if own_post && !analysis.warning_context && (!authored.has_media || attachment.is_some()) {
+                teaching::action(hit, &self.settings, message, authored, &prepared, &registry)
+            } else {
+                Action::Review
+            }
+        } else if local_only {
+            if spam::explicit_offer(&prepared, &registry) {
+                rules.max(Action::Review)
+            } else {
+                rules
+            }
+        } else {
+            self.judge_revision(rules, &mut analysis, tenure, view, || {
+                judge_input(&prepared, previous_full_text)
+            })
+            .await
+        };
         if !own_post && analysis.reasons.iter().any(|reason| reason.code == "cloud_offer") {
             action = action.min(Action::Review);
         }
         let mut media_only = false;
-        if action <= Action::Review
+        if !local_only
+            && manual.is_none()
+            && action <= Action::Review
             && young(tenure)
             && !analysis.warning_context
-            && let Some(file) = &attachment
+            && let Some(file) = attachment.take()
             && let Some(proposed) = self
                 .judge_media(
                     file,
@@ -566,6 +617,7 @@ impl Moderation {
             }
             action = action.max(proposed);
         }
+        drop(attachment);
         let mut uses_floor = false;
         if let (Some(kind), Some(floor)) = (carrier, &mut floor_analysis) {
             let floor = self
@@ -632,7 +684,9 @@ impl Moderation {
         let guard_applied = enforced_before && !enforced;
         let mut profile = None;
         let mut profile_candidate = None;
-        if !analysis.warning_context
+        if !local_only
+            && manual.is_none()
+            && !analysis.warning_context
             && young(tenure)
             && let Some((bot, lookup)) = &self.profile_lookup
             && let Some(user) = profile_sender
@@ -738,9 +792,14 @@ impl Moderation {
             };
             prepend_reason(&mut analysis, None, "shared_confirmation", evidence.into());
         }
+        if let Some(hit) = manual {
+            prepend_reason(&mut analysis, None, teaching::reason(hit), hit.id.to_string());
+        }
         let head_analysis = floor_analysis.as_ref().unwrap_or(&analysis);
         let head_flagged = flagged_analysis(head_analysis);
-        let flagged = profile.is_some()
+        let flagged = local_only && action != Action::None
+            || manual.is_some()
+            || profile.is_some()
             || media_only
             || managed && action != Action::None
             || body_ban.is_some()
@@ -882,6 +941,8 @@ impl Moderation {
         if message.edit_date.is_none()
             && previous.is_none()
             && !media_only
+            && manual.is_none()
+            && !local_only
             && message.sender_chat.is_none()
             && head_view.dense_len >= 20
             && head_analysis.score < 2.0
@@ -1292,6 +1353,9 @@ impl Moderation {
     }
 
     pub async fn learn_automatic_ban(&self, case: &Case, now: i64) -> Result<(), DbError> {
+        if case.is_manual_sample() {
+            return Ok(());
+        }
         self.learn_case_with_signal(case, 0, RegistrySignal::Automatic, now)
             .await
             .map(|_| ())

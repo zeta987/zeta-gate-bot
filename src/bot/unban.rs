@@ -33,7 +33,7 @@ fn forwarded(message: &Message) -> bool {
         .any(|key| !message.raw[*key].is_null())
 }
 
-fn owner_command_actor(message: &Message) -> Option<i64> {
+pub(super) fn owner_command_actor(message: &Message) -> Option<i64> {
     let actor = message.from.as_ref()?;
     if actor.id <= 0
         || actor.raw["is_bot"].as_bool() != Some(false)

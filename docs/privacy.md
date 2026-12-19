@@ -39,7 +39,29 @@ Everything is stored in the SQLite file at `DB_PATH`. Pruning runs at most every
 | Replay protection (`teaching_commands`) stores review group ID, command message ID and an optional sample reference. | Removal clears the reference. The two IDs remain so replaying an old command cannot restore the sample. |
 | [Emoji statuses](moderation.md#emoji-statuses) (`status_rules`, `status_pack_members`, `status_evidence`, `status_withdrawals`) store pool-scoped keyed hashes of emoji and accounts, rule numbers, source flags and event times. Telegram supplies profiles and sets. No raw emoji IDs or account names are stored in these tables. | Explicit rules and their set snapshots last until removal. Evidence and withdrawal markers expire after 30 days. Periodic cleanup removes unused automatic rules. |
 
-Unflagged revisions keep only a digest, destinations, the score and a category list, never their text. capd keeps its own analytics for 30 days and anonymises them after 7 days (set by the bot). The decision AI receives message text only when it is enabled.
+Unflagged revisions in SQLite keep only a digest, destinations, the score and a category list. capd keeps its own analytics for 30 days and anonymises them after 7 days (set by the bot). The decision AI receives message text only when it is enabled.
+
+### Removal history
+
+Groups using [automatic teaching](moderation.md#automatic-teaching-after-a-removal) also keep a **memory-only**
+window of eligible posts, including posts initially scored as clean. This includes the author's text or caption,
+link information and, for supported media in opted-in groups, Telegram file references. The bot checks the
+original posting date against a 48-hour window, uses the latest eligible version and expires older entries
+periodically. The limits are 512 entries per account per group, 4,096 per group, 8,192 total and 16 MiB of
+accounted payload. Capacity eviction and restarts can shorten coverage. The bot cannot fetch missing history
+from Telegram. When a moderator replies to a post with `/kick`, the command can supply that specific post.
+
+After a qualifying removal, eligible posts may be sent individually to Google, including ordinary conversation
+that Gemini must distinguish from advertising. The bot omits the surrounding conversation and sender metadata.
+The text and attachments themselves can identify people. Unbanning withdraws the account's contributions
+in the source group. It cannot recall data already sent to Google.
+
+SQLite records the source account as a keyed hash scoped to the group, together with event times, job
+identifiers, sample references and scores. Automatic samples use the same keyed fingerprints as manual
+examples. Support persists across restarts until withdrawn. The latest event time prevents replay. Temporary
+keyed withdrawal markers prevent pending jobs from restoring a sample removed by the owner.
+
+### Profile and media checks
 
 The shared profile denylist compares hashes locally. An optional Gemini bio check sends only selected phrases and a placeholder for the contact. The bot can store a chat-keyed HMAC of the destination with its existing membership episode.
 

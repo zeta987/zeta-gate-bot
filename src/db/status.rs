@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS status_evidence (
     account TEXT NOT NULL,
     rule_id INTEGER REFERENCES status_rules(id) ON DELETE SET NULL,
     at INTEGER NOT NULL,
+    source TEXT,
     PRIMARY KEY(scope,account)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS status_evidence_rule ON status_evidence(rule_id,at);
@@ -60,6 +61,19 @@ fn emoji_hash(key: &[u8], pool: &str, id: &str) -> String {
 
 fn account_hash(key: &[u8], pool: &str, user: i64) -> String {
     hashed(key, b"status-account-v1", &format!("{pool}:{user}"))
+}
+
+fn source_hash(key: &[u8], chat: i64, user: i64) -> String {
+    hashed(key, b"status-source-v1", &format!("{chat}:{user}"))
+}
+
+pub(super) fn has_source(conn: &Connection, key: &[u8], chat: i64, user: i64, now: i64) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM status_evidence e JOIN status_rules r ON r.id=e.rule_id AND r.scope=e.scope
+         WHERE e.source=? AND e.at>? AND e.at<=?)",
+        params![source_hash(key, chat, user), now.saturating_sub(WINDOW), now],
+        |r| r.get(0),
+    )
 }
 
 /// The owner holds the teaching writer across authorization and this change.
@@ -188,27 +202,60 @@ pub(crate) async fn record(
     let Some(scope) = scanning(settings, chat).filter(|_| user > 0 && valid_id(emoji)) else {
         return Ok(());
     };
-    observe(db, &scope, user, Some(emoji), at).await
+    observe(db, Some(scope), chat, user, Some(emoji), at, false).await
 }
 
 pub(crate) async fn revoke(db: &Db, settings: &Settings, chat: i64, user: i64, at: i64) -> Result<(), DbError> {
     // Keep releases even while scanning is disabled, before enforcement can resume.
-    let Some(scope) = Scope::configured(settings).filter(|s| user > 0 && s.chats.contains(&chat)) else {
+    if user <= 0 || chat >= 0 {
         return Ok(());
-    };
-    observe(db, &scope, user, None, at).await
+    }
+    let scope = Scope::configured(settings).filter(|s| s.chats.contains(&chat));
+    observe(
+        db,
+        scope,
+        chat,
+        user,
+        None,
+        at,
+        crate::kick_history::enabled(settings, chat),
+    )
+    .await
 }
 
-async fn observe(db: &Db, scope: &Scope, user: i64, emoji: Option<&str>, at: i64) -> Result<(), DbError> {
-    let pool = scope.key();
-    let key = db.teaching_key(scope, at).await?;
-    let account = account_hash(&key, &pool, user);
-    let emoji = emoji.map(|id| emoji_hash(&key, &pool, id));
+async fn observe(
+    db: &Db,
+    scope: Option<Scope>,
+    chat: i64,
+    user: i64,
+    emoji: Option<&str>,
+    at: i64,
+    teaching_enabled: bool,
+) -> Result<(), DbError> {
+    let emoji = emoji.map(str::to_owned);
     let guard = db.teaching_guard.clone().write_owned().await;
+    let mut cache = if emoji.is_none() {
+        Some(db.teaching_cache.clone().lock_owned().await)
+    } else {
+        None
+    };
     db.call(move |conn| {
         let _guard = guard;
         let tx = conn.transaction()?;
+        if let Some(cache) = &mut cache
+            && super::teaching::revoke_kick(&tx, chat, user, at, teaching_enabled)?
+        {
+            // The original teaching pool may no longer be configured.
+            cache.clear();
+        }
+        let Some(scope) = scope else {
+            return tx.commit();
+        };
+        let pool = scope.key();
+        let key = super::learner_features::ensure_chat_key(&tx, scope.admin, at)?;
+        let account = account_hash(&key, &pool, user);
         let rule = if let Some(emoji) = emoji {
+            let emoji = emoji_hash(&key, &pool, &emoji);
             if tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM status_withdrawals WHERE scope=?1 AND emoji=?2 AND at>=?3)
                      OR EXISTS(SELECT 1 FROM status_evidence WHERE scope=?1 AND account=?4 AND at>=?3)",
@@ -229,12 +276,18 @@ async fn observe(db: &Db, scope: &Scope, user: i64, emoji: Option<&str>, at: i64
         } else {
             None
         };
+        let source = if rule.is_some() {
+            let key = super::learner_features::ensure_chat_key(&tx, chat, at)?;
+            Some(source_hash(&key, chat, user))
+        } else {
+            None
+        };
         // A release wins ties even when the corresponding removal arrives first.
         tx.execute(
-            "INSERT INTO status_evidence(scope,account,rule_id,at) VALUES(?,?,?,?)
-             ON CONFLICT(scope,account) DO UPDATE SET at=excluded.at,rule_id=excluded.rule_id
+            "INSERT INTO status_evidence(scope,account,rule_id,at,source) VALUES(?,?,?,?,?)
+             ON CONFLICT(scope,account) DO UPDATE SET at=excluded.at,rule_id=excluded.rule_id,source=excluded.source
              WHERE excluded.at>=at",
-            params![pool, account, rule, at],
+            params![pool, account, rule, at, source],
         )?;
         tx.commit()
     })
@@ -313,6 +366,69 @@ mod tests {
             ("MODERATION_MODE", "enforce"),
         ])
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn native_release_requires_current_evidence_from_that_chat_even_after_the_job_expires() {
+        let db = Db::open(":memory:").await.unwrap();
+        let s = settings();
+        let scope = Scope::configured(&s).unwrap();
+        db.begin_kick_teaching(&scope, A, 42, 100).await.unwrap().unwrap();
+        record(&db, &s, A, 42, ID, 100).await.unwrap();
+        db.prune(221).await.unwrap();
+        assert!(db.has_kick_teaching(A, 42, 221).await.unwrap());
+        assert!(!db.has_kick_teaching(B, 42, 221).await.unwrap());
+        assert!(!db.has_kick_teaching(A, 43, 221).await.unwrap());
+        assert!(!db.has_kick_teaching(A, 42, 100 + WINDOW).await.unwrap());
+        db.call(|conn| {
+            let (source, account): (String, String) =
+                conn.query_row("SELECT source,account FROM status_evidence", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?;
+            assert_eq!(source.len(), 32);
+            assert_ne!(source, account);
+            assert_eq!(
+                conn.query_row(
+                    "SELECT count(*) FROM learner_feature_chat_keys WHERE chat_id=?",
+                    [B],
+                    |r| r.get::<_, i64>(0)
+                )?,
+                0
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+        record(&db, &s, B, 42, ID, 222).await.unwrap();
+        assert!(!db.has_kick_teaching(B, 42, 221).await.unwrap());
+        assert!(!db.has_kick_teaching(A, 42, 222).await.unwrap());
+        assert!(db.has_kick_teaching(B, 42, 222).await.unwrap());
+        revoke(&db, &s, B, 42, 223).await.unwrap();
+        assert!(!db.has_kick_teaching(B, 42, 223).await.unwrap());
+        record(&db, &s, A, 42, ID, 224).await.unwrap();
+        let rule = list(&db, &scope, 224).await.unwrap()[0].0;
+        assert!(remove(&db, &scope, 11, rule, 225).await.unwrap());
+        assert!(!db.has_kick_teaching(A, 42, 225).await.unwrap());
+    }
+
+    #[test]
+    fn upgrading_prior_pooled_evidence_never_guesses_its_source() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE status_evidence (
+                scope TEXT NOT NULL,account TEXT NOT NULL,rule_id INTEGER,at INTEGER NOT NULL,
+                PRIMARY KEY(scope,account)
+             ) WITHOUT ROWID;
+             INSERT INTO status_evidence VALUES('pool','subject',1,100);",
+        )
+        .unwrap();
+        for _ in 0..2 {
+            crate::db::migrate::apply(&mut conn).unwrap();
+            let source: Option<String> = conn
+                .query_row("SELECT source FROM status_evidence", [], |r| r.get(0))
+                .unwrap();
+            assert!(source.is_none());
+        }
     }
 
     #[tokio::test]

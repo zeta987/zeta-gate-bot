@@ -2,7 +2,12 @@
 
 English · [正體中文](zh-TW/pattern-learner.md) · [README](../README.md)
 
-The learner collects examples from admin decisions. Confirming an ad or using `/kick` in reply to an ad supplies a positive example. A reply `/kick` positive is used only while the sender remains banned in the source group. If a message has ever been marked normal, undone or marked not an ad, every positive example for that message is excluded. The learner also backfills examples from eligible existing cases with retained flagged text.
+The learner collects examples from admin decisions. Confirming an ad supplies a positive example.
+Where [automatic teaching](moderation.md#automatic-teaching-after-a-removal) applies, a reply `/kick` goes
+through Gemini instead of directly supplying a positive example. Elsewhere a reply `/kick` positive is used
+only while the sender remains banned in the source group. If a message has ever been marked normal, undone
+or marked not an ad, every positive example for that message is excluded. The learner also backfills examples
+from eligible existing cases with retained flagged text.
 
 The learner asks OpenAI's `gpt-6-luna` for up to five literal rules. A rule is either a single word or a template of two or three ordered tokens. Each proposal must match confirmed ads from enough distinct senders, and it must pass both the local negative examples and the fixed corpus. A scheduled run skips the API call when there are no new positive examples since the last successful run.
 

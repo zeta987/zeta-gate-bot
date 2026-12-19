@@ -11,6 +11,7 @@ mod feature_rules;
 pub mod gate;
 mod join_rules;
 pub mod judge;
+mod kick_history;
 mod learner;
 mod learner_features;
 pub mod locale;

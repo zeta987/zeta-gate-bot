@@ -1,4 +1,9 @@
-//! Moderator-supplied examples. The command ledger survives withdrawal without retaining a fingerprint.
+//! Owner examples and independently retractable moderator-removal evidence.
+
+mod kick;
+
+pub(crate) use kick::KickJob;
+pub(super) use kick::{prune, revoke_kick};
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -29,6 +34,27 @@ CREATE TABLE IF NOT EXISTS teaching_commands (
     PRIMARY KEY(admin,command_id)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS teaching_commands_sample ON teaching_commands(sample_id) WHERE sample_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS kick_teaching_jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account TEXT NOT NULL UNIQUE,
+    scope TEXT,
+    at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS kick_teaching_scope ON kick_teaching_jobs(scope,id) WHERE scope IS NOT NULL;
+CREATE TABLE IF NOT EXISTS kick_teaching_sources (
+    sample_id INTEGER NOT NULL REFERENCES teaching_samples(id) ON DELETE CASCADE,
+    account TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    score REAL NOT NULL CHECK(score BETWEEN 0 AND 1),
+    PRIMARY KEY(sample_id,account)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS kick_teaching_account ON kick_teaching_sources(account,at);
+CREATE TABLE IF NOT EXISTS kick_teaching_withdrawals (
+    scope TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    through_job INTEGER NOT NULL,
+    PRIMARY KEY(scope,fingerprint)
+) WITHOUT ROWID;
 ";
 
 impl Db {
@@ -192,11 +218,20 @@ impl TeachingChange<'_> {
     }
 
     pub(crate) async fn remove_teaching(self, scope: &Scope, mode: Mode, id: i64) -> Result<bool, DbError> {
+        let admin = scope.admin;
         self.change_teaching(scope, move |conn, key| {
-            Ok(conn.execute(
-                "DELETE FROM teaching_samples WHERE scope=? AND mode=? AND id=?",
-                params![key, mode.as_str(), id],
-            )? != 0)
+            let removed = conn
+                .query_row(
+                    "DELETE FROM teaching_samples WHERE scope=? AND mode=? AND id=? RETURNING identity,created_at",
+                    params![key, mode.as_str(), id],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+                )
+                .optional()?;
+            let Some((identity, created_at)) = removed else {
+                return Ok(false);
+            };
+            kick::withdraw(conn, key, admin, &identity, created_at)?;
+            Ok(true)
         })
         .await
     }
@@ -215,6 +250,14 @@ fn upsert_sample(
         return Err(rusqlite::Error::ToSqlConversionFailure("invalid teaching score".into()));
     }
     let identity = signature.identity();
+    // Promotion retires the automatic id so a pending enforcement cannot reuse
+    // its previous score or signature after the owner supplies a replacement.
+    if command_id != 0 {
+        conn.execute(
+            "DELETE FROM teaching_samples WHERE scope=? AND mode=? AND identity=? AND command_id=0",
+            params![key, mode.as_str(), identity],
+        )?;
+    }
     if let Some(id) = conn
         .query_row(
             "SELECT id FROM teaching_samples WHERE scope=? AND mode=? AND identity=?",
@@ -223,7 +266,8 @@ fn upsert_sample(
         )
         .optional()?
     {
-        if mode == Mode::Teach
+        if command_id != 0
+            && mode == Mode::Teach
             && let Some(value) = score
         {
             conn.execute(

@@ -213,6 +213,7 @@ pub async fn run() -> Result<(), Error> {
     });
     let rate_sweeper = tokio::spawn(async move { limiter.run_sweeper().await });
     services.spawn({
+        let dispatcher = dispatcher.clone();
         let settings = settings.clone();
         async move {
             tokio::select! {
@@ -263,6 +264,7 @@ pub async fn run() -> Result<(), Error> {
     if let Some(task) = profile_task {
         let _ = task.await;
     }
+    dispatcher.stop_kick_teaching().await;
     verifier.cancel_background().await;
     let closed = db.close().await.map_err(Error::from);
     outcome.and(closed)

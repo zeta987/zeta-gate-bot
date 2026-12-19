@@ -195,9 +195,44 @@ monitor later status changes. An emoji alone cannot trigger an automatic ban. In
 When the owner teaches an emoji, the bot also asks Telegram for its set. If available, a snapshot of other
 designs in that set lets the bot add a note to an existing bio review. This note cannot trigger a review or ban.
 
+### Automatic teaching after a removal
+
+With one [shared pool](#manual-examples), Gemini as the primary provider, `LLM_MODE=assist` and a source group
+in `confirmed` or `enforce`, a successful removal by a named human moderator starts automatic teaching.
+Both Telegram's native remove or ban action and an administrator's `/kick` qualify. No extra command is needed.
+Member votes, anonymous commands, channel bans, voluntary departures and automatic bans cannot initiate this process.
+
+The bot checks available posts by that person in **the source group** during the 48 hours preceding removal.
+Each eligible post gets its own Gemini assessment. A strong result for one post cannot validate another post.
+The bot requires a Gemini score of at least `max(0.98, LLM_DELETE_THRESHOLD)` to save a pair of blacklist and
+teaching entries. A refusal, timeout, missing score or exhausted budget cannot create a pair. The old shortcut
+that registered the last post or the reply target without this check is disabled for these removals.
+
+For example, if a member posts a sales pitch followed by a greeting, removing that member can teach the pitch
+without teaching the greeting. A qualifying bio is assessed separately using redacted phrases. The bot can
+compare a confirmed destination when someone else joins. [Emoji status evidence](#emoji-statuses) keeps its
+own review threshold. The profile lookup observes the current bio and status, not earlier versions.
+
+The bot skips protected content, forwarded material, quotations and commands. It checks a bio only when it
+can isolate an eligible promotion with one unambiguous Telegram destination. The same verdict can support
+both the bio fingerprint and that destination. It does not blacklist every link mentioned in a post.
+The removal must arrive within 60 seconds. At most four assessments of removed accounts run concurrently,
+each with a 120-second deadline from removal. The bot prioritizes likely ads. Capacity, shared daily budget,
+missing media or a restart may leave some items unprocessed. These limits never cause a default ad verdict.
+
+Automatic entries appear in the existing `/blacklist list` and `/teach list` views. Unbanning the account
+in the source group withdraws its automatic contributions there, including pending assessments. Independent
+support from other removals and owner-submitted entries remains. A quick unban that is part of Telegram's
+native kick operation counts as a kick. If the person is already marked as having left, an authorized
+moderator can still use `/unban` in the source group to retract an active job or retained evidence from
+that group. Status votes recorded before source tracking cannot identify the group on their own.
+Withdrawing a sample does not undo actions already taken against others.
+See [privacy and retention](privacy.md) for limits on available history.
+
 ## Learning
 
-Spam that has been labelled teaches two registries per group: destinations and message fingerprints.
+Outside the automatic teaching path above, labelled spam contributes destinations and message fingerprints
+to two per-group registries.
 
 | Event | Label |
 |---|---|

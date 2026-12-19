@@ -49,6 +49,8 @@ mod join_rule_safety;
 mod join_rule_spike_raid;
 #[path = "moderation_bot/join_rules.rs"]
 mod join_rules;
+#[path = "moderation_bot/kick_teaching.rs"]
+mod kick_teaching;
 #[path = "moderation_bot/learner.rs"]
 mod learner;
 #[path = "moderation_bot/learner_reviews.rs"]

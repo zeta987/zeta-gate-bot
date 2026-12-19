@@ -51,6 +51,7 @@ pub struct Dispatcher {
     pub(super) learner_throttle: Arc<Mutex<CommandThrottle>>,
     pub(super) learner: Option<tokio::sync::mpsc::Sender<crate::learner::Trigger>>,
     pub(super) learner_edits: Arc<tokio::sync::Mutex<()>>,
+    pub(super) kick_tasks: Arc<Mutex<tokio::task::JoinSet<()>>>,
     pub(super) sweep_slot: Arc<tokio::sync::Semaphore>,
     pub(super) profile_attribution_test: Arc<Mutex<Option<TestAttribution>>>,
 }
@@ -76,6 +77,7 @@ impl Dispatcher {
             learner_throttle: Arc::default(),
             learner: None,
             learner_edits: Arc::default(),
+            kick_tasks: Arc::default(),
             sweep_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             profile_attribution_test: Arc::default(),
         }
@@ -184,6 +186,11 @@ impl Dispatcher {
     }
 
     async fn on_message(&self, message: &Message, edited: bool) -> HandlerResult {
+        if edited && self.moderation.judge.is_some() {
+            self.moderation
+                .kick_history
+                .invalidate_edit(&self.settings, message, self.clock.unix_seconds());
+        }
         if message.chat.id == 0 || message.message_id == 0 {
             return Ok(());
         }

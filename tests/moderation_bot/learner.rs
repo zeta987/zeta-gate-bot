@@ -949,6 +949,8 @@ pub(super) fn table_snapshot(db: &Connection) -> BTreeMap<String, Vec<Vec<SqlVal
                 "status_evidence" => "scope, account",
                 "status_withdrawals" => "scope, emoji",
                 "status_pack_members" => "rule_id, emoji",
+                "kick_teaching_sources" => "sample_id, account",
+                "kick_teaching_withdrawals" => "scope, fingerprint",
                 _ => "rowid",
             };
             let mut statement = db

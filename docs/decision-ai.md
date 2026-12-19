@@ -27,6 +27,13 @@ Without a verdict, the teaching entry can only prompt review. The blacklist entr
 still trigger a ban independently. Later matches use local fingerprints and the stored score.
 `/blacklist` and `/teachstatus` skip model assessment.
 
+**[Automatic teaching after a removal](moderation.md#automatic-teaching-after-a-removal)** uses the same
+Gemini assessment for each selected post, with the same cache, daily limit and timeout. It can send posts
+that received a low score during ordinary moderation. Original attachments require `LLM_MEDIA_CHAT_IDS`.
+Profile assessment requires `ACCOUNT_SCAN` and `LLM_BIO_CHAT_IDS` and sends only selected phrases with a
+placeholder for the destination. These checks have no fallback provider. An automatic blacklist entry
+always requires a strong ad verdict on the corresponding material.
+
 **Modes.**
 
 - `shadow`: the AI is called (calls count toward the budget), and its verdict is attached to the case as evidence on the card only.

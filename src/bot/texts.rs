@@ -868,7 +868,9 @@ pub(super) fn teaching_list(mode: Mode, scope: &Scope, samples: &[Sample], page:
                 text.push_str(" · 未評分");
             }
         }
-        if let Some(url) = group_url(scope.admin, None, Some(sample.command_id)) {
+        if sample.command_id == 0 {
+            text.push_str(" · 踢出後自動收錄");
+        } else if let Some(url) = group_url(scope.admin, None, Some(sample.command_id)) {
             let _ = write!(text, " · <a href=\"{url}\">原指令</a>");
         }
     }
@@ -1668,6 +1670,25 @@ mod tests {
     use crate::db::learner::Metrics;
     use crate::feature_rules::{Candidate, Conjunction, Counts, Proposal};
     use crate::locale::ALL;
+
+    #[test]
+    fn automatic_samples_identify_the_source_without_a_fake_command_link() {
+        let scope = Scope {
+            admin: -1001234567890,
+            chats: vec![-100111, -100222],
+        };
+        let sample = Sample {
+            id: 7,
+            mode: Mode::Teach,
+            signature: crate::teaching::Signature::fixture(),
+            score: Some(0.99),
+            created_at: 100,
+            command_id: 0,
+        };
+        let text = teaching_list(Mode::Teach, &scope, &[sample], 1, 101);
+        assert!(text.contains("踢出後自動收錄"));
+        assert!(!text.contains("原指令") && !text.contains("href="));
+    }
 
     #[test]
     fn group_link_on_review_completion_never_points_to_an_automatically_deleted_post() {

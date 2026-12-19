@@ -175,7 +175,8 @@ impl Dispatcher {
             };
             let text = match (channel, second.and_then(numeric_id), tokens.next()) {
                 (Some(chat), Some(user), None) if user > 0 => {
-                    self.owner_unban(chat, user, actor, &actor_link(message)).await?
+                    self.owner_unban(chat, user, actor, &actor_link(message), message.date)
+                        .await?
                 }
                 _ if self.is_unban_owner(actor).await => texts::OWNER_UNBAN_USAGE,
                 _ => return Ok(()),
@@ -258,13 +259,15 @@ impl Dispatcher {
         };
         let actor = actor_link(message);
         if let Some(id) = owner_actor {
-            let result = self.owner_unban(chat_id, user_id, id, &actor).await?;
+            let result = self.owner_unban(chat_id, user_id, id, &actor, message.date).await?;
             self.reply_temp(message, result, 15).await;
         } else {
             let guard = self.verifier.user_lock(chat_id, user_id).await;
-            let result = self
-                .unban(&message.chat, user_id, &actor, UnbanAuthority::Moderator, guard)
-                .await?;
+            let authority = match owner_command_actor(message) {
+                Some(id) => UnbanAuthority::ModeratorCommand(id, message.date),
+                None => UnbanAuthority::Moderator,
+            };
+            let result = self.unban(&message.chat, user_id, &actor, authority, guard).await?;
             self.reply_temp(message, &result, 15).await;
         }
         Ok(())
@@ -276,6 +279,7 @@ impl Dispatcher {
         user_id: i64,
         actor_id: i64,
         actor: &str,
+        at: i64,
     ) -> Result<&'static str, DbError> {
         if user_id <= 0 {
             return Ok(texts::OWNER_UNBAN_DENIED);
@@ -285,7 +289,7 @@ impl Dispatcher {
             return Ok(texts::OWNER_UNBAN_DENIED);
         }
         let (status, _) = self
-            .release_ban(chat_id, user_id, false, None, UnbanAuthority::OwnerCommand)
+            .release_ban(chat_id, user_id, false, None, UnbanAuthority::OwnerCommand(at))
             .await?;
         drop(guard);
         Ok(match status {
@@ -695,13 +699,17 @@ impl Dispatcher {
                         return Ok((status, name));
                     }
                 }
-                UnbanAuthority::OwnerCommand if !banned => {
+                UnbanAuthority::OwnerCommand(at) if !banned => {
                     self.db
                         .invalidate_unban_stamp(chat_id, user_id, self.clock.unix_seconds())
                         .await?;
+                    self.retract_native_kick(chat_id, &member, None, at).await;
                     return Ok((UnbanStatus::AlreadyReleased, name));
                 }
-                UnbanAuthority::OwnerCommand | UnbanAuthority::Moderator => {}
+                UnbanAuthority::ModeratorCommand(actor, at) if !banned && !has_record => {
+                    self.retract_native_kick(chat_id, &member, Some(actor), at).await;
+                }
+                UnbanAuthority::OwnerCommand(_) | UnbanAuthority::ModeratorCommand(..) | UnbanAuthority::Moderator => {}
             }
             let verification_mute = member.is_member && crate::gate::permissions::is_verification_mute(&member);
             let foreign = review_owns_mute.is_some_and(|owns| !owns || !verification_mute);
@@ -820,6 +828,37 @@ impl Dispatcher {
         }
     }
 
+    // Native removals can end in "left" without a local ban. Only explicit
+    // commands can retract those samples. The owner was authorized under the lock.
+    async fn retract_native_kick(&self, chat: i64, member: &ChatMember, moderator: Option<i64>, at: i64) {
+        let user = member.user.id;
+        let now = self.clock.unix_seconds();
+        if at <= 0
+            || member.user.raw["is_bot"] != false
+            || !self
+                .db
+                .has_kick_teaching(chat, user, now)
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "could not check native kick evidence");
+                    false
+                })
+        {
+            return;
+        }
+        if let Some(actor) = moderator
+            && !tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                self.has_current_moderation_rights(chat, actor),
+            )
+            .await
+            .unwrap_or(false)
+        {
+            return;
+        }
+        self.revoke_status_evidence(chat, user, at.min(now)).await;
+    }
+
     pub(super) async fn revoke_status_evidence(&self, chat: i64, user: i64, at: i64) {
         if let Err(error) = crate::status::revoke(&self.db, &self.settings, chat, user, at).await {
             tracing::warn!(%error, "could not retract status evidence");
@@ -873,7 +912,8 @@ impl Dispatcher {
 
 enum UnbanAuthority {
     Moderator,
-    OwnerCommand,
+    ModeratorCommand(i64, i64),
+    OwnerCommand(i64),
     OwnerCard(i64),
 }
 

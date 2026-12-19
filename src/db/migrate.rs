@@ -545,6 +545,13 @@ pub(super) fn apply(conn: &mut Connection) -> rusqlite::Result<()> {
     super::sweep_state::migrate(&tx)?;
     tx.execute_batch(super::teaching::SCHEMA)?;
     tx.execute_batch(super::status::SCHEMA)?;
+    if !has_column(&tx, "status_evidence", "source")? {
+        // Existing pooled evidence has no trustworthy source group.
+        tx.execute_batch("ALTER TABLE status_evidence ADD COLUMN source TEXT")?;
+    }
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS status_evidence_source ON status_evidence(source,at) WHERE source IS NOT NULL",
+    )?;
     if version < 4 {
         tx.pragma_update(None, "user_version", 4)?;
     }

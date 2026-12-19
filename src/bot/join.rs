@@ -481,7 +481,7 @@ impl Dispatcher {
             && !user.is_bot
             && !event.from.is_bot
             && learner_features::enabled(&self.settings, chat.id);
-        let status_removal = removed_member
+        let collect_removal = removed_member
             && !was_admin
             && chat.kind == "supergroup"
             && matches!(new.status.as_str(), "left" | "kicked")
@@ -489,8 +489,8 @@ impl Dispatcher {
             && event.from.raw["is_bot"] == false
             && old.user.raw["is_bot"] == false
             && user.raw["is_bot"] == false
-            && self.can_collect_status(chat.id, event.date);
-        if (native_ban || human_removal || status_removal)
+            && self.can_collect_removal(chat.id, event.date);
+        if (native_ban || human_removal || collect_removal)
             && let Some(actor) = by_user.filter(|&actor| actor != self.bot.id && actor != user.id)
             && if native_ban || human_removal {
                 self.has_current_moderation_rights(chat.id, actor).await
@@ -515,12 +515,16 @@ impl Dispatcher {
                 self.capture_feature(chat.id, user.id, event.date, Event::NativeBotBan)
                     .await;
             }
-            if native_ban && !event.from.is_bot && !was_admin {
+            if native_ban
+                && !event.from.is_bot
+                && !was_admin
+                && (user.is_bot || !crate::kick_history::enabled(&self.settings, chat.id))
+            {
                 self.learn_moderation_kick(chat.id, user.id, None, actor, RegistrySignal::AdminVote)
                     .await;
             }
-            if status_removal {
-                self.collect_removed_status(chat.id, user.id, event.date).await;
+            if collect_removal {
+                self.collect_removal(chat, user, event.date, None).await;
             }
         }
         if was_in {

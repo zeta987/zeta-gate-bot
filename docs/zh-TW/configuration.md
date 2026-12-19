@@ -128,7 +128,7 @@ Bot API 不會提供成員入群日期，因此機器人只能從自身觀測到
 |---|---|---|
 | `LLM_MODE` | `off` | `off`、`shadow` 或 `assist`；詳見 [決策 AI](decision-ai.md)。 |
 | `LLM_PROVIDER` | `gemini` | 主要供應商可選 `gemini` 或 `openai`。若只指定備援，另一家會成為主要供應商。 |
-| `LLM_BIO_CHAT_IDS` | 空白 | 允許 Gemini 在發出直接入群驗證提示前判讀經遮蔽的簡介詞句。須啟用 `ACCOUNT_SCAN=true`。 |
+| `LLM_BIO_CHAT_IDS` | 空白 | 允許 Gemini 在發出直接入群驗證提示前，以及管理員移除成員後，判讀經遮蔽的簡介詞句。須啟用 `ACCOUNT_SCAN=true`。 |
 | `LLM_MEDIA_CHAT_IDS` | 空白 | 允許將原始媒體內容和說明文字送給 Gemini。影子模式也會傳送資料，詳見[隱私說明](privacy.md)。 |
 | `LLM_BAN_CHAT_IDS` | 空白 | 允許 Gemini 高分且有獨立佐證時永久封鎖。須同時使用 `LLM_MODE=assist` 和實際生效的 `enforce` 審核模式。 |
 | `LLM_FALLBACK_PROVIDER` | 兩欄皆未設定時為 `openai` | 必須與主要供應商不同。明確設為空字串或只指定主要供應商時，停用備援。 |
@@ -145,6 +145,8 @@ Bot API 不會提供成員入群日期，因此機器人只能從自身觀測到
 既有環境要切換順序，請設定 `LLM_PROVIDER=gemini` 和 `LLM_FALLBACK_PROVIDER=openai`。自訂門檻會套用到新的主要供應商，切換時請一併檢查。若 OpenAI 金鑰只供廣告模式學習使用，請設為 `LLM_FALLBACK_PROVIDER=`。
 
 若 `LLM_MODE` 非 `off` 但缺少主要供應商金鑰，AI 會維持關閉並記錄警告。沒有可用金鑰的備援供應商則會在記錄警告後略過。
+
+只有一個符合教學條件的共用池，且以 Gemini 為主要供應商並採用 `assist` 時，池內的 `confirmed` 和 `enforce` 群組也會啟用[移除成員後自動教學](moderation.md#移除成員後自動教學)。啟用前請確認[近 48 小時暫存與送交 Google 的資料範圍](privacy.md)。
 
 ## 廣告模式學習
 

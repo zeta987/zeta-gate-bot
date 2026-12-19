@@ -145,6 +145,7 @@ pub struct Moderation {
     db: Db,
     settings: Arc<Settings>,
     pub(crate) judge: Option<Arc<dyn Judge>>,
+    pub(crate) kick_history: crate::kick_history::History,
     media_slots: Arc<tokio::sync::Semaphore>,
     bot_id: Option<i64>,
     learner_enabled: bool,
@@ -209,6 +210,7 @@ impl Moderation {
             db,
             settings,
             judge: None,
+            kick_history: Default::default(),
             media_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             bot_id: None,
             learner_enabled,
@@ -283,6 +285,10 @@ impl Moderation {
         now: i64,
     ) -> Result<(Option<Observed>, Option<i64>), DbError> {
         let chat_id = message.chat.id;
+        // Privacy, buttons and the downloadable file can change without changing the score digest.
+        if self.judge.is_some() {
+            self.kick_history.observe(&self.settings, message, now);
+        }
         let mode = self.settings.moderation_mode_for(chat_id);
         if message.chat.kind != "supergroup"
             || !self.settings.chat_allowed(chat_id)

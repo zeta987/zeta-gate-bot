@@ -32,6 +32,7 @@ pub use self::members::{BanRecord, KickPrompt, Member};
 pub use self::permissions::{PermissionAction, PermissionActionResult};
 pub use self::raid::Raid;
 pub use self::sessions::{ACTIVE, NewSession, Session, SessionCounter, Transition};
+pub(crate) use self::teaching::KickJob;
 
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {
@@ -152,6 +153,7 @@ impl Db {
             judge::prune(&tx, now)?;
             probe::prune(&tx, now)?;
             status::prune(&tx, now)?;
+            teaching::prune(&tx, now)?;
             sweep_state::prune(&tx, now)?;
             tx.commit()
         })

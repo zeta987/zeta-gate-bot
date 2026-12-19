@@ -226,6 +226,21 @@ impl Dispatcher {
         } else {
             targets::command(message, &self.bot.username)
         };
+        let admin_help = matches!(command, Some(("help", _)))
+            && self.settings.admin_chat_id == Some(message.chat.id)
+            && super::probe::private_admin_chat(&message.chat)
+            && (group && message.chat.id < 0
+                || message.chat.kind == "private"
+                    && message.chat.id > 0
+                    && message
+                        .from
+                        .as_ref()
+                        .is_some_and(|user| user.id == message.chat.id && !user.is_bot));
+        // A dedicated review group need not be a managed source group. Managed
+        // groups still pass through the normal gate and moderation below.
+        if admin_help && group && !self.settings.chat_allowed(message.chat.id) {
+            return self.cmd_admin_help(message).await;
+        }
         // Only the explicit owner command can originate outside the managed groups.
         // Managed groups still go through the gate and normal moderation below.
         if (message.chat.kind == "private" || (group && !self.settings.chat_allowed(message.chat.id)))
@@ -297,6 +312,7 @@ impl Dispatcher {
             (true, _, Some(("kick", args))) => self.cmd_kick(message, args).await,
             (true, _, Some(("unban", args))) => self.cmd_unban(message, args).await,
             (true, "supergroup", Some(("raid", args))) => self.cmd_raid(message, args).await,
+            (_, _, Some(("help", _))) if admin_help => self.cmd_admin_help(message).await,
             (true, _, Some(("help", _))) => {
                 if self.command_allowed(message) {
                     let locale = self.settings.group_language_for(message.chat.id);
@@ -329,6 +345,29 @@ impl Dispatcher {
                 Ok(())
             }
         }
+    }
+
+    async fn cmd_admin_help(&self, message: &Message) -> HandlerResult {
+        if message.edit_date.is_some() || !self.command_allowed(message) {
+            return Ok(());
+        }
+        let group = is_group(&message.chat);
+        let scope = crate::teaching::Scope::configured(&self.settings);
+        let auto_teaching = self.moderation.judge.is_some()
+            && scope.as_ref().is_some_and(|scope| {
+                scope
+                    .chats
+                    .iter()
+                    .any(|&chat| crate::kick_history::enabled(&self.settings, chat))
+            });
+        let learner = self.learner.is_some() && self.settings.chat_allowed(message.chat.id);
+        let text = texts::admin_help(group, scope.is_some(), learner, auto_teaching);
+        if group {
+            self.reply_temp(message, &text, 60).await;
+        } else {
+            self.send_to_message(message, &text, None, false).await?;
+        }
+        Ok(())
     }
 
     async fn group_message(&self, message: &Message) -> Result<bool, DbError> {

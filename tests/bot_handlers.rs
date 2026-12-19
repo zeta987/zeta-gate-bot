@@ -17,6 +17,8 @@ use zeta_gate::gate::policy::DAY;
 use zeta_gate::gate::verifier::Verifier;
 use zeta_gate::tg::{Bot, TelegramApi, TgError, testing::FakeTelegram, update::Update};
 
+#[path = "bot_handlers/help.rs"]
+mod help;
 #[path = "bot_handlers/join_gate.rs"]
 mod join_gate;
 #[path = "bot_handlers/owner_unban.rs"]

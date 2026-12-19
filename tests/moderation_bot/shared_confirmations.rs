@@ -446,7 +446,7 @@ async fn shared_confirmation_body_edit_bans_and_unban_retracts_the_source() {
             .iter()
             .any(|r| r.code == "shared_confirmation" && r.points == 0.0)
     );
-    assert!(f.card()["text"].as_str().unwrap().contains("其他群組已確認"));
+    assert!(rich_markdown(&f.card()).contains("其他群組已確認"));
     let conn = Connection::open(&path).unwrap();
     let hit_count: i64 = conn
         .query_one("SELECT COUNT(*) FROM shared_hits WHERE case_id=?", [ban.id], |row| {

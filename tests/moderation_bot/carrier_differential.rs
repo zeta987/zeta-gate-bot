@@ -194,10 +194,11 @@ fn canonical_call(db: &Connection, (method, mut body): (String, Value)) -> (Stri
         }
     }
     if let Some(case) = moderation_card {
-        let (heading, contents) = body["text"].as_str().unwrap().split_once('\n').unwrap();
+        assert_eq!(method, "sendRichMessage");
+        let (heading, contents) = super::rich_markdown(&body).split_once("</p>").unwrap();
         let (heading, id) = heading.rsplit_once(" #").unwrap();
         assert_eq!(id.parse::<i64>().unwrap(), case);
-        body["text"] = json!(format!("{heading} #<case>\n{contents}"));
+        body["rich_message"]["markdown"] = json!(format!("{heading} #<case></p>{contents}"));
     }
     (method, body)
 }
@@ -254,7 +255,7 @@ async fn run_sequence(kind: &str, mode: &str, sequence: Sequence, with_carrier: 
     assert!(
         own_calls
             .iter()
-            .all(|(method, _)| matches!(method.as_str(), "getChatMember" | "sendMessage"))
+            .all(|(method, _)| matches!(method.as_str(), "getChatMember" | "sendRichMessage"))
     );
     if with_carrier {
         let case = current_card(&fixture, ":confirm").await;
@@ -562,7 +563,7 @@ async fn numeric_contact_tokens_are_dropped_before_idna_in_names_notes_and_urls(
         let snapshot: Value = serde_json::from_str(&revision.snapshot).unwrap();
         assert!(snapshot["carrier_context"]["carrier_destinations"].is_null());
         assert!(!revision.snapshot.contains("xn--"));
-        assert!(!fixture.card()["text"].as_str().unwrap().contains("xn--"));
+        assert!(!super::rich_markdown(&fixture.card()).contains("xn--"));
     }
 }
 

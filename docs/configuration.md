@@ -121,7 +121,13 @@ The Bot API does not report join dates, so the bot can only count tenure from jo
 
 When a new member joins a gated group, the gate prompt always shows the group's configured language first. If the member's Telegram `language_code` maps to a different supported locale — or is absent or unsupported, in which case English is used — a second section is appended in that language and the verify button becomes bilingual. When the member's language matches the group language, the prompt stays single-section with a monolingual verify button.
 
-Private replies (`/start`, `/help`, the Mini App open button, link errors and already-passed notices) use the Telegram `language_code` reported in that private message, falling back to the session's group language (or global `GROUP_LANGUAGE` when there is no valid session). Later pass/fail DMs after Mini App completion use the session's group language.
+Member-facing private replies (`/start`, `/help`, the Mini App open button, link errors and already-passed notices) use the Telegram `language_code` reported in that private message, falling back to the session's group language (or global `GROUP_LANGUAGE` when there is no valid session). Later pass/fail DMs after Mini App completion use the session's group language.
+
+Telegram `/help` replies and private `/start` replies that show help use Rich Markdown without a keyboard.
+Group help follows the group's language. The management guide in the configured private admin chat stays
+in Traditional Chinese. In groups, the bot replies in the same topic and schedules the command and reply
+for deletion after 60 seconds. Only an explicit rich-format rejection triggers a plain-text retry in the same
+chat. Verification links (`/start v_…`) still use HTML and keep the Mini App button when applicable.
 
 The verification Mini App chooses its initial language from the signed `initData` `language_code` using the same language mapping rules as the gate prompt, except that a missing or unsupported language falls back to the session's group default (`GROUP_LANGUAGE_OVERRIDES`, or global `GROUP_LANGUAGE`) rather than English. A visible language switch on the page lets the member override that hint for the current verification session; the selection is stored in browser `sessionStorage` and sent on API requests via the `X-Gate-Lang` header so server status and error messages use the chosen language. The troubleshooting page (`/help`) follows the `?lang=<tag>` query parameter (defaulting to `zh-TW` when missing or unsupported) and provides its own language switch.
 

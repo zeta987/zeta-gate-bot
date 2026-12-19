@@ -320,13 +320,16 @@ async fn seed_moderation_evidence(h: &mut Harness) {
     let post = h.message(NEWBIE, "出售官key @example_seller_bot");
     let id = post["message_id"].as_i64().unwrap();
     h.update("message", post).await;
-    let button = h.button();
-    let case = button["callback_data"]
+    let cards = h.calls("sendRichMessage");
+    assert_eq!(cards.len(), 1);
+    let card = &cards[0];
+    assert_eq!(card["chat_id"], HQ);
+    assert!(card["rich_message"]["markdown"].is_string());
+    let case = card["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
         .as_str()
-        .unwrap()
-        .split(':')
-        .nth(1)
-        .unwrap()
+        .and_then(|data| data.strip_prefix("mc:"))
+        .and_then(|data| data.strip_suffix(":confirm"))
+        .expect("expected the moderation confirmation button")
         .parse()
         .unwrap();
     let revision = h.db.latest_revision(CHAT, id).await.unwrap().unwrap();

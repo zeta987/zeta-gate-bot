@@ -245,7 +245,7 @@ async fn review_ownership_never_grants_other_moderation_actions() {
     post["chat"]["username"] = json!("example_group");
     fixture.dispatch("message", post).await;
     let card = fixture.card();
-    assert!(card["text"].as_str().unwrap().contains(&format!(
+    assert!(rich_markdown(&card).contains(&format!(
         "群組 <a href=\"https://t.me/example_group\">Test</a> <code>{CHAT}</code>"
     )));
     for suffix in [":confirm", ":delete", ":legit", ":mute"] {

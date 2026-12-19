@@ -416,12 +416,7 @@ async fn body_edit_ban_is_enforced_in_confirmed_mode_and_reported_in_shadow_mode
             ("ban", 6.0, None, "confirmed")
         );
         assert!(reasons.contains("fp_confirmed_body"));
-        assert!(
-            fixture.card()["text"]
-                .as_str()
-                .unwrap()
-                .contains("編輯成已確認的廣告本文")
-        );
+        assert!(rich_markdown(&fixture.card()).contains("編輯成已確認的廣告本文"));
     }
 }
 

@@ -7,8 +7,8 @@ use crate::learner_features::Event;
 use crate::model::Authored;
 use crate::moderation::profile_pointer::ProfileCandidateSource;
 use crate::moderation::{Action, Observed};
-use crate::tg::extract;
 use crate::tg::types::{CallbackQuery, Chat, ChatMember, InlineKeyboardMarkup, Message, SendMessageOptions, User};
+use crate::tg::{TgError, extract, rich_format_rejected};
 
 use super::commands::{accessible_callback_message, callback_button};
 use super::dispatch::{Dispatcher, HandlerError, HandlerResult};
@@ -21,6 +21,21 @@ const LEARNING_UNAVAILABLE: &str = "已封鎖來源，但原始訊息資料已�
 const LEARNING_FAILED: &str = "已封鎖來源，但寫入廣告特徵失敗。";
 const PROFILE_LEARNING_SKIPPED: &str = "已處置來源。個人檔案帳號未加入學習。";
 const PROFILE_CARD_CHAT_TIMEOUT: Duration = Duration::from_millis(750);
+
+fn card_cannot_be_edited(error: &TgError) -> bool {
+    let reason = error.description.to_ascii_lowercase();
+    let reason = reason.strip_prefix("bad request: ").unwrap_or(&reason);
+    error.code == 400
+        && [
+            "message to edit not found",
+            "message can't be edited",
+            "message can not be edited",
+            "message cannot be edited",
+            "message_id_invalid",
+        ]
+        .iter()
+        .any(|s| reason.starts_with(s))
+}
 
 enum CardSource<'a> {
     Post(&'a Message),
@@ -456,15 +471,6 @@ impl Dispatcher {
             )
             .with_group_username(chat.username.as_deref()),
         };
-        let mut body = texts::moderation_card(
-            case,
-            &identity,
-            authored,
-            observed.tenure,
-            observed.edit_age_secs,
-            heading,
-            note,
-        );
         let profile_candidate = if !audit
             && observed.profile_candidate.as_ref().is_some_and(|candidate| {
                 !attribution_test || matches!(candidate.source, ProfileCandidateSource::PersonalChannel(_))
@@ -475,16 +481,6 @@ impl Dispatcher {
         } else {
             None
         };
-        if let Some(candidate) = profile_candidate {
-            let source = match candidate.source {
-                ProfileCandidateSource::Bio => "簡介",
-                ProfileCandidateSource::PersonalChannel(_) => "個人頻道",
-            };
-            body.push_str(&format!(
-                "\n發文時觀察到的{source}目的地：<code>@{}</code>",
-                candidate.handle
-            ));
-        }
         let profile_handle = profile_candidate.map(|candidate| candidate.handle.as_str());
         let markup = if attribution_test {
             InlineKeyboardMarkup {
@@ -509,45 +505,91 @@ impl Dispatcher {
             };
             markup(case, audit, profile_handle, stamp)
         };
-        if let Some(message_id) = case.card_message_id
-            && case.card_chat_id == Some(destination)
-        {
-            match self
-                .bot
-                .edit_message_text(destination, message_id, &body, Some(&markup))
-                .await
-            {
-                Ok(_) => return Ok(()),
-                Err(error) if error.code == 400 && error.description.contains("message is not modified") => {
+        // The separate pt: attribution-test callback edits card.text in place.
+        // Keep its original HTML body until that callback understands rich messages.
+        let mut rich =
+            !attribution_test && destination != case.chat_id && self.settings.admin_chat_id == Some(destination);
+        let mut edit = case.card_message_id.filter(|_| case.card_chat_id == Some(destination));
+        // Each retry retires one option permanently: rich formatting or an
+        // existing card Telegram has confirmed can no longer be edited.
+        loop {
+            let render = if rich {
+                texts::rich_moderation_card
+            } else {
+                texts::moderation_card
+            };
+            let mut body = render(
+                case,
+                &identity,
+                authored,
+                observed.tenure,
+                observed.edit_age_secs,
+                heading,
+                note,
+            );
+            if let Some(candidate) = profile_candidate {
+                let kind = match candidate.source {
+                    ProfileCandidateSource::Bio => "簡介",
+                    ProfileCandidateSource::PersonalChannel(_) => "個人頻道",
+                };
+                let handle = texts::escape(&candidate.handle);
+                let label = format!("發文時觀察到的{kind}目的地：<code>@{handle}</code>");
+                if rich {
+                    body.push_str(&format!("\n\n<p>{label}</p>"));
+                } else {
+                    body.push('\n');
+                    body.push_str(&label);
+                }
+            }
+            let result = match (edit, rich, &source) {
+                (Some(id), true, _) => self.bot.edit_rich_message(destination, id, &body, &markup).await,
+                (Some(id), false, _) => self.bot.edit_message_text(destination, id, &body, Some(&markup)).await,
+                (None, true, _) => {
+                    self.bot
+                        .send_rich_message(
+                            destination,
+                            &body,
+                            SendMessageOptions {
+                                reply_markup: Some(&markup),
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                }
+                (None, false, CardSource::Post(message)) if destination == case.chat_id && !audit => {
+                    // The original can already have been deleted by the lower action tier.
+                    self.send_moderation_reply(message, &body, &markup).await
+                }
+                (None, false, _) => {
+                    self.bot
+                        .send_message(
+                            destination,
+                            &body,
+                            SendMessageOptions {
+                                reply_markup: Some(&markup),
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                }
+            };
+            match result {
+                Ok(sent) => {
+                    if edit.is_none() {
+                        self.db.set_case_card(case.id, destination, sent.message_id).await?;
+                    }
                     return Ok(());
                 }
-                Err(error) => tracing::warn!(
-                    case_id = case.id,
-                    code = error.code,
-                    "could not refresh moderation card"
-                ),
+                Err(error)
+                    if edit.is_some() && error.code == 400 && error.description.contains("message is not modified") =>
+                {
+                    return Ok(());
+                }
+                Err(error) if rich && rich_format_rejected(&error) => rich = false,
+                Err(error) if edit.is_some() && card_cannot_be_edited(&error) => edit = None,
+                Err(error) => return Err(error.into()),
             }
         }
-        let sent = if destination == case.chat_id
-            && !audit
-            && let CardSource::Post(message) = source
-        {
-            // The original can already have been deleted by the lower action tier.
-            self.send_moderation_reply(message, &body, &markup).await?
-        } else {
-            self.bot
-                .send_message(
-                    destination,
-                    &body,
-                    SendMessageOptions {
-                        reply_markup: Some(&markup),
-                        ..SendMessageOptions::default()
-                    },
-                )
-                .await?
-        };
-        self.db.set_case_card(case.id, destination, sent.message_id).await?;
-        Ok(())
     }
 
     async fn send_moderation_reply(
@@ -583,14 +625,15 @@ impl Dispatcher {
         else {
             return self.answer_moderation_button(query, texts::DONE, false).await;
         };
-        let Some(case) = self.db.get_case(id).await?.filter(|case| {
+        let bound = |case: &Case| {
             self.settings.moderation_mode_for(case.chat_id) != ModerationMode::Off
                 && self.settings.chat_allowed(case.chat_id)
                 && !self.settings.is_profile_attribution_test_chat(case.chat_id)
                 && case.card_chat_id == Some(message.chat.id)
                 && case.card_message_id == Some(message.message_id)
                 && action.supports(case)
-        }) else {
+        };
+        let Some(observed) = self.db.get_case(id).await?.filter(bound) else {
             return self.answer_moderation_button(query, texts::DONE, false).await;
         };
         let actor = query.from.id;
@@ -601,7 +644,17 @@ impl Dispatcher {
                 .answer_moderation_button(query, texts::ADMIN_ONLY_COMMAND, true)
                 .await;
         }
-        let _guard = self.verifier.user_lock(case.chat_id, case.user_id).await;
+        let _guard = self.verifier.user_lock(observed.chat_id, observed.user_id).await;
+        // A refresh may have replaced the card while this callback waited for the member lock.
+        let Some(case) = self.db.get_case(id).await?.filter(bound).filter(|case| {
+            case.chat_id == observed.chat_id
+                && case.user_id == observed.user_id
+                && case.message_id == observed.message_id
+                && case.revision == observed.revision
+                && case.state == observed.state
+        }) else {
+            return self.answer_moderation_button(query, texts::DONE, false).await;
+        };
         let moderator = self.has_current_moderation_rights(case.chat_id, actor).await;
         if !moderator
             && !(matches!(action, CardAction::Undo(_))
@@ -738,6 +791,32 @@ impl Dispatcher {
         let mode = self.settings.moderation_mode_for(case.chat_id);
         let audit = case.state == "banned" && mode == ModerationMode::Confirmed;
         let current = self.moderation_card_destination(&case, mode, audit) == Some(message.chat.id);
+        let empty = InlineKeyboardMarkup::default();
+        if !message.raw["rich_message"].is_null() {
+            if current
+                && self.settings.admin_chat_id == Some(message.chat.id)
+                && message.chat.id != case.chat_id
+                && let Some(body) = texts::completed_rich_moderation_card(
+                    message,
+                    &case,
+                    matches!(action, CardAction::Legit | CardAction::Mute),
+                    learning_note,
+                )
+                && self
+                    .bot
+                    .edit_rich_message(message.chat.id, message.message_id, &body, &empty)
+                    .await
+                    .is_ok()
+            {
+                return Ok(());
+            }
+            // Never overwrite an unrecognized rich body with an empty text completion.
+            let _ = self
+                .bot
+                .clear_message_keyboard(message.chat.id, message.message_id)
+                .await;
+            return Ok(());
+        }
         let mut completed = if current && let Some((heading, tail)) = texts::legacy_moderation_body(original, &case) {
             let identity = texts::CardIdentity::resolve(&self.db, &self.bot, case.chat_id, "", case.user_id, "").await;
             texts::legacy_moderation_done(heading, tail, case.message_id, &identity)
@@ -753,7 +832,6 @@ impl Dispatcher {
             completed.push('\n');
             completed.push_str(note);
         }
-        let empty = InlineKeyboardMarkup::default();
         let _ = self
             .bot
             .edit_message_text(message.chat.id, message.message_id, &completed, Some(&empty))
@@ -848,4 +926,36 @@ impl Dispatcher {
 
 fn may_replace_restriction(member: &ChatMember, until: i64) -> bool {
     member.status != "restricted" || member.until_date.is_some_and(|expiry| expiry > 0 && expiry <= until)
+}
+
+#[test]
+fn only_explicit_rejections_allow_a_card_retry() {
+    for (code, description) in [
+        (400, "Bad Request: can't parse rich message"),
+        (400, "RICH_MESSAGE_INVALID"),
+        (400, "Bad Request: can't parse entities"),
+        (404, "Method not found"),
+    ] {
+        let error = TgError::new(code, description);
+        assert!(rich_format_rejected(&error));
+        assert!(!card_cannot_be_edited(&error));
+    }
+    for (code, description) in [
+        (0, "timeout"),
+        (429, "too many requests"),
+        (503, "invalid rich message"),
+        (400, "message is not modified"),
+        (400, "chat not found"),
+        (404, "Not Found"),
+        (400, "Bad Request: failed to parse button: message can't be edited"),
+    ] {
+        let error = TgError::new(code, description);
+        assert!(!rich_format_rejected(&error));
+        assert!(!card_cannot_be_edited(&error));
+    }
+    for description in ["Bad Request: message to edit not found", "message can't be edited"] {
+        let error = TgError::new(400, description);
+        assert!(card_cannot_be_edited(&error));
+        assert!(!rich_format_rejected(&error));
+    }
 }

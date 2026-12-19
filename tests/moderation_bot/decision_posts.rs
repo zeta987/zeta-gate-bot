@@ -125,6 +125,7 @@ async fn decisive_seller_posts_in_each_managed_group_are_revoked_and_audited() {
         );
         let card = f.card();
         assert_eq!(card["chat_id"], CARD_CHAT);
+        assert!(rich_markdown(&card).contains("| Gemini 文字 | 99% |"));
         let case = f.case_for(&Fixture::callback_data(&card, ":undo")).await;
         assert_eq!((case.chat_id, case.user_id, case.message_id), (chat, sender, 102));
         assert_eq!(case.state, "banned");
@@ -139,6 +140,7 @@ async fn assert_central_review(f: &Fixture, id: i64) {
     }
     let card = f.card();
     assert_eq!(card["chat_id"], CARD_CHAT);
+    assert!(rich_markdown(&card).contains("| 指標 | 數值 |"));
     let case = f.case_for(&Fixture::callback_data(&card, ":confirm")).await;
     assert_eq!((case.chat_id, case.user_id, case.message_id), (CHAT, SENDER, id));
     assert_eq!((case.action.as_str(), case.state.as_str()), ("review", "open"));
@@ -174,10 +176,166 @@ async fn weak_sales_signal_without_destination_gets_review_but_chatter_stays_qui
     f.dispatch("message", message(101, SENDER, "午安，今天的天氣真好"))
         .await;
     assert!(f.calls("sendMessage").is_empty());
+    assert!(f.calls("sendRichMessage").is_empty());
     let before = judge.text_calls.load(Ordering::Relaxed);
     f.dispatch("message", message(102, SENDER, "出售官key")).await;
     assert_eq!(judge.text_calls.load(Ordering::Relaxed), before + 1);
     assert_central_review(&f, 102).await;
+}
+
+#[tokio::test]
+async fn only_an_explicit_rich_rejection_retries_as_html_in_the_same_chat() {
+    for (code, description, fallback) in [
+        (400, "Bad Request: can't parse rich message", true),
+        (400, "Bad Request: can't parse entities", true),
+        (400, "Unsupported rich message", true),
+        (404, "Method not found", true),
+        (400, "Bad Request: chat not found", false),
+        (403, "Forbidden", false),
+        (404, "Not Found", false),
+        (0, "request timed out", false),
+        (429, "Too Many Requests", false),
+        (503, "service unavailable", false),
+    ] {
+        let f = Fixture::open("shadow", true).await;
+        f.api
+            .wire
+            .push_result("sendRichMessage", Err(TgError::new(code, description)));
+        f.dispatch("message", message(101, SENDER, OFFER)).await;
+        let rich = f.calls("sendRichMessage");
+        let plain = f.calls("sendMessage");
+        assert_eq!(rich.len(), 1, "{description}");
+        assert_eq!(plain.len(), usize::from(fallback), "{description}");
+        assert_eq!(rich[0]["chat_id"], CARD_CHAT);
+        let data = Fixture::callback_data(&rich[0], ":legit");
+        let case = f.case_for(&data).await;
+        assert!(rich_markdown(&rich[0]).contains(&format!(" #{}<", case.id)));
+        if fallback {
+            assert_eq!(plain[0]["chat_id"], CARD_CHAT);
+            assert_eq!(plain[0]["parse_mode"], "HTML");
+            assert!(plain[0].get("rich_message").is_none());
+            assert_eq!(plain[0]["reply_markup"], rich[0]["reply_markup"]);
+            assert!(plain[0]["text"].as_str().unwrap().contains("＠fixture_deals_bot"));
+            assert_eq!(case.card_chat_id, Some(CARD_CHAT));
+            assert_eq!(case.card_message_id, Some(FIXTURE_SENT_ID_BASE + 1));
+        } else {
+            assert!(case.card_message_id.is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_callback_waiting_for_the_member_lock_cannot_act_after_card_replacement() {
+    let f = Fixture::open("shadow", true).await;
+    f.dispatch("message", message(101, SENDER, OFFER)).await;
+    let data = Fixture::callback_data(&f.card(), ":confirm");
+    let case = f.case_for(&data).await;
+    let old = case.card_message_id.unwrap();
+    let guard = f.verifier.user_lock(CHAT, SENDER).await;
+    let click = f.dispatch("callback_query", callback(&data, ADMIN, CARD_CHAT, old));
+    tokio::pin!(click);
+    // Poll the callback first. The second read on the same SQLite worker is
+    // a barrier for its initial binding lookup, independent of scheduling.
+    tokio::select! {
+        biased;
+        () = &mut click => panic!("callback finished while the member was locked"),
+        row = f.db.get_case(case.id) => assert_eq!(row.unwrap().unwrap(), case),
+    }
+    // Consume the completed read and park the callback on the held lock.
+    std::future::poll_fn(|cx| {
+        assert!(click.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    let replacement = old + 1;
+    f.db.set_case_card(case.id, CARD_CHAT, replacement).await.unwrap();
+    drop(guard);
+    click.await;
+    let current = f.case_for(&data).await;
+    assert_eq!(current.card_message_id, Some(replacement));
+    assert_eq!(current.state, "open");
+    assert!(current.decided_by.is_none());
+    for method in [
+        "banChatMember",
+        "deleteMessage",
+        "deleteMessages",
+        "restrictChatMember",
+        "editMessageText",
+        "editMessageReplyMarkup",
+    ] {
+        assert!(f.calls(method).is_empty(), "stale callback invoked {method}");
+    }
+    assert_eq!(f.calls("answerCallbackQuery").len(), 1);
+    // Exactly the same action and actor still work on the newly bound card.
+    f.dispatch("callback_query", callback(&data, ADMIN, CARD_CHAT, replacement))
+        .await;
+    assert_eq!(f.case_for(&data).await.state, "confirmed");
+    assert_eq!(f.calls("banChatMember").len(), 1);
+}
+
+#[tokio::test]
+async fn bound_rich_callback_preserves_original_identity_and_clears_buttons_without_plain_text() {
+    let f = Fixture::open("shadow", true).await;
+    let mut post = message(101, SENDER, OFFER);
+    post["chat"]["title"] = json!("Example Group");
+    post["chat"]["username"] = json!("example_group");
+    post["from"]["first_name"] = json!("Alice");
+    f.dispatch("message", post).await;
+    let card = f.card();
+    let data = Fixture::callback_data(&card, ":legit");
+    let case = f.case_for(&data).await;
+    let id = case.card_message_id.unwrap();
+    let heading = "🛡️ 廣告審核（影子模式）";
+    assert!(rich_markdown(&card).starts_with(&format!("<p><b>{heading}</b> #{}</p>", case.id)));
+    // An incoming RichMessage has parsed blocks, unlike outbound InputRichMessage.
+    let mut click = callback(&data, ADMIN, CARD_CHAT, id);
+    click["message"].as_object_mut().unwrap().remove("text");
+    click["message"]["chat"]["title"] = json!("Headquarters");
+    click["from"]["first_name"] = json!("Moderator");
+    click["message"]["rich_message"] = json!({"blocks":[
+        {"type":"paragraph","text":[{"type":"bold","text":heading},format!(" #{}",case.id)]},
+        {"type":"paragraph","text":["群組 ",{"type":"url","text":"Example Group","url":"https://t.me/example_group"},
+            " ",{"type":"code","text":CHAT.to_string()}]},
+        {"type":"paragraph","text":["對象 ",{"type":"text_mention","text":"Alice","user":user(SENDER)},
+            " ",{"type":"code","text":SENDER.to_string()}]},
+        {"type":"paragraph","text":{"type":"bold","text":format!("廣告用詞 · {:.1} 分",case.score)}},
+        {"type":"table","cells":[
+            [{"text":"指標"},{"text":"數值"}],
+            [{"text":"成員狀態"},{"text":"新成員"}],
+            [{"text":"訊息編號"},{"text":"101"}]
+        ]},
+        {"type":"details","summary":"審核內容","blocks":[
+            {"type":"paragraph","text":{"type":"bold","text":"訊息"}},
+            {"type":"pre","text":"Example <content> & copy"}
+        ]},
+        {"type":"details","summary":"判斷依據","blocks":[
+            {"type":"paragraph","text":"Untrusted reason"}, {"type":"pre","text":"Untrusted evidence"}
+        ]}
+    ]});
+    f.dispatch("callback_query", click).await;
+    assert_eq!(f.case_for(&data).await.state, "legit");
+    let edits = f.calls("editMessageText");
+    assert_eq!(edits.len(), 1);
+    assert_eq!(edits[0]["chat_id"], CARD_CHAT);
+    assert_eq!(edits[0]["message_id"], id);
+    assert_eq!(edits[0]["reply_markup"], json!({"inline_keyboard":[]}));
+    let done = rich_markdown(&edits[0]);
+    assert!(done.contains(&format!(
+        "群組 <a href=\"https://t.me/example_group\">Example Group</a> <code>{CHAT}</code>"
+    )));
+    assert!(done.contains(&format!(
+        "對象 {} <code>{SENDER}</code>",
+        texts::mention(SENDER, "Alice")
+    )));
+    assert!(done.contains("<pre>Example &lt;content&gt; &amp; copy</pre>"));
+    assert!(done.contains("<details><summary>判斷依據</summary>"));
+    assert!(done.contains(texts::DONE));
+    for untrusted in ["Moderator", "Headquarters", "Untrusted"] {
+        assert!(!done.contains(untrusted));
+    }
+    assert!(f.calls("editMessageReplyMarkup").is_empty());
+    assert_eq!(f.calls("sendRichMessage").len(), 1);
+    assert!(f.calls("sendMessage").is_empty());
 }
 
 #[tokio::test]
@@ -191,7 +349,7 @@ async fn review_and_completed_card_keep_the_source_group_and_author() {
     post["from"]["last_name"] = json!("Fixture");
     f.dispatch("message", post).await;
     let card = f.card();
-    let text = card["text"].as_str().unwrap();
+    let text = rich_markdown(&card);
     let linked = format!("群組 <a href=\"https://t.me/example_group\">Example Group</a> <code>{CHAT}</code>");
     assert!(text.contains(&linked));
     assert!(!text.contains("ExampleInvite"));
@@ -306,7 +464,7 @@ async fn channel_card_uses_the_sender_chat_title_without_a_user_mention() {
     post["sender_chat"] = json!({"id":CHANNEL,"type":"channel","title":"Example Channel"});
     f.dispatch("message", post).await;
     let card = f.card();
-    let text = card["text"].as_str().unwrap();
+    let text = rich_markdown(&card);
     assert!(text.contains(&format!("對象 Example Channel <code>{CHANNEL}</code>")));
     assert!(!text.contains("tg://user"));
     assert!(!text.contains("Proxy Author"));
@@ -396,7 +554,7 @@ async fn media_only_verdict_opens_review_without_punishment_or_repeat_evidence()
         assert_eq!(*judge.media.lock().unwrap(), [(mime, bytes.to_vec())], "{kind}");
         assert_eq!(judge.text_calls.load(Ordering::Relaxed), 0);
         let card = f.card();
-        let text = card["text"].as_str().unwrap();
+        let text = rich_markdown(&card);
         assert!(text.contains("https://t.me/c/123/101"));
         assert!(text.contains(&format!(
             "群組 <a href=\"https://web.telegram.org/k/#{CHAT}\">Test</a> <code>{CHAT}</code>"
@@ -420,6 +578,7 @@ async fn shadow_media_assessment_does_not_open_a_case() {
     f.dispatch("message", attachment("photo", "image/jpeg", "b")).await;
     assert_eq!(judge.media.lock().unwrap().len(), 1);
     assert!(f.calls("sendMessage").is_empty());
+    assert!(f.calls("sendRichMessage").is_empty());
     assert!(f.calls("banChatMember").is_empty());
     assert!(f.calls("restrictChatMember").is_empty());
 }
@@ -450,6 +609,7 @@ async fn unavailable_download_goes_to_hq_but_invalid_content_is_never_uploaded()
     f.dispatch("message", attachment("photo", "image/jpeg", "invalid_photo"))
         .await;
     assert!(f.calls("sendMessage").is_empty());
+    assert!(f.calls("sendRichMessage").is_empty());
     f.api.wire.push_result("getFile", Err(TgError::new(503, "test")));
     let mut failed = attachment("photo", "image/jpeg", "missing_photo");
     failed["message_id"] = json!(102);
@@ -596,6 +756,7 @@ async fn media_requires_a_fresh_role_check_even_after_a_cached_member_lookup() {
         assert!(judge.media.lock().unwrap().is_empty());
         assert!(f.calls("banChatMember").is_empty());
         assert!(f.calls("sendMessage").is_empty());
+        assert!(f.calls("sendRichMessage").is_empty());
     }
 }
 

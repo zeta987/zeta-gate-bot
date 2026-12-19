@@ -2,14 +2,14 @@ use super::*;
 
 const REVIEW: i64 = -100999;
 
-fn assert_markdown_help(sent: &Value) {
-    assert_eq!(sent["parse_mode"], "MarkdownV2");
-    assert_eq!(sent["link_preview_options"]["is_disabled"], true);
-    assert!(sent.get("entities").is_none());
-    let text = sent["text"].as_str().unwrap();
-    assert!(text.contains('*') && text.contains("`/"));
-    assert!(!text.contains("<b>") && !text.contains("<code>"));
-    assert!(text.encode_utf16().count() <= 4096);
+fn assert_rich_help(sent: &Value) -> &str {
+    for key in ["text", "parse_mode", "entities", "reply_markup"] {
+        assert!(sent.get(key).is_none(), "unexpected {key} in help");
+    }
+    assert_eq!(sent["rich_message"]["skip_entity_detection"], true);
+    let markdown = sent["rich_message"]["markdown"].as_str().unwrap();
+    assert!(markdown.contains("/help") && markdown.contains("<details><summary>"));
+    markdown
 }
 
 async fn configured() -> Harness {
@@ -33,19 +33,18 @@ fn review(h: &mut Harness, text: &str) -> Value {
 }
 
 #[tokio::test(start_paused = true)]
-async fn dedicated_review_group_gets_one_markdown_reply_in_topic_and_deletes_it_after_a_minute() {
+async fn dedicated_review_group_gets_one_rich_reply_in_topic_and_deletes_it_after_a_minute() {
     let mut h = configured().await;
     let mut command = review(&mut h, "/help@GATE_BOT");
     command["is_topic_message"] = json!(true);
     command["message_thread_id"] = json!(90);
     h.update("message", command.clone()).await;
     assert_eq!(h.api.transport.calls().len(), 1);
-    let sent = &h.calls("sendMessage")[0];
+    let sent = &h.calls("sendRichMessage")[0];
     assert_eq!(sent["chat_id"], REVIEW);
-    assert_markdown_help(sent);
+    let text = assert_rich_help(sent);
     assert_eq!(sent["message_thread_id"], 90);
     assert_eq!(sent["reply_parameters"]["message_id"], command["message_id"]);
-    let text = sent["text"].as_str().unwrap();
     for expected in [
         "/teachall list",
         "/teachall remove",
@@ -53,14 +52,13 @@ async fn dedicated_review_group_gets_one_markdown_reply_in_topic_and_deletes_it_
         "/blacklist list",
         "/teach remove",
         "/raid status",
-        "/unban ",
+        "/unban",
         "/sweepstatus",
         "Google",
-        "黑名單",
     ] {
         assert!(text.contains(expected), "{expected}");
     }
-    for hidden in ["/digest", "/learned", "48 小時", "-100111", "-100222", "-100999"] {
+    for hidden in ["/digest", "/learned", "踢人後自動學習", "-100111", "-100222", "-100999"] {
         assert!(!text.contains(hidden), "{hidden}");
     }
     tokio::task::yield_now().await;
@@ -92,7 +90,7 @@ async fn only_fresh_addressed_review_commands_use_the_existing_throttle() {
         let command = review(&mut h, "/help");
         h.update("message", command).await;
     }
-    assert_eq!(h.ids("sendMessage", "chat_id"), [REVIEW; 5]);
+    assert_eq!(h.ids("sendRichMessage", "chat_id"), [REVIEW; 5]);
     assert_eq!(h.api.transport.calls().len(), 5);
 }
 
@@ -100,31 +98,41 @@ async fn only_fresh_addressed_review_commands_use_the_existing_throttle() {
 async fn managed_review_group_without_a_pool_leaves_teaching_out() {
     let mut h = Harness::with_config(Db::open(":memory:").await.unwrap(), &[("ADMIN_CHAT_ID", "-100111")]).await;
     h.send(ADMIN, "/help").await;
-    assert_markdown_help(&h.calls("sendMessage")[0]);
-    let text = h.texts();
+    let sent = &h.calls("sendRichMessage")[0];
+    let text = assert_rich_help(sent);
     assert!(text.contains("/raid status") && text.contains("/sweep "));
     assert!(!text.contains("/teach") && !text.contains("/blacklist") && !text.contains("/digest"));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ordinary_chats_do_not_receive_the_management_guide() {
     let mut h = configured().await;
     let mut foreign = review(&mut h, "/help");
     foreign["chat"]["id"] = json!(-100333);
     h.update("message", foreign).await;
+    assert!(h.calls("sendRichMessage").is_empty());
     assert!(h.calls("sendMessage").is_empty());
-    h.send(ADMIN, "/help").await;
+    let command = h.message(ADMIN, "/help");
+    h.update("message", command.clone()).await;
     let mut private = h.message(ADMIN, "/help");
     private["chat"] = json!({"id":ADMIN,"type":"private"});
     h.update("message", private).await;
-    let replies = h.calls("sendMessage");
+    let replies = h.calls("sendRichMessage");
     assert_eq!(replies.len(), 2);
-    assert_markdown_help(&replies[0]);
-    assert_markdown_help(&replies[1]);
-    assert!(replies[0]["reply_parameters"]["message_id"].is_number());
+    assert_eq!(replies[0]["chat_id"], CHAT);
+    assert_eq!(replies[1]["chat_id"], ADMIN);
+    assert_eq!(replies[0]["reply_parameters"]["message_id"], command["message_id"]);
     assert!(replies[1].get("reply_parameters").is_none());
-    assert_eq!(replies[0]["text"], texts::HELP_GROUP);
-    assert_eq!(replies[1]["text"], texts::HELP_PRIVATE);
+    assert_eq!(assert_rich_help(&replies[0]), texts::HELP_GROUP);
+    assert_eq!(assert_rich_help(&replies[1]), texts::HELP_PRIVATE);
+    assert!(h.calls("sendMessage").is_empty());
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_secs(60)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        h.calls("deleteMessages"),
+        [json!({"chat_id":CHAT,"message_ids":[command["message_id"],1]})]
+    );
 }
 
 #[tokio::test]
@@ -134,36 +142,37 @@ async fn configured_management_dm_only_lists_commands_applicable_to_that_context
     private["chat"] = json!({"id":ADMIN,"type":"private"});
     h.update("message", private).await;
     assert_eq!(h.api.transport.calls().len(), 1);
-    let sent = &h.calls("sendMessage")[0];
+    let sent = &h.calls("sendRichMessage")[0];
     assert_eq!(sent["chat_id"], ADMIN);
-    assert_markdown_help(sent);
     assert!(sent["reply_parameters"].is_null());
-    let text = sent["text"].as_str().unwrap();
+    let text = assert_rich_help(sent);
     assert!(text.contains("/sweep ") && text.contains("/sweepstatus"));
     assert!(!text.contains("/teach") && !text.contains("/raid") && !text.contains("/unban 群組ID"));
     let mut other = h.message(VETERAN, "/help");
     other["chat"] = json!({"id":VETERAN,"type":"private"});
     h.update("message", other).await;
-    assert_eq!(h.calls("sendMessage")[1]["text"], texts::HELP_PRIVATE);
+    assert_eq!(assert_rich_help(&h.calls("sendRichMessage")[1]), texts::HELP_PRIVATE);
 }
 
 #[tokio::test]
-async fn private_start_fallback_uses_markdown_but_verification_keeps_html() {
+async fn private_start_fallback_uses_rich_help_but_verification_keeps_html() {
     let mut h = configured().await;
     for command in ["/start", "/start other", "/start v_invalid"] {
         let mut message = h.message(VETERAN, command);
         message["chat"] = json!({"id":VETERAN,"type":"private"});
         h.update("message", message).await;
     }
-    let replies = h.calls("sendMessage");
-    assert_eq!(replies.len(), 3);
-    for sent in &replies[..2] {
-        assert_markdown_help(sent);
-        assert_eq!(sent["text"], texts::HELP_PRIVATE);
+    let replies = h.calls("sendRichMessage");
+    assert_eq!(replies.len(), 2);
+    for sent in &replies {
+        assert_eq!(assert_rich_help(sent), texts::HELP_PRIVATE);
+        assert_eq!(sent["chat_id"], VETERAN);
         assert!(sent.get("reply_parameters").is_none());
     }
-    assert_eq!(replies[2]["parse_mode"], "HTML");
-    assert_ne!(replies[2]["text"], texts::HELP_PRIVATE);
+    let verification = h.calls("sendMessage");
+    assert_eq!(verification.len(), 1);
+    assert_eq!(verification[0]["parse_mode"], "HTML");
+    assert_eq!(verification[0]["text"], texts::LINK_INVALID);
 }
 
 #[tokio::test(start_paused = true)]
@@ -171,12 +180,57 @@ async fn group_help_keeps_failed_sends_out_of_the_deletion_queue() {
     let mut h = configured().await;
     h.api
         .transport
-        .push_result("sendMessage", Err(TgError::new(400, "fixture failure")));
+        .push_result("sendRichMessage", Err(TgError::new(400, "fixture failure")));
     let command = review(&mut h, "/help");
     h.update("message", command).await;
-    assert_eq!(h.calls("sendMessage").len(), 1);
+    h.api
+        .transport
+        .push_result("sendRichMessage", Err(TgError::new(0, "request timed out")));
+    let command = review(&mut h, "/help");
+    h.update("message", command).await;
+    assert_eq!(h.calls("sendRichMessage").len(), 2);
+    assert!(h.calls("sendMessage").is_empty());
     tokio::task::yield_now().await;
     tokio::time::advance(Duration::from_secs(61)).await;
     tokio::task::yield_now().await;
     assert!(h.calls("deleteMessages").is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn explicit_rich_format_rejection_retries_once_as_plain_text_in_the_same_topic() {
+    let mut h = configured().await;
+    h.api.transport.push_result(
+        "sendRichMessage",
+        Err(TgError::new(400, "Bad Request: can't parse rich message")),
+    );
+    let mut command = review(&mut h, "/help");
+    command["is_topic_message"] = json!(true);
+    command["message_thread_id"] = json!(91);
+    h.update("message", command.clone()).await;
+    let calls = h.api.transport.calls();
+    assert_eq!(calls.len(), 2);
+    let (method, rich) = &calls[0];
+    assert_eq!(method, "sendRichMessage");
+    assert_rich_help(rich);
+    let (method, plain) = &calls[1];
+    assert_eq!(method, "sendMessage");
+    for body in [rich, plain] {
+        assert_eq!(body["chat_id"], REVIEW);
+        assert_eq!(body["message_thread_id"], 91);
+        assert_eq!(body["reply_parameters"]["message_id"], command["message_id"]);
+        assert!(body.get("reply_markup").is_none());
+    }
+    for key in ["parse_mode", "entities", "rich_message"] {
+        assert!(plain.get(key).is_none(), "unexpected {key} in plain help");
+    }
+    let text = plain["text"].as_str().unwrap();
+    assert!(text.contains("/teachall") && text.contains("/raid"));
+    assert!(!text.contains(['<', '>', '`', '|']) && !text.contains("**") && !text.contains("/digest"));
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_secs(60)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        h.calls("deleteMessages"),
+        [json!({"chat_id":REVIEW,"message_ids":[command["message_id"],1]})]
+    );
 }

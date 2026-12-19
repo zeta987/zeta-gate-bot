@@ -2,6 +2,32 @@
 
 use super::catalog::GroupCatalog;
 
+macro_rules! group_help {
+    (common) => {
+        concat!(
+            "| Command | Action |\n| --- | --- |\n",
+            "| `/kick` | Reply to spam to ban permanently |\n",
+            "| `/kick @user` | Permanent ban by username |\n",
+            "| `/unban` | Admins can lift a recent ban |\n",
+            "| `/help` | Show group commands |",
+        )
+    };
+    (advanced) => {
+        concat!(
+            "<details><summary>Ban rules and admin commands</summary>\n\n",
+            "Admins can ban non-admins immediately. For members, the default is 30 days or more in the group for you and under 30 for the target. Confirmation and a cooldown apply. The bot tries to remove the last 48 hours of posts.\n\n",
+            "| Command | Action |\n| --- | --- |\n",
+            "| `/unban @user` | Unban by username |\n",
+            "| `/unban name` | Unban by display name |\n",
+            "| `/raid status` | Check raid mode |\n",
+            "| `/raid on` | Enable until turned off manually |\n",
+            "| `/raid off` | Disable raid mode |\n",
+            "\nOnly admins can unban. Raid mode requires a supergroup admin using a personal account with ban rights.\n\n",
+            "</details>",
+        )
+    };
+}
+
 pub(super) const CATALOG: GroupCatalog = GroupCatalog {
     btn_verify: "🛡️ Start verification",
     admin_only: "Only admins can use this button.",
@@ -24,23 +50,10 @@ pub(super) const CATALOG: GroupCatalog = GroupCatalog {
     enabled: "🛡️ Join verification is enabled.\nNew members are muted on arrival and automatically unmuted once they pass human verification. Type /help to see commands.",
     not_allowed_chat: "This bot only serves authorized groups. Leaving now.",
     help_group: concat!(
-        "🎯 *Ban a spammer in the group*\n",
-        "`/kick`  Reply to spam\n",
-        "`/kick @user`  By username\n",
-        "> Permanent ban\\. I’ll try to delete their posts from the past 48 hours\\.\n",
-        "Admins can ban other members instantly\\. Admins are exempt\\.\n",
-        "Default rule for members — at least 30 days for you, under 30 days for the target\\.\n",
-        "Members must confirm\\. A cooldown follows\\.\n\n",
-        "🔓 *Lift a ban · Admins only*\n",
-        "`/unban`  Tap a recent ban to lift it\n",
-        "`/unban @user`  By username\n",
-        "`/unban name`  By display name\n\n",
-        "🚨 *Raid mode · Supergroup admins only*\n",
-        "Use your own account with ban rights\\.\n",
-        "`/raid status`  Check status\n",
-        "`/raid on`  Keep on until turned off\n",
-        "`/raid off`  Disable\n\n",
-        "`/help`  Show group commands",
+        "**Group commands**\n\n",
+        group_help!(common),
+        "\n\n",
+        group_help!(advanced)
     ),
     mod_auto_ban_notice: "Spam source banned.",
 
@@ -49,34 +62,23 @@ pub(super) const CATALOG: GroupCatalog = GroupCatalog {
     link_not_yours: "This verification link isn't yours — please tap the button in your own welcome message.",
     already_passed: "You've already passed verification — you can head back to the group and chat!",
     help_private: concat!(
-        "🛡️ *Join verification*\n",
-        "I mute new members to keep spam bots out\\.\n",
-        "Tap your welcome button\\. Pass the Cap proof of work and browser check to unmute automatically\\.\n\n",
-        "📨 *Banned by mistake when joining?*\n",
-        "For a join rule ban in the last 30 days, write “Please review my ban” here without a leading slash\\.\n",
-        "> No confirmation? Contact the group admins\\.\n\n",
-        "🎯 *Ban a spammer in the group*\n",
-        "`/kick`  Reply to spam\n",
-        "`/kick @user`  By username\n",
-        "> Permanent ban\\. I’ll try to delete their posts from the past 48 hours\\.\n",
-        "Admins can ban other members instantly\\. Admins are exempt\\.\n",
-        "Default rule for members — at least 30 days for you, under 30 days for the target\\.\n",
-        "Members must confirm\\. A cooldown follows\\.\n\n",
-        "🔓 *Lift a ban · Admins only*\n",
-        "`/unban`  Tap a recent ban to lift it\n",
-        "`/unban @user`  By username\n",
-        "`/unban name`  By display name\n\n",
-        "🚨 *Raid mode · Supergroup admins only*\n",
-        "Use your own account with ban rights\\.\n",
-        "`/raid status`  Check status\n",
-        "`/raid on`  Keep on until turned off\n",
-        "`/raid off`  Disable\n\n",
-        "`/help`  Show group commands\n\n",
-        "📚 *Configured private review group only*\n",
-        "Only its owner can teach the bot\\.\n",
-        "`/teachall`  Blocklist and teach a sample\n",
-        "`/teachstatus`  Set emoji status rules\n",
-        "`/help`  Other admin commands in that group",
+        "**Join verification and appeals**\n\n",
+        "| Need | What to do |\n| --- | --- |\n",
+        "| Verify | Tap the button in your welcome message |\n",
+        "| Unmute | Pass the Cap proof of work and browser check to unmute automatically |\n",
+        "| Join-rule ban | Within 30 days, send “Please review my ban” here without a leading slash |\n",
+        "| No confirmation | Contact the group admins |\n",
+        "\n<details><summary>Group commands</summary>\n\n",
+        group_help!(common),
+        "\n\n</details>\n\n",
+        group_help!(advanced),
+        "\n\n<details><summary>Private review group · owner only</summary>\n\n",
+        "| Command | Action |\n| --- | --- |\n",
+        "| `/teachall` | Add to the blocklist and teaching samples |\n",
+        "| `/teachstatus` | Set emoji status rules |\n",
+        "| `/help` | See admin commands in the review group |\n",
+        "\nWith Gemini enabled, selected teaching samples go to Google.\n\n",
+        "</details>",
     ),
     appeal_received: "📨 I've received your appeal and will pass it on to the group admins to check. If they confirm it was a mistake, you'll be able to rejoin the group once they lift the ban.",
     appeal_repeat: "Your appeal has already been sent. Please wait for the admins to review it.",

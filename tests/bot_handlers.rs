@@ -540,9 +540,9 @@ async fn help_and_throttle() {
         h.send(VETERAN, "/help").await;
     }
     assert_eq!(
-        h.calls("sendMessage")
+        h.calls("sendRichMessage")
             .iter()
-            .filter(|body| body["text"] == texts::HELP_GROUP)
+            .filter(|body| body["rich_message"]["markdown"] == texts::HELP_GROUP)
             .count(),
         5
     );
@@ -684,6 +684,8 @@ async fn join_request_and_private_start_deliver_the_verification_button() {
     start["chat"] = json!({"id":NEWBIE,"type":"private"});
     h.update("message", start).await;
     assert_eq!(h.calls("sendMessage")[1]["chat_id"], NEWBIE);
+    assert_eq!(h.calls("sendMessage")[1]["parse_mode"], "HTML");
+    assert!(h.calls("sendRichMessage").is_empty());
     assert_eq!(
         h.button()["web_app"]["url"],
         format!("https://gate.example.test/v?sid={}", session.sid)

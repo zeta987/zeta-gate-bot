@@ -84,8 +84,8 @@ impl TelegramApi for FakeTelegram {
 
 fn default_result(method: &str, body: &Value) -> Value {
     match method {
-        "sendMessage" => json!({"message_id": 1, "chat": {"id": body["chat_id"]}}),
-        "editMessageText" => {
+        "sendMessage" | "sendRichMessage" => json!({"message_id": 1, "chat": {"id": body["chat_id"]}}),
+        "editMessageText" | "editMessageReplyMarkup" => {
             json!({"message_id": body["message_id"], "chat": {"id": body["chat_id"]}})
         }
         "getChat" => json!({"id": body["chat_id"]}),
@@ -103,6 +103,76 @@ mod tests {
 
     use super::*;
     use crate::tg::Bot;
+
+    #[tokio::test]
+    async fn rich_cards_use_rich_payloads_and_keyboard_only_edits_keep_the_body() {
+        let api = Arc::new(FakeTelegram::default());
+        let bot = Bot::new(api.clone(), 1, "test");
+        let empty = crate::tg::types::InlineKeyboardMarkup::default();
+        let sent = bot
+            .send_rich_message(
+                -10,
+                "<p>Offer</p>",
+                crate::tg::types::SendMessageOptions {
+                    reply_markup: Some(&empty),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!((sent.chat.id, sent.message_id), (-10, 1));
+        bot.edit_rich_message(-10, 1, "<p>Done</p>", &empty).await.unwrap();
+        bot.clear_message_keyboard(-10, 1).await.unwrap();
+        let keyboard = json!({"inline_keyboard":[]});
+        assert_eq!(
+            api.calls(),
+            [
+                (
+                    "sendRichMessage".to_owned(),
+                    json!({
+                        "chat_id":-10, "rich_message":{"markdown":"<p>Offer</p>","skip_entity_detection":true},
+                        "reply_markup":keyboard,
+                    })
+                ),
+                (
+                    "editMessageText".to_owned(),
+                    json!({
+                        "chat_id":-10,"message_id":1, "rich_message":{"markdown":"<p>Done</p>","skip_entity_detection":true},
+                        "reply_markup":keyboard,
+                    })
+                ),
+                (
+                    "editMessageReplyMarkup".to_owned(),
+                    json!({"chat_id":-10,"message_id":1,"reply_markup":keyboard})
+                ),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn rich_help_carries_the_reply_and_topic_without_a_keyboard() {
+        let api = Arc::new(FakeTelegram::default());
+        let bot = Bot::new(api.clone(), 1, "test");
+        let options = crate::tg::types::SendMessageOptions {
+            message_thread_id: Some(30),
+            reply_parameters: Some(crate::tg::types::ReplyParameters {
+                message_id: 49,
+                allow_sending_without_reply: None,
+            }),
+            ..Default::default()
+        };
+        bot.send_rich_message(-10, "<p>Help</p>", options).await.unwrap();
+        assert_eq!(
+            api.calls(),
+            [(
+                "sendRichMessage".to_owned(),
+                json!({
+                    "chat_id":-10, "message_thread_id":30, "reply_parameters":{"message_id":49},
+                    "rich_message":{"markdown":"<p>Help</p>","skip_entity_detection":true},
+                })
+            )]
+        );
+    }
 
     #[tokio::test]
     async fn ban_and_revoke_requests_permanent_ban_without_changing_regular_bans() {

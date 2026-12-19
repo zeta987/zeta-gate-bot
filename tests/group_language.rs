@@ -535,6 +535,28 @@ async fn global_group_language_applies_to_unoverridden_groups_while_override_win
 }
 
 #[tokio::test]
+async fn rich_group_help_uses_the_override_or_the_configured_default() {
+    let mut h = Harness::new(
+        &[
+            ("GROUP_LANGUAGE", "en"),
+            ("GROUP_LANGUAGE_OVERRIDES", "-1009876543210:ja"),
+        ],
+        &[CHAT_DEFAULT, CHAT_JA],
+    )
+    .await;
+    for (chat, locale) in [(CHAT_DEFAULT, Locale::En), (CHAT_JA, Locale::Ja)] {
+        let command = h.send(chat, VETERAN, "/help").await;
+        let reply = h.calls("sendRichMessage").pop().unwrap();
+        assert_eq!(reply["chat_id"], chat);
+        assert_eq!(reply["reply_parameters"]["message_id"], command["message_id"]);
+        assert!(reply.get("reply_markup").is_none());
+        assert_eq!(reply["rich_message"]["markdown"], texts::group(locale).help_group);
+        assert_eq!(reply["rich_message"]["skip_entity_detection"], true);
+    }
+    h.shutdown().await;
+}
+
+#[tokio::test]
 async fn admin_actions_and_admin_chat_cards_stay_zh_tw_for_non_zh_tw_groups() {
     let admin_chat = ADMIN_CHAT.to_string();
     let mut h = Harness::new(
@@ -577,8 +599,12 @@ async fn admin_actions_and_admin_chat_cards_stay_zh_tw_for_non_zh_tw_groups() {
     // Moderation card sent to ADMIN_CHAT for a message from the English-configured group stays zh-TW.
     let spam_offer = "出售 AI 大額官key，可跑付，有量來談，私聊我\n@example_seller t.me/example_seller";
     h.send(CHAT_ZH_CN, TARGET, spam_offer).await;
-    let card = h.last_send_to(ADMIN_CHAT);
-    let card_text = card["text"].as_str().unwrap();
+    let card = h
+        .calls("sendRichMessage")
+        .into_iter()
+        .rfind(|body| body["chat_id"] == ADMIN_CHAT)
+        .expect("expected a rich moderation card in the separate admin chat");
+    let card_text = card["rich_message"]["markdown"].as_str().unwrap();
     assert!(
         card_text.contains("🛡️ 廣告審核（影子模式）"),
         "expected zh-TW shadow header in admin card, got: {card_text}"

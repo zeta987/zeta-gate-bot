@@ -67,6 +67,8 @@ async fn test_profile_confirmation_previews_linked_channel_without_enforcement()
     let card = fixture.card();
     let button = Fixture::callback_data(&card, &format!(":{LINKED_CHANNEL}"));
     assert!(button.starts_with("pt:"));
+    assert_eq!(card["parse_mode"], "HTML");
+    assert!(fixture.calls("sendRichMessage").is_empty());
     assert_eq!(card["reply_markup"]["inline_keyboard"].as_array().unwrap().len(), 1);
     let case = fixture.case_for(&button).await;
     let card_id = case.card_message_id.unwrap();
@@ -167,6 +169,9 @@ async fn explicitly_attributed_profile_channel_is_detected_by_later_sweep() {
 
     let card = fixture.card();
     let button = Fixture::callback_data(&card, &format!(":profile:{LINKED_CHANNEL}"));
+    assert!(rich_markdown(&card).contains(&format!(
+        "<p>發文時觀察到的個人頻道目的地：<code>@{LINKED_CHANNEL}</code></p>"
+    )));
     let case = fixture.case_for(&button).await;
     assert!(!fixture.db.confirmed_destination(CHAT, LINKED_CHANNEL).await);
     queue_private_center(&fixture);

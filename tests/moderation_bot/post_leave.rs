@@ -50,15 +50,25 @@ async fn assert_single_ban(fixture: &Fixture, delay: i64) -> zeta_gate::db::mode
     let purge = fixture.calls("deleteMessages");
     assert_eq!(purge.len(), 1);
     assert_eq!(purge[0]["message_ids"], json!([POST]));
-    let audit: Vec<_> = ["sendMessage", "editMessageText"]
+    let audit: Vec<_> = ["sendMessage", "sendRichMessage", "editMessageText"]
         .into_iter()
         .flat_map(|method| fixture.calls(method))
-        .filter(|call| call["text"].as_str().is_some_and(|s| s.contains("廣告來源已封鎖")))
+        .filter(|call| {
+            [&call["text"], &call["rich_message"]["markdown"]]
+                .iter()
+                .any(|field| field.as_str().is_some_and(|s| s.contains("廣告來源已封鎖")))
+        })
         .collect();
     assert_eq!(audit.len(), 1);
     let case = fixture.case_for(&Fixture::callback_data(&audit[0], ":undo")).await;
     assert_eq!((case.action.as_str(), case.state.as_str()), ("ban", "banned"));
-    let body = audit[0]["text"].as_str().unwrap();
+    let body = if audit[0]["chat_id"] == CHAT {
+        assert!(audit[0].get("rich_message").is_none());
+        audit[0]["text"].as_str().unwrap()
+    } else {
+        assert_eq!(audit[0]["chat_id"], CARD_CHAT);
+        rich_markdown(&audit[0])
+    };
     assert!(body.contains("發文後 10 秒內自行退群"));
     let evidence = format!("left {delay} s after posting");
     assert!(body.contains(&evidence));
@@ -86,11 +96,14 @@ async fn departure_refresh_uses_the_originating_group_and_checked_member() {
             }),
         )
         .await;
-    assert_single_ban(&fixture, 1).await;
+    let case = assert_single_ban(&fixture, 1).await;
+    assert_eq!(fixture.calls("sendRichMessage").len(), 1);
     let edits = fixture.calls("editMessageText");
+    assert_eq!(edits.len(), 1);
     let audit = edits.last().unwrap();
     assert_eq!(audit["chat_id"], CARD_CHAT);
-    let text = audit["text"].as_str().unwrap();
+    assert_eq!(audit["message_id"], case.card_message_id.unwrap());
+    let text = rich_markdown(audit);
     assert!(text.contains(&format!(
         "群組 <a href=\"https://web.telegram.org/k/#{CHAT}\">Example Group</a> <code>{CHAT}</code>"
     )));
@@ -98,6 +111,43 @@ async fn departure_refresh_uses_the_originating_group_and_checked_member() {
         "對象 <a href=\"tg://user?id={SENDER}\">Test</a> <code>{SENDER}</code>"
     )));
     assert!(fixture.calls("getChat").is_empty());
+}
+
+#[tokio::test]
+async fn departure_refresh_only_changes_format_on_rejection_and_never_resends_after_timeout() {
+    for (code, description, attempts) in [(400, "can't parse rich message", 2), (0, "timed out", 1)] {
+        let fixture = setup("confirmed").await;
+        post(&fixture, SALES).await;
+        let action = Fixture::callback_data(&fixture.card(), ":confirm");
+        let original = fixture.case_for(&action).await;
+        fixture
+            .api
+            .wire
+            .push_result("editMessageText", Err(TgError::new(code, description)));
+        fixture.api.left.lock().unwrap().insert(SENDER);
+        leave(&fixture, 1).await;
+        let edits = fixture.calls("editMessageText");
+        assert_eq!(edits.len(), attempts);
+        assert!(rich_markdown(&edits[0]).contains("廣告來源已封鎖"));
+        for edit in &edits {
+            assert_eq!(edit["chat_id"], CARD_CHAT);
+            assert_eq!(edit["message_id"], original.card_message_id.unwrap());
+        }
+        if attempts == 2 {
+            assert_eq!(edits[1]["parse_mode"], "HTML");
+            assert!(edits[1]["text"].as_str().unwrap().contains("廣告來源已封鎖"));
+            assert_eq!(edits[1]["reply_markup"], edits[0]["reply_markup"]);
+        }
+        assert_eq!(fixture.calls("sendRichMessage").len(), 1);
+        assert!(
+            fixture
+                .calls("sendMessage")
+                .iter()
+                .all(|body| body["chat_id"] != CARD_CHAT)
+        );
+        assert_eq!(fixture.calls("banChatMember").len(), 1);
+        assert_eq!(fixture.case_for(&action).await.state, "banned");
+    }
 }
 
 #[tokio::test]
@@ -161,6 +211,7 @@ async fn post_leave_ban_has_an_undo_audit_card_without_an_admin_chat() {
     leave(&fixture, 1).await;
     let case = assert_single_ban(&fixture, 1).await;
     assert_eq!(case.card_chat_id, Some(CHAT));
+    assert!(fixture.calls("sendRichMessage").is_empty());
 }
 
 #[tokio::test]
@@ -362,6 +413,7 @@ async fn shadow_records_the_behaviour_without_enforcement() {
         assert_eq!((case.action.as_str(), case.state.as_str()), ("ban", "open"));
         assert!(case.reasons.iter().any(|reason| reason.code == "post_and_leave"));
         assert!(fixture.calls("sendMessage").is_empty());
+        assert!(fixture.calls("sendRichMessage").is_empty());
         assert!(fixture.calls("editMessageText").is_empty());
         assert_no_ban(&fixture);
     }
@@ -372,13 +424,14 @@ async fn shadow_promotion_records_the_reason_without_updating_the_review_card() 
     let fixture = setup("shadow").await;
     post(&fixture, SALES).await;
     let data = Fixture::callback_data(&fixture.card(), ":confirm");
-    let sends = fixture.calls("sendMessage").len();
+    assert_eq!(fixture.calls("sendRichMessage").len(), 1);
     fixture.api.left.lock().unwrap().insert(SENDER);
     leave(&fixture, 1).await;
     let case = fixture.case_for(&data).await;
     assert_eq!((case.action.as_str(), case.state.as_str()), ("ban", "open"));
     assert!(case.reasons.iter().any(|reason| reason.code == "post_and_leave"));
-    assert_eq!(fixture.calls("sendMessage").len(), sends);
+    assert_eq!(fixture.calls("sendRichMessage").len(), 1);
+    assert!(fixture.calls("sendMessage").is_empty());
     assert!(fixture.calls("editMessageText").is_empty());
     assert_no_ban(&fixture);
 }
@@ -543,7 +596,8 @@ async fn ordinary_automatic_ban_learns_before_notice_and_audit_card() {
             .registry_snapshot(CHAT, &prepared, HashSet::new(), NOW, None)
             .await
             .unwrap();
-        let card_already_sent = !fixture.calls("sendMessage").is_empty();
+        let card_already_sent =
+            !fixture.calls("sendMessage").is_empty() || !fixture.calls("sendRichMessage").is_empty();
         resume.send(()).unwrap();
         assert!(!card_already_sent);
         assert!(

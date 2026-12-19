@@ -88,10 +88,18 @@ async fn join_rule_private_start_appeals_only_when_bare_and_reuses_the_existing_
         (306, SENDER, "Please review", catalog.appeal_repeat),
     ] {
         fixture.dispatch("message", pm(id, account, text)).await;
-        let reply = fixture.calls("sendMessage").pop().unwrap();
-        assert_eq!(reply["chat_id"], account);
-        assert_eq!(reply["text"], expected);
+        if expected == catalog.help_private {
+            let reply = fixture.calls("sendRichMessage").pop().unwrap();
+            assert_eq!(reply["chat_id"], account);
+            assert_eq!(reply["rich_message"]["markdown"], expected);
+            assert!(reply.get("reply_markup").is_none());
+        } else {
+            let reply = fixture.calls("sendMessage").pop().unwrap();
+            assert_eq!(reply["chat_id"], account);
+            assert_eq!(reply["text"], expected);
+        }
     }
+    assert_eq!(fixture.calls("sendRichMessage").len(), 2);
 
     let cards = fixture
         .calls("sendMessage")

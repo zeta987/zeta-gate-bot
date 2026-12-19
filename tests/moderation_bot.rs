@@ -158,7 +158,7 @@ impl TelegramApi for FixtureTelegram {
                 "deleteMessages" => self.pause_bulk_delete.lock().unwrap().take(),
                 "getChatMember" => self.pause_member_check.lock().unwrap().take(),
                 "getUserProfilePhotos" => self.pause_profile_photos.lock().unwrap().take(),
-                "sendMessage" => self.pause_send.lock().unwrap().take(),
+                "sendMessage" | "sendRichMessage" => self.pause_send.lock().unwrap().take(),
                 _ => None,
             };
             if let Some((entered, release)) = pause {
@@ -187,7 +187,7 @@ impl TelegramApi for FixtureTelegram {
                     _ => {}
                 }
             }
-            if method == "sendMessage" && result.is_object() {
+            if matches!(method, "sendMessage" | "sendRichMessage") && result.is_object() {
                 let id = if learner_card {
                     2 * FIXTURE_SENT_ID_BASE + self.review_sends.fetch_add(1, Ordering::Relaxed) + 1
                 } else {
@@ -418,7 +418,7 @@ impl Fixture {
                 .iter()
                 .any(|reason| reason.code == code && reason.points == 0.0 && reason.evidence == evidence)
         );
-        assert!(card["text"].as_str().unwrap().contains(evidence));
+        assert!(rich_markdown(&card).contains(evidence));
         for method in [
             "banChatMember",
             "banChatSenderChat",
@@ -461,10 +461,15 @@ impl Fixture {
     }
 
     fn card(&self) -> Value {
-        self.calls("sendMessage")
+        self.api
+            .wire
+            .calls()
             .into_iter()
             .rev()
-            .find(|body| body["reply_markup"].is_object())
+            .find_map(|(method, body)| {
+                (matches!(method.as_str(), "sendMessage" | "sendRichMessage") && body["reply_markup"].is_object())
+                    .then_some(body)
+            })
             .unwrap()
     }
 
@@ -508,6 +513,12 @@ impl Fixture {
     }
 }
 
+fn rich_markdown(body: &Value) -> &str {
+    assert!(body.get("text").is_none() && body.get("parse_mode").is_none(), "{body}");
+    assert_eq!(body["rich_message"]["skip_entity_detection"], true);
+    body["rich_message"]["markdown"].as_str().unwrap()
+}
+
 fn user(id: i64) -> Value {
     json!({"id":id,"is_bot":id == BOT || id == 1087968824,"first_name":"Test"})
 }
@@ -543,12 +554,21 @@ async fn shadow_cards_are_central_defanged_and_do_not_apply_automatic_actions() 
     original["edit_date"] = json!(NOW + 25);
     original["quote"] = json!({"text":"<q> @QuotedFixture"});
     fixture.dispatch("edited_message", original).await;
+    let sends = fixture.calls("sendRichMessage");
+    assert_eq!(sends.len(), 1);
+    assert!(fixture.calls("sendMessage").is_empty());
     let card = fixture.card();
+    assert_eq!(card, sends[0]);
     assert_eq!(card["chat_id"], CARD_CHAT);
-    let text = card["text"].as_str().unwrap();
+    let text = rich_markdown(&card);
     for expected in [
         "影子模式",
-        "25 秒",
+        "| 指標 | 數值 |\n| --- | ---: |",
+        "| 編輯時間 | 發出後 25 秒 |",
+        "| 訊息編號 | 101 |",
+        "<details><summary>審核內容</summary>",
+        "<details><summary>判斷依據</summary>",
+        "<p><b>引用</b></p>\n<pre>&lt;q&gt; ＠QuotedFixture</pre>",
         "＠fixture_deals_bot",
         "t[.]me/fixture_deals_bot",
         "&lt;test&gt;",
@@ -592,7 +612,7 @@ async fn per_chat_enforce_override_applies_spam_action_only_to_the_overridden_gr
     }
     for (card, chat_id, shadow) in [(enforced_card, CHAT, false), (shadow_card, shadow_chat, true)] {
         assert_eq!(card["chat_id"], CARD_CHAT);
-        assert_eq!(card["text"].as_str().unwrap().contains("影子模式"), shadow);
+        assert_eq!(rich_markdown(&card).contains("影子模式"), shadow);
         let data = Fixture::callback_data(&card, ":legit");
         let case = fixture.case_for(&data).await;
         assert_eq!(case.chat_id, chat_id);
@@ -625,7 +645,7 @@ async fn per_chat_enforce_override_observes_and_enforces_with_global_mode_off() 
         assert_eq!(actions.len(), 1, "{method}");
         assert_eq!(actions[0]["chat_id"], CHAT);
     }
-    let cards = fixture.calls("sendMessage");
+    let cards = fixture.calls("sendRichMessage");
     assert_eq!(cards.len(), 1);
     assert_eq!(cards[0]["chat_id"], CARD_CHAT);
     let action = Fixture::callback_data(&cards[0], ":legit");
@@ -659,12 +679,11 @@ async fn recognised_command_prefix_keeps_trailing_content_visible_to_moderation(
         .await;
     let plain = fixture.db.latest_revision(CHAT, 102).await.unwrap().unwrap();
     assert_eq!(command.digest, plain.digest);
-    assert!(
-        fixture
-            .calls("sendMessage")
-            .iter()
-            .any(|body| body["text"] == texts::HELP_GROUP)
-    );
+    let help = fixture.calls("sendRichMessage");
+    assert_eq!(help.len(), 1);
+    assert_eq!(help[0]["chat_id"], CHAT);
+    assert_eq!(help[0]["rich_message"]["markdown"], texts::HELP_GROUP);
+    assert!(help[0].get("reply_markup").is_none());
 }
 
 #[tokio::test]
@@ -750,19 +769,25 @@ async fn confirm_requires_the_bound_card_and_live_original_chat_authorization() 
     let action = Fixture::callback_data(&card, ":confirm");
     let case = fixture.case_for(&action).await;
     let card_id = case.card_message_id.unwrap();
+    // Unrecognized rich content must not be replaced or used for authorization.
+    let click = |actor, chat, mid| {
+        let mut query = callback(&action, actor, chat, mid);
+        query["message"].as_object_mut().unwrap().remove("text");
+        query["message"]["rich_message"] = json!({"blocks":[{"type":"paragraph","text":"Unknown card"}]});
+        query
+    };
     for (actor, chat, mid, reply) in [
         (ADMIN, CHAT, card_id, texts::DONE),
         (ADMIN, CARD_CHAT, card_id + 1, texts::DONE),
         (CENTER_ADMIN, CARD_CHAT, card_id, texts::ADMIN_ONLY_COMMAND),
         (1087968824, CARD_CHAT, card_id, texts::ADMIN_ONLY_COMMAND),
     ] {
-        fixture
-            .dispatch("callback_query", callback(&action, actor, chat, mid))
-            .await;
+        fixture.dispatch("callback_query", click(actor, chat, mid)).await;
         assert_eq!(fixture.calls("answerCallbackQuery").last().unwrap()["text"], reply);
     }
     assert!(fixture.calls("banChatMember").is_empty());
-    let good = callback(&action, ADMIN, CARD_CHAT, card_id);
+    assert!(fixture.calls("editMessageReplyMarkup").is_empty());
+    let good = click(ADMIN, CARD_CHAT, card_id);
     tokio::join!(
         fixture.dispatch("callback_query", good.clone()),
         fixture.dispatch("callback_query", good)
@@ -770,6 +795,13 @@ async fn confirm_requires_the_bound_card_and_live_original_chat_authorization() 
     assert_eq!(fixture.calls("banChatMember").len(), 1);
     assert_eq!(fixture.case_for(&action).await.state, "confirmed");
     assert!(fixture.db.confirmed_destination(CHAT, "fixture_deals_bot").await);
+    assert!(fixture.calls("editMessageText").is_empty());
+    assert_eq!(
+        fixture.calls("editMessageReplyMarkup"),
+        [json!({
+            "chat_id":CARD_CHAT, "message_id":card_id, "reply_markup":{"inline_keyboard":[]}
+        })]
+    );
 }
 
 #[tokio::test]
@@ -928,7 +960,7 @@ async fn credited_member_replying_to_another_members_case_is_reviewed() {
     fixture
         .assert_guarded_review(101, "reply_discussion", "Reply to a flagged message")
         .await;
-    assert!(fixture.card()["text"].as_str().unwrap().contains("回覆討論"));
+    assert!(rich_markdown(&fixture.card()).contains("回覆討論"));
 }
 
 #[tokio::test]
@@ -1334,33 +1366,34 @@ async fn contact_text_is_digit_free_from_extraction_through_observation_and_card
             assert!(!destinations.iter().any(|d| d["value"] == "host:example.com"));
         }
         let card = fixture.card();
-        let body = card["text"].as_str().unwrap();
+        let body = rich_markdown(&card);
         assert!(body.contains("聯絡人名片"), "{body}");
         // Check the author explicitly: the attached contact must never supply the name.
-        let mut lines = body.lines().skip(1);
+        let mut lines = body.lines().filter(|line| !line.is_empty()).skip(1);
         assert_eq!(
             lines.next().unwrap(),
-            format!("群組 <a href=\"https://web.telegram.org/k/#{CHAT}\">Test</a> <code>{CHAT}</code>")
+            format!("<p>群組 <a href=\"https://web.telegram.org/k/#{CHAT}\">Test</a> <code>{CHAT}</code></p>")
         );
         assert_eq!(
             lines.next().unwrap(),
-            format!("對象 {} <code>{SENDER}</code>", texts::mention(SENDER, "Test"))
+            format!("<p>對象 {} <code>{SENDER}</code></p>", texts::mention(SENDER, "Test"))
         );
-        let metadata = lines.next().unwrap();
-        let (tenure, score) = metadata
-            .strip_prefix(&format!("訊息 <code>{}</code>　", mid + 1))
-            .unwrap()
-            .split_once("　分數 <b>")
-            .unwrap();
+        let (_, score) = lines.next().unwrap().split_once(" · ").unwrap();
+        assert!(
+            score
+                .strip_suffix(" 分</b></p>")
+                .unwrap()
+                .parse::<f64>()
+                .unwrap()
+                .is_finite()
+        );
+        assert!(body.contains(&format!("| 訊息編號 | {} |", mid + 1)));
+        let tenure = lines.find_map(|line| line.strip_prefix("| 成員狀態 | ")).unwrap();
         assert_safe(tenure);
-        assert!(score.strip_suffix("</b>").unwrap().parse::<f64>().unwrap().is_finite());
-        // Reason prefixes have generated point values. Check all rendered evidence.
-        for line in lines {
-            assert_safe(if line.starts_with("• ") {
-                line.split_once('　').unwrap().1
-            } else {
-                line
-            });
+        // Only the fixed headings/table carry generated numbers. Check every full excerpt.
+        assert!(body.contains("<pre>"));
+        for section in body.split("<pre>").skip(1) {
+            assert_safe(section.split_once("</pre>").unwrap().0);
         }
         let inputs = std::mem::take(&mut *judge.0.lock().unwrap());
         assert_eq!(inputs.len(), 2, "case {index}");
@@ -1792,7 +1825,7 @@ async fn two_unconfirmed_contact_cards_from_a_new_member_stay_in_review() {
     fixture.clock.set(UNIX_EPOCH + Duration::from_secs((NOW + 60) as u64));
     fixture.dispatch("message", second).await;
 
-    let cards = fixture.calls("sendMessage");
+    let cards = fixture.calls("sendRichMessage");
     assert_eq!(cards.len(), 2);
     for (card, mid) in cards.iter().zip([101, 102]) {
         let case = fixture.case_for(&Fixture::callback_data(card, ":confirm")).await;
@@ -2100,6 +2133,8 @@ async fn enforce_mutes_members_and_only_deletes_lower_tier_channel_posts() {
     );
     let card = fixture.card();
     assert_eq!(card["chat_id"], CHAT);
+    assert!(fixture.calls("sendRichMessage").is_empty());
+    assert_eq!(card["parse_mode"], "HTML");
     assert_eq!(card["reply_parameters"]["message_id"], 102);
     assert!(!card["reply_markup"].to_string().contains(":mute"));
 }
@@ -2218,6 +2253,7 @@ async fn observer_skips_admins_own_bot_linked_forwards_and_pending_members() {
         assert!(fixture.db.latest_revision(CHAT, id).await.unwrap().is_none());
     }
     assert!(fixture.calls("sendMessage").is_empty());
+    assert!(fixture.calls("sendRichMessage").is_empty());
     assert!(fixture.calls("banChatMember").is_empty());
     let deleted = fixture.calls("deleteMessage");
     assert_eq!(deleted.len(), 1);

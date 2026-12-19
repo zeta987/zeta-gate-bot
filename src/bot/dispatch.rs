@@ -457,10 +457,15 @@ impl Dispatcher {
 
     pub(super) async fn send_help(&self, message: &Message, text: &str) -> HandlerResult {
         let group = is_group(&message.chat);
-        let result = self
-            .bot
-            .send_markdown_v2(message.chat.id, text, message_options(message, None, group))
-            .await;
+        let options = message_options(message, None, group);
+        let result = match self.bot.send_rich_message(message.chat.id, text, options.clone()).await {
+            Err(error) if crate::tg::rich_format_rejected(&error) => {
+                self.bot
+                    .send_plain_message(message.chat.id, &texts::plain_help(text), options)
+                    .await
+            }
+            result => result,
+        };
         if group {
             self.expire_reply(message, result, 60);
         } else {

@@ -309,6 +309,7 @@ async fn teaching_commands_outside_hq_stay_local_without_bypassing_confirmed_ads
     f.bot = f.bot.with_judge(Arc::new(LocalOnly));
     publish(&f, message(100, 90, "/teach@another_bot hello")).await;
     assert!(f.calls("sendMessage").is_empty());
+    assert!(f.calls("sendRichMessage").is_empty());
     assert!(!f.db.recent_actionable(CHAT, 90, 104, NOW + 1).await.unwrap());
     for (id, verb) in [(101, "/teach"), (102, "/blacklist@fixture_gate_bot")] {
         publish(&f, message(id, id, &format!("{verb} {PITCH}"))).await;

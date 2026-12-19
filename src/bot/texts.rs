@@ -15,6 +15,8 @@ mod catalog;
 mod duration;
 mod en;
 mod ja;
+mod plain_help;
+mod rich_completion;
 mod ru;
 mod zh_cn;
 mod zh_tw;
@@ -23,6 +25,8 @@ use catalog::render;
 pub use catalog::{GroupCatalog, group};
 pub use duration::{duration_in, minutes_in};
 use duration::{plural_i64, plural_u64};
+pub(super) use plain_help::plain_help;
+pub(super) use rich_completion::completed_rich_moderation_card;
 
 pub fn escape(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
@@ -649,97 +653,147 @@ pub const HELP_PRIVATE: &str = group(Locale::ZhTw).help_private;
 pub const HELP_GROUP: &str = group(Locale::ZhTw).help_group;
 
 pub(super) fn admin_help(review_group: bool, teaching: bool, learner: bool, auto_teaching: bool) -> String {
-    let mut text = String::from("*🛡 管理指令*\n請用本人帳號操作，群組 ID 要保留負號。");
+    let mut text = String::from("**管理指令**\n\n| 指令 | 用途 |\n| --- | --- |");
     if review_group && teaching {
         text.push_str(
-            "\n\n*📌 教學與黑名單*  ·  審核群群主\n\
-             `/teachall 廣告文案或網址`\n\
-             一次加入兩份共用清單。也能用 `/teachall` 回覆廣告，或放在媒體說明開頭。\n\
-             >啟用 Gemini 時，選定的內容會送交 Google。同一份手動樣本已有分數就直接沿用。即使沒有分數，黑名單仍會生效。\n\n\
-             *📋 查詢與撤回*  ·  審核群群主\n\
-             `/teachall list`  每頁 8 筆，同一素材合併顯示。可在後面加頁碼。\n\
-             `/teachall remove 合併編號`  同時撤回這份素材的黑名單與教學用途，先前的封鎖需另行解除。\n\
-             `/blacklist list`  查看本機黑名單\n\
-             `/teach list`  查看教學樣本與分數\n\
-             `/blacklist remove 編號`  移除黑名單項目\n\
-             `/teach remove 編號`  移除教學樣本\n\
-             只加一份可用 `/blacklist` 或 `/teach` 回覆素材。前者只在本機比對，後者可交由 Gemini 評分。\n\n\
-             *✨ 名稱旁的表情狀態*  ·  審核群群主\n\
-             `/teachstatus 使用者ID`  學習對方目前的表情\n\
-             `/teachstatus emoji 表情ID`  指定單顆表情\n\
-             `/teachstatus list`  查看規則\n\
-             `/teachstatus remove 編號`  撤回規則\n\
-             單靠表情命中只會送審。",
+            "\n| `/teachall` | 群主回覆廣告，教學＋加黑 |\n\
+             | `/teachall list` | 群主查合併清單 |",
         );
     }
     text.push_str(
-        "\n\n*🔎 成員巡查*  ·  來源群群主或有封鎖權限的管理員\n\
-         `/sweep 群組ID`  開始巡查，續查可附上前頁游標\n\
-         `/sweepstatus 巡查編號`  由發起人查看進度",
+        "\n| `/sweep 群組ID` | 巡查，續查加游標 |\n\
+         | `/sweepstatus 巡查編號` | 發起人查進度 |\n\
+         | `/help` | 查看指令 |\n\n\
+         巡查限來源群群主或有封鎖權限的管理員，請用本人帳號並保留群組 ID 的負號。",
     );
-    if review_group {
-        text.push_str("\n\n*⚙️ 審核群管理*  ·  審核群管理員");
-        if learner {
-            text.push_str("\n`/digest`  產生學習摘要\n`/learned`  查看已學習的廣告規則");
-        }
+    if review_group && teaching {
         text.push_str(
-            "\n`/raid status`  查看突襲模式\n\
-             `/raid on 群組ID`  手動開啟，須手動關閉\n\
-             `/raid off 群組ID`  關閉指定超級群組的突襲模式\n\
-             `/unban 群組ID 使用者ID`  跨群解封，限審核群群主",
+            "\n\n<details><summary>共用清單 · 限審核群群主</summary>\n\n\
+             | 指令 | 用途 |\n| --- | --- |\n\
+             | `/teachall 文案或網址` | 同時加入兩份清單 |\n\
+             | `/teachall list 頁碼` | 每頁 8 筆，同素材合併 |\n\
+             | `/teachall remove 合併編號` | 撤回兩種用途 |\n\
+             | `/blacklist` | 回覆素材，只在本機比對 |\n\
+             | `/blacklist list` | 查看黑名單 |\n\
+             | `/blacklist remove 編號` | 撤回黑名單項目 |\n\
+             | `/teach` | 回覆素材，加入教學清單 |\n\
+             | `/teach list` | 查看樣本與分數 |\n\
+             | `/teach remove 編號` | 撤回教學樣本 |\n\n\
+             指令可放在媒體說明開頭。啟用 Gemini 時，素材送交 Google，已有手動評分則沿用。黑名單無分數也生效，撤回後仍須另行解封。\n\n\
+             </details>\n\n\
+             <details><summary>表情狀態 · 限審核群群主</summary>\n\n\
+             | 指令 | 用途 |\n| --- | --- |\n\
+             | `/teachstatus 使用者ID` | 指定目前的表情 |\n\
+             | `/teachstatus emoji 表情ID` | 指定單顆表情 |\n\
+             | `/teachstatus list` | 查看規則 |\n\
+             | `/teachstatus remove 編號` | 撤回規則 |\n\n\
+             單靠表情命中只會送審。\n\n</details>",
         );
     }
+    if review_group {
+        text.push_str(
+            "\n\n<details><summary>審核群管理員指令</summary>\n\n\
+             | 指令 | 用途 |\n| --- | --- |\n\
+             | `/raid status` | 查看突襲模式 |\n\
+             | `/raid on 群組ID` | 開啟，須手動關閉 |\n\
+             | `/raid off 群組ID` | 關閉突襲 |\n\
+             | `/unban 群組ID 使用者ID` | 跨群解封，限審核群群主 |",
+        );
+        if learner {
+            text.push_str("\n| `/digest` | 產生學習摘要 |\n| `/learned` | 查看已學習的規則 |");
+        }
+        text.push_str("\n\n</details>");
+    }
     text.push_str(
-        "\n\n*🔨 在來源群操作*  ·  有封鎖權限的管理員\n\
-         `/kick`  回覆廣告，永久封鎖發送者\n\
-         `/unban`  查看封鎖名單\n\
-         `/unban 使用者ID`  解除指定帳號的封鎖",
+        "\n\n<details><summary>在來源群操作 · 限有封鎖權限的管理員</summary>\n\n\
+         | 指令 | 用途 |\n| --- | --- |\n\
+         | `/kick` | 回覆廣告，永久封鎖發送者 |\n\
+         | `/unban` | 查看封鎖名單 |\n\
+         | `/unban 使用者ID` | 解封指定帳號 |\n\n</details>",
     );
     if auto_teaching {
         text.push_str(
-            "\n\n*🧠 踢人後自動學習*\n\
-             在已啟用的群組，具名管理員透過 Telegram 或 `/kick` 移除成員後，Gemini 會逐則判讀近 48 小時可取得的發言。用 `/kick` 回覆指定的版本若仍有效，會優先判讀。啟用簡介判讀時，可參考帳號的商業訊號和遮蔽後的簡介，簡介另行評分。單靠洗板不收錄，表情另計。\n\
-             若機器人看過正常初版，訊息在發出後 1 至 60 秒改成廣告並獲確認，日後遇到相同或高度相似內容時可提示 Gemini。這項提示不能單獨觸發處分。\n\
-             達 98% 和刪文門檻，且通過本機強證據檢查，才可加入黑名單和教學清單。\n\
-             低於 98% 且達送審門檻時，明確推銷並有實際導流的素材達 85% 即可收錄。達 60% 的推銷文案也可由導流相同、比對達 90% 的群主樣本佐證。兩者都只收完整素材供送審，不能單獨封鎖。\n\
-             >誤踢後在原群解封，會撤回該帳號的自動教學紀錄，保留手動樣本。",
+            "\n\n<details><summary>踢人後自動學習 · 僅限已啟用的群組</summary>\n\n\
+             具名管理員用 Telegram 或 `/kick` 踢人後，Gemini 優先判讀回覆目標，再看近 48 小時可取得的發言。啟用簡介判讀時，會參考帳號特徵，簡介遮蔽後另評。\n\n\
+             | 條件 | 收錄方式 |\n| --- | --- |\n\
+             | 達 98% 及刪文門檻 | 本機證據充分才列入兩份清單 |\n\
+             | 達 85% | 明確推銷並導流 |\n\
+             | 達 60% | 推銷文案與群主樣本相似度達 90%，導流相同 |\n\n\
+             低於 98% 須達送審門檻，只收完整素材供送審。洗板不單獨收錄，表情另計。\n\n\
+             已見正常初版，1 至 60 秒內改成廣告並獲確認，日後相似命中只提示 Gemini。原群解封只撤回該帳號的自動紀錄。\n\n</details>",
         );
     }
-    text.push_str("\n\n`/help`  再次查看指令");
     text
 }
 
-// Help uses only a small, non-nested subset of Telegram MarkdownV2.
 #[cfg(test)]
 fn assert_help_markdown(text: &str) {
     assert!(text.encode_utf16().count() <= 4096);
-    assert!(text.contains('*') && text.contains('`') && !text.contains("<code>") && !text.contains("<b>"));
-    for line in text.lines() {
-        let mut delimiter = None;
-        let mut chars = line.strip_prefix('>').unwrap_or(line).chars();
-        while let Some(ch) = chars.next() {
-            match ch {
-                '\\' => assert!(chars.next().is_some_and(|c| c.is_ascii()), "{line}"),
-                c if delimiter == Some(c) => delimiter = None,
-                _ if delimiter == Some('`') => {}
-                '*' | '`' if delimiter.is_none() => delimiter = Some(ch),
-                _ => assert!(!"_*[]()~`>#+-=|{}.!".contains(ch), "unescaped {ch} in {line}"),
+    assert!(text.starts_with("**") && text.contains("**\n\n| ") && text.contains("`/"));
+    let blocks: Vec<_> = text.split("\n\n").collect();
+    assert!((3..=5).contains(&blocks[1].lines().skip(2).count()), "{}", blocks[1]);
+    let mut folded = false;
+    let mut sections = 0;
+    for block in blocks {
+        if let Some(summary) = block.strip_prefix("<details><summary>") {
+            let title = summary.strip_suffix("</summary>").unwrap();
+            assert!(!folded && !title.is_empty() && !title.contains(['<', '>', '\n']));
+            folded = true;
+            sections += 1;
+        } else if block == "</details>" {
+            assert!(folded);
+            folded = false;
+        } else {
+            assert!(!block.is_empty() && !block.contains(['<', '>', '\\']));
+            if block.starts_with('|') {
+                assert_eq!(block.lines().nth(1), Some("| --- | --- |"));
+                assert!(block.lines().count() >= 3);
+                for row in block.lines() {
+                    assert!(
+                        row.starts_with("| ") && row.ends_with(" |") && row.matches('|').count() == 3,
+                        "{row}"
+                    );
+                    assert_eq!(row.matches('`').count() % 2, 0, "{row}");
+                }
+            } else {
+                assert!(!block.contains('|'));
+                assert_eq!(block.matches('`').count() % 2, 0, "{block}");
             }
         }
-        assert!(delimiter.is_none(), "unclosed markup in {line}");
     }
+    assert!(!folded && sections > 0);
 }
 
 #[test]
 fn admin_help_fits_one_message_and_lists_only_available_features() {
     let all = admin_help(true, true, true, true);
     for flags in 0..16 {
-        assert_help_markdown(&admin_help(
-            flags & 1 != 0,
-            flags & 2 != 0,
-            flags & 4 != 0,
-            flags & 8 != 0,
-        ));
+        let review_group = flags & 1 != 0;
+        let teaching = flags & 2 != 0;
+        let learner = flags & 4 != 0;
+        let auto_teaching = flags & 8 != 0;
+        let text = admin_help(review_group, teaching, learner, auto_teaching);
+        assert_help_markdown(&text);
+        for command in ["/teachall", "/teachstatus", "/blacklist", "Google"] {
+            assert_eq!(
+                text.contains(command),
+                review_group && teaching,
+                "{command} flags={flags}"
+            );
+        }
+        for command in ["/digest", "/learned"] {
+            assert_eq!(
+                text.contains(command),
+                review_group && learner,
+                "{command} flags={flags}"
+            );
+        }
+        assert_eq!(text.contains("/raid"), review_group);
+        assert_eq!(text.contains("/unban 群組ID"), review_group);
+        for signal in ["踢人後自動學習", "48 小時", "98%", "85%", "60%", "90%", "1 至 60 秒"] {
+            assert_eq!(text.contains(signal), auto_teaching, "{signal} flags={flags}");
+        }
+        assert!(text.contains("永久封鎖") && text.contains("負號") && text.contains("封鎖權限"));
     }
     for command in [
         "/teachall list",
@@ -1168,36 +1222,17 @@ pub(super) fn teaching_removed(mode: Mode, id: i64, removed: bool) -> String {
     }
 }
 
-pub(super) fn moderation_card(
-    case: &Case,
-    identity: &CardIdentity,
-    authored: &Authored,
-    tenure: Tenure,
-    edit_age_secs: Option<i64>,
-    heading: &str,
-    note: Option<&str>,
-) -> String {
-    let tenure = match tenure {
+fn moderation_tenure(tenure: Tenure) -> &'static str {
+    match tenure {
         Tenure::New => "新成員",
         Tenure::Recent => "近期加入",
         Tenure::Established => "一般成員",
         Tenure::Veteran => "資深或已核准",
         Tenure::Unknown => "入群時間未知",
-    };
-    let mut text = format!(
-        "<b>{heading}</b> #{}\n{}\n訊息 <code>{}</code>　{}　分數 <b>{:.1}</b>",
-        case.id,
-        identity.html_at((case.state == "open" && case.action == "review").then_some(case.message_id)),
-        case.message_id,
-        tenure,
-        case.score,
-    );
-    if let Some(seconds) = edit_age_secs {
-        let _ = write!(text, "\n發出後 {seconds} 秒編輯");
     }
-    if let Some(note) = note {
-        let _ = write!(text, "\n{note}");
-    }
+}
+
+fn moderation_media_link(case: &Case, authored: &Authored) -> Option<String> {
     if case.action == "review"
         && case
             .reasons
@@ -1209,67 +1244,216 @@ pub(super) fn moderation_card(
             .strip_prefix("-100")
             .filter(|id| !id.is_empty())
     {
-        let _ = write!(
-            text,
-            "\n<a href=\"https://t.me/c/{chat}/{}\">查看原始媒體</a>",
+        return Some(format!(
+            "<a href=\"https://t.me/c/{chat}/{}\">查看原始媒體</a>",
             case.message_id
-        );
+        ));
     }
-    for (label, content) in [
+    None
+}
+
+fn moderation_content(authored: &Authored) -> impl Iterator<Item = (&'static str, &str)> {
+    [
         ("訊息", Some(authored.text.as_str())),
         ("引用", authored.quote_text.as_deref()),
         ("外部回覆", authored.external_reply_text.as_deref()),
-    ] {
-        if let Some(content) = content.filter(|content| !content.is_empty()) {
-            let _ = write!(text, "\n\n{label}\n<code>{}</code>", moderation_evidence(content, 300));
-        }
+    ]
+    .into_iter()
+    .filter_map(|(label, content)| Some((label, content.filter(|text| !text.is_empty())?)))
+}
+
+fn moderation_reason(code: &str) -> &'static str {
+    match code {
+        "lexicon" => "廣告用詞",
+        "cloud_offer" => "雲端資源銷售及導流",
+        "decision_ban" => "廣告證據與 Gemini 判斷一致",
+        "manual_blacklist" => "命中共用黑名單，編號",
+        "manual_teach" => "命中群主提供的教學樣本，編號",
+        "manual_similar" => "與群主提供的樣本相似，編號",
+        "media_only" => "僅依媒體內容送審",
+        "media_judge" => "媒體判斷",
+        "media_unavailable" => "媒體暫時無法讀取，請查看原始訊息",
+        "confirmed_media" => "管理員曾確認相同媒體",
+        "destination" => "宣傳連結或帳號",
+        "contact_card" => "聯絡人名片",
+        "carrier_only" => "僅因附帶內容送審",
+        "profile_pointer" | "profile_pointer_review_only" => "引導查看個人檔案",
+        "dest_bot" => "機器人連結",
+        "frame" => "以符號強調連結",
+        "edit_introduced" => "編輯後新增內容",
+        "reply_discussion" => "回覆討論",
+        "active_member" => "活躍成員",
+        "tenure_new" => "新成員",
+        "tenure_veteran" => "資深或已核准",
+        "account_scan" => "個人資料曾出現已確認的宣傳目標",
+        "warning_cap" => "訊息包含警示語境",
+        "confirmed_dest" => "符合已確認的宣傳目標",
+        "provisional_dest" => "符合待確認的宣傳目標",
+        "fp_confirmed" => "符合已確認的訊息指紋",
+        "fp_confirmed_body" => "編輯成已確認的廣告本文",
+        "post_and_leave" => "發文後 10 秒內自行退群",
+        "shared_confirmation" => "其他群組已確認",
+        "fp_provisional" => "符合待確認的訊息指紋",
+        "campaign" => "多個帳號宣傳相同目標",
+        "judge" => "模型判斷",
+        "judge_refused" => "模型未提供判斷",
+        _ => "其他判斷依據",
+    }
+}
+
+pub(super) fn moderation_card(
+    case: &Case,
+    identity: &CardIdentity,
+    authored: &Authored,
+    tenure: Tenure,
+    edit_age_secs: Option<i64>,
+    heading: &str,
+    note: Option<&str>,
+) -> String {
+    let mut text = format!(
+        "<b>{heading}</b> #{}\n{}\n訊息 <code>{}</code>　{}　分數 <b>{:.1}</b>",
+        case.id,
+        identity.html_at((case.state == "open" && case.action == "review").then_some(case.message_id)),
+        case.message_id,
+        moderation_tenure(tenure),
+        case.score,
+    );
+    if let Some(seconds) = edit_age_secs {
+        let _ = write!(text, "\n發出後 {seconds} 秒編輯");
+    }
+    if let Some(note) = note {
+        let _ = write!(text, "\n{note}");
+    }
+    if let Some(link) = moderation_media_link(case, authored) {
+        let _ = write!(text, "\n{link}");
+    }
+    for (label, content) in moderation_content(authored) {
+        let _ = write!(text, "\n\n{label}\n<code>{}</code>", moderation_evidence(content, 300));
     }
     if !case.reasons.is_empty() {
         text.push_str("\n\n判斷依據");
     }
     for reason in case.reasons.iter().take(10) {
-        let label = match reason.code.as_str() {
-            "lexicon" => "廣告用詞",
-            "cloud_offer" => "雲端資源銷售及導流",
-            "decision_ban" => "廣告證據與 Gemini 判斷一致",
-            "manual_blacklist" => "命中共用黑名單，編號",
-            "manual_teach" => "命中群主提供的教學樣本，編號",
-            "manual_similar" => "與群主提供的樣本相似，編號",
-            "media_only" => "僅依媒體內容送審",
-            "media_judge" => "媒體判斷",
-            "media_unavailable" => "媒體暫時無法讀取，請查看原始訊息",
-            "confirmed_media" => "管理員曾確認相同媒體",
-            "destination" => "宣傳連結或帳號",
-            "contact_card" => "聯絡人名片",
-            "carrier_only" => "僅因附帶內容送審",
-            "profile_pointer" | "profile_pointer_review_only" => "引導查看個人檔案",
-            "dest_bot" => "機器人連結",
-            "frame" => "以符號強調連結",
-            "edit_introduced" => "編輯後新增內容",
-            "reply_discussion" => "回覆討論",
-            "active_member" => "活躍成員",
-            "tenure_new" => "新成員",
-            "tenure_veteran" => "資深或已核准",
-            "account_scan" => "個人資料曾出現已確認的宣傳目標",
-            "warning_cap" => "訊息包含警示語境",
-            "confirmed_dest" => "符合已確認的宣傳目標",
-            "provisional_dest" => "符合待確認的宣傳目標",
-            "fp_confirmed" => "符合已確認的訊息指紋",
-            "fp_confirmed_body" => "編輯成已確認的廣告本文",
-            "post_and_leave" => "發文後 10 秒內自行退群",
-            "shared_confirmation" => "其他群組已確認",
-            "fp_provisional" => "符合待確認的訊息指紋",
-            "campaign" => "多個帳號宣傳相同目標",
-            "judge" => "模型判斷",
-            "judge_refused" => "模型未提供判斷",
-            _ => "其他判斷依據",
-        };
+        let label = moderation_reason(&reason.code);
         let _ = write!(
             text,
             "\n• {label} {:+.1}　<code>{}</code>",
             reason.points,
             moderation_evidence(&reason.evidence, 100),
         );
+    }
+    text
+}
+
+fn gemini_score(reason: &crate::spam::Reason) -> Option<f32> {
+    let value = match reason.code.as_str() {
+        "judge" => reason.evidence.strip_prefix("gemini: ")?,
+        "media_judge" => {
+            let (mime, value) = reason.evidence.strip_prefix("Gemini ")?.split_once(' ')?;
+            if !mime.contains('/') {
+                return None;
+            }
+            value
+        }
+        _ => return None,
+    };
+    value.parse::<f32>().ok().filter(|p| (0.0..=1.0).contains(p))
+}
+
+/// Telegram Rich Markdown. Only fixed labels and parsed numbers enter the table.
+/// Keep untrusted strings inside escaped HTML blocks, including multiline excerpts.
+pub(super) fn rich_moderation_card(
+    case: &Case,
+    identity: &CardIdentity,
+    authored: &Authored,
+    tenure: Tenure,
+    edit_age_secs: Option<i64>,
+    heading: &str,
+    note: Option<&str>,
+) -> String {
+    let post = (case.state == "open" && case.action == "review").then_some(case.message_id);
+    let primary = case
+        .reasons
+        .first()
+        .map_or("待管理員確認", |r| moderation_reason(&r.code));
+    let mut text = format!(
+        "<p><b>{}</b> #{}</p>\n\n<p>群組 {}</p>\n\n<p>對象 {}</p>\n\n<p><b>{} · {:.1} 分</b></p>",
+        escape(heading),
+        case.id,
+        identity.group_html(post),
+        identity.user_html(),
+        primary.trim_end_matches("，編號"),
+        case.score,
+    );
+    if let Some(note) = note {
+        let _ = write!(text, "\n\n<p>{}</p>", escape(note));
+    }
+    if let Some(link) = moderation_media_link(case, authored) {
+        let _ = write!(text, "\n\n<p>{link}</p>");
+    }
+    text.push_str("\n\n| 指標 | 數值 |\n| --- | ---: |");
+    for code in ["judge", "media_judge"] {
+        if let Some(p) = case.reasons.iter().filter(|r| r.code == code).find_map(gemini_score) {
+            if code == "judge" {
+                let _ = write!(text, "\n| Gemini 文字 | {:.0}% |", p * 100.0);
+            } else {
+                let _ = write!(text, "\n| Gemini 媒體 | {:.1}% |", p * 100.0);
+            }
+        }
+    }
+    let mut factors: Vec<_> = case
+        .reasons
+        .iter()
+        .filter(|r| r.points.is_finite() && r.points != 0.0)
+        .collect();
+    factors.sort_by(|a, b| b.points.abs().total_cmp(&a.points.abs()));
+    // Keep a mitigating factor visible even when several positive scores outweigh it.
+    if let Some(index) = factors.iter().position(|r| r.points < 0.0).filter(|&i| i > 2) {
+        factors.swap(2, index);
+    }
+    for reason in factors.into_iter().take(3) {
+        let label = match reason.code.as_str() {
+            "account_scan" => "個人資料命中",
+            "confirmed_dest" => "已確認目標",
+            "provisional_dest" => "待確認目標",
+            "fp_confirmed" | "fp_confirmed_body" => "已確認指紋",
+            "fp_provisional" => "待確認指紋",
+            "campaign" => "多帳號宣傳",
+            "warning_cap" => "警示語境",
+            code => moderation_reason(code),
+        };
+        let _ = write!(text, "\n| {label} | {:+.1} |", reason.points);
+    }
+    let _ = write!(text, "\n| 成員狀態 | {} |", moderation_tenure(tenure));
+    if let Some(seconds) = edit_age_secs {
+        let _ = write!(text, "\n| 編輯時間 | 發出後 {seconds} 秒 |");
+    }
+    let _ = write!(text, "\n| 訊息編號 | {} |", case.message_id);
+
+    let mut content = moderation_content(authored).peekable();
+    if content.peek().is_some() {
+        text.push_str("\n\n<details><summary>審核內容</summary>");
+        for (label, raw) in content {
+            let _ = write!(
+                text,
+                "\n<p><b>{label}</b></p>\n<pre>{}</pre>",
+                moderation_evidence(raw, 300)
+            );
+        }
+        text.push_str("\n</details>");
+    }
+    if !case.reasons.is_empty() {
+        text.push_str("\n\n<details><summary>判斷依據</summary>");
+        for reason in case.reasons.iter().take(10) {
+            let _ = write!(
+                text,
+                "\n<p><b>{}</b>　{:+.1}</p>\n<pre>{}</pre>",
+                moderation_reason(&reason.code),
+                reason.points,
+                moderation_evidence(&reason.evidence, 100),
+            );
+        }
+        text.push_str("\n</details>");
     }
     text
 }
@@ -1948,6 +2132,152 @@ mod tests {
     use crate::db::learner::Metrics;
     use crate::feature_rules::{Candidate, Conjunction, Counts, Proposal};
     use crate::locale::ALL;
+    use crate::spam::Reason;
+
+    fn review_case() -> Case {
+        let reason = |code: &str, points, evidence: &str| Reason {
+            code: code.into(),
+            points,
+            evidence: evidence.into(),
+        };
+        Case {
+            id: 42,
+            chat_id: 0,
+            user_id: 0,
+            message_id: 128,
+            revision: 2,
+            score: 6.0,
+            reasons: vec![
+                reason("edit_introduced", 3.0, "原本是問候，編輯後加入推銷內容。"),
+                reason("lexicon", 2.0, "代開會員、季繳優惠"),
+                reason("tenure_new", 1.0, "入群未滿一天"),
+                reason("judge", 0.0, "gemini: 0.87"),
+            ],
+            action: "review".into(),
+            state: "open".into(),
+            card_chat_id: None,
+            card_message_id: None,
+            created_at: 1,
+            decided_by: None,
+            decided_at: None,
+        }
+    }
+
+    #[test]
+    fn rich_moderation_card_demo() {
+        let case = review_case();
+        let identity = CardIdentity::new(case.chat_id, "示範交流社", case.user_id, "示範成員");
+        let authored = Authored {
+            text: "本週代開會員有季繳優惠，想瞭解方案請私訊。".into(),
+            quote_text: Some("有人知道會員方案怎麼選嗎？".into()),
+            ..Default::default()
+        };
+        let card = rich_moderation_card(
+            &case,
+            &identity,
+            &authored,
+            Tenure::New,
+            Some(45),
+            "🛡️ 廣告審核 · 示範・非真實案件",
+            None,
+        );
+        assert!(card.starts_with("<p><b>🛡️ 廣告審核 · 示範・非真實案件</b> #42</p>\n\n<p>群組 "));
+        assert!(card.contains("<p><b>編輯後新增內容 · 6.0 分</b></p>"));
+        assert!(card.contains("| 指標 | 數值 |\n| --- | ---: |\n| Gemini 文字 | 87% |"));
+        assert!(card.contains("| 編輯時間 | 發出後 45 秒 |"));
+        assert_eq!(card.matches("<details><summary>").count(), 2);
+        assert!(!card.contains("href=") && !card.contains("://") && !card.contains('@'));
+        println!("RICH_MODERATION_CARD_DEMO={}", serde_json::to_string(&card).unwrap());
+    }
+
+    #[test]
+    fn rich_moderation_card_keeps_untrusted_text_out_of_tables_and_markup() {
+        let mut case = review_case();
+        case.chat_id = -1001234567890;
+        case.user_id = 42;
+        let injection = "</pre></details>\n\n| x | y |\n[link](https://example.org) @example_shop <a href=\"fake\">";
+        case.reasons[3].evidence = format!("gemini: 0.99 | {injection}");
+        case.reasons.push(Reason {
+            code: "media_judge".into(),
+            points: 0.0,
+            evidence: "Gemini image/jpeg 0.925".into(),
+        });
+        case.reasons.push(Reason {
+            code: "warning_cap".into(),
+            points: -0.5,
+            evidence: "證".repeat(110),
+        });
+        let identity = CardIdentity::new(case.chat_id, "群名 </p> & |", case.user_id, "成員 <X>");
+        let authored = Authored {
+            text: injection.into(),
+            quote_text: Some("引".repeat(310)),
+            external_reply_text: Some("另一則回覆".into()),
+            ..Default::default()
+        };
+        let card = rich_moderation_card(
+            &case,
+            &identity,
+            &authored,
+            Tenure::Recent,
+            None,
+            MOD_REVIEW_HEADER,
+            Some(MOD_AUTO_FAILED),
+        );
+        assert!(card.contains("<p>群組 <a href=\"https://t.me/c/1234567890/128\">群名 &lt;/p&gt; &amp; |</a>"));
+        assert!(card.contains("<p>對象 <a href=\"tg://user?id=42\">成員 &lt;X&gt;</a>"));
+        assert!(card.contains(MOD_AUTO_FAILED));
+        let (summary, details) = card.split_once("<details><summary>審核內容</summary>").unwrap();
+        assert!(summary.contains("| Gemini 媒體 | 92.5% |") && summary.contains("| 警示語境 | -0.5 |"));
+        assert!(!summary.contains("Gemini 文字") && !summary.contains("| x |") && !summary.contains("編輯時間"));
+        assert!(details.contains("&lt;/pre&gt;&lt;/details&gt;") && details.contains("＠example_shop"));
+        assert!(details.contains("example[.]org") && !details.contains("<a href="));
+        assert!(details.contains("<p><b>外部回覆</b></p>\n<pre>另一則回覆</pre>"));
+        assert!(details.contains("<details><summary>判斷依據</summary>"));
+        assert_eq!(details.matches("</details>").count(), 2);
+        assert!(details.contains(&format!("<pre>{}</pre>", "引".repeat(300))));
+        assert!(details.contains(&format!("<pre>{}</pre>", "證".repeat(100))));
+    }
+
+    #[test]
+    fn rich_media_only_reviews_keep_the_original_link_and_limit_evidence() {
+        let mut case = review_case();
+        case.chat_id = -1001234567890;
+        case.reasons = vec![
+            Reason {
+                code: "media_only".into(),
+                points: 0.0,
+                evidence: "Gemini".into()
+            };
+            11
+        ];
+        let identity = CardIdentity::new(case.chat_id, "Example Group", case.user_id, "示範成員");
+        let authored = Authored {
+            has_media: true,
+            ..Default::default()
+        };
+        let card = rich_moderation_card(
+            &case,
+            &identity,
+            &authored,
+            Tenure::Unknown,
+            None,
+            MOD_REVIEW_HEADER,
+            None,
+        );
+        assert!(card.contains("<a href=\"https://t.me/c/1234567890/128\">查看原始媒體</a>"));
+        assert_eq!(card.matches("<pre>Gemini</pre>").count(), 10);
+        assert!(!card.contains("<summary>審核內容</summary>"));
+        let legacy = moderation_card(
+            &case,
+            &identity,
+            &authored,
+            Tenure::Unknown,
+            None,
+            MOD_REVIEW_HEADER,
+            None,
+        );
+        assert!(legacy.contains("查看原始媒體") && !legacy.contains("<details>"));
+    }
 
     #[test]
     fn automatic_samples_identify_the_source_without_a_fake_command_link() {
@@ -2109,28 +2439,9 @@ mod tests {
         assert_eq!(NOT_ALLOWED_CHAT, zh.not_allowed_chat);
         assert_eq!(NOT_ALLOWED_CHAT, "這個機器人只服務特定群組，現在自動離開。");
         assert_eq!(HELP_GROUP, zh.help_group);
-        assert_eq!(
-            HELP_GROUP,
-            concat!(
-                "🎯 *在群組封鎖廣告帳號*\n",
-                "`/kick`　回覆廣告訊息\n",
-                "`/kick @對方`　指定帳號\n",
-                "> 永久封鎖，並嘗試刪除對方近 48 小時的訊息。\n",
-                "管理員可立即封鎖非管理員成員。\n",
-                "群友預設須入群滿 30 天，對方須未滿 30 天。\n",
-                "需按確認，使用後有冷卻時間。\n\n",
-                "🔓 *解除封鎖 · 限管理員*\n",
-                "`/unban`　列出近期封鎖名單，點按鈕解封\n",
-                "`/unban @對方`　指定帳號\n",
-                "`/unban 名字`　指定姓名\n\n",
-                "🚨 *突襲模式 · 限超級群組管理員*\n",
-                "請用有封鎖權限的個人帳號。\n",
-                "`/raid status`　查看狀態\n",
-                "`/raid on`　開啟，需手動關閉\n",
-                "`/raid off`　關閉\n\n",
-                "`/help`　查看群組指令",
-            )
-        );
+        for expected in ["永久封鎖", "48 小時", "30 天", "冷卻", "有封鎖權限", "手動關閉"] {
+            assert!(HELP_GROUP.contains(expected), "{expected}");
+        }
         assert_eq!(MOD_AUTO_BAN_NOTICE, zh.mod_auto_ban_notice);
         assert_eq!(MOD_AUTO_BAN_NOTICE, "已封鎖廣告來源。");
         assert_eq!(BTN_OPEN_APP, zh.btn_open_app);
@@ -2145,39 +2456,9 @@ mod tests {
         assert_eq!(ALREADY_PASSED, zh.already_passed);
         assert_eq!(ALREADY_PASSED, "你已經通過驗證了，可以回群組聊天囉！");
         assert_eq!(HELP_PRIVATE, zh.help_private);
-        assert_eq!(
-            HELP_PRIVATE,
-            concat!(
-                "🛡️ *入群驗證*\n",
-                "為防廣告機器人，新成員會先被禁言。\n",
-                "請點你那則歡迎訊息裡的按鈕。通過 Cap 工作量證明與瀏覽器檢查後，會自動解除禁言。\n\n",
-                "📨 *入群時被誤封？*\n",
-                "近 30 天內因入群規則遭封鎖，可在這裡傳「我要申訴」等一般訊息，請勿以斜線開頭。\n",
-                "> 沒收到受理回覆，請聯絡群組管理員。\n\n",
-                "🎯 *在群組封鎖廣告帳號*\n",
-                "`/kick`　回覆廣告訊息\n",
-                "`/kick @對方`　指定帳號\n",
-                "> 永久封鎖，並嘗試刪除對方近 48 小時的訊息。\n",
-                "管理員可立即封鎖非管理員成員。\n",
-                "群友預設須入群滿 30 天，對方須未滿 30 天。\n",
-                "需按確認，使用後有冷卻時間。\n\n",
-                "🔓 *解除封鎖 · 限管理員*\n",
-                "`/unban`　列出近期封鎖名單，點按鈕解封\n",
-                "`/unban @對方`　指定帳號\n",
-                "`/unban 名字`　指定姓名\n\n",
-                "🚨 *突襲模式 · 限超級群組管理員*\n",
-                "請用有封鎖權限的個人帳號。\n",
-                "`/raid status`　查看狀態\n",
-                "`/raid on`　開啟，需手動關閉\n",
-                "`/raid off`　關閉\n\n",
-                "`/help`　查看群組指令\n\n",
-                "📚 *僅限已設定的私密審核群*\n",
-                "以下教學指令限該群群主在群內使用。\n",
-                "`/teachall`　加入黑名單和教學樣本\n",
-                "`/teachstatus`　設定表情符號狀態規則\n",
-                "`/help`　在審核群查看其他管理指令",
-            )
-        );
+        for expected in ["Cap", "瀏覽器", "30 天", "申訴", "斜線", "聯絡群組管理員", "私密審核群"] {
+            assert!(HELP_PRIVATE.contains(expected), "{expected}");
+        }
     }
 
     #[test]
@@ -2492,10 +2773,15 @@ mod tests {
             assert!(!catalog.already_passed.is_empty());
             for text in [catalog.help_group, catalog.help_private] {
                 super::assert_help_markdown(text);
+                assert!(text.contains("30") && text.contains("48"), "{locale}");
                 for command in ["/kick", "/unban", "/raid status", "/raid on", "/raid off", "/help"] {
                     assert!(text.contains(&format!("`{command}`")), "{locale} missing {command}");
                 }
             }
+            assert!(catalog.help_private.contains("Cap") && catalog.help_private.contains("Google"));
+            let (_, common) = catalog.help_group.split_once("\n\n").unwrap();
+            let (table, advanced) = common.split_once("\n\n").unwrap();
+            assert!(catalog.help_private.contains(table) && catalog.help_private.contains(advanced));
             for command in ["/teachall", "/teachstatus"] {
                 assert!(!catalog.help_group.contains(command));
                 assert!(catalog.help_private.contains(&format!("`{command}`")));

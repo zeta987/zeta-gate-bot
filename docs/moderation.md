@@ -112,6 +112,15 @@ A message can earn a clean credit only from its first revision, when it arrives 
 
 ## Admin cards
 
+When `ADMIN_CHAT_ID` differs from the source group, the bot sends new moderation, shadow and audit cards
+to that chat using Telegram's `sendRichMessage` with Rich Markdown. The main reason and total score appear
+above a two-column table. Expand `審核內容` to read the message and any quote or reply preview, or
+`判斷依據` to inspect the reasons. Both sections start collapsed when present.
+
+If Telegram explicitly rejects the rich format, the bot retries in HTML in the same chat. A timeout or
+uncertain delivery does not trigger an HTML resend. Cards sent to the source group and completion edits
+to existing ordinary cards still use HTML. The format does not change buttons, permissions or decisions.
+
 Individual review cards show the source group title and the member's display name or sending channel's title,
 each alongside its numeric ID. If a name is unavailable, the card keeps the ID and shows `未知群組`, `未知成員`
 or `未知頻道`. Check the IDs before acting. Names can change and never determine a button's target or permissions.
@@ -120,7 +129,8 @@ Group title links use the public group username when available. Otherwise they p
 the supergroup or, if none is available, to Telegram Web K. The signed-in account needs access. The title
 link never includes an invitation or grants membership.
 
-A card shows the message (defanged so it cannot be clicked: `@` becomes `＠`, `.` becomes `[.]`), any quote or reply preview, the sender's tenure, the score and up to 10 reasons. Buttons:
+Cards show the sender's tenure and up to 10 reasons. To discourage accidental clicks, message excerpts
+replace `@` with `＠` and `.` with `[.]`. The available actions depend on the case.
 
 - `🔨 確認廣告`: ban, delete 48 h of messages, learn as admin-confirmed spam.
 - `✅ 誤判放行`: restore permissions, withdraw what was learned, approve the member.

@@ -44,6 +44,33 @@ impl TgError {
     }
 }
 
+// A timeout or an ambiguous transport failure may already have delivered the
+// message. Change formats only after Telegram explicitly rejects the rich request.
+pub(crate) fn rich_format_rejected(error: &TgError) -> bool {
+    let reason = error.description.to_ascii_lowercase().replace('_', " ");
+    match error.code {
+        404 => reason.contains("method not found"),
+        400 => {
+            reason.contains("can't parse entities")
+                || reason.contains("can't parse markdown")
+                || reason.contains("rich message")
+                    && [
+                        "invalid",
+                        "unsupported",
+                        "not supported",
+                        "can't parse",
+                        "cannot parse",
+                        "failed to parse",
+                        "malformed",
+                        "too long",
+                    ]
+                    .iter()
+                    .any(|s| reason.contains(s))
+        }
+        _ => false,
+    }
+}
+
 pub trait TelegramApi: Send + Sync + 'static {
     /// Read a Telegram file, or refuse if this transport does not support bounded downloads.
     fn download_file<'a>(&'a self, _path: &'a str) -> Pin<Box<dyn Future<Output = Option<Vec<u8>>> + Send + 'a>> {
@@ -213,14 +240,48 @@ impl Bot {
         self.send_text(chat_id, text, options, Some("HTML"), false, None).await
     }
 
-    pub(crate) async fn send_markdown_v2(
+    pub(crate) async fn send_rich_message(
         &self,
         chat_id: i64,
-        text: &str,
+        markdown: &str,
         options: SendMessageOptions<'_>,
     ) -> Result<Message, TgError> {
-        self.send_text(chat_id, text, options, Some("MarkdownV2"), false, None)
-            .await
+        let mut body = json!(options);
+        body["chat_id"] = json!(chat_id);
+        body["rich_message"] = json!({"markdown":markdown, "skip_entity_detection":true});
+        self.call("sendRichMessage", body).await
+    }
+
+    pub(crate) async fn edit_rich_message(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        markdown: &str,
+        markup: &InlineKeyboardMarkup,
+    ) -> Result<Message, TgError> {
+        self.call(
+            "editMessageText",
+            json!({
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "rich_message": {"markdown":markdown, "skip_entity_detection":true},
+                "reply_markup": markup,
+            }),
+        )
+        .await
+    }
+
+    pub(crate) async fn clear_message_keyboard(&self, chat_id: i64, message_id: i64) -> Result<(), TgError> {
+        self.call::<Value>(
+            "editMessageReplyMarkup",
+            json!({
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "reply_markup": InlineKeyboardMarkup::default(),
+            }),
+        )
+        .await
+        .map(|_| ())
     }
 
     pub(crate) async fn send_plain_message(

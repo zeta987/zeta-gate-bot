@@ -584,26 +584,22 @@ async fn private_replies_use_message_language_or_configured_fallback() {
     );
 
     // 8. Private /help and bare /start: uses user's language_code if present, else global GROUP_LANGUAGE (zh-CN).
-    h.send_private(MEMBER_D, Some("ja"), "/help").await;
-    assert_eq!(
-        h.last_send_to(MEMBER_D)["text"].as_str().unwrap(),
-        texts::group(Locale::Ja).help_private
-    );
-    h.send_private(MEMBER_D, None, "/help").await;
-    assert_eq!(
-        h.last_send_to(MEMBER_D)["text"].as_str().unwrap(),
-        texts::group(Locale::ZhCn).help_private
-    );
-    h.send_private(MEMBER_D, Some("en"), "/start").await;
-    assert_eq!(
-        h.last_send_to(MEMBER_D)["text"].as_str().unwrap(),
-        texts::group(Locale::En).help_private
-    );
-    h.send_private(MEMBER_D, None, "/start").await;
-    assert_eq!(
-        h.last_send_to(MEMBER_D)["text"].as_str().unwrap(),
-        texts::group(Locale::ZhCn).help_private
-    );
+    for (lang, command, locale) in [
+        (Some("ja"), "/help", Locale::Ja),
+        (None, "/help", Locale::ZhCn),
+        (Some("en"), "/start", Locale::En),
+        (None, "/start", Locale::ZhCn),
+    ] {
+        let before = h.calls("sendRichMessage").len();
+        h.send_private(MEMBER_D, lang, command).await;
+        let replies = h.calls("sendRichMessage");
+        assert_eq!(replies.len(), before + 1);
+        let reply = &replies[before];
+        assert_eq!(reply["chat_id"], MEMBER_D);
+        assert_eq!(reply["rich_message"]["markdown"], texts::group(locale).help_private);
+        assert_eq!(reply["rich_message"]["skip_entity_detection"], true);
+        assert!(reply.get("reply_parameters").is_none() && reply.get("reply_markup").is_none());
+    }
 
     h.shutdown().await;
 }

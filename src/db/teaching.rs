@@ -143,9 +143,6 @@ impl TeachingChange<'_> {
     ) -> Result<Option<(i64, bool)>, DbError> {
         let admin = scope.admin;
         self.change_teaching(scope, move |conn, key| {
-            if score.is_some_and(|value| !(0.0..=1.0).contains(&value)) {
-                return Err(rusqlite::Error::ToSqlConversionFailure("invalid teaching score".into()));
-            }
             let prior = conn
                 .query_row(
                     "SELECT s.id FROM teaching_commands c LEFT JOIN teaching_samples s
@@ -159,39 +156,37 @@ impl TeachingChange<'_> {
                 return Ok(id.map(|id| (id, false)));
             }
 
-            let identity = signature.identity();
-            let existing = conn
-                .query_row(
-                    "SELECT id FROM teaching_samples WHERE scope=? AND mode=? AND identity=?",
-                    params![key, mode.as_str(), identity],
-                    |row| row.get::<_, i64>(0),
-                )
-                .optional()?;
-            let id = if let Some(id) = existing {
-                if mode == Mode::Teach
-                    && let Some(value) = score
-                {
-                    conn.execute(
-                        "UPDATE teaching_samples SET score=? WHERE id=? AND score IS NULL",
-                        params![value, id],
-                    )?;
-                }
-                id
-            } else {
-                let data = serde_json::to_string(&signature)
-                    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-                conn.execute(
-                    "INSERT INTO teaching_samples(scope,mode,identity,signature,score,command_id,created_at)
-                     VALUES(?,?,?,?,?,?,?)",
-                    params![key, mode.as_str(), identity, data, score, command_id, now],
-                )?;
-                conn.last_insert_rowid()
-            };
+            let sample = upsert_sample(conn, key, mode, command_id, now, &signature, score)?;
             conn.execute(
                 "INSERT INTO teaching_commands(admin,command_id,sample_id) VALUES(?,?,?)",
-                [admin, command_id, id],
+                [admin, command_id, sample.0],
             )?;
-            Ok(Some((id, existing.is_none())))
+            Ok(Some(sample))
+        })
+        .await
+    }
+
+    pub(crate) async fn save_teaching_pair(
+        self,
+        scope: &Scope,
+        command_id: i64,
+        now: i64,
+        signature: Signature,
+        score: Option<f32>,
+    ) -> Result<Option<[(i64, bool); 2]>, DbError> {
+        let admin = scope.admin;
+        self.change_teaching(scope, move |conn, key| {
+            // Neither sample owns the replay marker. Withdrawing either or both must not restore them.
+            if conn.execute(
+                "INSERT INTO teaching_commands(admin,command_id) VALUES(?,?) ON CONFLICT DO NOTHING",
+                [admin, command_id],
+            )? == 0
+            {
+                return Ok(None);
+            }
+            let blocked = upsert_sample(conn, key, Mode::Blacklist, command_id, now, &signature, None)?;
+            let taught = upsert_sample(conn, key, Mode::Teach, command_id, now, &signature, score)?;
+            Ok(Some([blocked, taught]))
         })
         .await
     }
@@ -205,6 +200,47 @@ impl TeachingChange<'_> {
         })
         .await
     }
+}
+
+fn upsert_sample(
+    conn: &Connection,
+    key: &str,
+    mode: Mode,
+    command_id: i64,
+    now: i64,
+    signature: &Signature,
+    score: Option<f32>,
+) -> rusqlite::Result<(i64, bool)> {
+    if score.is_some_and(|value| !(0.0..=1.0).contains(&value)) {
+        return Err(rusqlite::Error::ToSqlConversionFailure("invalid teaching score".into()));
+    }
+    let identity = signature.identity();
+    if let Some(id) = conn
+        .query_row(
+            "SELECT id FROM teaching_samples WHERE scope=? AND mode=? AND identity=?",
+            params![key, mode.as_str(), identity],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+    {
+        if mode == Mode::Teach
+            && let Some(value) = score
+        {
+            conn.execute(
+                "UPDATE teaching_samples SET score=? WHERE id=? AND score IS NULL",
+                params![value, id],
+            )?;
+        }
+        return Ok((id, false));
+    }
+    let data =
+        serde_json::to_string(signature).map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+    conn.execute(
+        "INSERT INTO teaching_samples(scope,mode,identity,signature,score,command_id,created_at)
+         VALUES(?,?,?,?,?,?,?)",
+        params![key, mode.as_str(), identity, data, score, command_id, now],
+    )?;
+    Ok((conn.last_insert_rowid(), true))
 }
 
 #[cfg(test)]
@@ -388,6 +424,41 @@ mod tests {
         let samples = db.teaching_samples(&scope).await.unwrap();
         assert_eq!(samples.len(), 1);
         assert_eq!(samples[0].score, Some(1.0));
+    }
+
+    #[tokio::test]
+    async fn paired_save_rolls_back_both_rows_and_the_marker_and_cannot_replay_after_withdrawal() {
+        let db = Db::open(":memory:").await.unwrap();
+        let scope = scope();
+        let save = async |score| {
+            db.teaching_change()
+                .await
+                .save_teaching_pair(&scope, 10, 100, Signature::fixture(), score)
+                .await
+        };
+        assert!(save(Some(f32::NAN)).await.is_err());
+        assert!(db.teaching_samples(&scope).await.unwrap().is_empty());
+        assert!(!db.seen_teaching_command(scope.admin, 10).await.unwrap());
+        let (first, second) = tokio::join!(save(Some(0.9)), save(Some(0.9)));
+        let (first, second) = (first.unwrap(), second.unwrap());
+        assert_ne!(first.is_some(), second.is_some());
+        let [(blocked, added), (taught, inserted)] = first.or(second).unwrap();
+        assert!(added && inserted);
+        let samples = db.teaching_samples(&scope).await.unwrap();
+        assert_eq!(samples.len(), 2);
+        assert_eq!((samples[0].id, samples[0].score), (taught, Some(0.9)));
+        assert_eq!((samples[1].id, samples[1].score), (blocked, None));
+        for (mode, id) in [(Mode::Teach, taught), (Mode::Blacklist, blocked)] {
+            assert!(
+                db.teaching_change()
+                    .await
+                    .remove_teaching(&scope, mode, id)
+                    .await
+                    .unwrap()
+            );
+            assert!(save(None).await.unwrap().is_none());
+        }
+        assert!(db.teaching_samples(&scope).await.unwrap().is_empty());
     }
 
     #[tokio::test]

@@ -17,6 +17,7 @@ pub mod locale;
 pub mod model;
 pub mod moderation;
 pub mod spam;
+mod status;
 mod teaching;
 pub mod tg;
 pub mod web;

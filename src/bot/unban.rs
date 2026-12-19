@@ -727,6 +727,11 @@ impl Dispatcher {
         }
         if !banned {
             self.settle_unban(chat_id, user_id, verification_mute).await?;
+            // An unrelated /unban in a peer group must not erase pool-wide evidence.
+            if has_record || pending_rule {
+                self.revoke_status_evidence(chat_id, user_id, self.clock.unix_seconds())
+                    .await;
+            }
         }
         self.db
             .undo_user_registry_evidence(chat_id, user_id, self.clock.unix_seconds())
@@ -772,6 +777,8 @@ impl Dispatcher {
         {
             return Ok(false);
         }
+        self.revoke_status_evidence(chat_id, user_id, self.clock.unix_seconds())
+            .await;
         self.settle_unban(chat_id, user_id, false).await?;
         self.relabel_unbanned_kicks(chat_id, user_id).await;
         self.capture_feature(
@@ -810,6 +817,12 @@ impl Dispatcher {
                 tracing::warn!(chat_id = ban.chat, user_id = ban.user, %error, "could not verify pending join rule ban");
                 false
             }
+        }
+    }
+
+    pub(super) async fn revoke_status_evidence(&self, chat: i64, user: i64, at: i64) {
+        if let Err(error) = crate::status::revoke(&self.db, &self.settings, chat, user, at).await {
+            tracing::warn!(%error, "could not retract status evidence");
         }
     }
 

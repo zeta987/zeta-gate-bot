@@ -987,6 +987,7 @@ impl Verifier {
                 let raid_chat = self.raid_chat(chat_id);
                 let mut activity = raid_chat.joins.lock().await;
                 let now = self.clock.unix_seconds();
+                let released_at = native_release.map_or(now, |release| release.at);
                 let native_release = native_release.map(|release| NativeHoldoutRelease {
                     at: release.at.min(now),
                     ..release
@@ -999,6 +1000,9 @@ impl Verifier {
                 if passed {
                     activity.record_outcome(&session, now, true);
                     drop(activity);
+                    if human_release {
+                        self.revoke_status_evidence(&session, released_at).await;
+                    }
                     self.handle_join_rules_after_pass(&reviews, human).await;
                     self.delete_prompt(&session).await;
                     self.db.clear_failures(chat_id, user_id).await?;
@@ -1469,6 +1473,13 @@ impl Verifier {
         }
     }
 
+    async fn revoke_status_evidence(&self, session: &Session, at: i64) {
+        if let Err(error) = crate::status::revoke(&self.db, &self.settings, session.chat_id, session.user_id, at).await
+        {
+            tracing::warn!(%error, "could not retract status evidence");
+        }
+    }
+
     pub async fn finalize_pass(
         &self,
         session: &Session,
@@ -1525,6 +1536,10 @@ impl Verifier {
                 activity.record_outcome(&current, now, true);
             }
             drop(activity);
+            // Profile callbacks do this after releasing the teaching read lock.
+            if admin.is_some() && !current.profile_review() {
+                self.revoke_status_evidence(&current, now).await;
+            }
             self.handle_join_rules_after_pass(&reviews, admin.is_some()).await;
             self.apply_pending_permission(id).await?;
             if !current.profile_review() {
@@ -1539,6 +1554,9 @@ impl Verifier {
         let (passed, reviews) = self.db.transition_with_holdouts(&session.sid, transition, None).await?;
         if !passed {
             return Ok(false);
+        }
+        if admin.is_some() {
+            self.revoke_status_evidence(session, now).await;
         }
         self.handle_join_rules_after_pass(&reviews, admin.is_some()).await;
         if let Some(query_id) = guard_query(session) {
@@ -2288,7 +2306,9 @@ impl Verifier {
             return Ok(texts::group(self.settings.group_language_for(session.chat_id)).admin_only);
         }
         if approve {
-            self.finalize_pass(&session, None, Some(admin)).await?;
+            if !self.finalize_pass(&session, None, Some(admin)).await? {
+                return Ok(texts::SESSION_GONE);
+            }
         } else {
             self.finalize_fail(&session, &format!("admin:{}", admin.id), None, false, Some(admin))
                 .await?;

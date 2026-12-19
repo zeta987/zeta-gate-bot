@@ -303,7 +303,12 @@ async fn only_one_human_owner_may_submit_and_transfer_stops_pending_work() {
 async fn ambiguous_or_missing_target_pool_disables_teaching() {
     for pools in ["", "-100111,-100222;-100333,-100444"] {
         let (mut h, judge, dir) = setup("gemini", pools).await;
-        for text in ["/teach example", "/blacklist example"] {
+        for text in [
+            "/teach example",
+            "/blacklist example",
+            "/teachall example",
+            "/teachstatus 43",
+        ] {
             let reply = submit(&mut h, OWNER, text, &[OWNER]).await;
             assert!(reply.contains("唯一的共用群組清單"), "{reply}");
         }
@@ -336,6 +341,166 @@ async fn blacklist_is_local_and_management_is_mode_specific_and_owner_only() {
     assert!(judge.calls.lock().unwrap().is_empty());
     assert!(h.calls("banChatMember").is_empty());
     assert_saved(h, &dir, &[("blacklist", None)]).await;
+}
+
+#[tokio::test]
+async fn teachall_selects_and_scores_the_attachment_once_and_lists_both_withdrawals() {
+    let (mut h, judge, dir) = setup("gemini", POOL).await;
+    let mut command = photo(&mut h);
+    command["caption"] = json!("/teachall@gate_bot selected caption");
+    command["caption_entities"][0]["length"] = json!("/teachall@gate_bot".len());
+    command["reply_to_message"] = post(&mut h, NEWBIE, "ignored");
+    owners(&h, &[OWNER, OWNER, OWNER, OWNER]);
+    h.update("message", command.clone()).await;
+    h.update("message", command).await;
+    assert_eq!(h.calls("getFile").len(), 1);
+    assert_eq!(judge.calls.lock().unwrap().len(), 1);
+    assert_eq!(judge.calls.lock().unwrap()[0].0.text, "selected caption");
+    let reply = h.texts();
+    assert!(
+        reply.contains("/blacklist remove 1") && reply.contains("/teach remove 2"),
+        "{reply}"
+    );
+    assert!(reply.contains("已處理過"), "{reply}");
+    assert!(h.calls("banChatMember").is_empty());
+    assert_saved(h, &dir, &[("blacklist", None), ("teach", Some(1.0))]).await;
+}
+
+#[tokio::test]
+async fn teachall_reuses_existing_entries_and_preserves_local_matching_on_refusal() {
+    let (mut h, judge, dir) = setup("gemini", POOL).await;
+    submit(&mut h, OWNER, "/blacklist refusal", &[OWNER, OWNER]).await;
+    let sample = post(&mut h, NEWBIE, "refusal");
+    let mut reply = post(&mut h, OWNER, "/teachall");
+    reply["reply_to_message"] = sample;
+    owners(&h, &[OWNER, OWNER]);
+    h.update("message", reply).await;
+    let response = submit(&mut h, OWNER, "/teachall refusal", &[OWNER, OWNER]).await;
+    assert_eq!(response.matches("已在清單中").count(), 2);
+    assert!(
+        response.contains("只用於送審") && response.contains("永久封鎖"),
+        "{response}"
+    );
+    assert_eq!(judge.calls.lock().unwrap().len(), 2);
+    assert_saved(h, &dir, &[("blacklist", None), ("teach", None)]).await;
+}
+
+#[tokio::test]
+async fn teachall_cannot_write_after_transfer_or_treat_management_as_an_example() {
+    let (mut h, judge, dir) = setup("gemini", POOL).await;
+    for command in ["/teachall list", "/teachall remove 1"] {
+        assert!(
+            submit(&mut h, OWNER, command, &[OWNER])
+                .await
+                .contains("/blacklist list")
+        );
+    }
+    let reply = submit(&mut h, OWNER, "/teachall selected", &[OWNER, NEXT]).await;
+    assert!(reply.contains("現任群主"), "{reply}");
+    assert_eq!(judge.calls.lock().unwrap().len(), 1);
+    assert_saved(h, &dir, &[]).await;
+}
+
+#[tokio::test]
+async fn status_uses_current_private_profile_and_replays_cannot_restore_a_removed_rule() {
+    let (mut h, judge, _dir) = setup("gemini", POOL).await;
+    h.api.chats.lock().unwrap().insert(
+        43,
+        json!({"id":43,"type":"private","emoji_status_custom_emoji_id":"123456","emoji_status_expiration_date":NOW+1}),
+    );
+    let command = post(&mut h, OWNER, "/teachstatus@gate_bot 43");
+    h.api
+        .transport
+        .push_result("getCustomEmojiStickers", Err(TgError::new(429, "busy")));
+    owners(&h, &[OWNER, OWNER]);
+    h.update("message", command.clone()).await;
+    assert!(h.texts().contains("/teachstatus remove 1"));
+    let same = submit(&mut h, OWNER, "/teachstatus emoji 123456", &[OWNER, OWNER]).await;
+    assert!(same.contains("#1"), "{same}");
+    let rules = submit(&mut h, OWNER, "/teachstatus list", &[OWNER]).await;
+    assert!(
+        rules.contains("#1") && rules.contains("群主指定") && !rules.contains("123456"),
+        "{rules}"
+    );
+    let removed = submit(&mut h, OWNER, "/teachstatus remove 1", &[OWNER, OWNER]).await;
+    assert!(removed.contains("已移除"), "{removed}");
+    owners(&h, &[OWNER]);
+    h.update("message", command).await;
+    assert!(h.texts().contains("已處理過"));
+    assert_eq!(h.ids("getChat", "chat_id").iter().filter(|&&id| id == 43).count(), 1);
+    assert_eq!(h.calls("getCustomEmojiStickers").len(), 2);
+    assert!(h.calls("getStickerSet").is_empty());
+    let empty = submit(&mut h, OWNER, "/teachstatus list", &[OWNER]).await;
+    assert!(empty.contains("目前沒有"), "{empty}");
+    assert!(judge.calls.lock().unwrap().is_empty());
+    assert!(h.calls("banChatMember").is_empty());
+}
+
+#[tokio::test]
+async fn explicit_status_snapshots_only_related_pack_members_without_creating_more_rules() {
+    let (mut h, judge, dir) = setup("gemini", POOL).await;
+    let sticker = |id: &str| json!({"type":"custom_emoji","custom_emoji_id":id,"set_name":"FixturePack"});
+    h.api
+        .transport
+        .push_result("getCustomEmojiStickers", Ok(json!([sticker("123")])));
+    h.api.transport.push_result(
+        "getStickerSet",
+        Ok(json!({
+            "name":"FixturePack","sticker_type":"custom_emoji","stickers":[sticker("123"),sticker("124")]
+        })),
+    );
+    let response = submit(&mut h, OWNER, "/teachstatus emoji 123", &[OWNER, OWNER]).await;
+    assert!(response.contains("#1"), "{response}");
+    assert_eq!(h.calls("getCustomEmojiStickers").len(), 1);
+    assert_eq!(h.calls("getStickerSet").len(), 1);
+    assert!(judge.calls.lock().unwrap().is_empty());
+    h.db.close().await.unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("fixture.db")).unwrap();
+    let counts: (i64, i64) = db
+        .query_row(
+            "SELECT (SELECT count(*) FROM status_rules), (SELECT count(*) FROM status_pack_members WHERE rule_id=1)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(counts, (1, 1));
+}
+
+#[tokio::test]
+async fn status_rejects_other_chats_expired_profiles_and_malformed_ids() {
+    let (mut h, judge, _dir) = setup("gemini", POOL).await;
+    for profile in [
+        json!({"id":43,"type":"supergroup","emoji_status_custom_emoji_id":"123"}),
+        json!({"id":44,"type":"private","emoji_status_custom_emoji_id":"123"}),
+        json!({"id":43,"type":"private","emoji_status_custom_emoji_id":"123","emoji_status_expiration_date":NOW}),
+    ] {
+        h.api.chats.lock().unwrap().insert(43, profile);
+        let reply = submit(&mut h, OWNER, "/teachstatus 43", &[OWNER]).await;
+        assert!(reply.contains("未加入規則"), "{reply}");
+    }
+    for command in ["/teachstatus emoji 0123", "/teachstatus 43 extra"] {
+        let reply = submit(&mut h, OWNER, command, &[OWNER]).await;
+        assert!(reply.contains("請用純文字"), "{reply}");
+    }
+    assert_eq!(h.ids("getChat", "chat_id").iter().filter(|&&id| id == 43).count(), 3);
+    assert!(h.calls("getCustomEmojiStickers").is_empty());
+    assert!(judge.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn status_requires_owner_before_lookup_and_rechecks_before_add_or_withdrawal() {
+    let (mut h, judge, _dir) = setup("gemini", POOL).await;
+    let denied = submit(&mut h, OWNER, "/teachstatus 43", &[NEXT]).await;
+    assert!(denied.contains("現任群主") && !h.ids("getChat", "chat_id").contains(&43));
+    let denied = submit(&mut h, OWNER, "/teachstatus emoji 123", &[OWNER, NEXT]).await;
+    assert!(denied.contains("現任群主"), "{denied}");
+    let added = submit(&mut h, OWNER, "/teachstatus emoji 456", &[OWNER, OWNER]).await;
+    assert!(added.contains("#1"), "{added}");
+    let denied = submit(&mut h, OWNER, "/teachstatus remove 1", &[OWNER, NEXT]).await;
+    assert!(denied.contains("現任群主"), "{denied}");
+    let list = submit(&mut h, OWNER, "/teachstatus list", &[OWNER]).await;
+    assert!(list.contains("#1") && !list.contains("#2"), "{list}");
+    assert!(judge.calls.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

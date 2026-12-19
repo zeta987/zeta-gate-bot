@@ -58,6 +58,108 @@ fn learner_cards(f: &Fixture, method: &str) -> Vec<Value> {
         .collect()
 }
 
+async fn prior_status_evidence() -> (tempfile::TempDir, Fixture, Connection) {
+    let (dir, f, db) = setup("enforce", &[("SHARED_CONFIRMATION_GROUPS", "-100123,-100456")]).await;
+    let peer = -100456;
+    f.api.chat_admins.lock().unwrap().insert((peer, ADMIN));
+    f.api.wire.push_result(
+        "getChat",
+        Ok(json!({
+            "id":SENDER,"type":"private","emoji_status_custom_emoji_id":"123"
+        })),
+    );
+    f.dispatch(
+        "chat_member",
+        json!({
+            "chat":group(peer), "from":user(ADMIN), "date":NOW,
+            "old_chat_member":{"status":"member","user":user(SENDER)},
+            "new_chat_member":{"status":"left","user":user(SENDER)}
+        }),
+    )
+    .await;
+    assert_eq!(number(&db, "SELECT count(rule_id) FROM status_evidence"), 1);
+    (dir, f, db)
+}
+
+#[tokio::test]
+async fn only_successful_human_gate_releases_retract_status_evidence_at_decision_time() {
+    for action in ["native", "button", "automatic"] {
+        let (_dir, f, db) = prior_status_evidence().await;
+        f.dispatch(
+            "chat_member",
+            json!({
+                "chat":group(CHAT), "from":user(SENDER), "date":NOW,
+                "old_chat_member":{"status":"left","user":user(SENDER)},
+                "new_chat_member":{"status":"member","user":user(SENDER)}
+            }),
+        )
+        .await;
+        let gate = f.db.active_session(CHAT, SENDER).await.unwrap().unwrap();
+        f.clock.advance(Duration::from_secs(30));
+        match action {
+            "native" => {
+                f.dispatch(
+                    "chat_member",
+                    json!({
+                        "chat":group(CHAT), "from":user(ADMIN), "date":NOW+2,
+                        "old_chat_member":{"status":"restricted","is_member":true,"user":user(SENDER)},
+                        "new_chat_member":{"status":"member","user":user(SENDER)}
+                    }),
+                )
+                .await;
+            }
+            "button" => {
+                let data = format!("g:p:{}", gate.sid);
+                let prompt = gate.prompt_message_id.unwrap();
+                f.dispatch("callback_query", callback(&data, SENDER, CHAT, prompt))
+                    .await;
+                assert_eq!(number(&db, "SELECT count(rule_id) FROM status_evidence"), 1);
+                f.dispatch("callback_query", callback(&data, ADMIN, CHAT, prompt)).await;
+            }
+            _ => assert!(f.verifier.finalize_pass(&gate, None, None).await.unwrap()),
+        }
+        assert_eq!(
+            f.db.get_session(&gate.sid).await.unwrap().unwrap().status,
+            "passed",
+            "{action}"
+        );
+        if action == "automatic" {
+            assert_eq!(number(&db, "SELECT count(rule_id) FROM status_evidence"), 1);
+        } else {
+            assert_eq!(
+                number(&db, "SELECT at FROM status_evidence WHERE rule_id IS NULL"),
+                NOW + if action == "native" { 2 } else { 30 }
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn learner_not_ad_retracts_status_evidence_only_on_a_successful_claim() {
+    let (_dir, f, db) = prior_status_evidence().await;
+    rule(&db, TERM, "active");
+    f.dispatch("message", message(199, SENDER, TERM)).await;
+    let action = Fixture::callback_data(&learner_cards(&f, "sendMessage")[0], ":n");
+    let sent = review_card_id(&db);
+    f.dispatch("callback_query", callback(&action, SENDER, CARD_CHAT, sent))
+        .await;
+    assert_eq!(number(&db, "SELECT count(rule_id) FROM status_evidence"), 1);
+    f.clock.advance(Duration::from_secs(10));
+    f.dispatch("callback_query", callback(&action, ADMIN, CARD_CHAT, sent))
+        .await;
+    assert_eq!(
+        number(&db, "SELECT count(*) FROM learner_reviews WHERE state='not_ad'"),
+        1
+    );
+    f.clock.advance(Duration::from_secs(10));
+    f.dispatch("callback_query", callback(&action, ADMIN, CARD_CHAT, sent))
+        .await;
+    assert_eq!(
+        number(&db, "SELECT at FROM status_evidence WHERE rule_id IS NULL"),
+        NOW + 10
+    );
+}
+
 #[tokio::test]
 async fn learner_review_names_are_display_only_on_send_and_resolution() {
     let (_dir, f, db) = setup("enforce", &[]).await;

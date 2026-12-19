@@ -115,6 +115,65 @@ impl Bot {
             .await
     }
 
+    /// Return siblings only when both Telegram lookups agree on the taught emoji and its set.
+    pub(crate) async fn status_pack(&self, emoji: &str) -> Vec<String> {
+        #[derive(serde::Deserialize)]
+        struct Sticker {
+            r#type: String,
+            custom_emoji_id: String,
+            set_name: String,
+        }
+        #[derive(serde::Deserialize)]
+        struct StickerSet {
+            name: String,
+            sticker_type: String,
+            stickers: Vec<Sticker>,
+        }
+
+        if !crate::status::valid_id(emoji) {
+            return vec![];
+        }
+        let Ok([source]) = self
+            .profile_call::<[Sticker; 1]>("getCustomEmojiStickers", json!({"custom_emoji_ids": [emoji]}))
+            .await
+        else {
+            return vec![];
+        };
+        let name = source.set_name;
+        if source.r#type != "custom_emoji"
+            || source.custom_emoji_id != emoji
+            || name.len() > 64
+            || !name.starts_with(|c: char| c.is_ascii_alphabetic())
+            || name.contains("__")
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return vec![];
+        }
+        let Ok(set) = self
+            .profile_call::<StickerSet>("getStickerSet", json!({"name": name}))
+            .await
+        else {
+            return vec![];
+        };
+        if set.name != name || set.sticker_type != "custom_emoji" || set.stickers.len() > 200 {
+            return vec![];
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        for sticker in set.stickers {
+            if sticker.r#type != "custom_emoji"
+                || sticker.set_name != name
+                || !crate::status::valid_id(&sticker.custom_emoji_id)
+            {
+                return vec![];
+            }
+            ids.insert(sticker.custom_emoji_id);
+        }
+        if !ids.remove(emoji) {
+            return vec![];
+        }
+        ids.into_iter().collect()
+    }
+
     async fn profile_call<T: DeserializeOwned>(&self, method: &str, body: Value) -> Result<T, TgError> {
         serde_json::from_value(self.api.call_once(method, body).await?)
             .map_err(|_| TgError::new(0, "invalid profile response"))
@@ -514,5 +573,73 @@ impl Bot {
             json!({"offset": offset, "timeout": timeout, "allowed_updates": update::ALLOWED_UPDATES}),
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod status_pack_tests {
+    use super::testing::FakeTelegram;
+    use super::*;
+
+    fn sticker(id: &str) -> Value {
+        json!({"type":"custom_emoji", "custom_emoji_id":id, "set_name":"Example_pack"})
+    }
+
+    #[tokio::test]
+    async fn returns_unique_siblings_only() {
+        let api = Arc::new(FakeTelegram::default());
+        let bot = Bot::new(api.clone(), 1, "test");
+        api.push_result("getCustomEmojiStickers", Ok(json!([sticker("42")])));
+        api.push_result("getStickerSet", Ok(json!({
+            "name":"Example_pack", "sticker_type":"custom_emoji", "stickers":[sticker("43"), sticker("42"), sticker("43")]
+        })));
+        assert_eq!(bot.status_pack("42").await, ["43"]);
+        assert_eq!(
+            api.calls(),
+            [
+                ("getCustomEmojiStickers".to_owned(), json!({"custom_emoji_ids":["42"]})),
+                ("getStickerSet".to_owned(), json!({"name":"Example_pack"})),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_bad_sources_before_requesting_a_set() {
+        let api = Arc::new(FakeTelegram::default());
+        let bot = Bot::new(api.clone(), 1, "test");
+        assert!(bot.status_pack("invalid").await.is_empty());
+        for source in [
+            json!([{"type":"custom_emoji", "custom_emoji_id":"42"}]),
+            json!([{"type":"custom_emoji", "custom_emoji_id":"42", "set_name":"../bad"}]),
+            json!([sticker("43")]),
+            json!([sticker("42"), sticker("43")]),
+        ] {
+            api.push_result("getCustomEmojiStickers", Ok(source));
+            assert!(bot.status_pack("42").await.is_empty());
+        }
+        assert_eq!(api.calls().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn rejects_unverified_sets_and_api_errors() {
+        let api = Arc::new(FakeTelegram::default());
+        let bot = Bot::new(api.clone(), 1, "test");
+        let mut foreign = sticker("44");
+        foreign["set_name"] = json!("Other");
+        for result in [
+            Ok(json!({"name":"Other", "sticker_type":"custom_emoji", "stickers":[sticker("42"), sticker("43")]})),
+            Ok(json!({"name":"Example_pack", "sticker_type":"custom_emoji", "stickers":[sticker("43")]})),
+            Ok(
+                json!({"name":"Example_pack", "sticker_type":"custom_emoji", "stickers":[sticker("42"), sticker("43"), foreign]}),
+            ),
+            Ok(
+                json!({"name":"Example_pack", "sticker_type":"custom_emoji", "stickers":[sticker("42"), sticker("bad")]}),
+            ),
+            Err(TgError::new(429, "busy")),
+        ] {
+            api.push_result("getCustomEmojiStickers", Ok(json!([sticker("42")])));
+            api.push_result("getStickerSet", result);
+            assert!(bot.status_pack("42").await.is_empty());
+        }
     }
 }

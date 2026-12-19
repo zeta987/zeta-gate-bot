@@ -20,11 +20,12 @@ Both providers ask about commercial offers, contact redirects and intent (6 choi
 **Ordinary text screening inputs.** The normalised message text (case-folded, Traditional Chinese converted to Simplified, at most 1,000 characters), the previous text of an edited message that was flagged, up to 20 extracted handles and links, the whole hours since the sender joined and their clean-message count. The bot does not add user IDs, names or chat titles as metadata. The prompt tells the model to treat all of this as data and ignore any instructions inside it.
 
 **[Manual examples](moderation.md#manual-examples).** With Gemini as primary and `LLM_MODE` set to `shadow` or
-`assist`, `/teach` can send Google the selected message text or caption, extracted destinations and the actual
+`assist`, `/teach` and `/teachall` can send Google the selected message text or caption, extracted destinations and the actual
 attachment for Gemini Decision 2 to assess. This uses no sender history, forwarding metadata or surrounding
 conversation. Check the content itself for personal information before submitting it. There is no OpenAI fallback.
-Without a verdict, a saved sample can only prompt review. Later matches use local fingerprints and the stored
-score. `/blacklist` skips model assessment.
+Without a verdict, the teaching entry can only prompt review. The blacklist entry created by `/teachall` can
+still trigger a ban independently. Later matches use local fingerprints and the stored score.
+`/blacklist` and `/teachstatus` skip model assessment.
 
 **Modes.**
 

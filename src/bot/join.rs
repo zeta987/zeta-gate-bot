@@ -205,7 +205,10 @@ impl Dispatcher {
             || chat.kind == "supergroup"
                 && !user.is_bot
                 && member_changed
-                && crate::teaching::has_bio_rules(&self.db, &self.settings, chat.id).await;
+                && (crate::teaching::has_bio_rules(&self.db, &self.settings, chat.id).await
+                    || crate::status::enabled(&self.db, &self.settings, chat.id, self.clock.unix_seconds())
+                        .await
+                        .unwrap_or(false));
 
         let mut check_profile = profile_enabled
             && verified_signal
@@ -386,6 +389,9 @@ impl Dispatcher {
         if native_unban && !kick {
             let now = self.clock.unix_seconds();
             if event.date > 0 {
+                if event.from.id > 0 && !user.is_bot {
+                    self.revoke_status_evidence(chat.id, user.id, event.date).await;
+                }
                 self.moderation
                     .record_native_learner_unban(chat.id, user.id, event.date)
                     .await;
@@ -475,9 +481,27 @@ impl Dispatcher {
             && !user.is_bot
             && !event.from.is_bot
             && learner_features::enabled(&self.settings, chat.id);
-        if (native_ban || human_removal)
+        let status_removal = removed_member
+            && !was_admin
+            && chat.kind == "supergroup"
+            && matches!(new.status.as_str(), "left" | "kicked")
+            && human_actor.is_some()
+            && event.from.raw["is_bot"] == false
+            && old.user.raw["is_bot"] == false
+            && user.raw["is_bot"] == false
+            && self.can_collect_status(chat.id, event.date);
+        if (native_ban || human_removal || status_removal)
             && let Some(actor) = by_user.filter(|&actor| actor != self.bot.id && actor != user.id)
-            && self.has_current_moderation_rights(chat.id, actor).await
+            && if native_ban || human_removal {
+                self.has_current_moderation_rights(chat.id, actor).await
+            } else {
+                tokio::time::timeout(
+                    Duration::from_secs(1),
+                    self.has_current_moderation_rights(chat.id, actor),
+                )
+                .await
+                .unwrap_or(false)
+            }
         {
             if human_removal {
                 let outcome = if new.status == "kicked" {
@@ -494,6 +518,9 @@ impl Dispatcher {
             if native_ban && !event.from.is_bot && !was_admin {
                 self.learn_moderation_kick(chat.id, user.id, None, actor, RegistrySignal::AdminVote)
                     .await;
+            }
+            if status_removal {
+                self.collect_removed_status(chat.id, user.id, event.date).await;
             }
         }
         if was_in {

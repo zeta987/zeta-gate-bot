@@ -12,6 +12,7 @@ use crate::config::{LlmMode, LlmProvider};
 use crate::db::DbError;
 use crate::judge::{self, JudgeInput, JudgeOutcome};
 use crate::model::Authored;
+use crate::status;
 use crate::teaching::{self, Mode, Scope};
 use crate::tg::extract::{head_authored, utf16_slice};
 use crate::tg::media::MediaRef;
@@ -119,7 +120,7 @@ fn selected_sample(message: &Message, args: &str) -> Option<(Authored, Option<Me
 }
 
 impl Dispatcher {
-    pub(super) async fn cmd_teaching(&self, message: &Message, mode: Mode, args: &str) -> HandlerResult {
+    pub(super) async fn cmd_teaching(&self, message: &Message, name: &str, args: &str) -> HandlerResult {
         let Some(actor) = owner_command_actor(message) else {
             return Ok(());
         };
@@ -150,7 +151,7 @@ impl Dispatcher {
             texts::TEACHING_DENIED.to_owned()
         } else if let Some(scope) = Scope::configured(&self.settings) {
             match self
-                .teaching_action(&scope, mode, actor, message, args, requested)
+                .teaching_action(&scope, name, actor, message, args, requested)
                 .await
             {
                 Ok(response) => response,
@@ -170,12 +171,24 @@ impl Dispatcher {
     async fn teaching_action(
         &self,
         scope: &Scope,
-        mode: Mode,
+        name: &str,
         actor: i64,
         message: &Message,
         args: &str,
         requested: Option<Action>,
     ) -> Result<String, DbError> {
+        if name == "teachstatus" {
+            return self.status_action(scope, actor, message, args, requested).await;
+        }
+        let both = name == "teachall";
+        if both && !matches!(requested, Some(Action::Add)) {
+            return Ok(texts::TEACH_ALL_HELP.to_owned());
+        }
+        let mode = if name == "blacklist" {
+            Mode::Blacklist
+        } else {
+            Mode::Teach
+        };
         match requested {
             None => return Ok(texts::TEACHING_INVALID.to_owned()),
             Some(Action::Help) => return Ok(texts::teaching_help(mode)),
@@ -251,18 +264,23 @@ impl Dispatcher {
             return Ok(texts::TEACHING_DENIED.to_owned());
         }
         let format = signature.format;
-        let Some((id, inserted)) = change
-            .save_teaching(
-                scope,
-                mode,
-                message.message_id,
-                self.clock.unix_seconds(),
-                signature,
-                score,
-            )
-            .await?
-        else {
-            return Ok(texts::TEACHING_REPLAY.to_owned());
+        let now = self.clock.unix_seconds();
+        let (blocked, (id, inserted)) = if both {
+            let Some([blocked, taught]) = change
+                .save_teaching_pair(scope, message.message_id, now, signature, score)
+                .await?
+            else {
+                return Ok(texts::TEACHING_REPLAY.to_owned());
+            };
+            (Some(blocked), taught)
+        } else {
+            let Some(sample) = change
+                .save_teaching(scope, mode, message.message_id, now, signature, score)
+                .await?
+            else {
+                return Ok(texts::TEACHING_REPLAY.to_owned());
+            };
+            (None, sample)
         };
         // A duplicate retains its first successful assessment.
         let score = if inserted {
@@ -275,7 +293,7 @@ impl Dispatcher {
                 .find(|s| s.id == id)
                 .and_then(|s| s.score)
         };
-        Ok(texts::teaching_saved(
+        let saved = texts::teaching_saved(
             mode,
             id,
             inserted,
@@ -283,7 +301,85 @@ impl Dispatcher {
             score,
             scope.chats.len(),
             teaching::strong_score(&self.settings, score),
-        ))
+        );
+        if let Some((id, inserted)) = blocked {
+            let local = texts::teaching_saved(Mode::Blacklist, id, inserted, format, None, scope.chats.len(), false);
+            Ok(format!("{local}\n\n{saved}"))
+        } else {
+            Ok(saved)
+        }
+    }
+
+    async fn status_action(
+        &self,
+        scope: &Scope,
+        actor: i64,
+        message: &Message,
+        args: &str,
+        requested: Option<Action>,
+    ) -> Result<String, DbError> {
+        let body = head_authored(&message.raw);
+        if body.has_media || body.has_rich_message || message.caption.is_some() {
+            return Ok(texts::TEACH_STATUS_HELP.to_owned());
+        }
+        match requested {
+            None | Some(Action::Help) => return Ok(texts::TEACH_STATUS_HELP.to_owned()),
+            Some(Action::List(page)) => {
+                let rules = status::list(&self.db, scope, self.clock.unix_seconds()).await?;
+                return Ok(texts::status_list(&rules, page));
+            }
+            Some(Action::Remove(_) | Action::Add) => {}
+        }
+        let command = message.message_id;
+        if self.db.seen_teaching_command(scope.admin, command).await? {
+            return Ok(texts::TEACHING_REPLAY.to_owned());
+        }
+        if let Some(Action::Remove(rule)) = requested {
+            let _change = self.db.teaching_change().await;
+            if !self.is_review_owner(actor, true).await {
+                return Ok(texts::TEACHING_DENIED.to_owned());
+            }
+            let removed = status::remove(&self.db, scope, command, rule, self.clock.unix_seconds()).await?;
+            return Ok(texts::status_removed(rule, removed));
+        }
+        let mut words = args.split_whitespace();
+        let (explicit, profile) = match (words.next(), words.next(), words.next()) {
+            (Some("emoji"), Some(id), None) if status::valid_id(id) => (Some(id), None),
+            (Some(id), None, None) if status::valid_id(id) => {
+                let Ok(user) = id.parse::<i64>() else {
+                    return Ok(texts::TEACH_STATUS_HELP.to_owned());
+                };
+                let Ok(Ok(chat)) = timeout(Duration::from_secs(4), self.bot.profile_chat(user)).await else {
+                    return Ok(texts::TEACH_STATUS_UNAVAILABLE.to_owned());
+                };
+                (None, Some((user, chat)))
+            }
+            _ => return Ok(texts::TEACH_STATUS_HELP.to_owned()),
+        };
+        let current = |now| {
+            explicit.or_else(|| {
+                profile
+                    .as_ref()
+                    .and_then(|(user, chat)| status::emoji(chat, *user, now))
+            })
+        };
+        let Some(emoji) = current(self.clock.unix_seconds()) else {
+            return Ok(texts::TEACH_STATUS_UNAVAILABLE.to_owned());
+        };
+        let pack = timeout(Duration::from_secs(6), self.bot.status_pack(emoji))
+            .await
+            .unwrap_or_default();
+        let _change = self.db.teaching_change().await;
+        if !self.is_review_owner(actor, true).await {
+            return Ok(texts::TEACHING_DENIED.to_owned());
+        }
+        let now = self.clock.unix_seconds();
+        // The status may have expired during the pack lookup or the ownership check.
+        if current(now).is_none() {
+            return Ok(texts::TEACH_STATUS_UNAVAILABLE.to_owned());
+        }
+        let rule = status::teach(&self.db, scope, command, emoji, &pack, now).await?;
+        Ok(texts::status_saved(rule))
     }
 }
 

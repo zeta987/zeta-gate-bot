@@ -722,6 +722,8 @@ impl Dispatcher {
             self.moderation.record_learner_case(&case, decided_at).await;
         }
         if decided && matches!(action, CardAction::Legit) {
+            self.revoke_status_evidence(case.chat_id, case.user_id, decided_at)
+                .await;
             self.suspend_join_rules_for_human(case.chat_id, case.user_id, decided_at, texts::JOIN_RULE_LEGIT_REASON)
                 .await;
         }

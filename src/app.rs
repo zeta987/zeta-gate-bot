@@ -349,6 +349,14 @@ async fn configure_bot(bot: &Bot, settings: &Settings) {
         if teaching.is_some() {
             admin.extend([
                 BotCommand {
+                    command: "teachall",
+                    description: texts::COMMAND_TEACHALL,
+                },
+                BotCommand {
+                    command: "teachstatus",
+                    description: texts::COMMAND_TEACHSTATUS,
+                },
+                BotCommand {
                     command: "blacklist",
                     description: texts::COMMAND_BLACKLIST,
                 },
@@ -601,7 +609,7 @@ mod tests {
         assert_eq!(commands.len(), 3);
         for (_, body) in commands {
             let hq = body["scope"] == json!({"type":"chat","chat_id":-100789});
-            for key in ["blacklist", "teach"] {
+            for key in ["teachall", "teachstatus", "blacklist", "teach"] {
                 let matches = body["commands"]
                     .as_array()
                     .unwrap()

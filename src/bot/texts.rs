@@ -702,6 +702,8 @@ pub(super) const MOD_UNDO: &str = "🔓 誤判解封";
 
 pub(crate) const COMMAND_BLACKLIST: &str = "新增共用黑名單，精確命中時直接處分";
 pub(crate) const COMMAND_TEACH: &str = "交給 Gemini 分析一則樣本，供各群比對";
+pub(crate) const COMMAND_TEACHALL: &str = "同時加入共用黑名單與教學樣本";
+pub(crate) const COMMAND_TEACHSTATUS: &str = "管理共用表情符號狀態規則，入群命中時送審";
 pub(super) const TEACHING_DENIED: &str = "限私密審核群的現任群主以本人帳號操作。無法核對身分時不會加入樣本。";
 pub(super) const TEACHING_SCOPE: &str = "尚未指定唯一的共用群組清單，無法管理樣本。";
 pub(super) const TEACHING_INVALID: &str =
@@ -714,6 +716,56 @@ pub(super) const TEACHING_QUOTE: &str =
 pub(super) const TEACHING_FAILED: &str = "無法確認樣本狀態，請稍後查看清單。";
 pub(super) const TEACHING_BUSY: &str = "指令過於頻繁，請稍後再試。";
 pub(super) const TEACHING_WITHDRAWN: &str = "無法確認這筆共用樣本仍有效，本次沒有自動處分。";
+pub(super) const TEACH_ALL_HELP: &str = "<b>同時加入共用黑名單與教學樣本</b>\n\
+    傳送 <code>/teachall 廣告文案或網址</code>，或用 <code>/teachall</code> 回覆整則素材、放在媒體說明開頭。\n\
+    啟用 Gemini 評分時，會把選定的素材送交 Google。即使沒有評分，黑名單仍可封鎖精確命中的廣告。只想在本機比對請用 <code>/blacklist</code>。\n\
+    每次一則。附件上限 8 MiB，影音最長 120 秒。提交時不處分任何人。\n\
+    請分別用 <code>/blacklist list</code> 和 <code>/teach list</code> 查看清單，移除時也要分別指定編號。";
+pub(super) const TEACH_STATUS_HELP: &str = "<b>共用表情符號狀態規則</b>\n\
+    • 查詢帳號目前的狀態並加入規則 <code>/teachstatus 使用者ID</code>\n\
+    • 直接指定狀態 <code>/teachstatus emoji 自訂表情符號ID</code>\n\
+    • 查看清單 <code>/teachstatus list</code>\n\
+    • 移除規則 <code>/teachstatus remove 編號</code>\n\
+    請用純文字傳送指令，ID 和編號都要填數字。入群時狀態 ID 完全相同只會送審，封鎖仍依既有規則判斷。\n\
+    群主指定的表情立即生效。管理員手動移除成員時也會自動學習，近 30 天內至少 3 個其他帳號使用同一顆才送審。\n\
+    同一表情包中的其他表情，只會在原本就要送審的簡介卡上加註。";
+pub(super) const TEACH_STATUS_UNAVAILABLE: &str =
+    "無法取得這個帳號目前有效的表情符號狀態，未加入規則。可改用 <code>/teachstatus emoji 自訂表情符號ID</code>。";
+
+pub(super) fn status_saved(rule: i64) -> String {
+    format!("已指定共用表情符號狀態規則 #{rule}。\n移除 <code>/teachstatus remove {rule}</code>")
+}
+
+pub(super) fn status_removed(rule: i64, removed: bool) -> String {
+    if removed {
+        format!("已移除表情符號狀態規則 #{rule}。先前的封鎖需另行解除。")
+    } else {
+        format!("找不到表情符號狀態規則 #{rule}，未變更其他規則。")
+    }
+}
+
+pub(super) fn status_list(rules: &[(i64, bool, usize)], page: usize) -> String {
+    const PAGE: usize = 8;
+    if rules.is_empty() {
+        return "目前沒有共用表情符號狀態規則。".to_owned();
+    }
+    let pages = rules.len().div_ceil(PAGE);
+    if page == 0 || page > pages {
+        return format!("共用表情符號狀態規則共有 {pages} 頁，請輸入有效頁碼。");
+    }
+    let mut text = format!(
+        "<b>共用表情符號狀態規則</b> · 第 {page}/{pages} 頁\n自動規則需要近 30 天內至少 3 個其他帳號的移除紀錄。"
+    );
+    for &(rule, explicit, count) in rules.iter().skip((page - 1) * PAGE).take(PAGE) {
+        let source = if explicit { "群主指定" } else { "自動" };
+        let _ = write!(text, "\n#{rule} · {source} · 近 30 天 {count} 個不同帳號");
+    }
+    if page < pages {
+        let _ = write!(text, "\n\n下一頁 <code>/teachstatus list {}</code>", page + 1);
+    }
+    text.push_str("\n移除 <code>/teachstatus remove 編號</code>");
+    text
+}
 
 fn sample_type(format: Format) -> &'static str {
     match format {
@@ -746,7 +798,8 @@ pub(super) fn teaching_help(mode: Mode) -> String {
          • 在圖片、影片或語音的說明開頭加 <code>/{cmd}</code>，或回覆該則素材並傳送 <code>/{cmd}</code>\n\
          • 查看清單 <code>/{cmd} list</code>\n\
          • 依編號移除 <code>/{cmd} remove 12</code>\n\n\
-         每次一則。附件上限 8 MiB，影音最長 120 秒。",
+         每次一則。附件上限 8 MiB，影音最長 120 秒。\n\
+         同時加入兩份清單請看 <code>/teachall help</code>。管理表情符號狀態請看 <code>/teachstatus help</code>。",
         teaching_label(mode)
     )
 }
@@ -945,17 +998,39 @@ pub(crate) enum ProfileSignal {
     Sale,
     Recruitment,
     ListedReference,
+    Status { rule: i64, warning: bool },
 }
 
-pub(crate) fn profile_review_card(identity: &CardIdentity, signal: ProfileSignal, seconds: i64) -> String {
+pub(crate) fn profile_review_card(
+    identity: &CardIdentity,
+    signal: ProfileSignal,
+    same_pack: bool,
+    seconds: i64,
+) -> String {
+    let wait = minutes(seconds);
     let reason = match signal {
         ProfileSignal::Sale => "簡介疑似含有商品推銷與聯絡方式。",
         ProfileSignal::Recruitment => "簡介疑似含有招攬交易或加入社群。",
         ProfileSignal::ListedReference => "簡介提及黑名單中的連結或帳號，但可能只是引用或防詐提醒。",
+        ProfileSignal::Status { rule, warning } => {
+            let caution = if warning {
+                "簡介提及黑名單中的連結或帳號，但可能只是引用或防詐提醒。\n"
+            } else {
+                ""
+            };
+            return format!(
+                "<b>入群狀態待審核</b>\n{}\n表情符號狀態符合共用規則 #{rule}。\n{caution}請核對帳號與簡介後再決定。永久封鎖會一併撤回訊息。\n成員目前已禁言，{wait}後若無人處理將改用一般驗證。",
+                identity.html()
+            );
+        }
     };
-    let wait = minutes(seconds);
+    let note = if same_pack {
+        "與群主指定的狀態表情來自同一表情包，僅供參考。\n"
+    } else {
+        ""
+    };
     format!(
-        "<b>入群簡介待審核</b>\n{}\n{reason}\n請核對成員簡介後再決定。永久封鎖會一併撤回訊息。\n成員目前已禁言，{wait}後若無人處理將改用一般驗證。",
+        "<b>入群簡介待審核</b>\n{}\n{reason}\n{note}請核對成員簡介後再決定。永久封鎖會一併撤回訊息。\n成員目前已禁言，{wait}後若無人處理將改用一般驗證。",
         identity.html()
     )
 }

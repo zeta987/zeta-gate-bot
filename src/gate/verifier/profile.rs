@@ -13,7 +13,7 @@ use crate::db::{ReviewClaim, ReviewRequest};
 use crate::judge::{Judge, JudgeInput, JudgeOutcome, Supplement};
 use crate::model::Authored;
 use crate::tg::types::CallbackQuery;
-use crate::{learner_features, moderation, spam, teaching};
+use crate::{learner_features, moderation, spam, status, teaching};
 
 pub(super) const PENDING: &str = "profile_ban_pending";
 const CHECK_TIMEOUT: Duration = Duration::from_secs(4);
@@ -24,21 +24,43 @@ const REVIEW: &str = "profile_review";
 enum Decision {
     Verify,
     Changed,
-    Review(texts::ProfileSignal),
+    Review(texts::ProfileSignal, ReviewContext),
     Ban,
     Denylist { sample: Option<i64> },
+}
+
+enum ReviewContext {
+    Bio,
+    SamePack,
+    Status {
+        _guard: tokio::sync::OwnedRwLockReadGuard<()>,
+    },
 }
 
 fn muted(member: &ChatMember) -> bool {
     member.is_member && member.raw["can_send_messages"] == false && is_verification_mute(member)
 }
 
-pub(super) fn review_binding(session: &Session) -> Option<(i64, i64, i64)> {
+pub(super) struct ReviewBinding {
+    admin: i64,
+    message: i64,
+    joined: i64,
+    status_rule: Option<i64>,
+}
+
+pub(super) fn review_binding(session: &Session) -> Option<ReviewBinding> {
     let [kind, chat, message, joined] = serde_json::from_str::<[String; 4]>(session.flags.as_deref()?).ok()?;
-    if kind != REVIEW {
-        return None;
-    }
-    Some((chat.parse().ok()?, message.parse().ok()?, joined.parse().ok()?))
+    let status_rule = if kind == REVIEW {
+        None
+    } else {
+        Some(kind.strip_prefix("status:")?.parse().ok()?)
+    };
+    Some(ReviewBinding {
+        admin: chat.parse().ok()?,
+        message: message.parse().ok()?,
+        joined: joined.parse().ok()?,
+        status_rule,
+    })
 }
 
 impl Verifier {
@@ -53,15 +75,73 @@ impl Verifier {
         if self.db.join_rule_exempt(group, id, at).await? {
             return Ok(Decision::Verify);
         }
-        let Ok(profile) = self.bot.profile_chat(id).await else {
-            return Ok(Decision::Verify);
-        };
-        let Some(bio) = profile.bio.filter(|s| !s.trim().is_empty()) else {
+        let Ok(mut profile) = self.bot.profile_chat(id).await else {
             return Ok(Decision::Verify);
         };
         if profile.id != id || profile.kind != "private" {
             return Ok(Decision::Verify);
         }
+        // A status match never upgrades a bio verdict. Independent destination
+        // bans keep their own eligibility, allowlist and live rights checks.
+        let mut bio = self.assess_join_bio(chat, user, at, judge, &mut profile).await?;
+        if !matches!(bio, Decision::Verify | Decision::Review(..)) {
+            return Ok(bio);
+        }
+        let now = self.clock.unix_seconds();
+        let Some(emoji) = status::emoji(&profile, id, now) else {
+            return Ok(bio);
+        };
+        let Ok(rule) = status::active_rule(&self.db, &self.settings, group, id, emoji, now).await else {
+            return Ok(bio);
+        };
+        let Some(rule) = rule else {
+            if let Decision::Review(_, context) = &mut bio
+                && status::same_pack(&self.db, &self.settings, group, emoji, now)
+                    .await
+                    .unwrap_or(false)
+            {
+                *context = ReviewContext::SamePack;
+            }
+            return Ok(bio);
+        };
+        let warning = match bio {
+            Decision::Verify => false,
+            Decision::Review(texts::ProfileSignal::ListedReference, _) => true,
+            _ => return Ok(bio),
+        };
+        if !warning && let Some(skip) = self.check_profile_member(group, id, at).await? {
+            return Ok(skip);
+        }
+        let guard = self.db.teaching_guard.clone().read_owned().await;
+        if self.profile_status_rule(group, id, &profile).await.ok() != Some(Some(rule)) {
+            return Ok(bio);
+        }
+        Ok(Decision::Review(
+            texts::ProfileSignal::Status { rule, warning },
+            ReviewContext::Status { _guard: guard },
+        ))
+    }
+
+    async fn profile_status_rule(&self, group: i64, user: i64, profile: &Chat) -> Result<Option<i64>, DbError> {
+        let now = self.clock.unix_seconds();
+        let Some(emoji) = status::emoji(profile, user, now) else {
+            return Ok(None);
+        };
+        status::active_rule(&self.db, &self.settings, group, user, emoji, now).await
+    }
+
+    async fn assess_join_bio(
+        &self,
+        chat: &Chat,
+        user: &User,
+        at: i64,
+        judge: Option<&dyn Judge>,
+        profile: &mut Chat,
+    ) -> Result<Decision, DbError> {
+        let (group, id) = (chat.id, user.id);
+        let Some(bio) = profile.bio.take().filter(|s| !s.trim().is_empty()) else {
+            return Ok(Decision::Verify);
+        };
         let prepared = spam::prepare(&Authored {
             text: bio,
             ..Default::default()
@@ -165,28 +245,8 @@ impl Verifier {
         } else {
             None
         };
-        // Bypass cached administrator checks. Never let a lost permission or a
-        // release during the lookup turn into a ban.
-        let (rights, live) = tokio::join!(
-            self.bot.get_chat_member(group, self.bot.id),
-            self.bot.get_chat_member(group, id)
-        );
-        let Ok(member) = live else { return Ok(Decision::Verify) };
-        if member.user.id != id || member.user.is_bot || member.user.raw["is_bot"] != false {
-            return Ok(Decision::Verify);
-        }
-        match member.status.as_str() {
-            "restricted" if member.raw["is_member"].as_bool().is_none() => return Ok(Decision::Verify),
-            "restricted" if member.is_member && is_verification_mute(&member) => {}
-            "member" | "restricted" | "administrator" | "creator" | "left" | "kicked" => return Ok(Decision::Changed),
-            _ => return Ok(Decision::Verify),
-        }
-        if !muted(&member)
-            || !rights
-                .is_ok_and(|me| me.user.id == self.bot.id && me.status == "administrator" && me.can_restrict_members)
-            || self.db.join_rule_exempt(group, id, at).await?
-        {
-            return Ok(Decision::Verify);
+        if let Some(skip) = self.check_profile_member(group, id, at).await? {
+            return Ok(skip);
         }
         let current = snapshot().await?;
         if let Some((destination, explicit_sale, strong)) = offer {
@@ -208,11 +268,14 @@ impl Verifier {
             {
                 return Ok(Decision::Ban);
             }
-            return Ok(Decision::Review(if explicit_sale {
-                texts::ProfileSignal::Sale
-            } else {
-                texts::ProfileSignal::Recruitment
-            }));
+            return Ok(Decision::Review(
+                if explicit_sale {
+                    texts::ProfileSignal::Sale
+                } else {
+                    texts::ProfileSignal::Recruitment
+                },
+                ReviewContext::Bio,
+            ));
         }
         if listed && denied.into_iter().any(|destination| !current.exempts(destination)) {
             return Ok(Decision::Denylist { sample: None });
@@ -230,11 +293,45 @@ impl Verifier {
                 == Some(sample)
         {
             if moderation::manual_caution(&prepared.original) {
-                return Ok(Decision::Review(texts::ProfileSignal::ListedReference));
+                return Ok(Decision::Review(
+                    texts::ProfileSignal::ListedReference,
+                    ReviewContext::Bio,
+                ));
             }
             return Ok(Decision::Denylist { sample: Some(sample) });
         }
         Ok(Decision::Verify)
+    }
+
+    // Bypass cached administrator checks. Never let a lost permission or a
+    // release during the lookup turn into a ban or a review hold.
+    async fn check_profile_member(&self, group: i64, id: i64, at: i64) -> Result<Option<Decision>, DbError> {
+        let (rights, live) = tokio::join!(
+            self.bot.get_chat_member(group, self.bot.id),
+            self.bot.get_chat_member(group, id)
+        );
+        let Ok(member) = live else {
+            return Ok(Some(Decision::Verify));
+        };
+        if member.user.id != id || member.user.is_bot || member.user.raw["is_bot"] != false {
+            return Ok(Some(Decision::Verify));
+        }
+        match member.status.as_str() {
+            "restricted" if member.raw["is_member"].as_bool().is_none() => return Ok(Some(Decision::Verify)),
+            "restricted" if member.is_member && is_verification_mute(&member) => {}
+            "member" | "restricted" | "administrator" | "creator" | "left" | "kicked" => {
+                return Ok(Some(Decision::Changed));
+            }
+            _ => return Ok(Some(Decision::Verify)),
+        }
+        if !muted(&member)
+            || !rights
+                .is_ok_and(|me| me.user.id == self.bot.id && me.status == "administrator" && me.can_restrict_members)
+            || self.db.join_rule_exempt(group, id, at).await?
+        {
+            return Ok(Some(Decision::Verify));
+        }
+        Ok(None)
     }
 
     /// True when the member no longer needs a gate prompt, or a pending
@@ -291,8 +388,10 @@ impl Verifier {
         };
         let identity = texts::CardIdentity::new(group, intent.chat_title, id, intent.user_name)
             .with_group_username(chat.username.as_deref());
-        if let Decision::Review(signal) = decision {
-            return Ok(self.request_profile_review(intent, gate, signal, &identity).await?);
+        if let Decision::Review(signal, context) = decision {
+            return Ok(self
+                .request_profile_review(intent, gate, signal, context, &identity)
+                .await?);
         }
         // Withdrawal and enforcement serialize here. A withdrawn match leaves
         // the ordinary gate untouched, including a service-first prompt.
@@ -369,6 +468,7 @@ impl Verifier {
         intent: NewSession<'_>,
         gate: Option<&Session>,
         signal: texts::ProfileSignal,
+        context: ReviewContext,
         identity: &texts::CardIdentity,
     ) -> Result<bool, DbError> {
         let (chat, sid) = (intent.chat_id, intent.sid);
@@ -400,7 +500,16 @@ impl Verifier {
                 .await?
         };
         if claim == ReviewClaim::Started {
-            let text = texts::profile_review_card(identity, signal, self.settings.review_timeout);
+            let kind = match &signal {
+                texts::ProfileSignal::Status { rule, .. } => format!("status:{rule}"),
+                _ => REVIEW.to_owned(),
+            };
+            let text = texts::profile_review_card(
+                identity,
+                signal,
+                matches!(context, ReviewContext::SamePack),
+                self.settings.review_timeout,
+            );
             let action = |key| super::ButtonAction::CallbackData(format!("g:{key}:bio:{sid}"));
             let markup = super::InlineKeyboardMarkup {
                 inline_keyboard: vec![vec![
@@ -417,7 +526,7 @@ impl Verifier {
             {
                 // The source prompt and headquarters card belong to different chats.
                 let binding = [
-                    REVIEW.to_owned(),
+                    kind,
                     admin.to_string(),
                     card.message_id.to_string(),
                     intent.now.to_string(),
@@ -481,12 +590,20 @@ impl Verifier {
         else {
             return Ok(texts::SESSION_GONE);
         };
-        let Some((admin, message, joined)) = review_binding(&session) else {
+        let Some(ReviewBinding {
+            admin,
+            message,
+            joined,
+            status_rule,
+        }) = review_binding(&session)
+        else {
             return Ok(texts::SESSION_GONE);
         };
-        if !self.settings.llm_bio_enabled_for(chat)
-            || !self.settings.llm_ban_enabled_for(chat)
+        if (status_rule.is_none()
+            && !(self.settings.llm_bio_enabled_for(chat) && self.settings.llm_ban_enabled_for(chat)))
             || self.settings.admin_chat_id != Some(admin)
+            || admin == 0
+            || admin == chat
             || card.chat.id != admin
             || card.message_id != message
             || session.expires_at <= self.clock.unix_seconds()
@@ -498,6 +615,24 @@ impl Verifier {
         if actor.id == user || actor.raw["is_bot"] != false || !self.gate_moderator(chat, actor).await {
             return Ok(texts::group(self.settings.group_language_for(chat)).admin_only);
         }
+        // A status card authorizes a decision on this rule only. A changed
+        // profile or a removed and re-created rule invalidates the old buttons.
+        let status_profile = if let Some(rule) = status_rule {
+            if !status::enabled(&self.db, &self.settings, chat, self.clock.unix_seconds()).await? {
+                return Ok(texts::SESSION_GONE);
+            }
+            let (rights, profile) =
+                tokio::join!(self.bot.get_chat_member(chat, self.bot.id), self.bot.profile_chat(user));
+            let (Ok(me), Ok(profile)) = (rights, profile) else {
+                return Ok(texts::SESSION_GONE);
+            };
+            if me.user.id != self.bot.id || me.status != "administrator" || !me.can_restrict_members {
+                return Ok(texts::SESSION_GONE);
+            }
+            Some((rule, profile))
+        } else {
+            None
+        };
         let Ok(live) = self.bot.get_chat_member(chat, user).await else {
             return Ok(texts::SESSION_GONE);
         };
@@ -508,9 +643,24 @@ impl Verifier {
         {
             return Ok(texts::SESSION_GONE);
         }
+        let guard = if let Some((rule, profile)) = status_profile {
+            let guard = self.db.teaching_guard.clone().read_owned().await;
+            if self.profile_status_rule(chat, user, &profile).await? != Some(rule)
+                || session.expires_at <= self.clock.unix_seconds()
+            {
+                return Ok(texts::SESSION_GONE);
+            }
+            Some(guard)
+        } else {
+            None
+        };
         let result = if approve {
             if !self.finalize_pass_locked(&session, None, Some(actor), true).await? {
                 return Ok(texts::SESSION_GONE);
+            }
+            drop(guard);
+            if let Err(error) = status::revoke(&self.db, &self.settings, chat, user, self.clock.unix_seconds()).await {
+                tracing::warn!(%error, "could not retract status evidence");
             }
             if self.db.verification_action_unapplied(chat, user, sid).await? {
                 texts::PROFILE_RELEASE_QUEUED
@@ -527,7 +677,9 @@ impl Verifier {
             {
                 return Ok(texts::SESSION_GONE);
             }
-            match self.bot.ban_and_revoke(chat, user).await {
+            let result = self.bot.ban_and_revoke(chat, user).await;
+            drop(guard);
+            match result {
                 Ok(true) => {
                     let at = self.clock.unix_seconds();
                     self.db
@@ -602,7 +754,9 @@ impl Verifier {
             }
             return Ok(());
         }
-        if let Some((admin, card, _)) = review_binding(session)
+        if let Some(ReviewBinding {
+            admin, message: card, ..
+        }) = review_binding(session)
             && self.settings.admin_chat_id == Some(admin)
         {
             safe(self.bot.delete_message(admin, card), "expire profile review").await;

@@ -1677,7 +1677,12 @@ mod tests {
 
     #[test]
     fn teaching_commands_are_never_provider_examples() {
-        for norm in ["/teach selected", "  /blacklist@gate_bot selected"] {
+        for norm in [
+            "/teach selected",
+            "  /blacklist@gate_bot selected",
+            "/teachall@other_bot selected",
+            "/TEACHSTATUS emoji 123",
+        ] {
             assert!(example_text(norm).is_none());
             assert!(flagged_example(&serde_json::json!({"norm":norm}).to_string()).is_none());
         }

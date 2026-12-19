@@ -43,7 +43,7 @@ impl Scope {
         Some(Self { admin, chats })
     }
 
-    fn source(settings: &Settings, chat: i64) -> Option<Self> {
+    pub(crate) fn source(settings: &Settings, chat: i64) -> Option<Self> {
         Self::configured(settings)
             .filter(|scope| scope.chats.contains(&chat) && settings.moderation_mode_for(chat) != ModerationMode::Off)
     }

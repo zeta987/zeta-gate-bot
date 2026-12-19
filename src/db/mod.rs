@@ -16,6 +16,7 @@ pub(crate) mod probe;
 mod raid;
 pub mod registry;
 mod sessions;
+pub(crate) mod status;
 pub(crate) mod sweep_scoring;
 pub(crate) mod sweep_state;
 mod teaching;
@@ -150,6 +151,7 @@ impl Db {
             moderation::prune(&tx, now)?;
             judge::prune(&tx, now)?;
             probe::prune(&tx, now)?;
+            status::prune(&tx, now)?;
             sweep_state::prune(&tx, now)?;
             tx.commit()
         })

@@ -36,7 +36,8 @@ Everything is stored in the SQLite file at `DB_PATH`. Pruning runs at most every
 | Bans made through the bot (name, username, time, actor, rule ID for join-rule bans and an optional random `unban_stamp` identifying this ban). A replacement ban gets a new stamp. Migration leaves older records unstamped. | Until unbanned |
 | Chat ids and titles | **Not pruned** |
 | [Manual examples](moderation.md#manual-examples) (`teaching_samples`): sample ID, scope digest, mode, format, keyed fingerprints, optional score, command message ID and creation time. No original text, URLs or attachments. | Survive restarts until removed from that scope. |
-| Replay protection (`teaching_commands`): review group ID, command message ID and a reference to the sample | Removal clears the reference. The two IDs remain so replaying an old command cannot restore the sample. |
+| Replay protection (`teaching_commands`) stores review group ID, command message ID and an optional sample reference. | Removal clears the reference. The two IDs remain so replaying an old command cannot restore the sample. |
+| [Emoji statuses](moderation.md#emoji-statuses) (`status_rules`, `status_pack_members`, `status_evidence`, `status_withdrawals`) store pool-scoped keyed hashes of emoji and accounts, rule numbers, source flags and event times. Telegram supplies profiles and sets. No raw emoji IDs or account names are stored in these tables. | Explicit rules and their set snapshots last until removal. Evidence and withdrawal markers expire after 30 days. Periodic cleanup removes unused automatic rules. |
 
 Unflagged revisions keep only a digest, destinations, the score and a category list, never their text. capd keeps its own analytics for 30 days and anonymises them after 7 days (set by the bot). The decision AI receives message text only when it is enabled.
 

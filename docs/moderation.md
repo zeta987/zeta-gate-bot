@@ -145,10 +145,11 @@ Configure exactly one `SHARED_CONFIRMATION_GROUPS` pool of at least two groups l
 excluding the review group. Samples belong to that review group and exact set of groups. Changing either selects
 a different collection. Restoring the old settings reactivates its samples.
 
-- Send `/blacklist https://example.org/offer` for a single destination or `/teach Example offer, order now` for text.
-  Both commands accept either format. For a photo, video or audio file, start its caption with the command.
+- Use `/teachall` to add one example to both lists. Use `/blacklist` for local matching alone or `/teach` for the
+  assessed list alone. All three accept a destination or text, such as `/teachall https://example.org/offer`.
+  For a photo, video or audio file, start its caption with the command.
   Submit one attachment at a time, up to 8 MiB and, for audio and video, 120 seconds.
-- Alternatively, post or forward one sample into the review group and reply with just `/blacklist` or `/teach`.
+- Alternatively, post or forward one sample into the review group and reply with just the chosen command.
   Text or media on the command itself takes precedence over the reply. Protected content is rejected.
   A partial quote cannot select a sample. To submit only part of a post, paste that text after the command.
 - Use `/teach list`, `/teach list 2`, `/teach remove 7` or `/teach help`. Substitute `/blacklist` to manage its
@@ -165,10 +166,34 @@ The URL path, query and fragment matter. Listing a page does not block the whole
 score of at least `max(0.98, LLM_DELETE_THRESHOLD)` can trigger a permanent ban under this rule. The source group
 must also qualify for `LLM_BAN_CHAT_IDS` with Gemini, `assist` and `enforce`. A missing or lower score allows review
 only. A new submission can fill in a missing score. Otherwise a duplicate retains the first valid score.
-Neither command fine-tunes Gemini.
+These commands do not fine-tune Gemini.
+
+**`/teachall`** makes the same request to Google as `/teach` and saves both entries in a single transaction.
+The blacklist can still trigger a ban if Gemini returns no score. The reply gives two IDs. To withdraw both entries,
+use `/blacklist remove` and `/teach remove` with their respective IDs. Removing one keeps the other active.
 
 Similar wording or lightly modified media can prompt review only. Re-encoding or cropping may evade matching.
 Existing moderation modes, exemptions and independent rules still apply.
+
+### Emoji statuses
+
+The review group owner can teach the custom emoji displayed next to a person's name. In the same review group,
+send `/teachstatus 123456` with a user ID to look up their **current** status, or `/teachstatus emoji 123456789`
+with the custom emoji ID to select a specific design. Use `/teachstatus list`, `/teachstatus list 2` and
+`/teachstatus remove 7` to inspect or withdraw a rule by its number. The rules use the same shared pool.
+
+An explicit rule takes effect immediately. The bot also checks a member's status after a successful removal by
+a named human moderator through Telegram or `/kick`. Three distinct removed accounts using the same emoji in
+30 days qualify it for review. A repeat across groups counts once. The account being checked cannot count as
+its own evidence. A genuine unban or a decision that an account is legitimate retracts its evidence.
+The lookup sees the current status. It cannot reconstruct an earlier one. The bot skips removals older than
+60 seconds and keeps only the latest observation per account in the pool.
+
+With `ACCOUNT_SCAN` on in `confirmed` or `enforce`, an exact match on a non-exempt gated direct join can open
+a review even with an empty bio. A missing, expired or unreadable status gives no signal. The bot does not
+monitor later status changes. An emoji alone cannot trigger an automatic ban. Independent bio rules still apply.
+When the owner teaches an emoji, the bot also asks Telegram for its set. If available, a snapshot of other
+designs in that set lets the bot add a note to an existing bio review. This note cannot trigger a review or ban.
 
 ## Learning
 

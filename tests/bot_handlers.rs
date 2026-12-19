@@ -21,6 +21,8 @@ use zeta_gate::tg::{Bot, TelegramApi, TgError, testing::FakeTelegram, update::Up
 mod join_gate;
 #[path = "bot_handlers/owner_unban.rs"]
 mod owner_unban;
+#[path = "bot_handlers/status_events.rs"]
+mod status_events;
 #[path = "bot_handlers/teaching.rs"]
 mod teaching;
 

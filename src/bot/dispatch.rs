@@ -188,17 +188,14 @@ impl Dispatcher {
             return Ok(());
         }
         if self.settings.admin_chat_id == Some(message.chat.id)
-            && let Some((name @ ("blacklist" | "teach"), args)) = targets::command(message, &self.bot.username)
+            && let Some((name @ ("blacklist" | "teach" | "teachall" | "teachstatus"), args)) =
+                targets::command(message, &self.bot.username)
         {
             // Never let a rejected or edited teaching command enter the ordinary judge.
             if edited {
                 return Ok(());
             }
-            let mode = match name {
-                "blacklist" => crate::teaching::Mode::Blacklist,
-                _ => crate::teaching::Mode::Teach,
-            };
-            return self.cmd_teaching(message, mode, args).await;
+            return self.cmd_teaching(message, name, args).await;
         }
         if !edited
             && self.settings.admin_chat_id == Some(message.chat.id)

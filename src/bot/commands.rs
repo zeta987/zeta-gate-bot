@@ -21,6 +21,7 @@ use super::texts;
 
 pub(super) const REPLY_TTL: u64 = 30;
 const KICK_PROMPT_TTL: i64 = 180;
+const REMOVAL_STATUS_MAX_AGE: i64 = 60;
 
 pub(super) struct CommandThrottle {
     limit: usize,
@@ -167,6 +168,31 @@ impl Dispatcher {
         }
     }
 
+    pub(super) fn can_collect_status(&self, chat: i64, at: i64) -> bool {
+        // getChat only returns the current status. Allow five seconds of clock skew.
+        at > 0
+            && (-5..=REMOVAL_STATUS_MAX_AGE).contains(&self.clock.unix_seconds().saturating_sub(at))
+            && crate::status::scanning(&self.settings, chat).is_some()
+    }
+
+    // Both callers have verified a named moderator and hold the removed user's lock.
+    pub(super) async fn collect_removed_status(&self, chat: i64, user: i64, at: i64) {
+        let Ok(member) = self.db.get_member(chat, user).await else {
+            return;
+        };
+        if user == self.bot.id || member.and_then(|m| m.joined_at).is_some_and(|join| join > at) {
+            return;
+        }
+        let Ok(Ok(profile)) = tokio::time::timeout(Duration::from_secs(3), self.bot.profile_chat(user)).await else {
+            return;
+        };
+        if let Some(emoji) = crate::status::emoji(&profile, user, self.clock.unix_seconds())
+            && let Err(error) = crate::status::record(&self.db, &self.settings, chat, user, emoji, at).await
+        {
+            tracing::warn!(%error, "could not record removed member's status");
+        }
+    }
+
     pub(super) async fn cmd_kick(&self, message: &Message, args: &str) -> HandlerResult {
         if !self.command_allowed(message) {
             return Ok(());
@@ -274,6 +300,7 @@ impl Dispatcher {
             } else {
                 None
             };
+            let requested_at = self.clock.unix_seconds();
             // Zero attributes an anonymous moderator's ban without a user identity.
             if !self
                 .ban_member_and_freeze(chat_id, &target, Some(learning_actor), admin_kick)
@@ -282,6 +309,16 @@ impl Dispatcher {
                 drop(guard);
                 self.reply_temp(message, catalog.kick_failed, REPLY_TTL).await;
                 return Ok(());
+            }
+            if admin_kick
+                && message.chat.kind == "supergroup"
+                && message.sender_chat.is_none()
+                && actor.is_some_and(|actor| actor.raw["is_bot"] == false)
+                && !target.is_bot
+                && present.is_some_and(|member| member.user.raw["is_bot"] == false)
+                && self.can_collect_status(chat_id, message.date)
+            {
+                self.collect_removed_status(chat_id, target.id, requested_at).await;
             }
             let purge = self.messages_to_purge(chat_id, target.id, anchor).await?;
             self.db.clear_failures(chat_id, target.id).await?;

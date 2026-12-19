@@ -13,7 +13,9 @@ pub(crate) fn is_command(text: &str) -> bool {
         return false;
     };
     let name = token.split_once('@').map_or(token, |(name, _)| name);
-    name.eq_ignore_ascii_case("/teach") || name.eq_ignore_ascii_case("/blacklist")
+    ["/teach", "/blacklist", "/teachall", "/teachstatus"]
+        .iter()
+        .any(|cmd| name.eq_ignore_ascii_case(cmd))
 }
 
 pub(super) fn reason(hit: Hit) -> &'static str {

@@ -126,9 +126,9 @@ async fn assert_gate(fixture: &Fixture) {
     assert!(fixture.db.ban_record(CHAT, SENDER).await.unwrap().is_none());
 }
 
-async fn manual_gate(command: &str) -> Fixture {
+async fn manual_gate(mode: &str, command: &str) -> Fixture {
     let fixture = Fixture::open_with(
-        "enforce",
+        mode,
         true,
         &[
             ("ALLOWED_CHAT_IDS", "-100123,-100321,-100456,-100789,-100999"),
@@ -143,6 +143,208 @@ async fn manual_gate(command: &str) -> Fixture {
     fixture
 }
 
+fn queue_status(fixture: &Fixture, emoji: &str, bio: &str) {
+    fixture.api.wire.push_result(
+        "getChat",
+        Ok(json!({"id":SENDER,"type":"private","emoji_status_custom_emoji_id":emoji,"bio":bio})),
+    );
+}
+
+fn sender_lookups(fixture: &Fixture) -> usize {
+    fixture
+        .calls("getChat")
+        .iter()
+        .filter(|body| body["chat_id"] == SENDER)
+        .count()
+}
+
+#[tokio::test]
+async fn status_only_reviews_empty_bios_without_gemini_and_allows_source_moderator_decisions() {
+    for (mode, approve) in [("confirmed", true), ("enforce", false)] {
+        let fixture = manual_gate(mode, "/teachstatus emoji 123456789").await;
+        queue_status(&fixture, "123456789", "");
+        join(&fixture, SENDER).await;
+        let data = review_action(&fixture, approve);
+        let id = fixture.last_sent_id();
+        let card = fixture.card();
+        let text = card["text"].as_str().unwrap();
+        assert!(text.contains("表情符號狀態") && !text.contains("123456789"), "{text}");
+        assert!(fixture.calls("banChatMember").is_empty());
+        assert_eq!(sender_lookups(&fixture), 1);
+        let session = fixture.db.active_session(CHAT, SENDER).await.unwrap().unwrap();
+        assert!(!session.flags.unwrap().contains("123456789"));
+        fixture
+            .dispatch("callback_query", callback(&data, CENTER_ADMIN, CARD_CHAT, id))
+            .await;
+        assert_eq!(sender_lookups(&fixture), 1);
+        queue_status(&fixture, "123456789", "");
+        fixture
+            .dispatch("callback_query", callback(&data, ADMIN, CARD_CHAT, id))
+            .await;
+        assert_eq!(
+            fixture.calls("answerCallbackQuery").last().unwrap()["text"],
+            texts::DONE
+        );
+        assert_eq!(fixture.calls("banChatMember").len(), usize::from(!approve));
+        assert!(fixture.db.active_session(CHAT, SENDER).await.unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn three_native_removals_enable_status_review_until_one_unban() {
+    let fixture = manual_gate("enforce", "/teachstatus list").await;
+    for target in [61, 62, 63] {
+        fixture.api.wire.push_result(
+            "getChat",
+            Ok(json!({"id":target, "type":"private", "emoji_status_custom_emoji_id":"123"})),
+        );
+        fixture
+            .dispatch(
+                "chat_member",
+                json!({
+                    "chat":group(CHAT), "from":user(ADMIN), "date":NOW,
+                    "old_chat_member":{"status":"member","user":user(target)},
+                    "new_chat_member":{"status":"kicked","until_date":0,"user":user(target)}
+                }),
+            )
+            .await;
+    }
+    queue_status(&fixture, "123", "");
+    join(&fixture, SENDER).await;
+    let card = callback(
+        &review_action(&fixture, false),
+        ADMIN,
+        CARD_CHAT,
+        fixture.last_sent_id(),
+    );
+    assert!(fixture.calls("banChatMember").is_empty());
+    fixture.clock.advance(Duration::from_secs(60));
+    fixture
+        .dispatch(
+            "chat_member",
+            json!({
+                "chat":group(CHAT), "from":user(ADMIN), "date":NOW+60,
+                "old_chat_member":{"status":"kicked","until_date":0,"user":user(61)},
+                "new_chat_member":{"status":"left","user":user(61)}
+            }),
+        )
+        .await;
+    queue_status(&fixture, "123", "");
+    fixture.dispatch("callback_query", card).await;
+    assert_eq!(sender_lookups(&fixture), 1);
+    assert_eq!(
+        fixture.calls("answerCallbackQuery").last().unwrap()["text"],
+        texts::SESSION_GONE
+    );
+    assert!(fixture.calls("banChatMember").is_empty());
+}
+
+#[tokio::test]
+async fn status_review_rechecks_the_exact_rule_and_bot_rights() {
+    let fixture = manual_gate("enforce", "/teachstatus emoji 123").await;
+    queue_status(&fixture, "123", "");
+    join(&fixture, SENDER).await;
+    let data = review_action(&fixture, false);
+    let card = callback(&data, ADMIN, CARD_CHAT, fixture.last_sent_id());
+    queue_status(&fixture, "124", "");
+    fixture.dispatch("callback_query", card.clone()).await;
+    fixture.api.restrict_revoked.lock().unwrap().insert(BOT);
+    queue_status(&fixture, "123", "");
+    fixture.dispatch("callback_query", card.clone()).await;
+    fixture.api.restrict_revoked.lock().unwrap().remove(&BOT);
+    fixture
+        .dispatch(
+            "message",
+            learner::admin_command(302, CENTER_ADMIN, "/teachstatus remove 1"),
+        )
+        .await;
+    let lookups = sender_lookups(&fixture);
+    fixture.dispatch("callback_query", card.clone()).await;
+    assert_eq!(sender_lookups(&fixture), lookups);
+    fixture
+        .dispatch(
+            "message",
+            learner::admin_command(303, CENTER_ADMIN, "/teachstatus emoji 123"),
+        )
+        .await;
+    queue_status(&fixture, "123", "");
+    fixture.dispatch("callback_query", card).await;
+    assert_eq!(sender_lookups(&fixture), lookups + 1);
+    assert!(fixture.calls("banChatMember").is_empty());
+    assert_eq!(
+        fixture.db.active_session(CHAT, SENDER).await.unwrap().unwrap().status,
+        "review"
+    );
+}
+
+#[tokio::test]
+async fn status_never_expands_the_join_scope_or_overrides_bio_safeguards() {
+    for mode in ["off", "shadow"] {
+        let fixture = manual_gate(mode, "/teachstatus emoji 123").await;
+        queue_status(&fixture, "123", "");
+        join(&fixture, SENDER).await;
+        assert_eq!(sender_lookups(&fixture), 0);
+        assert_gate(&fixture).await;
+    }
+    for (bio, ban) in [("@example_seller", true), ("Beware of @example_seller", false)] {
+        let fixture = manual_gate("enforce", "/teachstatus emoji 123").await;
+        fixture
+            .dispatch(
+                "message",
+                learner::admin_command(302, CENTER_ADMIN, "/blacklist @example_seller"),
+            )
+            .await;
+        queue_status(&fixture, "123", bio);
+        join(&fixture, SENDER).await;
+        assert_eq!(fixture.calls("banChatMember").len(), usize::from(ban));
+        if !ban {
+            let card = fixture.card();
+            assert_eq!(card["chat_id"], CARD_CHAT);
+            assert!(card["text"].as_str().unwrap().contains("防詐提醒"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn same_pack_annotates_existing_bio_reviews_only() {
+    for bio in ["", "Beware of @example_seller"] {
+        let fixture = manual_gate("enforce", "/blacklist @example_seller").await;
+        let sticker = |id: &str| json!({"type":"custom_emoji","custom_emoji_id":id,"set_name":"FixturePack"});
+        fixture
+            .api
+            .wire
+            .push_result("getCustomEmojiStickers", Ok(json!([sticker("123")])));
+        fixture.api.wire.push_result(
+            "getStickerSet",
+            Ok(json!({
+                "name":"FixturePack","sticker_type":"custom_emoji","stickers":[sticker("123"),sticker("124")]
+            })),
+        );
+        fixture
+            .dispatch(
+                "message",
+                learner::admin_command(302, CENTER_ADMIN, "/teachstatus emoji 123"),
+            )
+            .await;
+        queue_status(&fixture, "124", bio);
+        join(&fixture, SENDER).await;
+        assert_eq!(sender_lookups(&fixture), 1);
+        assert_eq!(fixture.calls("getStickerSet").len(), 1);
+        assert!(fixture.calls("banChatMember").is_empty());
+        if bio.is_empty() {
+            assert_gate(&fixture).await;
+        } else {
+            let card = fixture.card();
+            assert_eq!(card["chat_id"], CARD_CHAT);
+            let text = card["text"].as_str().unwrap();
+            assert!(
+                text.contains("防詐提醒") && text.contains("同一表情包，僅供參考"),
+                "{text}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn manual_bio_url_checks_the_whole_page_in_a_multi_link_profile_without_a_judge() {
     for (page, hit) in [
@@ -150,7 +352,7 @@ async fn manual_bio_url_checks_the_whole_page_in_a_multi_link_profile_without_a_
         ("https://example.org/offers?a=2", false),
         ("https://example.org/other?a=1", false),
     ] {
-        let fixture = manual_gate("/blacklist https://example.org/offers?a=1").await;
+        let fixture = manual_gate("enforce", "/blacklist https://example.org/offers?a=1").await;
         queue_bio(&fixture, &format!("https://example.com/news {page}"));
         join(&fixture, SENDER).await;
         assert_eq!(fixture.calls("banChatMember").len(), usize::from(hit), "{page}");
@@ -173,7 +375,7 @@ async fn a_teaching_example_or_full_ad_never_enables_bio_lookups_for_an_embedded
         "/teach @example_seller",
         "/blacklist 低價出售 API key，請私訊 @example_seller",
     ] {
-        let fixture = manual_gate(command).await;
+        let fixture = manual_gate("enforce", command).await;
         queue_bio(&fixture, "@example_seller");
         join(&fixture, SENDER).await;
         assert!(!fixture.calls("getChat").iter().any(|body| body["chat_id"] == SENDER));
@@ -188,7 +390,7 @@ async fn a_warning_or_quotation_in_a_bio_must_not_trigger_a_manual_destination_b
         "引用原文：@example_seller",
         "Beware of @example_seller",
     ] {
-        let fixture = manual_gate("/blacklist @example_seller").await;
+        let fixture = manual_gate("enforce", "/blacklist @example_seller").await;
         queue_bio(&fixture, bio);
         join(&fixture, SENDER).await;
         assert!(fixture.calls("banChatMember").is_empty(), "{bio}");
@@ -202,7 +404,7 @@ async fn a_warning_or_quotation_in_a_bio_must_not_trigger_a_manual_destination_b
 #[tokio::test]
 async fn manual_bio_checks_respect_known_members_own_aliases_and_builtin_exemptions() {
     for handle in ["fixture_friend", "example_owner", "botfather"] {
-        let fixture = manual_gate(&format!("/blacklist @{handle}")).await;
+        let fixture = manual_gate("enforce", &format!("/blacklist @{handle}")).await;
         fixture
             .db
             .record_join(CHAT, 61, NOW - 60, "join", Some("fixture_friend"), "Friend")
@@ -218,7 +420,7 @@ async fn manual_bio_checks_respect_known_members_own_aliases_and_builtin_exempti
 
 #[tokio::test]
 async fn withdrawing_a_manual_bio_match_during_live_checks_preserves_pow() {
-    let fixture = manual_gate("/blacklist @example_seller").await;
+    let fixture = manual_gate("enforce", "/blacklist @example_seller").await;
     queue_bio(&fixture, "@example_seller");
     let (entered, waiting) = tokio::sync::oneshot::channel();
     let (release, paused) = tokio::sync::oneshot::channel();

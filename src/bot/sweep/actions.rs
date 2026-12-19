@@ -4,7 +4,7 @@ use tokio::time::{Instant, timeout};
 
 use crate::config::ModerationMode;
 use crate::db::probe::PROBE_KICK_SECONDS;
-use crate::db::sweep_state::{SweepAction, SweepCandidate, SweepTargetResult};
+use crate::db::sweep_state::{SWEEP_TTL, SweepAction, SweepCandidate, SweepTargetResult};
 use crate::learner_features::Event;
 use crate::tg::TgError;
 
@@ -33,6 +33,8 @@ impl Dispatcher {
             || user == self.bot.id
             || !self.settings.chat_allowed(chat)
             || self.settings.moderation_mode_for(chat) == ModerationMode::Off
+            || candidate.nomination.is_some()
+                && (self.settings.is_profile_attribution_test_chat(chat) || !self.is_review_owner(actor, true).await)
             || !self.sweep_target_is_current(batch, chat, created_at, candidate).await
             || !matches!(
                 timeout(LOOKUP_TIMEOUT, self.has_current_moderation_rights(chat, actor)).await,
@@ -110,6 +112,21 @@ impl Dispatcher {
         candidate: &SweepCandidate,
     ) -> bool {
         let user = candidate.user_id;
+        if candidate.nomination.is_some() {
+            let now = self.clock.unix_seconds();
+            return now < created_at.saturating_add(SWEEP_TTL)
+                && !self.verifier.is_joining(chat, user)
+                && self
+                    .db
+                    .nominated_member_eligible(chat, user, now)
+                    .await
+                    .is_ok_and(|eligible| eligible)
+                && self
+                    .db
+                    .sweep_target_generation_is_current(batch, user)
+                    .await
+                    .is_ok_and(|current| current);
+        }
         !self.verifier.is_joining(chat, user)
             && self
                 .db

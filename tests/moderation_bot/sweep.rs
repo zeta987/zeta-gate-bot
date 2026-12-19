@@ -375,3 +375,83 @@ async fn sweep_kick_needs_a_trusted_date_and_applies_only_a_sixty_second_ban() {
         assert!(fixture.db.ban_record(CHAT, target).await.unwrap().is_none());
     }
 }
+
+#[tokio::test]
+async fn nominated_sweep_rechecks_the_owner_and_each_selected_member() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("nominations.db");
+    let f = Fixture::open_at("confirmed", true, &[], &database).await;
+    f.db.note_chat(CHAT, "Example Group", NOW).await.unwrap();
+    // Load an already-bound maintenance card, independently of the command-driven scanner.
+    let db = rusqlite::Connection::open(&database).unwrap();
+    db.execute(
+        "INSERT INTO member_sweeps(source_chat_id,actor_id,card_chat_id,card_message_id,created_at,expires_at)
+         VALUES(?,?,?,101,?,?)",
+        [CHAT, ADMIN, CARD_CHAT, NOW, NOW + 900],
+    )
+    .unwrap();
+    let id = db.last_insert_rowid();
+    for (index, user) in [APPROVED_TARGET, BANNED_TARGET, UNCERTAIN_TARGET]
+        .into_iter()
+        .enumerate()
+    {
+        f.db.record_seen(CHAT, user, None, "Alice", NOW).await.unwrap();
+        db.execute(
+            "INSERT INTO member_sweep_entries(sweep_id,position,user_id,name,generation,score,reasons)
+             VALUES(?,?,?,'Alice',0,0,0)",
+            [id, index as i64, user],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO member_sweep_nominations(sweep_id,user_id,tier,ordinal) VALUES(?,?,'A',?)",
+            [id, user, index as i64 + 1],
+        )
+        .unwrap();
+    }
+    let all = format!("sw:{id}:0:n:all");
+    f.enable_review_owner(CENTER_ADMIN);
+    f.dispatch("callback_query", callback(&all, ADMIN, CARD_CHAT, 101))
+        .await;
+    f.enable_review_owner(ADMIN);
+    for (data, actor, card) in [
+        (format!("sw:{id}:0:all"), ADMIN, 101),
+        (all.clone(), CENTER_ADMIN, 101),
+        (all.clone(), ADMIN, 102),
+    ] {
+        f.dispatch("callback_query", callback(&data, actor, CARD_CHAT, card))
+            .await;
+    }
+    assert!(f.calls("editMessageText").is_empty());
+    f.dispatch("callback_query", callback(&all, ADMIN, CARD_CHAT, 101))
+        .await;
+    let edit = f.calls("editMessageText").pop().unwrap();
+    assert!(edit["text"].as_str().unwrap().contains("A 優先 · 人工提名，未裁定"));
+    let ban = Fixture::callback_data(&edit, ":ban");
+    assert_eq!(ban, format!("sw:{id}:1:n:ban"));
+    f.dispatch(
+        "callback_query",
+        callback(&format!("sw:{id}:0:n:ban"), ADMIN, CARD_CHAT, 101),
+    )
+    .await;
+    f.enable_review_owner(CENTER_ADMIN);
+    f.dispatch("callback_query", callback(&ban, ADMIN, CARD_CHAT, 101))
+        .await;
+    assert!(f.calls("banChatMember").is_empty());
+
+    f.enable_review_owner(ADMIN);
+    f.db.approve_member(CHAT, APPROVED_TARGET).await.unwrap();
+    f.api.admins.lock().unwrap().insert(UNCERTAIN_TARGET);
+    f.dispatch("callback_query", callback(&ban, ADMIN, CARD_CHAT, 101))
+        .await;
+    wait_for_call(&f, "editMessageText", |edit| {
+        edit["text"]
+            .as_str()
+            .is_some_and(|body| body.matches("已略過").count() == 2 && body.contains("已處置"))
+    })
+    .await;
+    f.dispatch("callback_query", callback(&ban, ADMIN, CARD_CHAT, 101))
+        .await;
+    let bans = f.calls("banChatMember");
+    assert_eq!(bans.len(), 1);
+    assert_eq!(bans[0]["user_id"], BANNED_TARGET);
+}

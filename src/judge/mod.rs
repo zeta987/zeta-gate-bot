@@ -32,6 +32,8 @@ pub struct KickContext {
     pub reply_target: bool,
     pub edited_within_60s: bool,
     pub trusted_edit_pattern: bool,
+    /// The selected bio matched an active owner sample. The sample and its ID stay local.
+    pub owner_copy_match: bool,
 }
 
 /// Additional context for a single Gemini assessment. The opaque, chat-specific scope

@@ -6,10 +6,11 @@ use super::{
 use crate::kick_history::Version;
 use crate::learner_features::hashed;
 use crate::moderation::BAN_FLOOR;
-use crate::teaching::INDEPENDENT_FLOOR;
+use crate::teaching::{Format, INDEPENDENT_FLOOR};
 
 const JOB_SECONDS: i64 = 120;
 const MATCH_FLOOR: f32 = 0.60;
+const COPY_REVIEW_CEILING: f32 = BAN_FLOOR - 0.001;
 
 // Persisted in kick_teaching_sources. Higher tiers take precedence over later weaker observations.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -84,11 +85,19 @@ pub(super) fn withdraw(conn: &Connection, scope: &str, admin: i64, identity: &st
     }
     let anchors = owner_anchors(conn, scope)?;
     for (candidate, id, identity) in dependent {
-        if !anchors.iter().any(|anchor| anchor.corroborates(&candidate)) {
-            conn.execute(
-                "DELETE FROM kick_teaching_sources WHERE sample_id=? AND source_tier=?",
-                params![id, SourceTier::Matched as i64],
-            )?;
+        // A template source is bound to one specific owner row. An ordinary
+        // matched source can still rely on any qualifying same-route anchor.
+        let matched = anchors.iter().any(|anchor| anchor.corroborates(&candidate));
+        if conn.execute(
+            "DELETE FROM kick_teaching_sources WHERE sample_id=?1 AND source_tier=?2 AND (
+                (copy_anchor IS NULL AND NOT ?3) OR
+                (copy_anchor IS NOT NULL AND NOT EXISTS (
+                    SELECT 1 FROM teaching_samples WHERE scope=?4 AND id=copy_anchor AND command_id>0
+                    AND (mode='blacklist' OR (mode='teach' AND score BETWEEN ?5 AND 1))
+                )))",
+            params![id, SourceTier::Matched as i64, matched, scope, BAN_FLOOR],
+        )? != 0
+        {
             reconcile_sample(conn, id)?;
             // A removed anchor must not revive its dependants via a delayed
             // weak result. Independent high-confidence decisions still stand.
@@ -248,7 +257,7 @@ impl Db {
         if !(BAN_FLOOR..=1.0).contains(&score) {
             return Ok(false);
         }
-        self.save_kick_sample(scope, job, signature, (SourceTier::Strong, score), now, version)
+        self.save_kick_sample(scope, job, signature, (SourceTier::Strong, score, None), now, version)
             .await
     }
 
@@ -264,7 +273,7 @@ impl Db {
         if !(MATCH_FLOOR..BAN_FLOOR).contains(&score) {
             return Ok(false);
         }
-        self.save_kick_sample(scope, job, signature, (SourceTier::Matched, score), now, version)
+        self.save_kick_sample(scope, job, signature, (SourceTier::Matched, score, None), now, version)
             .await
     }
 
@@ -277,12 +286,43 @@ impl Db {
         now: i64,
         version: Option<Version>,
     ) -> Result<bool, DbError> {
-        if !(INDEPENDENT_FLOOR..BAN_FLOOR).contains(&score) || signature.format == crate::teaching::Format::Destination
-        {
+        if !(INDEPENDENT_FLOOR..BAN_FLOOR).contains(&score) || signature.format == Format::Destination {
             return Ok(false);
         }
-        self.save_kick_sample(scope, job, signature, (SourceTier::Independent, score), now, version)
-            .await
+        self.save_kick_sample(
+            scope,
+            job,
+            signature,
+            (SourceTier::Independent, score, None),
+            now,
+            version,
+        )
+        .await
+    }
+
+    /// The caller checked the bio's commercial offer and route. A template
+    /// match can only support review of the complete text.
+    pub(crate) async fn save_copy_teaching(
+        &self,
+        scope: &Scope,
+        job: KickJob,
+        signature: Signature,
+        score: f32,
+        now: i64,
+        owner_sample_id: i64,
+    ) -> Result<bool, DbError> {
+        if !(INDEPENDENT_FLOOR..=1.0).contains(&score) || signature.format != Format::Text {
+            return Ok(false);
+        }
+        self.save_kick_sample(
+            scope,
+            job,
+            signature,
+            (SourceTier::Matched, score, Some(owner_sample_id)),
+            now,
+            None,
+        )
+        .await
     }
 
     async fn save_kick_sample(
@@ -290,7 +330,7 @@ impl Db {
         scope: &Scope,
         job: KickJob,
         signature: Signature,
-        (tier, score): (SourceTier, f32),
+        (tier, score, copy_anchor): (SourceTier, f32, Option<i64>),
         now: i64,
         version: Option<Version>,
     ) -> Result<bool, DbError> {
@@ -303,6 +343,22 @@ impl Db {
                 };
                 let modes: &[Mode] = if tier == SourceTier::Strong {
                     &[Mode::Blacklist, Mode::Teach]
+                } else if let Some(owner) = copy_anchor {
+                    let anchor = conn.query_row(
+                        "SELECT signature FROM teaching_samples WHERE scope=? AND id=? AND command_id>0
+                         AND (mode='blacklist' OR (mode='teach' AND score BETWEEN ? AND 1))",
+                        params![pool, owner, BAN_FLOOR],
+                        self::signature,
+                    ).optional()?;
+                    // Legacy owner rows lack the template digest. Only an exact
+                    // identity can bridge that gap, never a changed destination.
+                    if !anchor.is_some_and(|anchor| {
+                        anchor.same_template(&signature)
+                            || anchor.template.is_none() && signature.has_active_template() && anchor.same_material(&signature)
+                    }) {
+                        return Ok(false);
+                    }
+                    &[Mode::Teach]
                 } else {
                     let anchors = owner_anchors(conn, pool)?;
                     let matched = anchors.iter().any(|anchor| anchor.corroborates(&signature));
@@ -345,21 +401,26 @@ impl Db {
                     if !primary.belongs_to(job.chat, job.user) || !primary.current() {
                         return Ok(false);
                     }
-                    rapid && signature.format != crate::teaching::Format::Destination
+                    rapid && signature.format != Format::Destination
                 } else {
                     false
                 };
+                // Keep the raw verdict for audit only. Even a previous binary
+                // recomputing max(score) must see a review-only contribution.
+                let copy_score = copy_anchor.map(|_| score);
+                let score = if copy_anchor.is_some() { score.min(COPY_REVIEW_CEILING) } else { score };
                 let mut added = false;
                 for &mode in modes {
                     let rating = (mode == Mode::Teach).then_some(score);
                     let (id, _) = upsert_sample(conn, pool, mode, 0, now, &signature, rating)?;
                     if conn.execute(
-                        "INSERT INTO kick_teaching_sources(sample_id,account,at,score,source_tier,rapid_edit)
-                         SELECT id,?,?,?,?,? FROM teaching_samples WHERE id=? AND command_id=0
+                        "INSERT INTO kick_teaching_sources(sample_id,account,at,score,source_tier,rapid_edit,copy_anchor,copy_score)
+                         SELECT id,?,?,?,?,?,?,? FROM teaching_samples WHERE id=? AND command_id=0
                          ON CONFLICT(sample_id,account) DO UPDATE SET
-                             at=excluded.at,score=excluded.score,source_tier=excluded.source_tier,rapid_edit=excluded.rapid_edit
+                             at=excluded.at,score=excluded.score,source_tier=excluded.source_tier,rapid_edit=excluded.rapid_edit,
+                             copy_anchor=excluded.copy_anchor,copy_score=excluded.copy_score
                          WHERE excluded.at>=at AND (excluded.source_tier,excluded.at)>(source_tier,at)",
-                        params![account, job.at, score, tier as i64, rapid_edit, id],
+                        params![account, job.at, score, tier as i64, rapid_edit, copy_anchor, copy_score, id],
                     )? != 0
                     {
                         added = true;
@@ -520,6 +581,222 @@ mod tests {
             .map(|row| (row.id, row.score.unwrap()))
     }
 
+    fn bio(route: &str) -> Signature {
+        Signature::build(
+            b"test",
+            &Authored {
+                text: format!("招募兼職每天三百元 {route}"),
+                ..Authored::default()
+            },
+            None,
+            None,
+        )
+        .unwrap()
+    }
+
+    async fn owner_bio(db: &Db, pool: &Scope, command: i64, mode: Mode, score: Option<f32>) -> i64 {
+        db.teaching_change()
+            .await
+            .save_teaching(pool, mode, command, 90, bio("https://example.com/one"), score)
+            .await
+            .unwrap()
+            .unwrap()
+            .0
+    }
+
+    async fn save_copy(db: &Db, job: KickJob, score: f32, owner: i64) -> bool {
+        db.save_copy_teaching(&scope(), job, bio("https://example.org/two"), score, job.at + 1, owner)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn template_copy_requires_a_current_owner_row_in_the_same_pool() {
+        let db = Db::open(":memory:").await.unwrap();
+        let job = begin(&db, A, 42, 100).await;
+        let other = Scope {
+            admin: -100888,
+            ..scope()
+        };
+        let foreign = owner_bio(&db, &other, 1, Mode::Blacklist, None).await;
+        let weak = owner_bio(&db, &scope(), 2, Mode::Teach, Some(0.979)).await;
+        let unrelated = anchor(&db, Mode::Blacklist, 3, None).await;
+        let owner = owner_bio(&db, &scope(), 4, Mode::Blacklist, None).await;
+        for invalid in [foreign, weak, unrelated, 0] {
+            assert!(!save_copy(&db, job, 1.0, invalid).await);
+        }
+        for score in [0.849, 1.01, f32::NAN, f32::INFINITY] {
+            assert!(!save_copy(&db, job, score, owner).await);
+        }
+        assert!(
+            !db.save_copy_teaching(&scope(), job, bio("@example_seller"), 1.0, 101, owner)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !db.save_copy_teaching(&scope(), job, bio("https://example.org/two"), 1.0, 220, owner)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !db.save_copy_teaching(&scope(), job, bio("https://example.com/one"), 1.0, 101, owner)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            db.manual_teaching_state(&scope(), &bio("https://example.com/one").identity())
+                .await
+                .unwrap(),
+            (Some(owner), Some(weak), Some(0.979))
+        );
+        assert!(automatic_teach(&db).await.is_none());
+        assert!(save_copy(&db, job, 0.85, owner).await);
+        let (auto, score) = automatic_teach(&db).await.unwrap();
+        assert_eq!(score, 0.85);
+        assert!(!save_copy(&db, job, 1.0, owner).await);
+        assert!(!save_copy(&db, begin(&db, B, 43, 102).await, 1.0, auto).await);
+        release(&db, A, 42, 103).await;
+        assert!(!save_copy(&db, job, 1.0, owner).await);
+        assert!(automatic_teach(&db).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_legacy_owner_can_support_only_an_exact_copy_with_a_current_template() {
+        let db = Db::open(":memory:").await.unwrap();
+        let job = begin(&db, A, 42, 100).await;
+        let current = bio("https://example.com/one");
+        assert!(current.template.is_some());
+        let mut legacy = current.clone();
+        legacy.template = None;
+        let (owner, _) = db
+            .teaching_change()
+            .await
+            .save_teaching(&scope(), Mode::Blacklist, 1, 90, legacy.clone(), None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!save_copy(&db, job, 1.0, owner).await);
+        assert!(
+            !db.save_copy_teaching(&scope(), job, legacy, 1.0, 101, owner)
+                .await
+                .unwrap()
+        );
+        assert!(
+            db.save_copy_teaching(&scope(), job, current, 1.0, 101, owner)
+                .await
+                .unwrap()
+        );
+        let (_, score) = automatic_teach(&db).await.unwrap();
+        assert!(score < BAN_FLOOR);
+        assert!(
+            db.teaching_change()
+                .await
+                .remove_teaching(&scope(), Mode::Blacklist, owner, 2)
+                .await
+                .unwrap()
+        );
+        assert!(db.teaching_samples(&scope()).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn template_source_keeps_its_verdict_but_cannot_enable_a_ban_after_strong_source_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("copy.sqlite");
+        let db = Db::open(&path).await.unwrap();
+        let settings = ban_settings();
+        let owner = owner_bio(&db, &scope(), 1, Mode::Teach, Some(0.98)).await;
+        let job = begin(&db, A, 42, 100).await;
+        assert!(save_copy(&db, job, 1.0, owner).await);
+        let (id, score) = automatic_teach(&db).await.unwrap();
+        assert!(score < BAN_FLOOR);
+        assert_eq!(db.teaching_samples(&scope()).await.unwrap().len(), 2);
+        db.call(move |conn| {
+            let row = conn.query_row(
+                "SELECT score,source_tier,copy_anchor,copy_score FROM kick_teaching_sources WHERE sample_id=?",
+                [id],
+                |r| {
+                    Ok((
+                        r.get::<_, f32>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, f32>(3)?,
+                    ))
+                },
+            )?;
+            assert_eq!(row, (score, 0, owner, 1.0));
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let strong = begin(&db, B, 43, 102).await;
+        assert!(
+            db.save_kick_teaching(&scope(), strong, bio("https://example.org/two"), 0.99, 103, None)
+                .await
+                .unwrap()
+        );
+        {
+            let _guard = db.teaching_guard.read().await;
+            assert!(db.teaching_ban_active(&settings, A, id).await);
+        }
+        release(&db, B, 43, 104).await;
+        db.close().await.unwrap();
+        let db = Db::open(&path).await.unwrap();
+        assert_eq!(automatic_teach(&db).await, Some((id, score)));
+        {
+            let _guard = db.teaching_guard.read().await;
+            assert!(!db.teaching_ban_active(&settings, A, id).await);
+        }
+        let pending = begin(&db, B, 44, 105).await;
+        assert!(
+            db.teaching_change()
+                .await
+                .remove_teaching(&scope(), Mode::Teach, owner, 2)
+                .await
+                .unwrap()
+        );
+        assert!(db.teaching_samples(&scope()).await.unwrap().is_empty());
+        let replacement = owner_bio(&db, &scope(), 3, Mode::Teach, Some(1.0)).await;
+        assert!(!save_copy(&db, pending, 1.0, owner).await);
+        assert!(!save_copy(&db, pending, 1.0, replacement).await);
+        assert!(save_copy(&db, begin(&db, B, 44, 110).await, 1.0, replacement).await);
+    }
+
+    #[tokio::test]
+    async fn removing_a_specific_copy_anchor_preserves_other_anchors_and_independent_sources() {
+        let db = Db::open(":memory:").await.unwrap();
+        let independent = begin(&db, A, 42, 100).await;
+        let post = bio("https://example.org/two");
+        assert!(
+            db.save_independent_teaching(&scope(), independent, post, 0.88, 101, None)
+                .await
+                .unwrap()
+        );
+        let blacklist = owner_bio(&db, &scope(), 1, Mode::Blacklist, None).await;
+        let teach = owner_bio(&db, &scope(), 2, Mode::Teach, Some(0.98)).await;
+        assert!(!save_copy(&db, begin(&db, A, 42, 102).await, 1.0, blacklist).await);
+        assert!(save_copy(&db, begin(&db, A, 43, 103).await, 1.0, blacklist).await);
+        assert!(save_copy(&db, begin(&db, B, 44, 104).await, 0.92, teach).await);
+        let (id, _) = automatic_teach(&db).await.unwrap();
+        assert!(
+            db.teaching_change()
+                .await
+                .remove_teaching(&scope(), Mode::Blacklist, blacklist, 3)
+                .await
+                .unwrap()
+        );
+        assert_eq!(automatic_teach(&db).await, Some((id, 0.92)));
+        assert!(
+            db.teaching_change()
+                .await
+                .remove_teaching_pair(&scope(), teach, 4)
+                .await
+                .unwrap()
+        );
+        assert_eq!(automatic_teach(&db).await, Some((id, 0.88)));
+        release(&db, A, 42, 107).await;
+        assert!(db.teaching_samples(&scope()).await.unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn independent_teaching_has_its_own_threshold_and_never_adds_a_destination_or_blacklist() {
         let db = Db::open(":memory:").await.unwrap();
@@ -649,9 +926,21 @@ mod tests {
         )
         .unwrap();
         crate::db::migrate::apply(&mut conn).unwrap();
-        conn.execute("INSERT INTO kick_teaching_sources VALUES (1,'d',103,0.87,1,1)", [])
-            .unwrap();
+        conn.execute(
+            "INSERT INTO kick_teaching_sources(sample_id,account,at,score,source_tier,rapid_edit)
+             VALUES (1,'d',103,0.87,1,1)",
+            [],
+        )
+        .unwrap();
         crate::db::migrate::apply(&mut conn).unwrap();
+        let copies: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM kick_teaching_sources WHERE copy_anchor IS NOT NULL OR copy_score IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(copies, 0);
         let rows = conn
             .prepare("SELECT at,source_tier,rapid_edit FROM kick_teaching_sources ORDER BY at")
             .unwrap()
@@ -738,10 +1027,8 @@ mod tests {
         assert!(!matched(&db, job, 0.97).await);
     }
 
-    #[tokio::test]
-    async fn withdrawing_the_last_strong_source_downgrades_the_same_id_before_enforcement() {
-        let db = Db::open(":memory:").await.unwrap();
-        let settings = Settings::from_pairs([
+    fn ban_settings() -> Settings {
+        Settings::from_pairs([
             ("BOT_TOKEN", "123456:replace-me"),
             ("PUBLIC_BASE_URL", "https://example.com"),
             ("CAP_ADMIN_KEY", "replace-me-with-a-long-random-key"),
@@ -753,7 +1040,13 @@ mod tests {
             ("LLM_PROVIDER", "gemini"),
             ("LLM_BAN_CHAT_IDS", "-100111"),
         ])
-        .unwrap();
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn withdrawing_the_last_strong_source_downgrades_the_same_id_before_enforcement() {
+        let db = Db::open(":memory:").await.unwrap();
+        let settings = ban_settings();
         assert_eq!(scope().key(), Scope::source(&settings, A).unwrap().key());
         anchor(&db, Mode::Teach, 1, Some(0.98)).await;
         assert!(matched(&db, begin(&db, B, 44, 100).await, 0.63).await);

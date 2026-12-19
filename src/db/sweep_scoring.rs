@@ -154,6 +154,49 @@ SELECT EXISTS (
     SELECT 1 FROM learner_unbans u WHERE u.chat_id=?1 AND u.user_id=?2 AND u.updated_at>=?3
 )";
 
+/// A nomination carries no score. Reuse the same roster filters, including the current
+/// episode's admin flag, and honor clearances that predate this particular card.
+pub(super) fn nominated_member(
+    conn: &Connection,
+    chat: i64,
+    user: i64,
+    now: i64,
+) -> rusqlite::Result<Option<(Option<i64>, i64)>> {
+    let cleared: bool = conn
+        .prepare_cached(CLEARANCE)?
+        .query_row(params![chat, user, 0], |row| row.get(0))?;
+    if cleared {
+        return Ok(None);
+    }
+    let protected: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM member_meta WHERE chat_id=?1 AND user_id=?2
+             AND (join_rule_veteran OR passed_direct OR first_seen<=?3))
+          OR EXISTS (SELECT 1 FROM learner_passer_history WHERE chat_id=?1 AND user_id=?2)
+          OR EXISTS (SELECT 1 FROM join_rule_exemptions WHERE chat_id=?1 AND user_id=?2 AND until>?4)
+          OR EXISTS (SELECT 1 FROM sessions WHERE chat_id=?1 AND user_id=?2 AND status IN ('passed','admitted'))",
+        params![chat, user, now.saturating_sub(TRUST_AGE), now],
+        |row| row.get(0),
+    )?;
+    if protected {
+        return Ok(None);
+    }
+    let mut stmt = conn.prepare_cached(ROSTER)?;
+    let mut rows = stmt.query(params![
+        chat,
+        now,
+        user.saturating_sub(1),
+        1,
+        now.saturating_sub(TRUST_AGE),
+        BIO_DEST,
+        CHANNEL_DEST
+    ])?;
+    let Some(row) = rows.next()? else { return Ok(None) };
+    if row.get::<_, i64>(0)? != user || !row.get::<_, bool>(2)? {
+        return Ok(None);
+    }
+    Ok(Some((row.get(1)?, row.get(11)?)))
+}
+
 fn avatar_match(conn: &Connection, chat: i64, user: i64, digest: &str, now: i64) -> rusqlite::Result<bool> {
     conn.prepare_cached(
         "SELECT count(*)=2 FROM (
@@ -286,6 +329,37 @@ mod tests {
 
     const CHAT: i64 = -100;
     const NOW: i64 = 40 * DAY;
+
+    #[tokio::test]
+    async fn nominations_respect_history_before_the_card_even_without_a_join_date() {
+        let db = Db::open(":memory:").await.unwrap();
+        db.call(|conn| {
+            for user in 1..=10 {
+                conn.execute(
+                    "INSERT INTO members(chat_id,user_id,source,updated_at) VALUES(?1,?2,'seen',?3)",
+                    params![CHAT, user, NOW],
+                )?;
+            }
+            conn.execute_batch(
+                "INSERT INTO member_meta(chat_id,user_id,clean_msgs,approved,join_rule_veteran,passed_direct,first_seen)
+                 VALUES (-100,1,3,0,0,0,NULL),(-100,2,0,1,0,0,NULL),(-100,3,0,0,1,0,NULL),
+                        (-100,4,0,0,0,1,NULL),(-100,5,0,0,0,0,1);
+                 INSERT INTO sessions(sid,kind,chat_id,user_id,status,created_at,expires_at,decided_at)
+                 VALUES ('pending','direct',-100,6,'pending',10,30,NULL),
+                        ('admitted','classic',-100,7,'admitted',10,30,20);
+                 INSERT INTO learner_passer_history(chat_id,user_id,created_at,decided_at,has_session_risk)
+                 VALUES(-100,8,10,20,0);
+                 UPDATE members SET source='left' WHERE user_id=9;",
+            )?;
+            for user in 1..=9 {
+                assert_eq!(nominated_member(conn, CHAT, user, NOW)?, None, "user {user}");
+            }
+            assert_eq!(nominated_member(conn, CHAT, 10, NOW)?, Some((None, 0)));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
 
     #[test]
     fn names_and_unconfirmed_destinations_are_supporting_signals() {

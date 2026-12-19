@@ -140,6 +140,8 @@ pub(crate) fn candidate(prepared: &Prepared, registry: &RegistrySnapshot) -> Opt
 
 pub(crate) struct KickCandidate {
     pub(crate) can_learn: bool,
+    /// Requires a separate, current owner match and never authorizes a blacklist.
+    pub(crate) paid_image_request: bool,
     /// Independent seller evidence for the kick-only, review-only threshold.
     pub(crate) independent_offer: bool,
     // Only the original, stricter single-address candidate may supply an independent target.
@@ -195,6 +197,30 @@ static SENSITIVE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)密码|验证码|口令|助记词|私钥|银行卡|身份证|护照|(?:password|secret|token|otp)\b|\bsk-|(?:api[ _-]?key)\s*[:=]|\b(?:tel|sms|mailto|tg):").unwrap()
 });
 
+// A bounded price and a request for images are separate signals. Unlike the
+// fixed vocabulary, their literal matches must never enter the model input.
+static IMAGE_RATE: LazyLock<Regex> = LazyLock::new(|| {
+    let formal = r"[壹贰貳叁参參肆伍陆陸柒捌玖拾][零壹贰貳叁参參肆伍陆陸柒捌玖拾佰仟万]{0,8}";
+    let amount = format!(r"(?:[1-9][0-9]{{0,3}}|[一二三四五六七八九十][零一二三四五六七八九十百千万]{{0,8}}|{formal})");
+    let unit = r"(?:每(?:一|壹)?张|单张|一张|壹张|每幅|一幅|每图|按张)";
+    let currency = r"(?:元|圆|块|台币|人民币|美金|美元|美刀|u\b)";
+    let price = format!(r"(?:{amount}\s*{currency}|{formal}[拾佰仟万])");
+    Regex::new(&format!(
+        r"{unit}\s*(?:图|照片)?\s*(?:出价|报价|价格|稿酬|酬金|给|付|收|价)?\s*[:：]?\s*{price}|{price}\s*(?:{unit}|[/／]\s*张)"
+    )).unwrap()
+});
+static IMAGE_REQUEST: LazyLock<Regex> = LazyLock::new(|| {
+    let quality = r"(?:高清|高画质|高质量|高分辨率|高解析度|高像素|超清|清晰)";
+    let image = r"(?:图片|照片|相片|原图|图像|大图|图|照)";
+    // Elliptical requests omit the image noun. Require both a quality condition
+    // and an invitation, so a description such as “画质好的来源” is insufficient.
+    let condition = r"(?:像素|画质|清晰度|解析度|分辨率)\s*(?:够)?(?:高|好)";
+    let invitation = r"(?:来|来?(?:找我|私[讯信]我?|联[系络]我))(?:$|[\s,。!、…])";
+    Regex::new(&format!(
+        r"(?:征集|求|需|须|要|只收|收|请发|请提供|要求)\s*{quality}\s*的?{image}|{image}\s*(?:必须|要求|需要|需|须|要|限)\s*{quality}|{condition}[\s,、→]*(?:符合(?:条件|要求|标准)?|合格)?(?:的|者)[\s,、]*(?:请|就|可以)?{invitation}"
+    )).unwrap()
+});
+
 fn kick_parts(prepared: &Prepared) -> Option<Vec<(String, Option<&'static str>)>> {
     // Match every visible route, preserving its position, without ever including
     // the handle, invite, or an arbitrary URL in the assessment.
@@ -247,11 +273,11 @@ pub(crate) fn redact_kick_bio(prepared: &Prepared) -> String {
     });
     static DISPLAY: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(&format!(concat!(
-            r"{}|禁止|请勿|不会|不是卖家|不是|没有|不卖|不提供|非广告|已下单|已购买|等待收货|等候收货|取货通知",
+            r"(?P<image_rate>{})|(?P<image_request>{})|{}|禁止|请勿|不会|不是卖家|不是|没有|不卖|不提供|非广告|已下单|已购买|等待收货|等候收货|取货通知",
             r"|{}|询问|哪里|什么|怎么|请教|吗|求助|聊天|讨论|闲聊|交流|分享|学习|你好|兴趣|日常",
             r"|提供服务|接单|代购|代办|代理|销售|租售|报价|优惠|加我|洽询",
             r"|(?-u:\b(?:hi|hello|chat|discussion|sharing|how|what|where|buy|sell|selling|services?|contact|dm|no|not|warning|scam)\b)|\?",
-        ), KICK_TERMS.as_str(), NON_OFFER.as_str())).unwrap()
+        ), IMAGE_RATE.as_str(), IMAGE_REQUEST.as_str(), KICK_TERMS.as_str(), NON_OFFER.as_str())).unwrap()
     });
     if prepared.carrier.is_some() || SENSITIVE.is_match(&prepared.norm) {
         return OMITTED.into();
@@ -265,7 +291,16 @@ pub(crate) fn redact_kick_bio(prepared: &Prepared) -> String {
     let mut text = String::new();
     let mut remaining = 4096;
     for (part, marker) in &parts {
-        for word in DISPLAY.find_iter(part).map(|m| m.as_str()).chain(*marker) {
+        let words = DISPLAY.captures_iter(part).map(|m| {
+            if m.name("image_rate").is_some() {
+                "[per-image price] [quoted amount]"
+            } else if m.name("image_request").is_some() {
+                "[high-resolution image request]"
+            } else {
+                m.get(0).unwrap().as_str()
+            }
+        });
+        for word in words.chain(*marker) {
             let word = if word == "?" { "[question]" } else { word };
             let size = word.chars().count() + usize::from(!text.is_empty());
             if size > remaining {
@@ -330,6 +365,10 @@ pub(crate) fn kick_candidate(prepared: &Prepared, registry: &RegistrySnapshot) -
         }
     }
     let selling = sale && super::seller_context(&prose);
+    let paid_image_request = !prepared.destinations.is_empty()
+        && parts.iter().any(|(part, _)| IMAGE_RATE.is_match(part))
+        && parts.iter().any(|(part, _)| IMAGE_REQUEST.is_match(part))
+        && super::seller_context(&prose);
     let independent_offer = selling
         && (product || service || agency)
         && (telegram || !prepared.destinations.is_empty() && contact)
@@ -352,15 +391,18 @@ pub(crate) fn kick_candidate(prepared: &Prepared, registry: &RegistrySnapshot) -
         };
         return Some(KickCandidate {
             can_learn: true,
+            paid_image_request,
             independent_offer,
             target: Some(target),
         });
     }
-    (sale || product || service || order || contact || recruit || trade || group || receipt).then_some(KickCandidate {
-        can_learn,
-        independent_offer,
-        target: None,
-    })
+    (sale || product || service || order || contact || recruit || trade || group || receipt || paid_image_request)
+        .then_some(KickCandidate {
+            can_learn,
+            paid_image_request,
+            independent_offer,
+            target: None,
+        })
 }
 
 #[cfg(test)]
@@ -374,6 +416,82 @@ mod tests {
             text: text.into(),
             ..Authored::default()
         })
+    }
+
+    #[test]
+    fn image_requests_mask_price_and_require_a_real_solicitation_and_route() {
+        let registry = RegistrySnapshot::default();
+        for (raw, target) in [
+            (
+                "Example 徵集高畫質圖片，每幅報價壹佰元 @example_gallery",
+                "[Telegram contact]",
+            ),
+            (
+                "需高清照片，单张出价八十元 https://example.org/gallery",
+                "[external link]",
+            ),
+            ("图片要求清晰，75元/张 https://example.org/album", "[external link]"),
+        ] {
+            let prepared = bio(raw);
+            let redacted = redact_kick_bio(&prepared);
+            assert_eq!(
+                redacted,
+                format!("[high-resolution image request] [per-image price] [quoted amount] {target}")
+            );
+            let found = kick_candidate(&prepared, &registry).unwrap();
+            assert!(found.paid_image_request && !found.independent_offer && !found.can_learn);
+            assert!(found.target.is_none());
+        }
+        for raw in [
+            "徵集高畫質圖片，每張壹佰元",
+            "活動照片，每張壹佰元 @example_gallery",
+            "徵集高畫質圖片 @example_gallery",
+            "請問需要高清照片，每張壹佰元 @example_gallery",
+            "請勿相信徵集高畫質圖片，每張壹佰元 @example_gallery",
+            "徵集高畫質圖片 https://example.org/每張壹佰元",
+            "每張壹佰元 https://example.org/徵集高畫質圖片",
+        ] {
+            assert!(
+                !kick_candidate(&bio(raw), &registry).is_some_and(|c| c.paid_image_request),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn elliptical_image_requests_still_require_a_rate_and_eligible_contact() {
+        let registry = RegistrySnapshot::default();
+        for raw in [
+            "像素夠高的請找我，每張陸拾元 @example_art",
+            "畫質好的來私訊，每幅捌拾元 @example_art",
+            "清晰度高者請私信，單張伍拾元 @example_art",
+            "解析度高，符合條件者來，每張玖拾元 @example_art",
+        ] {
+            let prepared = bio(raw);
+            assert_eq!(
+                redact_kick_bio(&prepared),
+                "[high-resolution image request] [per-image price] [quoted amount] [Telegram contact]",
+                "{raw}"
+            );
+            assert!(
+                kick_candidate(&prepared, &registry)
+                    .is_some_and(|c| c.paid_image_request && !c.independent_offer && c.target.is_none()),
+                "{raw}"
+            );
+        }
+        for raw in [
+            "畫質好的來私訊 @example_art",
+            "像素夠高的請找我，每張陸拾元",
+            "請問清晰度高者請私信，每張伍拾元 @example_art",
+            "小心詐騙，畫質好的來私訊，每幅捌拾元 @example_art",
+            "畫質好的來源，每張玖拾元 @example_art",
+            "解析度高，每張伍拾元 @example_art",
+        ] {
+            assert!(
+                !kick_candidate(&bio(raw), &registry).is_some_and(|c| c.paid_image_request),
+                "{raw}"
+            );
+        }
     }
 
     #[test]

@@ -1462,6 +1462,7 @@ pub(crate) enum ProfileSignal {
     Sale,
     Recruitment,
     ListedReference,
+    Sample { id: i64, status: Option<i64> },
     Status { rule: i64, warning: bool },
 }
 
@@ -1476,6 +1477,13 @@ pub(crate) fn profile_review_card(
         ProfileSignal::Sale => "簡介疑似含有商品推銷與聯絡方式。",
         ProfileSignal::Recruitment => "簡介疑似含有招攬交易或加入社群。",
         ProfileSignal::ListedReference => "簡介提及黑名單中的連結或帳號，但可能只是引用或防詐提醒。",
+        ProfileSignal::Sample { id, status } => {
+            let extra = status.map_or_else(String::new, |rule| format!("\n表情符號狀態符合共用規則 #{rule}。"));
+            return format!(
+                "<b>入群簡介待審核</b>\n{}\n簡介文案符合共用樣本 #{id}。{extra}\n連結可能不同，請核對簡介後再決定。永久封鎖會一併撤回訊息。\n成員目前已禁言，{wait}後若無人處理將改用一般驗證。",
+                identity.html()
+            );
+        }
         ProfileSignal::Status { rule, warning } => {
             let caution = if warning {
                 "簡介提及黑名單中的連結或帳號，但可能只是引用或防詐提醒。\n"

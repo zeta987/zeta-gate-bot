@@ -1,3 +1,4 @@
+use super::teaching::{PHOTO_AD, ROTATED_PHOTO_AD};
 use super::*;
 use zeta_gate::gate::verifier::digest;
 use zeta_gate::judge::Supplement;
@@ -27,7 +28,7 @@ fn native_join(actor: i64, date: i64) -> Value {
     })
 }
 
-async fn join(fixture: &Fixture, actor: i64) {
+pub(super) async fn join(fixture: &Fixture, actor: i64) {
     fixture.dispatch("chat_member", native_join(actor, NOW)).await;
 }
 
@@ -370,17 +371,71 @@ async fn manual_bio_url_checks_the_whole_page_in_a_multi_link_profile_without_a_
 }
 
 #[tokio::test]
-async fn a_teaching_example_or_full_ad_never_enables_bio_lookups_for_an_embedded_link() {
-    for command in [
-        "/teach @example_seller",
-        "/blacklist 低價出售 API key，請私訊 @example_seller",
+async fn a_full_owner_ad_can_enable_bio_checks_without_blacklisting_its_embedded_link() {
+    for (command, lookups) in [
+        ("/teach @example_seller", 0),
+        ("/blacklist 低價出售 API key，請私訊 @example_seller", 1),
     ] {
         let fixture = manual_gate("enforce", command).await;
         queue_bio(&fixture, "@example_seller");
         join(&fixture, SENDER).await;
-        assert!(!fixture.calls("getChat").iter().any(|body| body["chat_id"] == SENDER));
+        assert_eq!(sender_lookups(&fixture), lookups);
         assert_gate(&fixture).await;
     }
+}
+
+#[tokio::test]
+async fn owner_copy_and_status_share_one_card_and_a_ban_must_still_match_both() {
+    let f = manual_gate("confirmed", "/blacklist 大家好謝謝大家支持 https://t.me/+AbC_fIx-42").await;
+    f.dispatch(
+        "message",
+        learner::admin_command(302, CENTER_ADMIN, &format!("/blacklist {PHOTO_AD}")),
+    )
+    .await;
+    f.dispatch(
+        "message",
+        learner::admin_command(303, CENTER_ADMIN, "/teachstatus emoji 123"),
+    )
+    .await;
+    queue_status(&f, "123", ROTATED_PHOTO_AD);
+    join(&f, SENDER).await;
+    let card = f.card();
+    let text = card["text"].as_str().unwrap();
+    assert!(text.contains("簡介文案符合共用樣本 #2"), "{text}");
+    assert!(text.contains("表情符號狀態符合共用規則 #1"), "{text}");
+    assert!(!text.contains("XyZ_nEw") && !text.contains("AbC_fIx"));
+    assert!(f.calls("banChatMember").is_empty());
+    let id = f.last_sent_id();
+    let data = review_action(&f, false);
+    for (emoji, bio) in [
+        ("124", ROTATED_PHOTO_AD),
+        ("123", "大家好謝謝大家支持 https://t.me/+XyZ_nEw-73"),
+    ] {
+        queue_status(&f, emoji, bio);
+        f.api.wire.push_result("getChat", Ok(group(CHAT)));
+        f.dispatch("callback_query", callback(&data, ADMIN, CARD_CHAT, id))
+            .await;
+        assert!(f.calls("banChatMember").is_empty());
+        assert_eq!(
+            f.db.active_session(CHAT, SENDER).await.unwrap().unwrap().status,
+            "review"
+        );
+    }
+    f.dispatch(
+        "callback_query",
+        callback(&review_action(&f, true), ADMIN, CARD_CHAT, id),
+    )
+    .await;
+    assert!(f.db.active_session(CHAT, SENDER).await.unwrap().is_none());
+    assert!(f.calls("banChatMember").is_empty());
+}
+
+#[tokio::test]
+async fn an_owner_greeting_with_another_invite_keeps_the_ordinary_gate() {
+    let f = manual_gate("enforce", "/blacklist 大家好謝謝大家支持 https://t.me/+AbC_fIx-42").await;
+    queue_bio(&f, "大家好謝謝大家支持 https://t.me/+XyZ_nEw-73");
+    join(&f, SENDER).await;
+    assert_gate(&f).await;
 }
 
 #[tokio::test]
@@ -950,7 +1005,7 @@ async fn unbanning_a_peer_seller_revokes_its_support_for_a_recruitment_bio() {
     assert_eq!(f.card()["chat_id"], CARD_CHAT);
 }
 
-fn review_action(fixture: &Fixture, approve: bool) -> String {
+pub(super) fn review_action(fixture: &Fixture, approve: bool) -> String {
     let card = fixture.card();
     assert_eq!(card["chat_id"], CARD_CHAT);
     let index = if approve { 0 } else { 1 };

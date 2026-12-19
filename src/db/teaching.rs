@@ -1,5 +1,6 @@
 //! Owner examples and independently retractable moderator-removal evidence.
 
+mod backfill;
 mod kick;
 mod list;
 
@@ -15,7 +16,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use super::{Db, DbError, learner_features::ensure_chat_key};
 use crate::teaching::{Mode, Sample, Scope, Signature};
 
-pub(super) type Cache = HashMap<String, Arc<Vec<Sample>>>;
+pub(super) type Cache = HashMap<String, (i64, Arc<Vec<Sample>>)>;
 
 pub(super) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS teaching_samples (
@@ -62,6 +63,8 @@ CREATE TABLE IF NOT EXISTS kick_teaching_sources (
     score REAL NOT NULL CHECK(score BETWEEN 0 AND 1),
     source_tier INTEGER NOT NULL DEFAULT 0 CHECK(source_tier IN (0,1,2)),
     rapid_edit INTEGER NOT NULL DEFAULT 0 CHECK(rapid_edit IN (0,1)),
+    copy_anchor INTEGER,
+    copy_score REAL CHECK(copy_score BETWEEN 0 AND 1),
     PRIMARY KEY(sample_id,account)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS kick_teaching_account ON kick_teaching_sources(account,at);
@@ -102,7 +105,14 @@ impl Db {
     pub(crate) async fn teaching_samples(&self, scope: &Scope) -> Result<Arc<Vec<Sample>>, DbError> {
         let key = scope.key();
         let mut cache = self.teaching_cache.lock().await;
-        if let Some(samples) = cache.get(&key) {
+        // A maintenance process can backfill existing rows without restarting the poller.
+        // Compare only values obtained on this same SQLite connection.
+        let version = self
+            .call(|conn| conn.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0)))
+            .await?;
+        if let Some((stored, samples)) = cache.get(&key)
+            && *stored == version
+        {
             return Ok(Arc::clone(samples));
         }
         let scope = key.clone();
@@ -136,7 +146,7 @@ impl Db {
             })
             .await?;
         let samples = Arc::new(samples);
-        cache.insert(key, Arc::clone(&samples));
+        cache.insert(key, (version, Arc::clone(&samples)));
         Ok(samples)
     }
 

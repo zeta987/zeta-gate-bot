@@ -810,6 +810,18 @@ impl Moderation {
         }
         if let Some(hit) = manual {
             prepend_reason(&mut analysis, None, teaching::reason(hit), hit.id.to_string());
+        } else if action == Action::Review
+            && let Some(hit) = matched.filter(|hit| hit.template_only)
+        {
+            // Preserve the independent review reason and keep the template visible on the card.
+            analysis.reasons.insert(
+                analysis.reasons.len().min(9),
+                Reason {
+                    code: teaching::reason(hit).into(),
+                    points: 0.0,
+                    evidence: hit.id.to_string(),
+                },
+            );
         }
         let head_analysis = floor_analysis.as_ref().unwrap_or(&analysis);
         let head_flagged = flagged_analysis(head_analysis);

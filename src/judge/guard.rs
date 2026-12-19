@@ -153,6 +153,7 @@ impl Guard {
                 .iter()
                 .any(|feature| !FEATURES.contains(feature))
             || context.redacted_bio.as_deref().is_some_and(invalid_bio)
+            || context.owner_copy_match && !context.is_bio
             || media.is_none() && input.text.trim().is_empty()
             || input.text.chars().count() > 4096
             || context.is_bio
@@ -173,6 +174,7 @@ impl Guard {
                 "reply_target": context.reply_target,
                 "edited_within_60s": context.edited_within_60s,
                 "trusted_edit_pattern": context.trusted_edit_pattern,
+                "owner_copy_match": context.owner_copy_match,
             },
         })
         .to_string();

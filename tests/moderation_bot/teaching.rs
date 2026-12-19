@@ -4,6 +4,8 @@ const POOL: [i64; 4] = [CHAT, CHANNEL, -100111, -100222];
 const OTHER: i64 = -100456;
 const COPY: &str = "初夏的海風掠過白色石階，沿著小徑可以看見整片藍色花田，黃昏時分記得帶上相機。";
 const URL: &str = "https://example.org/summer/blue?plan=gold";
+pub(super) const PHOTO_AD: &str = "收高清照片，每張伍元 https://t.me/+AbC_fIx-42";
+pub(super) const ROTATED_PHOTO_AD: &str = "收高清照片，每張伍元 https://t.me/+XyZ_nEw-73";
 
 struct Teacher(Option<f32>);
 
@@ -103,6 +105,42 @@ async fn assert_card(f: &Fixture, chat: i64, sender: i64, id: i64, banned: bool)
         for method in ["banChatMember", "restrictChatMember", "deleteMessage", "deleteMessages"] {
             assert!(f.calls(method).is_empty(), "{method}");
         }
+    }
+}
+
+#[tokio::test]
+async fn nine_character_owner_copy_with_a_new_invite_only_opens_a_review_in_the_pool() {
+    for verb in ["/blacklist", "/teach"] {
+        let (f, dir) = setup(Some(1.0)).await;
+        command(&f, 10, "/blacklist 大家好謝謝大家支持 https://t.me/+AbC_fIx-42").await;
+        command(&f, 11, &format!("{verb} {PHOTO_AD}")).await;
+        let ids = samples(&dir);
+        assert_eq!(ids.len(), 2);
+        // Neither a generic greeting nor an identical template outside the pool
+        // can borrow the owner's manual evidence.
+        for (chat, sender, text) in [
+            (CHAT, 61, "大家好謝謝大家支持 https://t.me/+XyZ_nEw-73"),
+            (OTHER, 62, ROTATED_PHOTO_AD),
+        ] {
+            publish(&f, post(chat, 100, sender, text)).await;
+        }
+        for card in f.calls("sendRichMessage") {
+            if card["reply_markup"].is_object() {
+                let case = f.case_for(&Fixture::callback_data(&card, ":confirm")).await;
+                assert!(!case.reasons.iter().any(|reason| reason.code.starts_with("manual_")));
+            }
+        }
+        publish(&f, post(CHANNEL, 101, SENDER, ROTATED_PHOTO_AD)).await;
+        assert_card(&f, CHANNEL, SENDER, 101, false).await;
+        let card = f.card();
+        let case = f.case_for(&Fixture::callback_data(&card, ":confirm")).await;
+        assert!(
+            case.reasons
+                .iter()
+                .any(|r| r.code == "manual_similar" && r.evidence == ids[1].to_string())
+        );
+        assert!(rich_markdown(&card).contains(&format!("<pre>{}</pre>", ids[1])));
+        assert_eq!(samples(&dir), ids);
     }
 }
 

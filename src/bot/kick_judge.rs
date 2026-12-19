@@ -31,6 +31,7 @@ enum Evidence {
     Insufficient,
     Commercial,
     RoutedOffer,
+    PaidImageRequest,
 }
 
 // Admission runs after assessment. Only a standalone destination requires both parsers
@@ -48,6 +49,11 @@ fn profile_sample(
         return None;
     }
     let offer = spam::profile_offer::kick_candidate(prepared, registry)?;
+    if offer.paid_image_request && !offer.independent_offer {
+        // Pricing and a call for submissions can corroborate an owner example,
+        // but never authorize a standalone destination or a strong pair.
+        return Some((None, Evidence::PaidImageRequest));
+    }
     let external = prepared.destinations.iter().any(|d| d.kind == spam::DestKind::Url);
     let target = offer.target.filter(|target| {
         !external
@@ -289,9 +295,25 @@ impl Dispatcher {
                 )
             };
             let latest = || version.as_ref().is_none_or(|v| v.current());
+            // Only the matching fact leaves the process. The ID is kept for
+            // revalidation by the writer if this particular verdict needs it.
+            let owner_sample = if is_bio && let Ok(registry) = snapshot().await {
+                teaching::bio_copy_match(
+                    &self.db,
+                    &self.settings,
+                    chat.id,
+                    &authored.text,
+                    &registry,
+                    self.clock.unix_seconds(),
+                )
+                .await
+            } else {
+                None
+            };
             let context = KickContext {
                 scope: cache_scope.clone(),
                 is_bio,
+                owner_copy_match: owner_sample.is_some(),
                 redacted_bio: if is_bio { None } else { redacted_bio.clone() },
                 account_features: author.account_features.clone(),
                 reply_target: item.is_some_and(|i| i.explicit_reply),
@@ -390,6 +412,35 @@ impl Dispatcher {
                 skip("weak_local_evidence");
                 continue;
             }
+            if !prepared.destinations.is_empty() && !snapshot().await.is_ok_and(|current| !exempt(&prepared, &current))
+            {
+                skip("exempt_or_registry_unavailable");
+                continue;
+            }
+            if evidence == Evidence::PaidImageRequest {
+                let Some(owner_id) = owner_sample else {
+                    skip("no_owner_copy");
+                    continue;
+                };
+                if !matches!(&verdict, JudgeOutcome::Verdict { provider, .. }
+                    if provider == judge::gemini::NAME
+                        && (self.settings.llm_review_threshold.max(teaching::INDEPENDENT_FLOOR)..=1.0).contains(&p_spam))
+                {
+                    skip("insufficient_verdict");
+                    continue;
+                }
+                match self
+                    .db
+                    .save_copy_teaching(scope, job, signature, p_spam, self.clock.unix_seconds(), owner_id)
+                    .await
+                {
+                    Ok(saved) => {
+                        tracing::info!(parent: &span, route = "owner_copy_teach_only", saved, "kick teaching result")
+                    }
+                    Err(_) => skip("storage_error"),
+                }
+                continue;
+            }
             // A higher configured deletion threshold must not reclassify scores at or above the ban floor.
             if !strong
                 && !matches!(&verdict, JudgeOutcome::Verdict { provider, .. }
@@ -400,11 +451,6 @@ impl Dispatcher {
                 continue;
             }
             let independent = !strong && evidence == Evidence::RoutedOffer && p_spam >= teaching::INDEPENDENT_FLOOR;
-            if !prepared.destinations.is_empty() && !snapshot().await.is_ok_and(|current| !exempt(&prepared, &current))
-            {
-                skip("exempt_or_registry_unavailable");
-                continue;
-            }
             // Only the strong tier can promote a standalone profile route.
             let destination = target
                 .filter(|_| strong)
@@ -1127,6 +1173,64 @@ mod tests {
             let item = post(text);
             let authored = crate::tg::extract::head_authored(&item.raw);
             assert!(profile_sample(&authored, &spam::prepare(&authored), &RegistrySnapshot::default()).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn owner_copy_corroborates_paid_image_requests_but_cannot_blacklist_a_changed_route() {
+        const TEMPLATE: &str = "徵集高畫質圖片，每幅報價壹佰元 https://example.org/album";
+        for (owner, provider, score, floor, accepted) in [
+            (false, "gemini", 1.0, 0.60, false),
+            (true, "openai", 1.0, 0.60, false),
+            (true, "gemini", 0.84, 0.60, false),
+            (true, "gemini", 0.85, 0.60, true),
+            (true, "gemini", 0.90, 0.91, false),
+            (true, "gemini", 1.0, 0.60, true),
+        ] {
+            let mut f = Fixture::new().await;
+            let settings = Arc::make_mut(&mut f.d.settings);
+            settings.llm_review_threshold = floor;
+            settings.llm_delete_threshold = 0.98;
+            if owner {
+                let key = f.d.db.teaching_key(&f.scope, 100).await.unwrap();
+                let authored = Authored {
+                    text: TEMPLATE.into(),
+                    ..Default::default()
+                };
+                let signature = Signature::build(&key, &authored, None, None).unwrap();
+                f.d.db
+                    .teaching_change()
+                    .await
+                    .save_teaching(&f.scope, Mode::Blacklist, 7, 100, signature, None)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+            *f.judge.profile_outcome.lock().unwrap() = Some(JudgeOutcome::Verdict {
+                provider: provider.into(),
+                p_spam: score,
+            });
+            f.run(Some(&TEMPLATE.replace("album", "gallery")), vec![]).await;
+            assert_eq!(f.judge.contexts.lock().unwrap()[0].owner_copy_match, owner);
+            assert_eq!(
+                *f.judge.profiles.lock().unwrap(),
+                [JudgeInput {
+                    text: "[high-resolution image request] [per-image price] [quoted amount] [external link]".into(),
+                    ..Default::default()
+                }]
+            );
+            let samples = f.d.db.teaching_samples(&f.scope).await.unwrap();
+            let automatic: Vec<_> = samples.iter().filter(|s| s.command_id == 0).collect();
+            assert_eq!(
+                automatic.len(),
+                usize::from(accepted),
+                "{owner} {provider} {score} {floor}"
+            );
+            assert!(
+                automatic
+                    .iter()
+                    .all(|s| s.mode == Mode::Teach && s.signature.format == Format::Text)
+            );
         }
     }
 

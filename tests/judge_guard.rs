@@ -206,12 +206,14 @@ async fn kick_request_has_one_subject_separate_auxiliary_evidence_and_no_raw_his
         reply_target: true,
         edited_within_60s: true,
         trusted_edit_pattern: true,
+        owner_copy_match: false,
     };
     let media = Some(("image/png", &[0xfb, 0xff][..]));
     assert_eq!(p_of(&judge.assess_kick(&post, &context, media).await), 0.93);
     let profile = KickContext {
         scope: context.scope.clone(),
         is_bio: true,
+        owner_copy_match: true,
         ..Default::default()
     };
     assert_eq!(p_of(&judge.assess_kick(&input(bio), &profile, None).await), 0.93);
@@ -242,6 +244,10 @@ async fn kick_request_has_one_subject_separate_auxiliary_evidence_and_no_raw_his
                 "flooding",
                 "60 seconds",
                 "trusted_edit_pattern",
+                "owner_copy_match",
+                "[per-image price]",
+                "[quoted amount]",
+                "[high-resolution image request]",
                 "[no recognized content]",
                 "[sensitive content omitted]",
                 "Respect negation",
@@ -262,12 +268,13 @@ async fn kick_request_has_one_subject_separate_auxiliary_evidence_and_no_raw_his
                 json!({
                     "subject":"post", "message":post.text, "destinations":post.destinations,
                     "context": {"redacted_bio":bio, "account_features":context.account_features, "reply_target":true,
-                        "edited_within_60s":true, "trusted_edit_pattern":true}
+                        "edited_within_60s":true, "trusted_edit_pattern":true, "owner_copy_match":false}
                 })
             );
         } else {
             assert_eq!(parts.len(), 1);
             assert_eq!(evidence["subject"], "profile");
+            assert_eq!(evidence["context"]["owner_copy_match"], true);
             assert_eq!(evidence["message"], bio);
             assert!(evidence["context"]["redacted_bio"].is_null());
             assert_eq!(evidence["destinations"], json!([]));
@@ -277,7 +284,7 @@ async fn kick_request_has_one_subject_separate_auxiliary_evidence_and_no_raw_his
 
 #[tokio::test]
 async fn kick_cache_and_in_flight_sharing_require_the_complete_subject_context_and_scope() {
-    let h = Harness::new(14, 2_000).await;
+    let h = Harness::new(15, 2_000).await;
     let server = gemini_server(ResponseTemplate::new(200).set_body_json(gemini_body(0.95))).await;
     let judge = Single::new(h.gemini(&server.uri()));
     let context = KickContext {
@@ -303,6 +310,11 @@ async fn kick_cache_and_in_flight_sharing_require_the_complete_subject_context_a
         },
         KickContext {
             is_bio: true,
+            ..context.clone()
+        },
+        KickContext {
+            is_bio: true,
+            owner_copy_match: true,
             ..context.clone()
         },
         KickContext {
@@ -347,13 +359,13 @@ async fn kick_cache_and_in_flight_sharing_require_the_complete_subject_context_a
     assert_eq!(p_of(&judge.assess_kick(&sample, &context, None).await), 0.95);
     sample.text.push('A');
     assert_eq!(p_of(&judge.assess_kick(&sample, &context, None).await), 0.95);
-    assert_eq!(hits(&server).await, 14);
+    assert_eq!(hits(&server).await, 15);
     sample.text.push('B');
     assert_eq!(
         no_opinion(judge.assess_kick(&sample, &context, None).await),
         "gemini: daily call cap reached"
     );
-    assert_eq!(h.usage().await, [("gemini".to_owned(), 14)]);
+    assert_eq!(h.usage().await, [("gemini".to_owned(), 15)]);
 }
 
 #[tokio::test]
@@ -375,6 +387,10 @@ async fn kick_abstains_before_reserving_bad_inputs_and_never_calls_a_secondary()
     no_opinion(reverse.assess_kick(&post, &context, None).await);
     for invalid in [
         KickContext::default(),
+        KickContext {
+            owner_copy_match: true,
+            ..context.clone()
+        },
         KickContext {
             account_features: vec!["untrusted feature"],
             ..context.clone()

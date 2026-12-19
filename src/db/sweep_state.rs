@@ -4,7 +4,7 @@ use super::{Db, DbError};
 
 pub(crate) const MAX_SWEEP_CANDIDATES: usize = 12;
 const SWEEP_NAME_CHARS: usize = 64;
-const SWEEP_TTL: i64 = 15 * 60;
+pub(crate) const SWEEP_TTL: i64 = 15 * 60;
 const SWEEP_RETENTION: i64 = 30 * 86400;
 
 const SCHEMA: &str = "
@@ -47,6 +47,16 @@ CREATE TABLE IF NOT EXISTS member_sweep_entries (
 );
 CREATE INDEX IF NOT EXISTS ix_member_sweep_entries_user ON member_sweep_entries(user_id, sweep_id);
 
+CREATE TABLE IF NOT EXISTS member_sweep_nominations (
+    sweep_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    tier TEXT NOT NULL CHECK (tier IN ('A','B')),
+    ordinal INTEGER NOT NULL CHECK (ordinal BETWEEN 1 AND 255),
+    PRIMARY KEY (sweep_id, user_id),
+    UNIQUE (sweep_id, ordinal),
+    FOREIGN KEY (sweep_id,user_id) REFERENCES member_sweep_entries(sweep_id,user_id) ON DELETE CASCADE
+) WITHOUT ROWID;
+
 CREATE TRIGGER IF NOT EXISTS sweep_member_generation_change
 AFTER UPDATE OF generation ON member_sweep_generations
 WHEN NEW.generation IS NOT OLD.generation
@@ -75,6 +85,7 @@ pub(crate) struct SweepCandidate {
     pub generation: i64,
     pub score: u8,
     pub reasons: u8,
+    pub nomination: Option<(char, u8)>,
 }
 
 pub(crate) struct NewSweep {
@@ -83,6 +94,54 @@ pub(crate) struct NewSweep {
     pub card_chat_id: i64,
     pub now: i64,
     pub candidates: Vec<SweepCandidate>,
+    pub nomination_snapshot: Option<NominationSnapshot>,
+}
+
+// An absent member and a member observed without a join date are different states.
+// These values live only for the duration of the maintenance call.
+#[derive(PartialEq)]
+struct MemberVersion {
+    joined_at: Option<i64>,
+    source: Option<String>,
+    username: Option<String>,
+    full_name: Option<String>,
+    updated_at: i64,
+    generation: Option<i64>,
+}
+
+#[derive(PartialEq)]
+pub(crate) struct NominationSnapshot {
+    chat: i64,
+    members: Vec<(i64, Option<MemberVersion>)>,
+}
+
+fn nomination_snapshot(
+    conn: &Connection,
+    chat: i64,
+    users: impl Iterator<Item = i64>,
+) -> rusqlite::Result<NominationSnapshot> {
+    let mut statement = conn.prepare_cached(
+        "SELECT m.joined_at,m.source,m.username,m.full_name,m.updated_at,g.generation
+         FROM members m LEFT JOIN member_sweep_generations g USING(chat_id,user_id)
+         WHERE m.chat_id=? AND m.user_id=?",
+    )?;
+    let mut members = Vec::new();
+    for user in users {
+        let member = statement
+            .query_row([chat, user], |row| {
+                Ok(MemberVersion {
+                    joined_at: row.get(0)?,
+                    source: row.get(1)?,
+                    username: row.get(2)?,
+                    full_name: row.get(3)?,
+                    updated_at: row.get(4)?,
+                    generation: row.get(5)?,
+                })
+            })
+            .optional()?;
+        members.push((user, member));
+    }
+    Ok(NominationSnapshot { chat, members })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,6 +220,12 @@ pub(crate) struct SweepBatch {
     pub entries: Vec<SweepEntry>,
 }
 
+impl SweepBatch {
+    pub(crate) fn nominated(&self) -> bool {
+        self.entries.iter().any(|entry| entry.candidate.nomination.is_some())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SweepCallback {
     pub id: i64,
@@ -234,8 +299,9 @@ fn batch_from_row(row: &Row<'_>) -> rusqlite::Result<SweepBatch> {
 
 fn load_entries(conn: &Connection, id: i64) -> rusqlite::Result<Vec<SweepEntry>> {
     conn.prepare(
-        "SELECT user_id,name,joined_at,generation,score,reasons,selected,attempted,result
-         FROM member_sweep_entries WHERE sweep_id=? ORDER BY position",
+        "SELECT user_id,name,joined_at,generation,score,reasons,selected,attempted,result,tier,ordinal
+         FROM member_sweep_entries LEFT JOIN member_sweep_nominations USING(sweep_id,user_id)
+         WHERE sweep_id=? ORDER BY position",
     )?
     .query_map([id], |row| {
         let result: Option<String> = row.get(8)?;
@@ -247,6 +313,12 @@ fn load_entries(conn: &Connection, id: i64) -> rusqlite::Result<Vec<SweepEntry>>
                 generation: row.get(3)?,
                 score: row.get(4)?,
                 reasons: row.get(5)?,
+                nomination: match row.get::<_, Option<String>>(9)?.as_deref() {
+                    Some("A") => Some(('A', row.get(10)?)),
+                    Some("B") => Some(('B', row.get(10)?)),
+                    None => None,
+                    _ => return Err(rusqlite::Error::InvalidQuery),
+                },
             },
             selected: row.get(6)?,
             attempted: row.get(7)?,
@@ -288,12 +360,35 @@ fn target_generation_is_current(conn: &Connection, id: i64, user_id: i64) -> rus
 }
 
 impl Db {
+    pub(crate) async fn nomination_snapshot(
+        &self,
+        chat: i64,
+        targets: &[(u8, i64)],
+    ) -> Result<NominationSnapshot, DbError> {
+        let targets = targets.to_vec();
+        self.call(move |conn| {
+            let tx = conn.transaction()?;
+            let snapshot = nomination_snapshot(&tx, chat, targets.into_iter().map(|(_, user)| user))?;
+            tx.commit()?;
+            Ok(snapshot)
+        })
+        .await
+    }
+
     pub(crate) async fn create_sweep(&self, new: NewSweep) -> Result<SweepBatch, DbError> {
         self.call(move |conn| {
             if new.candidates.len() > MAX_SWEEP_CANDIDATES {
                 return Err(rusqlite::Error::InvalidQuery);
             }
-            let tx = conn.transaction()?;
+            // Take SQLite's writer reservation before comparing with the pre-Telegram
+            // snapshot. The poller cannot advance an episode between this check and commit.
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if new.candidates.iter().any(|c| c.nomination.is_some()) {
+                let current = nomination_snapshot(&tx, new.source_chat_id, new.candidates.iter().map(|c| c.user_id))?;
+                if new.nomination_snapshot.as_ref() != Some(&current) || new.candidates.iter().any(|c| c.nomination.is_none()) {
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
+            }
             let mut batch = tx.query_row(
                 "INSERT INTO member_sweeps (source_chat_id,actor_id,card_chat_id,created_at,expires_at)
                  VALUES (?,?,?,?,?) RETURNING *",
@@ -308,6 +403,31 @@ impl Db {
             )?;
             for mut candidate in new.candidates {
                 candidate.name = candidate.name.chars().take(SWEEP_NAME_CHARS).collect();
+                if candidate.nomination.is_some() {
+                    let duplicate: bool = tx.query_row(
+                        "SELECT EXISTS (SELECT 1 FROM member_sweep_entries e JOIN member_sweeps b ON b.id=e.sweep_id
+                         WHERE b.source_chat_id=? AND e.user_id=? AND b.expires_at>?
+                           AND (b.state='open' OR (b.state IN ('kick','ban') AND e.selected=1)))",
+                        params![new.source_chat_id, candidate.user_id, new.now], |r| r.get(0),
+                    )?;
+                    if duplicate {
+                        return Err(rusqlite::Error::InvalidQuery);
+                    }
+                    // Record only the verified observation. Never infer a join date, revive
+                    // a departure, replace an existing member or update the username index.
+                    tx.execute(
+                        "INSERT INTO members(chat_id,user_id,joined_at,source,updated_at)
+                         VALUES(?,?,NULL,'seen',?) ON CONFLICT(chat_id,user_id) DO NOTHING",
+                        params![new.source_chat_id, candidate.user_id, new.now],
+                    )?;
+                    let Some((joined_at, generation)) = super::sweep_scoring::nominated_member(
+                        &tx, new.source_chat_id, candidate.user_id, new.now,
+                    )? else {
+                        return Err(rusqlite::Error::InvalidQuery);
+                    };
+                    candidate.joined_at = joined_at;
+                    candidate.generation = generation;
+                }
                 let inserted = tx.execute(
                     "INSERT INTO member_sweep_entries (sweep_id,position,user_id,name,joined_at,generation,score,reasons)
                      SELECT ?1,?2,?3,?4,?5,?6,?7,?8 FROM members m
@@ -326,6 +446,15 @@ impl Db {
                         new.source_chat_id
                     ],
                 )?;
+                if let Some((tier, ordinal)) = candidate.nomination {
+                    if inserted != 1 {
+                        return Err(rusqlite::Error::InvalidQuery);
+                    }
+                    tx.execute(
+                        "INSERT INTO member_sweep_nominations(sweep_id,user_id,tier,ordinal) VALUES(?,?,?,?)",
+                        params![batch.id, candidate.user_id, tier.to_string(), ordinal],
+                    )?;
+                }
                 if inserted == 1 {
                     batch.entries.push(SweepEntry {
                         candidate,
@@ -525,6 +654,11 @@ impl Db {
             .await
     }
 
+    pub(crate) async fn nominated_member_eligible(&self, chat: i64, user: i64, now: i64) -> Result<bool, DbError> {
+        self.call(move |conn| Ok(super::sweep_scoring::nominated_member(conn, chat, user, now)?.is_some()))
+            .await
+    }
+
     /// Keep the first result for each selected target. A duplicate may confirm the same result.
     pub(crate) async fn record_sweep_result(
         &self,
@@ -563,6 +697,7 @@ mod tests {
             generation,
             score: 30,
             reasons: 1,
+            nomination: None,
         }
     }
 
@@ -573,9 +708,59 @@ mod tests {
             card_chat_id: CARD_CHAT,
             now: NOW,
             candidates,
+            nomination_snapshot: None,
         })
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn nominations_reject_cross_connection_observation_and_same_second_rejoin() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sweep.db");
+        let cli = Db::open(&path).await.unwrap();
+        let poller = Db::open(&path).await.unwrap();
+        let targets = [(1, 41), (2, 42)];
+        let proposal = |snapshot| NewSweep {
+            source_chat_id: GROUP,
+            actor_id: ACTOR,
+            card_chat_id: CARD_CHAT,
+            now: NOW,
+            candidates: targets
+                .into_iter()
+                .map(|(number, user_id)| SweepCandidate {
+                    user_id,
+                    name: "Alice".into(),
+                    joined_at: None,
+                    generation: 0,
+                    score: 0,
+                    reasons: 0,
+                    nomination: Some(('A', number)),
+                })
+                .collect(),
+            nomination_snapshot: Some(snapshot),
+        };
+
+        // This new row has the same NULL date and effective generation zero as a missing row.
+        let absent = cli.nomination_snapshot(GROUP, &targets).await.unwrap();
+        poller.record_seen(GROUP, 42, None, "Alice", NOW).await.unwrap();
+        assert!(cli.create_sweep(proposal(absent)).await.is_err());
+        assert!(poller.get_member(GROUP, 41).await.unwrap().is_none());
+
+        // All visible member fields are restored by a same-second rejoin. Only the generation changes.
+        poller.record_join(GROUP, 42, NOW, "join", None, "Alice").await.unwrap();
+        let before = cli.nomination_snapshot(GROUP, &targets).await.unwrap();
+        let original = cli.get_member(GROUP, 42).await.unwrap();
+        poller.record_leave(GROUP, 42).await.unwrap();
+        poller.record_join(GROUP, 42, NOW, "join", None, "Alice").await.unwrap();
+        assert_eq!(cli.get_member(GROUP, 42).await.unwrap(), original);
+        assert!(cli.create_sweep(proposal(before)).await.is_err());
+        assert!(poller.get_member(GROUP, 41).await.unwrap().is_none());
+        let current = cli.nomination_snapshot(GROUP, &targets).await.unwrap();
+        let batch = cli.create_sweep(proposal(current)).await.unwrap();
+        assert_eq!(batch.id, 1);
+        assert_eq!(batch.entries.len(), 2);
+        assert_eq!(batch.entries[1].candidate.generation, 3);
     }
 
     async fn create(db: &Db) -> SweepBatch {

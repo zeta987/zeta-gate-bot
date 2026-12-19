@@ -5,6 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::{env, io};
 
+mod maintenance;
+pub use maintenance::maintain;
+
 use reqwest::Client;
 use tokio::net::TcpListener;
 use tokio::sync::{oneshot, watch};
@@ -270,10 +273,9 @@ pub async fn run() -> Result<(), Error> {
     outcome.and(closed)
 }
 
-async fn start_services(settings: &Settings) -> Result<(Db, Arc<CapClient>, Bot, TcpListener), Error> {
-    let http = http_client()?;
+fn cap_client(settings: &Settings, http: Client) -> Result<Arc<CapClient>, Error> {
     let cap = CapClient::new(
-        http.clone(),
+        http,
         CapConfig {
             base_url: settings.cap_internal_url.clone(),
             admin_key: settings.cap_admin_key.clone(),
@@ -285,17 +287,27 @@ async fn start_services(settings: &Settings) -> Result<(Db, Arc<CapClient>, Bot,
             detect_automated_interactions: settings.cap_detect_automated_interactions,
         },
     )?;
-    let db = Db::open(&settings.db_path).await?;
+    Ok(Arc::new(cap))
+}
+
+async fn telegram_bot(settings: &Settings, http: Client) -> Result<Bot, Error> {
     let api = Arc::new(HttpTelegram::new(http, settings.bot_token.clone()));
     let identity = Bot::new(api.clone(), 0, "").get_me().await?;
     let username = identity
         .username
         .filter(|name| !name.is_empty())
         .ok_or(Error::BotUsername)?;
-    let bot = Bot::new(api, identity.id, username);
+    Ok(Bot::new(api, identity.id, username))
+}
+
+async fn start_services(settings: &Settings) -> Result<(Db, Arc<CapClient>, Bot, TcpListener), Error> {
+    let http = http_client()?;
+    let cap = cap_client(settings, http.clone())?;
+    let db = Db::open(&settings.db_path).await?;
+    let bot = telegram_bot(settings, http).await?;
     let address = (settings.web_host.as_str(), web_port(Some(settings.web_port))?);
     let listener = TcpListener::bind(address).await?;
-    Ok((db, Arc::new(cap), bot, listener))
+    Ok((db, cap, bot, listener))
 }
 
 async fn bootstrap_cap(verifier: Arc<Verifier>) {

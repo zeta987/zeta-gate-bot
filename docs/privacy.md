@@ -38,6 +38,7 @@ Everything is stored in the SQLite file at `DB_PATH`. Pruning runs at most every
 | [Manual examples](moderation.md#manual-examples) (`teaching_samples`): sample ID, scope digest, mode, format, keyed fingerprints, optional score, command message ID and creation time. No original text, URLs or attachments. | Survive restarts until removed from that scope. |
 | Replay protection (`teaching_commands`) stores review group ID, command message ID and an optional sample reference. | Removal clears the reference. The two IDs remain so replaying an old command cannot restore the sample. |
 | Manual duplicate counts (`teaching_duplicates`) store a scope, an existing material fingerprint and the count. | Removing the final use of a material clears its count. No historical message content is needed. |
+| Manual nominations store the source and review chats, operator, card binding, member IDs and names, nomination labels, selections and outcomes. | Cards expire after 15 minutes. Sweep records become eligible for cleanup 30 days after expiry. |
 | [Emoji statuses](moderation.md#emoji-statuses) store keyed hashes for matching, rule numbers, source flags and event times. `status_rules.display_emoji_id` also keeps the selected Telegram design ID for owner previews. Account identifiers and other designs in the same set remain hashed in the status tables. | The preview ID follows the rule. Explicit rules and their set snapshots last until removal. Evidence and withdrawal markers expire after 30 days. Periodic cleanup removes unused automatic rules. |
 
 Unflagged revisions in SQLite keep only a digest, destinations, the score and a category list. capd keeps its own analytics for 30 days and anonymises them after 7 days (set by the bot). The decision AI receives message text only when it is enabled.
@@ -71,6 +72,12 @@ Automatic samples use the same keyed fingerprints as manual examples. Support pe
 until withdrawn. The latest event time prevents replay. Temporary
 keyed withdrawal markers prevent pending jobs from restoring a sample removed by the owner.
 
+Short text templates use keyed fingerprints of normalized wording and the positions and types of visible
+destinations. Historical backfill verifies the supplied original locally. It stores only the fingerprint,
+including an inactive marker for ineligible wording. For per-image solicitations, `copy_anchor` identifies
+the supporting owner example, `copy_score` keeps the original Gemini verdict, and `score` holds the
+review-only contribution capped at 0.979. Withdrawing that source removes these values.
+
 ### Profile and media checks
 
 The shared profile denylist compares hashes locally. An optional Gemini join-time bio check sends selected phrases and
@@ -83,6 +90,11 @@ destination types such as Telegram contacts, private invites and external links.
 finds no usable information. The original bio and its full destinations stay
 local. This applies both to the bio's own assessment and to the summary attached to a post assessment.
 A separately assessed post or caption may include its own original links.
+
+Host [maintenance](moderation.md#host-maintenance-and-manual-nominations) takes sensitive inputs through
+standard input. Keep them out of command arguments and logs. A profile recheck requires the supplied
+bio to match the stored HMAC from the confirmed removal and sends only the de-identified assessment
+to Gemini. A nomination sends member names and IDs to the private review group.
 
 Opting into media assessment sends the actual attachment bytes and caption to Google, even in shadow mode. A file may contain faces, voices, text or metadata that identifies someone. The bot does not store the bytes, download link or Telegram file ID in moderation records. It stores a chat-keyed HMAC of the media identity with the revision. An archived case can retain that snapshot for 30 days. A matching verdict cache entry contains a digest and a score.
 

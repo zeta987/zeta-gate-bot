@@ -15,6 +15,7 @@ use crate::tg::extract::utf16_slice;
 
 pub(super) struct TextFeatures {
     pub(super) exact: String,
+    pub(super) template: Option<String>,
     pub(super) destination: Option<String>,
     pub(super) links: Vec<String>,
     pub(super) grams: Vec<u64>,
@@ -177,8 +178,106 @@ pub(crate) fn destinations(authored: &Authored) -> Vec<String> {
         .collect()
 }
 
+// Generic invitations and labels are too common to identify an advertisement
+// after the destination has been removed. Keep the full prose in the digest.
+fn distinctive(prose: &str) -> bool {
+    static GENERIC: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"大家好|你们好|你好|您好|各位|大家|朋友们?|欢迎|加入|一起|交流|聊天|讨论|群组?|频道|社群",
+            r"|这是|我的|我们|个人|主页|网站|网址|连结|链接|以下|这里|这边|点击|按此|查看|更多|详细|详情",
+            r"|信息|资讯|内容|请|谢谢|感谢|支持|分享|多多|指教|关注|联系|联络|私信|私讯|加我",
+        ))
+        .unwrap()
+    });
+    static HAN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\p{Han}").unwrap());
+    static OFFER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"付费|收费|有偿|报酬|薪资|佣金|日结|招募|招收|招代理|招聘|招商|出售|代充|限时|优惠|[0-9一二三四五六七八九十百千万]+[元块]").unwrap()
+    });
+    let dense: String = prose.chars().filter(|c| c.is_alphanumeric()).collect();
+    let len = dense.chars().count();
+    if len < 9 || dense.chars().collect::<std::collections::HashSet<_>>().len() < 5 {
+        return false;
+    }
+    let substantive = GENERIC.replace_all(&dense, "");
+    let distinct = HAN.find_iter(&substantive).take(6).count() >= 6 || substantive.chars().count() >= 16;
+    (distinct || OFFER.is_match(&dense) || spam::profile_ad_lexicon(prose))
+        && spam::seller_context(prose)
+        && !crate::moderation::manual_caution(prose)
+}
+
+fn template(key: &[u8], authored: &Authored, parsed: &Parsed) -> Option<String> {
+    if !parsed.hidden.is_empty()
+        || parsed.links.is_empty() && TOKEN.is_match(&authored.text)
+        || !authored.button_urls.is_empty()
+        || authored.has_media
+        || authored.has_rich_message
+        || authored.from_rich_message
+        || authored.carrier.is_some()
+        || authored.forwarded
+        || authored.via_bot.is_some()
+        || authored.external_reply_text.is_some()
+        || authored.entities.iter().any(|e| {
+            matches!(
+                e.kind.as_str(),
+                "text_link"
+                    | "text_mention"
+                    | "email"
+                    | "blockquote"
+                    | "expandable_blockquote"
+                    | "pre"
+                    | "code"
+                    | "bot_command"
+            )
+        })
+    {
+        return None;
+    }
+    let normalize_part = |s: &str| {
+        spam::normalization::normalize(s)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let mut parts = Vec::with_capacity(parsed.links.len() + 1);
+    let mut cursor = 0;
+    for (span, value) in &parsed.links {
+        let before = authored.text.get(cursor..span.start)?;
+        let kind = if value.starts_with('@') {
+            "handle"
+        } else if value.starts_with("t.me/+") {
+            "invite"
+        } else if value.starts_with("https://") || value.starts_with("http://") {
+            "url"
+        } else {
+            return None;
+        };
+        parts.push((normalize_part(before), kind));
+        cursor = span.end;
+    }
+    parts.push((normalize_part(&authored.text[cursor..]), ""));
+    let prose = parts
+        .iter()
+        .map(|(part, _)| part.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if !prose.chars().any(char::is_alphanumeric) {
+        return None;
+    }
+    // Typed fields prevent literal marker text, adjacent links or rearranged
+    // fragments from impersonating a different sequence of visible spans.
+    let encoded = serde_json::to_string(&parts).ok()?;
+    if !parsed.links.is_empty() && distinctive(&prose) {
+        Some(hashed(key, b"manual-template-v1", &encoded))
+    } else {
+        // Retain a separately keyed record without granting matching authority.
+        let digest = hashed(key, b"manual-template-inactive-v1", &encoded);
+        Some(format!("inactive-v1:{digest}"))
+    }
+}
+
 pub(super) fn features(key: &[u8], authored: &Authored) -> TextFeatures {
     let parsed = parse(authored);
+    let template = template(key, authored, &parsed);
     let text = normalize(authored.text.trim());
     let single = match parsed.links.as_slice() {
         [(span, value)]
@@ -229,6 +328,7 @@ pub(super) fn features(key: &[u8], authored: &Authored) -> TextFeatures {
     }
     TextFeatures {
         exact,
+        template,
         destination,
         links,
         grams,
@@ -251,6 +351,89 @@ mod tests {
 
     fn sample(text: &str) -> TextFeatures {
         features(KEY, &message(text))
+    }
+
+    #[test]
+    fn templates_bind_each_visible_route_kind_and_position_without_retaining_the_copy() {
+        let original = "招募兼職每天三百元 https://example.com/one";
+        let digest = sample(original).template.unwrap();
+        assert_eq!(digest.len(), 32);
+        assert_eq!(
+            sample("招募兼职每天三百元  https://example.org/b?q=3")
+                .template
+                .as_ref(),
+            Some(&digest)
+        );
+        assert_ne!(
+            features(b"another key", &message(original)).template.as_ref(),
+            Some(&digest)
+        );
+        for unrelated in [
+            "招募兼職每天五百元 https://example.org",
+            "招募兼職每天三百元 @example_seller",
+            "招募兼職每天三百元 https://t.me/+ExampleInvite",
+            "招募兼職每天三百元 https://example.com https://example.org",
+            "招募兼職 https://example.com 每天三百元",
+            "https://example.org 招募兼職每天三百元",
+            "招募兼職每天三百元 [url] https://example.com",
+        ] {
+            let other = sample(unrelated).template.unwrap();
+            assert_ne!(digest, other, "{unrelated}");
+        }
+        let two = sample("招募兼職每天三百元 @example_seller https://example.org")
+            .template
+            .unwrap();
+        assert_eq!(
+            sample("招募兼職每天三百元 @another_seller https://example.com")
+                .template
+                .unwrap(),
+            two
+        );
+        assert_ne!(
+            sample("招募兼職每天三百元 https://example.com @another_seller")
+                .template
+                .unwrap(),
+            two
+        );
+    }
+
+    #[test]
+    fn generic_copy_is_archived_but_routes_without_prose_and_untrusted_links_are_excluded() {
+        for text in [
+            "歡迎大家加入交流群 https://example.org",
+            "官方網站請點擊這裡 https://example.org",
+            "大家好謝謝大家支持 https://example.org",
+            "聯絡我 @example_seller",
+            "招募兼職每天三百元",
+            "小心詐騙，招募兼職每天三百元 https://example.org",
+            "請勿聯絡，招募兼職每天三百元 @example_seller",
+        ] {
+            assert!(sample(text).template.unwrap().starts_with("inactive-v1:"), "{text}");
+        }
+        for text in [
+            "https://example.org",
+            "https://example.org https://example.com",
+            "📢 https://example.org",
+            "招募兼職每天三百元 https://alice@example.org",
+            "招募兼職每天三百元 ftp://example.org",
+        ] {
+            assert!(sample(text).template.is_none(), "{text}");
+        }
+        let mut post = message("招募兼職每天三百元 https://example.org");
+        post.entities.push(TextEntity {
+            kind: "text_link".into(),
+            offset: 0,
+            length: 2,
+            url: Some("https://example.com".into()),
+            user_id: None,
+        });
+        assert!(features(KEY, &post).template.is_none());
+        post.entities.clear();
+        post.button_urls.push("https://example.com".into());
+        assert!(features(KEY, &post).template.is_none());
+        post.button_urls.clear();
+        post.has_media = true;
+        assert!(features(KEY, &post).template.is_none());
     }
 
     #[test]

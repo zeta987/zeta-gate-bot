@@ -218,6 +218,7 @@ mod tests {
             quality: Quality::Destination,
             score: None,
             supplemental: false,
+            template_only: false,
         };
         let registry = RegistrySnapshot::default();
         let decide = |text| {

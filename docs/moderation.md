@@ -189,11 +189,25 @@ For just one use, pass its own ID to `/blacklist remove` or `/teach remove`. Ref
 The bot counts each automatic source once per group and account, even when it supports both uses. The repeat
 counter starts with this version and counts new manual submissions that duplicate all requested uses. Telegram
 redelivery, filling in a score and adding a missing use do not count.
-The list shows up to three related IDs. These are direct matches with the same format and destination set
-and at least 90% text fingerprint overlap. They keep separate entries and independent withdrawal controls.
+The list shows up to three related IDs. Each must match this entry directly, either by an active text
+template or by the same format and destination set with at least 90% text fingerprint overlap. Related
+entries keep separate IDs and can be withdrawn independently.
 
 Similar wording or lightly modified media can prompt review only. Re-encoding or cropping may evade matching.
 Existing moderation modes, exemptions and independent rules still apply.
+
+### Short promotional templates
+
+A distinctive pitch can match even when a visible destination changes. The normalized wording and the
+position and type of every destination must match. A handle, private invite and web link are different
+types. Generic wording and warnings can carry an `inactive-v1` fingerprint that cannot trigger template
+matching. Older examples without a template still support exact matching.
+
+For posts and eligible join bios, a template match against an owner blacklist example or an owner
+`/teach` example scored at least 0.98 can prompt review only. It cannot blacklist a new address or
+authorize a ban. Existing independent rules still apply. Before a moderator bans from a profile review
+card, the bot rechecks the bound sample and any bound status rule against the current profile. If the
+review expires (`REVIEW_TIMEOUT`, 30 minutes by default), ordinary verification resumes.
 
 ### Emoji statuses
 
@@ -225,12 +239,15 @@ designs in that set lets the bot add a note to an existing bio review. This note
 With one [shared pool](#manual-examples), Gemini as the primary provider, `LLM_MODE=assist` and a source group
 in `confirmed` or `enforce`, a successful removal by a named human moderator starts automatic teaching.
 Both Telegram's native remove or ban action and an administrator's `/kick` against a current member qualify.
+An authorized moderator's ban from a join profile review card also qualifies after Telegram confirms the
+ban and the bot records both the ban and review outcome. The bot then applies the same Gemini checks.
+Releasing the member or unbanning them in the source group withdraws their automatic contributions there.
 Permanently banning someone who has already left or is under a temporary ban does not start a new assessment.
 Member votes, anonymous commands, channel bans, voluntary departures and automatic bans cannot initiate this process.
 
 The bot checks available posts by that person in **the source group** during the 48 hours preceding removal.
 When a moderator replies with `/kick`, the bot prioritizes the selected version if it is still current and eligible.
-For both native removals and `/kick`, groups that enable [bio assessment](decision-ai.md)
+For all qualifying removals, groups that enable [bio assessment](decision-ai.md)
 include every available nonblank bio, even when no posts are available. The bot prepares a de-identified
 summary for a separate Gemini assessment. The summary and fixed account signals may also inform a post
 assessment. A strong result for one item cannot validate another.
@@ -240,19 +257,24 @@ or exhausted budget adds nothing.
 
 | Gemini score | Additional requirement | Result |
 |---|---|---|
+| At least `max(0.85, LLM_REVIEW_THRESHOLD)`, including 0.98 and above | A bio soliciting images at a stated per-image rate, with a contact route and a matching trusted owner example, without a separate qualifying sales offer | Full bio in `/teach` only |
 | At least `max(0.98, LLM_DELETE_THRESHOLD)` | Existing strong-evidence checks | Blacklist and teaching entries |
 | At least `max(0.85, LLM_REVIEW_THRESHOLD)` and below 0.98 | A clear commercial offer and an actual contact or order destination, verified locally | Full example only, for review |
 | At least `max(0.60, LLM_REVIEW_THRESHOLD)` and below 0.98 | Commercial evidence and a close match to a trusted owner example in the same pool | Full example only, for review |
 | Otherwise | — | No automatic entry |
 
-The bot tries the rows in order. The 85% route works without an owner example. For the 60% route, the
+The per-image rule takes priority. It requires the specific owner example to remain active. Removing it
+withdraws the dependent evidence, even if another template looks similar. The original Gemini verdict
+remains available for audit. This source contributes at most 0.979 to the effective teaching score.
+
+The ordinary 85% route works without an owner example. For the 60% route, the
 reference must be an owner blacklist entry or an owner teaching entry scored at least
 0.98. A standalone destination never qualifies. Text needs at least 15 distinct fingerprint fragments on
 each side. At least 90% of the larger set must occur in both, with the same complete set of destinations.
 Without a destination the text must also match exactly. Matching media requires identical content and caption.
 Below 98%, an attachment also needs a caption with a clear offer and a destination.
 
-Both review routes add only the full example to `/teach`. Neither can add a blacklist entry, authorize a
+The review-only routes add only the full example to `/teach`. None can add a blacklist entry, authorize a
 ban on its own or serve as a trusted reference for another example. Removing the last qualifying owner
 reference withdraws only the evidence that depended on it. Independently qualifying offers, stronger
 sources and manually added examples retain their own effect.
@@ -274,11 +296,11 @@ the [summary](privacy.md#profile-and-media-checks) uses a fixed vocabulary and d
 Sensitive content or a lack of usable information yields a neutral marker. Before storing any example,
 the bot still checks the original bio locally for commercial evidence and exclusions. A product label,
 invitation or link alone cannot create a sample, even with a high score. A bio with multiple contacts can
-qualify as a whole. A bio with an external link also needs a clear offer and an explicit referral to a
-destination. A strong verdict can add the full bio fingerprint to both lists. The external URL never
+qualify as a whole. Outside the per-image rule, a bio with an external link also needs a clear offer
+and an explicit referral to a destination. A strong verdict can then add the full bio fingerprint to
+both lists. The external URL never
 becomes a standalone rule. Only a strong verdict and a single unambiguous Telegram destination
-that passes the existing join-time offer checks can produce a separate destination entry. The rules for
-ordinary posts and joins are unchanged.
+that passes the existing join-time offer checks can produce a separate destination entry.
 
 The `kick_teaching` log span identifies the job, removal type and available inputs. Within it, `kick_assessment`
 identifies the kind and sequence of a candidate. A started assessment can use a cached verdict. Look for
@@ -299,6 +321,24 @@ moderator can still use `/unban` in the source group to retract an active job or
 that group. Status votes recorded before source tracking cannot identify the group on their own.
 Withdrawing a sample does not undo actions already taken against others.
 See [privacy and retention](privacy.md) for limits on available history.
+
+### Host maintenance and manual nominations
+
+`zeta-gate maintain` reads one JSON request of at most 1 MiB from standard input on the host. It requires
+one configured review pool and starts no poller. These operations have no chat command or HTTP endpoint.
+
+- `templates` previews historical owner examples by default. Applying a backfill requires the original
+  command and text to match the stored fingerprints and metadata. It adds only the template fingerprint,
+  which can be inactive, and preserves IDs, scores and exact-match behavior.
+- `profile_score` checks a supplied bio against the recorded review and current ban before requesting a
+  Gemini score. It cannot teach a sample or take action against a member.
+- `nominate` sends a private review card for up to 12 ordinary members in one source group. A and B are
+  manual priority labels. Nobody is preselected. Only the initiating review group owner with current
+  source moderation rights can act on the bound card within **15 minutes**. The owner can skip it or
+  select members for a 60-second removal or a permanent ban. The bot rechecks permissions, membership and
+  protections before acting. It skips administrators, members undergoing verification, approved or previously
+  cleared members, prior verification passers, veterans and members with at least three clean messages.
+  A stale card or a changed membership cannot authorize action.
 
 ## Learning
 

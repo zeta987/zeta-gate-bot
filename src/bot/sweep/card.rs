@@ -16,11 +16,13 @@ pub(super) enum SweepChoice {
     Skip,
 }
 
-pub(super) fn parse(data: &str) -> Option<(i64, i64, SweepChoice)> {
+pub(super) fn parse(data: &str) -> Option<(i64, i64, bool, SweepChoice)> {
     let mut parts = data.strip_prefix("sw:")?.split(':');
     let id: i64 = parts.next()?.parse().ok()?;
     let version: i64 = parts.next()?.parse().ok()?;
     let action = parts.next()?;
+    let nominated = action == "n";
+    let action = if nominated { parts.next()? } else { action };
     if id <= 0 || version < 0 || parts.next().is_some() {
         return None;
     }
@@ -40,13 +42,21 @@ pub(super) fn parse(data: &str) -> Option<(i64, i64, SweepChoice)> {
             SweepChoice::Select(SweepSelection::Set { index, selected })
         }
     };
-    Some((id, version, choice))
+    Some((id, version, nominated, choice))
 }
 
 pub(super) fn render(batch: &SweepBatch, source: &str) -> (String, InlineKeyboardMarkup) {
     let mut text = format!("成員巡查 #{}\n來源群組 {source}\n", batch.id);
-    let prefix = format!("sw:{}:{}", batch.id, batch.version);
+    // Older workers reject the extra field instead of treating this as an ordinary sweep.
+    let marker = if batch.nominated() { ":n" } else { "" };
+    let prefix = format!("sw:{}:{}{marker}", batch.id, batch.version);
     let mut keyboard = Vec::new();
+    if let Some((tier, _)) = batch.entries.first().and_then(|entry| entry.candidate.nomination) {
+        let priority = if tier == 'A' { "A 優先" } else { "B 待核實" };
+        text.push_str(&format!(
+            "{priority} · 人工提名，未裁定\n未自動處分。僅限審核群群主操作，卡片有效 15 分鐘。\n"
+        ));
+    }
     let selected = batch
         .entries
         .iter()
@@ -91,17 +101,24 @@ pub(super) fn render(batch: &SweepBatch, source: &str) -> (String, InlineKeyboar
             None if entry.selected => "已勾選",
             None => "待審",
         };
-        text.push_str(&format!(
-            "\n{}. {label} · {} 分 · {}\n{}",
-            index + 1,
-            candidate.score,
-            status,
-            reasons.join("、")
-        ));
+        let number = if let Some((tier, ordinal)) = candidate.nomination {
+            let number = format!("{tier}{ordinal}");
+            text.push_str(&format!("\n{number}. {label} · {status}"));
+            number
+        } else {
+            let number = (index + 1).to_string();
+            text.push_str(&format!(
+                "\n{number}. {label} · {} 分 · {}\n{}",
+                candidate.score,
+                status,
+                reasons.join("、")
+            ));
+            number
+        };
         if batch.state == SweepState::Open && entry.result.is_none() {
             let name = if name.is_empty() { &label } else { &name };
             keyboard.push(vec![callback_button(
-                format!("{} {}. {}", if entry.selected { "☑" } else { "☐" }, index + 1, name),
+                format!("{} {number}. {name}", if entry.selected { "☑" } else { "☐" }),
                 format!("{prefix}:t{index},{}", u8::from(!entry.selected)),
             )]);
         }
@@ -151,6 +168,7 @@ mod tests {
                     generation: 1,
                     score: 1,
                     reasons: SWEEP_NAME_LATIN,
+                    nomination: None,
                 },
                 selected: false,
                 attempted: false,
@@ -184,13 +202,25 @@ mod tests {
             Some((
                 12,
                 1,
+                false,
                 SweepChoice::Select(SweepSelection::Set {
                     index: 2,
                     selected: false
                 })
             ))
         ));
-        for data in ["sw:0:0:ban", "sw:12:-1:ban", "sw:12:0:ban:skip", "sw:12:0:t2,2"] {
+        assert!(matches!(
+            parse("sw:12:1:n:ban"),
+            Some((12, 1, true, SweepChoice::Apply(SweepAction::Ban)))
+        ));
+        for data in [
+            "sw:0:0:ban",
+            "sw:12:-1:ban",
+            "sw:12:0:ban:skip",
+            "sw:12:0:t2,2",
+            "sw:12:0:n",
+            "sw:12:0:n:n:ban",
+        ] {
             assert!(parse(data).is_none(), "{data}");
         }
     }

@@ -99,6 +99,8 @@ impl Format {
 pub(crate) struct Signature {
     pub format: Format,
     exact: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) template: Option<String>,
     destination: Option<String>,
     links: Vec<String>,
     grams: Vec<u64>,
@@ -136,6 +138,7 @@ impl Signature {
         Some(Self {
             format,
             exact: text.exact,
+            template: text.template.filter(|_| format == Format::Text),
             destination,
             links: text.links,
             grams: text.grams,
@@ -163,13 +166,23 @@ impl Signature {
         self.identity_parts() == other.identity_parts()
     }
 
+    pub(crate) fn has_active_template(&self) -> bool {
+        self.format == Format::Text
+            && self.template.as_deref().is_some_and(|digest| {
+                digest.len() == 32 && digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+    }
+
+    pub(crate) fn same_template(&self, other: &Self) -> bool {
+        self.has_active_template() && other.format == Format::Text && self.template == other.template
+    }
+
     /// For display only. A shared destination alone is not a copy of the same post.
     pub(crate) fn variant_of(&self, other: &Self) -> bool {
         self.format != Format::Destination
             && self.format == other.format
             && !self.same_material(other)
-            && self.links == other.links
-            && self.overlaps(other, 9)
+            && (self.same_template(other) || self.links == other.links && self.overlaps(other, 9))
     }
 
     /// A reused pitch or attachment must not authorize a change of contact.
@@ -177,7 +190,8 @@ impl Signature {
         self.format == other.format
             && self.format != Format::Destination
             && self.links != other.links
-            && (self.overlaps(other, 9)
+            && (self.same_template(other)
+                || self.overlaps(other, 9)
                 || self.content.is_some() && self.content == other.content
                 || self.attachment.is_some() && self.attachment == other.attachment)
     }
@@ -257,6 +271,15 @@ pub(crate) struct Sample {
     pub rapid_edit: bool,
 }
 
+impl Sample {
+    fn owner_copy(&self) -> bool {
+        self.command_id > 0
+            && self.signature.format == Format::Text
+            && (self.signature.template.is_none() || self.signature.has_active_template())
+            && (self.mode == Mode::Blacklist || strong_at(crate::moderation::BAN_FLOOR, self.score))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Quality {
     Similar,
@@ -271,6 +294,7 @@ pub(crate) struct Hit {
     pub quality: Quality,
     pub score: Option<f32>,
     pub supplemental: bool,
+    pub template_only: bool,
 }
 
 pub(crate) fn strong_score(settings: &Settings, score: Option<f32>) -> bool {
@@ -346,7 +370,13 @@ impl Matcher {
             .samples
             .iter()
             .filter_map(|s| {
-                let quality = s.signature.compare(post)?;
+                // A template alone may add a review, but must leave independent
+                // moderation available. Preserve the priority of existing matches.
+                let (quality, template_only) = match s.signature.compare(post) {
+                    Some(quality) => (quality, false),
+                    None if s.owner_copy() && s.signature.same_template(post) => (Quality::Similar, true),
+                    None => return None,
+                };
                 let weak_kick =
                     s.command_id == 0 && s.mode == Mode::Teach && !strong_at(crate::moderation::BAN_FLOOR, s.score);
                 // A short independent offer can recur verbatim without enough grams to
@@ -366,7 +396,8 @@ impl Matcher {
                     mode: s.mode,
                     quality,
                     score: s.score,
-                    supplemental: weak_kick,
+                    supplemental: weak_kick || template_only,
+                    template_only,
                 })
             })
             .max_by_key(|hit| {
@@ -410,10 +441,50 @@ pub(crate) async fn has_bio_rules(db: &Db, settings: &Settings, chat: i64) -> bo
         return false;
     };
     db.teaching_samples(&scope).await.is_ok_and(|samples| {
-        samples
-            .iter()
-            .any(|s| s.mode == Mode::Blacklist && s.signature.destination.is_some())
+        samples.iter().any(|s| {
+            s.mode == Mode::Blacklist && s.signature.destination.is_some()
+                || s.owner_copy() && !s.signature.links.is_empty()
+        })
     })
+}
+
+/// Return an owner example for review only. A text match does not make its
+/// destination a blacklist entry, even when the example itself was blacklisted.
+pub(crate) async fn bio_copy_match(
+    db: &Db,
+    settings: &Settings,
+    chat: i64,
+    bio: &str,
+    registry: &RegistrySnapshot,
+    now: i64,
+) -> Option<i64> {
+    let scope = bio_scope(settings, chat)?;
+    let samples = db.teaching_samples(&scope).await.ok()?;
+    if !samples.iter().any(Sample::owner_copy) {
+        return None;
+    }
+    let authored = Authored {
+        text: bio.to_owned(),
+        ..Default::default()
+    };
+    let prepared = spam::prepare(&authored);
+    if prepared.destinations.is_empty()
+        || prepared.destinations.iter().any(|d| {
+            registry.exempts(d) || spam::url_host_key(d).is_some_and(|host| registry.allowlist.contains(&host))
+        })
+    {
+        return None;
+    }
+    let key = db.teaching_key(&scope, now).await.ok()?;
+    let candidate = Signature::build(&key, &authored, None, None)?;
+    if !candidate.has_active_template() {
+        return None;
+    }
+    samples
+        .iter()
+        .filter(|s| s.owner_copy() && (s.signature.same_material(&candidate) || s.signature.same_template(&candidate)))
+        .max_by_key(|s| (s.mode == Mode::Blacklist, s.signature.same_material(&candidate), s.id))
+        .map(|s| s.id)
 }
 
 pub(crate) async fn blacklisted_bio(
@@ -522,8 +593,8 @@ mod tests {
         assert!(linked.corroborates(&text(&format!("{body}！ @example_seller"))));
         for route in ["@example_other", "@example_seller https://example.org", ""] {
             let other = text(&format!("{body} {route}"));
-            assert!(!linked.variant_of(&other));
-            assert!(!other.variant_of(&linked));
+            assert_eq!(linked.variant_of(&other), route == "@example_other");
+            assert_eq!(other.variant_of(&linked), route == "@example_other");
             assert!(!linked.corroborates(&other));
             assert!(linked.conflicting_route(&other));
         }
@@ -534,6 +605,214 @@ mod tests {
             assert!(!short.variant_of(&linked));
             assert!(!linked.conflicting_route(&short));
         }
+    }
+
+    #[test]
+    fn inactive_fingerprints_are_not_template_matches_or_owner_anchors() {
+        let a = text("大家好 @example_seller");
+        let b = text("大家好 @example_other");
+        assert!(a.template.as_deref().unwrap().starts_with("inactive-v1:"));
+        assert_eq!(a.template, b.template);
+        assert!(!a.has_active_template());
+        assert!(!a.same_template(&b));
+        assert!(!a.variant_of(&b));
+        assert!(!a.corroborates(&b));
+        assert!(!a.conflicting_route(&b));
+        let row = Sample {
+            id: 1,
+            command_id: 1,
+            created_at: 1,
+            score: None,
+            mode: Mode::Blacklist,
+            signature: a,
+            rapid_edit: false,
+        };
+        assert!(!row.owner_copy());
+        let matcher = Matcher {
+            samples: Arc::new(vec![row]),
+            key: vec![],
+            threshold: 0.8,
+        };
+        assert!(matcher.find(&b).is_none());
+    }
+
+    #[test]
+    fn templates_do_not_change_legacy_identity_or_authorize_a_changed_destination() {
+        let source = text("招募兼職每天三百元 https://example.com/one");
+        let other = text("招募兼職每天三百元 https://example.org/two");
+        assert!(source.same_template(&other));
+        assert!(source.variant_of(&other));
+        assert!(!source.corroborates(&other));
+        assert!(source.conflicting_route(&other));
+        assert!(!source.same_material(&other));
+        let mut old = serde_json::to_value(&source).unwrap();
+        let digest = old.as_object_mut().unwrap().remove("template").unwrap();
+        assert_eq!(digest.as_str(), source.template.as_deref());
+        let legacy: Signature = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(legacy.identity(), source.identity());
+        assert!(legacy.same_material(&source));
+        assert!(!legacy.same_template(&other));
+        assert_eq!(serde_json::to_value(legacy).unwrap(), old);
+        let source = Sample {
+            id: 7,
+            mode: Mode::Blacklist,
+            signature: source,
+            score: None,
+            created_at: 42,
+            command_id: 10,
+            rapid_edit: false,
+        };
+        let matcher = |row| Matcher {
+            samples: Arc::new(vec![row]),
+            key: vec![],
+            threshold: 0.8,
+        };
+        let hit = matcher(source.clone()).find(&other).unwrap();
+        assert_eq!(hit.quality, Quality::Similar);
+        assert!(hit.supplemental && hit.template_only);
+        assert!(!hit.can_ban_at(0.8));
+        assert!(
+            matcher(Sample {
+                command_id: 0,
+                ..source.clone()
+            })
+            .find(&other)
+            .is_none()
+        );
+        for (score, expected) in [(None, false), (Some(0.97), false), (Some(0.98), true)] {
+            let result = matcher(Sample {
+                mode: Mode::Teach,
+                score,
+                ..source.clone()
+            })
+            .find(&other);
+            assert_eq!(result.is_some(), expected);
+            assert!(result.is_none_or(|hit| hit.supplemental && hit.template_only));
+            assert!(!result.is_some_and(|hit| hit.can_ban_at(0.8)));
+        }
+    }
+
+    #[test]
+    fn template_only_review_defers_to_exact_and_does_not_demote_ordinary_similarity() {
+        let row = |id, signature| Sample {
+            id,
+            signature,
+            mode: Mode::Blacklist,
+            score: None,
+            created_at: 42,
+            command_id: 7,
+            rapid_edit: false,
+        };
+        let matcher = |samples| Matcher {
+            samples: Arc::new(samples),
+            key: vec![],
+            threshold: 0.8,
+        };
+        let source = text("招募兼職每天三百元 https://example.com/one");
+        let post = text("招募兼職每天三百元 https://example.org/two");
+        assert_eq!(source.compare(&post), None);
+        let selected = matcher(vec![row(2, source), row(1, post.clone())]).find(&post).unwrap();
+        assert_eq!((selected.id, selected.quality), (1, Quality::Exact));
+        assert!(!selected.supplemental && !selected.template_only && selected.can_ban_at(0.8));
+
+        let body = "陽光星球提供雲端服務和會員帳號，各種方案歡迎聯繫客服詢問";
+        let source = text(&format!("{body} @example_seller"));
+        let post = text(&format!("{body} @example_other"));
+        assert!(source.same_template(&post));
+        assert_eq!(source.compare(&post), Some(Quality::Similar));
+        let ordinary = matcher(vec![row(3, source)]).find(&post).unwrap();
+        assert!(!ordinary.supplemental && !ordinary.template_only && !ordinary.can_ban_at(0.8));
+    }
+
+    #[tokio::test]
+    async fn bio_copy_matches_only_trusted_owner_text_in_the_active_pool() {
+        let db = Db::open(":memory:").await.unwrap();
+        let mut settings = Settings::from_pairs([
+            ("BOT_TOKEN", "123456:replace-me"),
+            ("CAP_ADMIN_KEY", "replace-me-with-a-long-random-key"),
+            ("PUBLIC_BASE_URL", "https://example.com"),
+            ("ADMIN_CHAT_ID", "-100999"),
+            ("ALLOWED_CHAT_IDS", "-100111,-100222,-100333"),
+            ("SHARED_CONFIRMATION_GROUPS", "-100111,-100222"),
+            ("MODERATION_MODE", "confirmed"),
+        ])
+        .unwrap();
+        let scope = Scope::configured(&settings).unwrap();
+        let key = db.teaching_key(&scope, 90).await.unwrap();
+        let original = "招募兼職每天三百元 @example_seller";
+        let changed = "招募兼職每天三百元 @example_other";
+        let signature = Signature::build(
+            &key,
+            &Authored {
+                text: original.into(),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .unwrap();
+        let chat = -100111;
+        let registry = RegistrySnapshot::default();
+        let save = async |mode, command, score| {
+            db.teaching_change()
+                .await
+                .save_teaching(&scope, mode, command, 100, signature.clone(), score)
+                .await
+                .unwrap()
+                .unwrap()
+                .0
+        };
+        let weak = save(Mode::Teach, 1, Some(0.97)).await;
+        assert!(!has_bio_rules(&db, &settings, chat).await);
+        assert_eq!(
+            bio_copy_match(&db, &settings, chat, original, &registry, 101).await,
+            None
+        );
+        assert!(
+            db.teaching_change()
+                .await
+                .remove_teaching(&scope, Mode::Teach, weak, 2)
+                .await
+                .unwrap()
+        );
+        let blacklist = save(Mode::Blacklist, 3, None).await;
+        let strong = save(Mode::Teach, 4, Some(0.98)).await;
+        assert!(has_bio_rules(&db, &settings, chat).await);
+        for bio in [original, changed] {
+            assert_eq!(
+                bio_copy_match(&db, &settings, chat, bio, &registry, 101).await,
+                Some(blacklist)
+            );
+        }
+        assert_eq!(
+            bio_copy_match(&db, &settings, -100333, changed, &registry, 101).await,
+            None
+        );
+        let mut exempt = RegistrySnapshot::default();
+        exempt.member_handles.insert("example_other".into());
+        assert_eq!(bio_copy_match(&db, &settings, chat, changed, &exempt, 101).await, None);
+        assert!(
+            db.teaching_change()
+                .await
+                .remove_teaching(&scope, Mode::Blacklist, blacklist, 5)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            bio_copy_match(&db, &settings, chat, changed, &registry, 101).await,
+            Some(strong)
+        );
+        settings.account_scan = false;
+        assert_eq!(
+            bio_copy_match(&db, &settings, chat, changed, &registry, 101).await,
+            None
+        );
+        settings.account_scan = true;
+        settings.moderation_mode = ModerationMode::Shadow;
+        assert_eq!(
+            bio_copy_match(&db, &settings, chat, changed, &registry, 101).await,
+            None
+        );
     }
 
     #[test]
@@ -593,7 +872,7 @@ mod tests {
             let hit = matcher.find(&original);
             assert_eq!(hit.is_some(), score == 0.85);
             if let Some(hit) = hit {
-                assert!(hit.supplemental && !hit.can_ban_at(0.8));
+                assert!(hit.supplemental && !hit.template_only && !hit.can_ban_at(0.8));
             }
             assert!(matcher.find(&text("出售 API key，請私訊 @example_other")).is_none());
             assert!(matcher.find(&text("出售會員，請私訊 @example_seller")).is_none());

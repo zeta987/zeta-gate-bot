@@ -558,6 +558,14 @@ pub(super) fn apply(conn: &mut Connection) -> rusqlite::Result<()> {
                  CHECK(rapid_edit IN (0,1));",
         )?;
     }
+    if !has_column(&tx, "kick_teaching_sources", "copy_anchor")? {
+        tx.execute_batch("ALTER TABLE kick_teaching_sources ADD COLUMN copy_anchor INTEGER")?;
+    }
+    if !has_column(&tx, "kick_teaching_sources", "copy_score")? {
+        tx.execute_batch(
+            "ALTER TABLE kick_teaching_sources ADD COLUMN copy_score REAL CHECK(copy_score BETWEEN 0 AND 1)",
+        )?;
+    }
     tx.execute_batch(super::status::SCHEMA)?;
     if !has_column(&tx, "status_rules", "display_emoji_id")? {
         tx.execute_batch("ALTER TABLE status_rules ADD COLUMN display_emoji_id TEXT")?;

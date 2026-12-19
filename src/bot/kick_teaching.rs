@@ -17,6 +17,7 @@ const JOB_SECONDS: i64 = 120;
 
 pub(super) enum Removal {
     Command { requested_at: i64 },
+    ProfileReview,
     NativeKick,
     NativeBan,
 }
@@ -101,6 +102,7 @@ impl Dispatcher {
         // can occur later, which remains the timestamp of its status observation.
         let (kind, status_at) = match removal {
             Removal::Command { requested_at } => ("command", requested_at),
+            Removal::ProfileReview => ("profile_review", at),
             Removal::NativeKick => ("native_kick", at),
             Removal::NativeBan => ("native_ban", at),
         };

@@ -1,3 +1,4 @@
+use super::teaching::{PHOTO_AD, ROTATED_PHOTO_AD};
 use super::*;
 use rusqlite::{Connection, OpenFlags};
 use tempfile::TempDir;
@@ -161,6 +162,229 @@ fn change(old: &str, new: &str, at: i64) -> Value {
         "old_chat_member":{"status":old,"user":user(SENDER)},
         "new_chat_member":{"status":new,"user":user(SENDER)}
     })
+}
+
+#[tokio::test]
+async fn confirmed_profile_card_teaches_the_rotated_copy_once_and_unban_retracts_only_its_source() {
+    let (f, judge, dir) = setup("enforce", &[("LLM_BAN_CHAT_IDS", "-100321")]).await;
+    f.enable_review_owner(CENTER_ADMIN);
+    f.dispatch(
+        "message",
+        learner::admin_command(10, CENTER_ADMIN, &format!("/blacklist {PHOTO_AD}")),
+    )
+    .await;
+    let profile = json!({"id":SENDER,"type":"private","bio":ROTATED_PHOTO_AD});
+    f.api.wire.push_result("getChat", Ok(profile.clone()));
+    bio_gate::join(&f, SENDER).await;
+    let data = bio_gate::review_action(&f, false);
+    let click = callback(&data, ADMIN, CARD_CHAT, f.last_sent_id());
+    assert!(f.card()["text"].as_str().unwrap().contains("簡介文案符合共用樣本 #1"));
+    assert!(f.calls("banChatMember").is_empty());
+    assert!(judge.kicks.lock().unwrap().is_empty());
+    let owner = samples(&dir);
+    assert_eq!(owner, [("blacklist".into(), None, 10)]);
+
+    // Check the current profile and source before banning, then collect a fresh
+    // profile for learning. The review must not deadlock on the teaching reader.
+    for result in [profile.clone(), group(CHAT), profile] {
+        f.api.wire.push_result("getChat", Ok(result));
+    }
+    let before = f.api.wire.calls().len();
+    timeout(Duration::from_secs(5), async {
+        f.dispatch("callback_query", click.clone()).await;
+        f.bot.wait_for_kick_teaching().await;
+    })
+    .await
+    .unwrap();
+    let order: Vec<_> = f.api.wire.calls()[before..]
+        .iter()
+        .filter(|(method, _)| matches!(method.as_str(), "getChat" | "banChatMember"))
+        .map(|(method, body)| (method.clone(), body["chat_id"].as_i64().unwrap()))
+        .collect();
+    assert_eq!(
+        order,
+        [
+            ("getChat".to_owned(), SENDER),
+            ("getChat".to_owned(), CHAT),
+            ("banChatMember".to_owned(), CHAT),
+            ("getChat".to_owned(), SENDER),
+        ]
+    );
+    assert!(f.db.ban_record(CHAT, SENDER).await.unwrap().is_some());
+    assert!(f.db.active_session(CHAT, SENDER).await.unwrap().is_none());
+    f.dispatch("callback_query", click).await;
+    f.bot.wait_for_kick_teaching().await;
+    assert_eq!(f.calls("banChatMember").len(), 1);
+    {
+        let calls = judge.kicks.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        let (input, context) = &calls[0];
+        assert!(context.is_bio && context.owner_copy_match);
+        assert_eq!(
+            input.text,
+            "[high-resolution image request] [per-image price] [quoted amount] [private Telegram invite]"
+        );
+        assert!(input.destinations.is_empty());
+    }
+    let rows = samples(&dir);
+    assert_eq!(rows.len(), 2);
+    assert!(rows.contains(&owner[0]));
+    assert!(
+        rows.iter()
+            .any(|(mode, score, command)| mode == "teach" && *command == 0 && score.is_some_and(|s| s < 0.98))
+    );
+    let mut peer = message(201, 61, ROTATED_PHOTO_AD);
+    peer["chat"] = group(CHANNEL);
+    f.db.record_join(CHANNEL, 61, NOW - 1200, "join", None, "Example")
+        .await
+        .unwrap();
+    f.dispatch("message", peer).await;
+    let case = f.case_for(&Fixture::callback_data(&f.card(), ":confirm")).await;
+    assert_eq!(
+        (case.chat_id, case.action.as_str(), case.state.as_str()),
+        (CHANNEL, "review", "open")
+    );
+    assert_eq!(f.calls("banChatMember").len(), 1);
+    f.dispatch("message", message(202, ADMIN, "/unban 50")).await;
+    assert_eq!(f.calls("unbanChatMember").len(), 1);
+    assert_eq!(samples(&dir), owner);
+}
+
+#[tokio::test]
+async fn failed_released_expired_or_withdrawn_copy_reviews_cannot_start_learning() {
+    for outcome in ["refused", "unknown", "release", "expired", "withdrawn", "unauthorized"] {
+        let (f, judge, dir) = setup("confirmed", &[]).await;
+        f.enable_review_owner(CENTER_ADMIN);
+        f.dispatch(
+            "message",
+            learner::admin_command(10, CENTER_ADMIN, &format!("/blacklist {PHOTO_AD}")),
+        )
+        .await;
+        let profile = json!({"id":SENDER,"type":"private","bio":ROTATED_PHOTO_AD});
+        f.api.wire.push_result("getChat", Ok(profile.clone()));
+        bio_gate::join(&f, SENDER).await;
+        let data = bio_gate::review_action(&f, outcome == "release");
+        let actor = if outcome == "unauthorized" { CENTER_ADMIN } else { ADMIN };
+        let click = callback(&data, actor, CARD_CHAT, f.last_sent_id());
+        match outcome {
+            "expired" => f.clock.advance(Duration::from_secs(3600)),
+            "withdrawn" => {
+                f.dispatch(
+                    "message",
+                    learner::admin_command(11, CENTER_ADMIN, "/blacklist remove 1"),
+                )
+                .await
+            }
+            "refused" => f.api.wire.push_result("banChatMember", Ok(json!(false))),
+            "unknown" => f
+                .api
+                .wire
+                .push_result("banChatMember", Err(TgError::new(503, "fixture"))),
+            _ => {}
+        }
+        for result in [profile.clone(), group(CHAT), profile] {
+            f.api.wire.push_result("getChat", Ok(result));
+        }
+        f.dispatch("callback_query", click).await;
+        f.bot.wait_for_kick_teaching().await;
+        assert_eq!(
+            f.calls("banChatMember").len(),
+            usize::from(matches!(outcome, "refused" | "unknown")),
+            "{outcome}"
+        );
+        assert!(judge.kicks.lock().unwrap().is_empty(), "{outcome}");
+        assert!(f.db.ban_record(CHAT, SENDER).await.unwrap().is_none());
+        assert_eq!(samples(&dir).len(), usize::from(outcome != "withdrawn"));
+        if outcome == "release" {
+            assert!(f.db.active_session(CHAT, SENDER).await.unwrap().is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn successful_status_and_offer_reviews_load_the_source_only_after_the_ban() {
+    for status in [true, false] {
+        let (f, judge, dir) = setup("enforce", &[("LLM_BAN_CHAT_IDS", "-100123")]).await;
+        f.enable_review_owner(CENTER_ADMIN);
+        let profile = if status {
+            f.dispatch(
+                "message",
+                learner::admin_command(10, CENTER_ADMIN, "/teachstatus emoji 123"),
+            )
+            .await;
+            json!({"id":SENDER,"type":"private","bio":CHATTER,"emoji_status_custom_emoji_id":"123"})
+        } else {
+            *judge.profile_verdict.lock().unwrap() = Some(JudgeOutcome::Verdict {
+                provider: "gemini".into(),
+                p_spam: 0.90,
+            });
+            json!({"id":SENDER,"type":"private","bio":COPY})
+        };
+        f.api.wire.push_result("getChat", Ok(profile.clone()));
+        bio_gate::join(&f, SENDER).await;
+        let click = callback(&bio_gate::review_action(&f, false), ADMIN, CARD_CHAT, f.last_sent_id());
+        assert!(judge.kicks.lock().unwrap().is_empty());
+        assert!(f.calls("banChatMember").is_empty());
+        if status {
+            f.api.wire.push_result("getChat", Ok(profile.clone()));
+        }
+        f.api.wire.push_result("getChat", Ok(group(CHAT)));
+        f.api.wire.push_result("getChat", Ok(profile));
+        let before = f.api.wire.calls().len();
+        timeout(Duration::from_secs(5), async {
+            f.dispatch("callback_query", click).await;
+            f.bot.wait_for_kick_teaching().await;
+        })
+        .await
+        .unwrap();
+        let calls = f.api.wire.calls();
+        let sequence = &calls[before..];
+        let ban = sequence
+            .iter()
+            .position(|(method, _)| method == "banChatMember")
+            .unwrap();
+        let source = sequence
+            .iter()
+            .position(|(method, body)| method == "getChat" && body["chat_id"] == CHAT)
+            .unwrap();
+        assert!(source > ban);
+        let kicks = judge.kicks.lock().unwrap();
+        assert_eq!(kicks.len(), 1);
+        assert!(kicks[0].1.is_bio && !kicks[0].1.owner_copy_match);
+        if status {
+            assert_evidence(&dir, 0, 1);
+        } else {
+            assert_eq!(samples(&dir), [("teach".into(), Some(0.90), 0)]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn rotating_a_greeting_invite_does_not_teach_a_profile_even_after_a_human_removal() {
+    let (f, judge, dir) = setup("confirmed", &[]).await;
+    f.enable_review_owner(CENTER_ADMIN);
+    f.dispatch(
+        "message",
+        learner::admin_command(
+            10,
+            CENTER_ADMIN,
+            "/blacklist 大家好謝謝大家支持 https://t.me/+AbC_fIx-42",
+        ),
+    )
+    .await;
+    let before = samples(&dir);
+    f.api.wire.push_result(
+        "getChat",
+        Ok(json!({
+            "id":SENDER,"type":"private","bio":"大家好謝謝大家支持 https://t.me/+XyZ_nEw-73"
+        })),
+    );
+    f.dispatch("chat_member", change("member", "left", NOW)).await;
+    f.bot.wait_for_kick_teaching().await;
+    let calls = judge.kicks.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].1.is_bio && !calls[0].1.owner_copy_match);
+    assert_eq!(samples(&dir), before);
 }
 
 #[tokio::test]

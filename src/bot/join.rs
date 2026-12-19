@@ -749,7 +749,34 @@ impl Dispatcher {
         if let (Some("p" | "k"), Some(sid)) = (action, sid) {
             let approve = action == Some("p");
             let text = if let Some(sid) = sid.strip_prefix("bio:") {
-                self.verifier.profile_review_action(sid, query, approve).await?
+                self.verifier
+                    .profile_review_action(sid, query, approve, |chat, user, at, source| async move {
+                        if !self.can_collect_removal(chat, at) {
+                            return;
+                        }
+                        let source = match source {
+                            Some(source) => source,
+                            None => {
+                                let Ok(Ok(source)) =
+                                    tokio::time::timeout(Duration::from_secs(2), self.bot.get_chat(chat)).await
+                                else {
+                                    return;
+                                };
+                                source
+                            }
+                        };
+                        if source.id == chat && source.kind == "supergroup" {
+                            self.collect_removal(
+                                &source,
+                                &user,
+                                at,
+                                super::kick_teaching::Removal::ProfileReview,
+                                None,
+                            )
+                            .await;
+                        }
+                    })
+                    .await?
             } else {
                 self.verifier.admin_action(sid, &query.from, approve).await?
             };

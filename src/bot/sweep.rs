@@ -1,5 +1,6 @@
 mod actions;
 mod card;
+mod nominated;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -39,10 +40,7 @@ impl Dispatcher {
         let Some(batch) = self.db.sweep_status(id, actor.id, chat).await? else {
             return self.sweep_notice(chat, STALE).await;
         };
-        if !self.sweep_enabled(batch.source_chat_id, chat)
-            || !self.sweep_authorized(batch.source_chat_id, actor.id).await
-            || !self.sweep_admin_chat_is_private(chat).await
-        {
+        if !self.sweep_access(&batch).await {
             return Ok(());
         }
         let (source, username) = texts::CardIdentity::resolve_chat(&self.db, &self.bot, batch.source_chat_id).await;
@@ -147,6 +145,7 @@ impl Dispatcher {
                     generation: row.generation,
                     score: score.score,
                     reasons: score.flags,
+                    nomination: None,
                 });
             }
         }
@@ -166,6 +165,7 @@ impl Dispatcher {
                     card_chat_id: destination,
                     now: self.clock.unix_seconds(),
                     candidates,
+                    nomination_snapshot: None,
                 })
                 .await?;
             if batch.entries.is_empty() {
@@ -281,7 +281,8 @@ impl Dispatcher {
 
     pub(super) async fn on_sweep_button(&self, query: &CallbackQuery, data: &str) -> HandlerResult {
         let actor = query.from.id;
-        let (Some(message), Some((id, version, choice))) = (accessible_callback_message(query), card::parse(data))
+        let (Some(message), Some((id, version, nominated, choice))) =
+            (accessible_callback_message(query), card::parse(data))
         else {
             return self.answer_sweep(query, STALE).await;
         };
@@ -300,10 +301,10 @@ impl Dispatcher {
             return self.answer_sweep(query, STALE).await;
         };
         let source = batch.source_chat_id;
-        if !self.sweep_enabled(source, message.chat.id)
+        if batch.nominated() != nominated
             || self.settings.is_profile_attribution_test_chat(source)
-            || !self.sweep_authorized(source, actor).await
-            || !self.sweep_admin_chat_is_private(message.chat.id).await
+            || (nominated && query.from.raw["is_bot"] != false)
+            || !self.sweep_access(&batch).await
         {
             return self.answer_sweep(query, STALE).await;
         }
@@ -418,6 +419,17 @@ impl Dispatcher {
             timeout(ROLE_TIMEOUT, self.has_current_moderation_rights(chat, actor)).await,
             Ok(true)
         )
+    }
+
+    async fn sweep_access(&self, batch: &SweepBatch) -> bool {
+        self.sweep_enabled(batch.source_chat_id, batch.card_chat_id)
+            && self.sweep_authorized(batch.source_chat_id, batch.actor_id).await
+            && if batch.nominated() {
+                !self.settings.is_profile_attribution_test_chat(batch.source_chat_id)
+                    && self.is_review_owner(batch.actor_id, true).await
+            } else {
+                self.sweep_admin_chat_is_private(batch.card_chat_id).await
+            }
     }
 
     async fn sweep_admin_chat_is_private(&self, chat: i64) -> bool {

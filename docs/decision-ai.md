@@ -33,7 +33,8 @@ identical teaching or supplemental input share one in-flight assessment under th
 or failed assessment does not prevent a later retry. Each removal keeps its own authorization and withdrawal checks.
 
 **[Automatic teaching after a removal](moderation.md#automatic-teaching-after-a-removal)** uses a dedicated
-Gemini assessment for both native moderator removals and `/kick`. The bot assesses each eligible post
+Gemini assessment for native moderator removals, `/kick` and successful bans recorded after a human
+decision on a join profile review card. The bot assesses each eligible post
 separately, including posts that scored low during ordinary moderation. A reply with `/kick` gives the
 selected version priority if it is still current and eligible. Original attachments require `LLM_MEDIA_CHAT_IDS`.
 
@@ -54,6 +55,13 @@ Automatic blacklisting requires strong local evidence and a Gemini score of at l
 the configured review threshold and either score at least 0.85 with a clear commercial offer and a real
 destination, or score at least 0.60 with [owner corroboration](moderation.md#automatic-teaching-after-a-removal).
 These thresholds apply only to teaching after a removal.
+
+For a bio soliciting images at a per-image price, Gemini receives markers for the request, price and
+contact type, plus a flag indicating whether it matches a trusted owner example. The literal amount and
+owner example stay local. Without an independent sales offer, this route requires a current owner match
+and at least `max(0.85, LLM_REVIEW_THRESHOLD)`. Even a verdict of 1.0 can add only the full bio for
+review. Its effective score is capped at 0.979. A host-side [profile recheck](moderation.md#host-maintenance-and-manual-nominations)
+can obtain a score without creating an example or changing a ban.
 
 **Modes.**
 

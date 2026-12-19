@@ -1,0 +1,155 @@
+//! One bounded request on stdin. Never start a second poller, register commands or
+//! accept operations from HTTP, group messages or callback data.
+
+use std::io::Read;
+use std::path::Path;
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::*;
+use crate::judge::{JudgeInput, JudgeOutcome, KickContext};
+use crate::teaching::Scope;
+use crate::{judge, moderation, spam, teaching};
+
+#[derive(Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+enum Request {
+    Templates {
+        originals: Vec<(i64, String)>,
+        #[serde(default)]
+        apply: bool,
+    },
+    ProfileScore {
+        chat: i64,
+        card: i64,
+        bio: String,
+    },
+    Nominate {
+        actor: i64,
+        chat: i64,
+        group: char,
+        targets: Vec<(u8, i64)>,
+    },
+}
+
+fn invalid(reason: &'static str) -> Error {
+    io::Error::new(io::ErrorKind::InvalidInput, reason).into()
+}
+
+fn request(input: impl Read) -> Result<Request, Error> {
+    let mut bytes = Vec::new();
+    input.take(1_048_577).read_to_end(&mut bytes)?;
+    if bytes.len() > 1_048_576 {
+        return Err(invalid("maintenance input too large"));
+    }
+    serde_json::from_slice(&bytes).map_err(|_| invalid("expected one valid maintenance request"))
+}
+
+pub async fn maintain() -> Result<(), Error> {
+    let request = request(io::stdin().lock())?;
+    let settings = Arc::new(Settings::from_env()?);
+    let scope = Scope::configured(&settings).ok_or_else(|| invalid("no shared review pool"))?;
+    let db = Db::for_maintenance(Path::new(&settings.db_path)).await?;
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let result = match request {
+        Request::Templates { originals, apply } => {
+            let rows = db.backfill_teaching_templates(&scope, originals, apply).await?;
+            json!({"apply":apply,"rows":rows})
+        }
+        Request::ProfileScore { chat, card, bio } => {
+            if !settings.llm_bio_enabled_for(chat) || !crate::kick_history::enabled(&settings, chat) {
+                return Err(invalid("profile assessment disabled"));
+            }
+            let features = db
+                .confirmed_review_features(chat, scope.admin, card, bio.clone())
+                .await?
+                .ok_or_else(|| invalid("unverified or superseded profile"))?;
+            let prepared = spam::prepare(&crate::model::Authored {
+                text: bio,
+                ..Default::default()
+            });
+            let now = clock.unix_seconds();
+            let registry = db
+                .registry_snapshot(chat, &prepared, moderation::allowlist(None, ""), now, None)
+                .await?;
+            let sample = teaching::bio_copy_match(&db, &settings, chat, &prepared.original, &registry, now).await;
+            let context = KickContext {
+                scope: crate::gate::verifier::digest(&format!("review-recheck:{chat}:{card}")),
+                is_bio: true,
+                owner_copy_match: sample.is_some(),
+                account_features: features,
+                ..Default::default()
+            };
+            let input = JudgeInput {
+                text: spam::profile_offer::redact_kick_bio(&prepared),
+                ..Default::default()
+            };
+            let http = http_builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(Error::HttpClient)?;
+            let judge = judge::build(&settings, db.clone(), clock, http).ok_or_else(|| invalid("judge disabled"))?;
+            let verdict = judge.assess_kick(&input, &context, None).await;
+            let mut result = json!({"matched_sample":sample,"scored_only":true});
+            if let JudgeOutcome::Verdict { provider, p_spam } = verdict {
+                result["provider"] = json!(provider);
+                result["p_spam"] = json!(p_spam);
+            } else {
+                result["outcome"] = Value::from(if matches!(verdict, JudgeOutcome::Refused { .. }) {
+                    "refused"
+                } else {
+                    "no_opinion"
+                });
+            }
+            result
+        }
+        Request::Nominate {
+            actor,
+            chat,
+            group,
+            targets,
+        } => {
+            if !scope.chats.contains(&chat) {
+                return Err(invalid("source outside review pool"));
+            }
+            let http = http_client()?;
+            let cap = cap_client(&settings, http.clone())?;
+            let bot = telegram_bot(&settings, http).await?;
+            let verifier = Arc::new(Verifier::new(
+                bot.clone(),
+                db.clone(),
+                cap,
+                settings.clone(),
+                clock.clone(),
+            ));
+            let dispatcher = Dispatcher::new(verifier, bot, db.clone(), settings, clock);
+            let (batch, message) = dispatcher
+                .send_nominated_sweep(actor, chat, group, &targets)
+                .await
+                .map_err(io::Error::other)?;
+            json!({"batch":batch,"message":message,"group":group,"count":targets.len()})
+        }
+    };
+    println!("{result}");
+    db.close().await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maintenance_defaults_to_preview_and_has_no_disciplinary_operation() {
+        let raw = br#"{"operation":"templates","originals":[[1,"example"]]}"#;
+        assert!(matches!(request(&raw[..]), Ok(Request::Templates { apply: false, .. })));
+        for invalid in [
+            r#"{"operation":"ban"}"#,
+            r#"{"operation":"nominate","group":"A","actor":1,"chat":-100111,"targets":[[1,42]],"selected":true}"#,
+            r#"{"operation":"templates","originals":[]} {}"#,
+        ] {
+            assert!(request(invalid.as_bytes()).is_err());
+        }
+    }
+}

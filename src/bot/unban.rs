@@ -18,7 +18,7 @@ use super::texts;
 
 const BAN_PICKER_LIMIT: i64 = 10;
 
-fn forwarded(message: &Message) -> bool {
+pub(super) fn forwarded(message: &Message) -> bool {
     message.is_automatic_forward
         || [
             "forward_origin",

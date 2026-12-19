@@ -4,7 +4,7 @@ use tokio::time::{Instant, timeout};
 
 use crate::config::ModerationMode;
 use crate::db::probe::PROBE_KICK_SECONDS;
-use crate::db::sweep_state::{SWEEP_TTL, SweepAction, SweepCandidate, SweepTargetResult};
+use crate::db::sweep_state::{SWEEP_TTL, SweepAction, SweepBatch, SweepCandidate, SweepTargetResult};
 use crate::learner_features::Event;
 use crate::tg::TgError;
 
@@ -17,16 +17,22 @@ const ACTION_TIMEOUT: Duration = Duration::from_secs(10);
 impl Dispatcher {
     pub(super) async fn apply_sweep_target(
         &self,
-        batch: i64,
-        chat: i64,
-        actor: i64,
-        created_at: i64,
+        claimed: &SweepBatch,
         candidate: &SweepCandidate,
         action: SweepAction,
     ) -> SweepTargetResult {
+        let batch = claimed.id;
+        let chat = claimed.source_chat_id;
+        let actor = claimed.actor_id;
+        let created_at = claimed.created_at;
+        // The decision closes the card. Only that recent decision can start an action,
+        // while clearance checks still cover the entire interval since nomination.
+        let in_time =
+            || (claimed.expires_at..claimed.expires_at.saturating_add(SWEEP_TTL)).contains(&self.clock.unix_seconds());
         let user = candidate.user_id;
         let _guard = self.verifier.user_lock(chat, user).await;
         if !matches!(self.db.claim_sweep_target(batch, user).await, Ok(true))
+            || !in_time()
             || actor <= 0
             || user <= 0
             || actor == user
@@ -64,7 +70,7 @@ impl Dispatcher {
                 let Some(until) = now.checked_add(PROBE_KICK_SECONDS) else {
                     return SweepTargetResult::Skipped;
                 };
-                if !self.sweep_target_is_current(batch, chat, created_at, candidate).await {
+                if !self.sweep_target_is_current(batch, chat, created_at, candidate).await || !in_time() {
                     return SweepTargetResult::Skipped;
                 }
                 if verified_kick_time(date, self.clock.now(), began.elapsed())
@@ -80,6 +86,7 @@ impl Dispatcher {
                 };
                 if !ordinary_probe_member(&member, user)
                     || !self.sweep_target_is_current(batch, chat, created_at, candidate).await
+                    || !in_time()
                 {
                     return SweepTargetResult::Skipped;
                 }
@@ -104,7 +111,7 @@ impl Dispatcher {
         result
     }
 
-    async fn sweep_target_is_current(
+    pub(super) async fn sweep_target_is_current(
         &self,
         batch: i64,
         chat: i64,
@@ -114,8 +121,7 @@ impl Dispatcher {
         let user = candidate.user_id;
         if candidate.nomination.is_some() {
             let now = self.clock.unix_seconds();
-            return now < created_at.saturating_add(SWEEP_TTL)
-                && !self.verifier.is_joining(chat, user)
+            return !self.verifier.is_joining(chat, user)
                 && self
                     .db
                     .nominated_member_eligible(chat, user, now)

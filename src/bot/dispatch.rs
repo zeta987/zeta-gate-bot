@@ -241,6 +241,13 @@ impl Dispatcher {
         if admin_help && group && !self.settings.chat_allowed(message.chat.id) {
             return self.cmd_admin_help(message).await;
         }
+        if group
+            && self.settings.admin_chat_id == Some(message.chat.id)
+            && !self.settings.chat_allowed(message.chat.id)
+            && let Some(("kick", args)) = command
+        {
+            return self.cmd_central_kick(message, args).await;
+        }
         // Only the explicit owner command can originate outside the managed groups.
         // Managed groups still go through the gate and normal moderation below.
         if (message.chat.kind == "private" || (group && !self.settings.chat_allowed(message.chat.id)))
@@ -308,6 +315,9 @@ impl Dispatcher {
             {
                 self.cmd_learner(message, name).await;
                 Ok(())
+            }
+            (true, _, Some(("kick", args))) if self.settings.admin_chat_id == Some(message.chat.id) => {
+                self.cmd_central_kick(message, args).await
             }
             (true, _, Some(("kick", args))) => self.cmd_kick(message, args).await,
             (true, _, Some(("unban", args))) => self.cmd_unban(message, args).await,

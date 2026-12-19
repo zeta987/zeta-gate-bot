@@ -59,7 +59,7 @@ impl Dispatcher {
             candidates.push(SweepCandidate {
                 user_id: user,
                 name: super::super::targets::full_name(&member.user),
-                username: card::profile_username(member.user.username.as_deref()).map(str::to_owned),
+                username: None,
                 // The creation transaction retrieves the actual membership and generation.
                 joined_at: None,
                 generation: 0,
@@ -237,7 +237,7 @@ mod tests {
             .unwrap();
         let batch = d.db.sweep_status(id, ACTOR, HQ).await.unwrap().unwrap();
         assert_eq!(batch.card_message_id, Some(card));
-        assert_eq!(batch.expires_at, NOW + 900);
+        assert_eq!(batch.expires_at, i64::MAX);
         assert_eq!(batch.entries.len(), 2);
         assert!(
             batch
@@ -260,25 +260,19 @@ mod tests {
         let body = &cards.next().unwrap().1;
         assert!(cards.next().is_none());
         let text = body["text"].as_str().unwrap();
-        for label in [
-            "B 待核實",
-            "人工提名，未裁定",
-            "未自動處分",
-            "15 分鐘",
-            "B2.",
-            "B8.",
-            "已選 0 位",
-        ] {
+        for label in ["B 待核實", "人工提名，未裁定", "未自動處分", "B2.", "B8.", "已選 0 位"] {
             assert!(text.contains(label), "{label}");
         }
         assert!(!text.contains("0 分 ·"));
+        assert!(!text.contains("15 分鐘"));
+        assert!(text.contains("/kick B2 B8 會立即永久封鎖"));
         let markup = &body["reply_markup"]["inline_keyboard"];
         assert_eq!(markup[0][0]["callback_data"], format!("sw:{id}:0:n:t0,1"));
         assert!(!markup.to_string().contains(":ban") && !markup.to_string().contains(":kick"));
     }
 
     #[tokio::test]
-    async fn both_nomination_tiers_link_verified_profiles_without_using_display_names_as_urls() {
+    async fn both_nomination_tiers_link_only_numeric_member_ids_and_show_their_own_labels() {
         for tier in ['A', 'B'] {
             let (d, api) = fixture().await;
             authorize(&api, &[51, 52, 53], None);
@@ -287,12 +281,7 @@ mod tests {
                 .await
                 .unwrap();
             let batch = d.db.sweep_status(id, ACTOR, HQ).await.unwrap().unwrap();
-            assert_eq!(batch.entries[0].candidate.username.as_deref(), Some("Example_User"));
-            assert!(
-                batch.entries[1..]
-                    .iter()
-                    .all(|entry| entry.candidate.username.is_none())
-            );
+            assert!(batch.entries.iter().all(|entry| entry.candidate.username.is_none()));
             let (_, body) = api
                 .calls()
                 .into_iter()
@@ -301,10 +290,16 @@ mod tests {
             let links = body["entities"].as_array().unwrap();
             assert_eq!(links.len(), 4);
             assert_eq!(links[0]["url"], "https://web.telegram.org/k/#-100111");
-            assert_eq!(links[1]["url"], "https://t.me/Example_User?profile");
+            assert_eq!(links[1]["url"], "tg://user?id=51");
             assert_eq!(links[2]["url"], "tg://user?id=52");
             assert_eq!(links[3]["url"], "tg://user?id=53");
             assert!(!body.to_string().contains("https://example.org"));
+            assert!(
+                body["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("/kick {tier}1 {tier}2 "))
+            );
             for entity in &links[1..] {
                 let display = crate::tg::extract::utf16_slice(
                     body["text"].as_str().unwrap(),

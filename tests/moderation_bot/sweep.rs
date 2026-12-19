@@ -5,7 +5,7 @@ const BANNED_TARGET: i64 = 51;
 const UNCERTAIN_TARGET: i64 = 52;
 const UNRECORDED_TARGET: i64 = 53;
 
-fn assert_sweep_links(card: &Value, title: &str, source_url: &str, members: &[(i64, &str, Option<&str>)]) {
+fn assert_sweep_links(card: &Value, title: &str, source_url: &str, members: &[(i64, &str)]) {
     assert_eq!(card["chat_id"], CARD_CHAT);
     assert!(card.get("parse_mode").is_none());
     let text = card["text"].as_str().unwrap();
@@ -23,12 +23,8 @@ fn assert_sweep_links(card: &Value, title: &str, source_url: &str, members: &[(i
         })
     };
     let mut expected = vec![entity(title, CHAT, source_url)];
-    for &(id, name, username) in members {
-        let url = match username {
-            Some(handle) => format!("https://t.me/{handle}?profile"),
-            None => format!("tg://user?id={id}"),
-        };
-        expected.push(entity(name, id, &url));
+    for &(id, name) in members {
+        expected.push(entity(name, id, &format!("tg://user?id={id}")));
     }
     assert_eq!(card["entities"], Value::Array(expected), "{text}");
 }
@@ -96,7 +92,12 @@ async fn sweep_reports_an_out_of_scope_source_before_checking_moderator_permissi
     assert!(fixture.calls("banChatMember").is_empty());
 }
 
-async fn ready_sweep(fixture: &Fixture, database: &Path, targets: &[i64], live_source: Option<&Value>) -> (Value, i64) {
+pub(super) async fn ready_sweep(
+    fixture: &Fixture,
+    database: &Path,
+    targets: &[i64],
+    live_source: Option<&Value>,
+) -> (Value, i64) {
     fixture.seed_confirmed().await;
     let stored_title = if live_source.is_some() { "" } else { "Example Group" };
     fixture.db.note_chat(CHAT, stored_title, NOW).await.unwrap();
@@ -121,7 +122,7 @@ async fn ready_sweep(fixture: &Fixture, database: &Path, targets: &[i64], live_s
         || format!("https://web.telegram.org/k/#{CHAT}"),
         |username| format!("https://t.me/{username}"),
     );
-    let members: Vec<_> = targets.iter().map(|&id| (id, "Test", None)).collect();
+    let members: Vec<_> = targets.iter().map(|&id| (id, "Test")).collect();
     assert_sweep_links(&card, source, &url, &members);
     let all = Fixture::callback_data(&card, ":all");
     let batch_id: i64 = all.split(':').nth(1).unwrap().parse().unwrap();
@@ -169,7 +170,11 @@ async fn sweep_accepts_a_member_lookup_that_exceeds_the_old_deadline() {
     fixture.dispatch("message", status).await;
     let notices = fixture.calls("sendMessage");
     assert_eq!(notices.len(), 2);
-    assert_eq!(notices[1]["text"], card["text"]);
+    let original = card["text"].as_str().unwrap();
+    let (body, hint) = original.rsplit_once("\n\n").unwrap();
+    assert!(hint.contains("回覆此卡 /kick 1 "));
+    assert_eq!(notices[1]["text"], body);
+    assert!(!body.contains("/kick"));
     assert_eq!(notices[1]["entities"], card["entities"]);
     assert!(fixture.calls("banChatMember").is_empty());
 }
@@ -209,7 +214,7 @@ async fn sweep_uses_the_username_already_returned_with_the_source_title() {
 }
 
 #[tokio::test]
-async fn expired_sweep_status_uses_member_ids_before_pruning_stored_handles() {
+async fn legacy_sweep_keeps_its_original_deadline_and_is_not_reactivated() {
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("sweep.db");
     let fixture = Fixture::open_at("enforce", true, &[], &database).await;
@@ -217,7 +222,9 @@ async fn expired_sweep_status_uses_member_ids_before_pruning_stored_handles() {
     let all = Fixture::callback_data(&card, ":all");
     let id: i64 = all.split(':').nth(1).unwrap().parse().unwrap();
     let db = rusqlite::Connection::open(&database).unwrap();
-    // Simulate a handle captured at nomination, still present before the next prune.
+    // Previously bound cards retain a finite deadline, even after the upgrade.
+    db.execute("UPDATE member_sweeps SET expires_at=created_at+900 WHERE id=?", [id])
+        .unwrap();
     db.execute(
         "UPDATE member_sweep_entries SET username='example_member' WHERE sweep_id=?",
         [id],
@@ -245,7 +252,7 @@ async fn expired_sweep_status_uses_member_ids_before_pruning_stored_handles() {
             &snapshot,
             "Example Group",
             &format!("https://web.telegram.org/k/#{CHAT}"),
-            &[(BANNED_TARGET, "Test", None)],
+            &[(BANNED_TARGET, "Test")],
         );
     }
     fixture
@@ -253,6 +260,33 @@ async fn expired_sweep_status_uses_member_ids_before_pruning_stored_handles() {
         .await;
     assert!(fixture.calls("editMessageText").is_empty());
     assert!(fixture.calls("banChatMember").is_empty());
+}
+
+#[tokio::test]
+async fn an_open_bound_sweep_survives_the_old_deadline_and_a_month_of_retention() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("sweep.db");
+    let f = Fixture::open_at("enforce", true, &[], &database).await;
+    let (card, id) = ready_sweep(&f, &database, &[BANNED_TARGET], None).await;
+    let all = Fixture::callback_data(&card, ":all");
+    f.clock.advance(Duration::from_secs(901));
+    queue_admin_chat(&f, false);
+    f.dispatch("callback_query", callback(&all, ADMIN, CARD_CHAT, id)).await;
+    let ban = Fixture::callback_data(&f.calls("editMessageText")[0], ":ban");
+    let later = NOW + 31 * 86_400;
+    f.clock.set(UNIX_EPOCH + Duration::from_secs(later as u64));
+    f.db.prune(later).await.unwrap();
+    queue_admin_chat(&f, false);
+    queue_admin_chat(&f, false);
+    f.dispatch("callback_query", callback(&ban, ADMIN, CARD_CHAT, id)).await;
+    wait_for_call(&f, "editMessageText", |edit| {
+        edit["message_id"] == id && edit["text"].as_str().is_some_and(|s| s.contains("已處置"))
+    })
+    .await;
+    assert_eq!(
+        f.calls("banChatMember"),
+        [json!({"chat_id":CHAT,"user_id":BANNED_TARGET})]
+    );
 }
 
 #[tokio::test]
@@ -368,10 +402,10 @@ async fn sweep_binds_the_card_rechecks_trust_and_records_each_target_once() {
             "Example Group",
             &format!("https://web.telegram.org/k/#{CHAT}"),
             &[
-                (APPROVED_TARGET, "Test", None),
-                (BANNED_TARGET, "Test", None),
-                (UNCERTAIN_TARGET, "Test", None),
-                (UNRECORDED_TARGET, "Test", None),
+                (APPROVED_TARGET, "Test"),
+                (BANNED_TARGET, "Test"),
+                (UNCERTAIN_TARGET, "Test"),
+                (UNRECORDED_TARGET, "Test"),
             ],
         );
     }
@@ -454,7 +488,7 @@ async fn sweep_kick_needs_a_trusted_date_and_applies_only_a_sixty_second_ban() {
         &finished,
         "Test",
         "https://t.me/example_group",
-        &[(dated_target, "Test", None), (undated_target, "Test", None)],
+        &[(dated_target, "Test"), (undated_target, "Test")],
     );
     assert_eq!(
         fixture.calls("banChatMember"),
@@ -480,17 +514,19 @@ async fn nominated_sweep_rechecks_the_owner_and_each_selected_member() {
         db.execute(
             "INSERT INTO member_sweeps(source_chat_id,actor_id,card_chat_id,card_message_id,created_at,expires_at)
          VALUES(?,?,?,101,?,?)",
-            [CHAT, ADMIN, CARD_CHAT, NOW, NOW + 900],
+            [CHAT, ADMIN, CARD_CHAT, NOW, i64::MAX],
         )
         .unwrap();
         let id = db.last_insert_rowid();
-        let mut members = [
-            (APPROVED_TARGET, "Alice 🌸", None),
-            (BANNED_TARGET, "Alice 🌸", Some("example_member")),
-            (UNCERTAIN_TARGET, "未知成員", None),
+        let members = [
+            (APPROVED_TARGET, "Alice 🌸"),
+            (BANNED_TARGET, "Alice 🌸"),
+            (UNCERTAIN_TARGET, "未知成員"),
         ];
-        for (index, (user, label, username)) in members.into_iter().enumerate() {
+        for (index, (user, label)) in members.into_iter().enumerate() {
             f.db.record_seen(CHAT, user, None, "Alice", NOW).await.unwrap();
+            // Even a stored handle must not replace an immutable ID on a long-lived card.
+            let username = (user == BANNED_TARGET).then_some("example_member");
             let name = if user == UNCERTAIN_TARGET { "" } else { label };
             db.execute(
                 "INSERT INTO member_sweep_entries(sweep_id,position,user_id,name,username,generation,score,reasons)
@@ -521,13 +557,18 @@ async fn nominated_sweep_rechecks_the_owner_and_each_selected_member() {
         let status = |mid| learner::admin_command(mid, ADMIN, &format!("/sweepstatus {id}"));
         f.dispatch("message", status(202)).await;
         let initial = f.calls("sendMessage").pop().unwrap();
-        let mut snapshot_members = members;
-        snapshot_members[1].2 = None;
-        assert_sweep_links(&initial, title, &source_url, &snapshot_members);
+        assert!(!initial["text"].as_str().unwrap().contains("/kick"));
+        assert_sweep_links(&initial, title, &source_url, &members);
         assert!(initial["reply_markup"].is_null());
         f.dispatch("callback_query", callback(&all, ADMIN, CARD_CHAT, 101))
             .await;
         let edit = f.calls("editMessageText").pop().unwrap();
+        assert!(
+            edit["text"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("/kick {tier}1 {tier}2 "))
+        );
         assert!(
             edit["text"]
                 .as_str()
@@ -553,6 +594,9 @@ async fn nominated_sweep_rechecks_the_owner_and_each_selected_member() {
         for edit in &before_claim {
             assert_sweep_links(edit, title, &source_url, &members);
         }
+        let later = NOW + 31 * 86_400;
+        f.clock.set(UNIX_EPOCH + Duration::from_secs(later as u64));
+        f.db.prune(later).await.unwrap();
         f.db.approve_member(CHAT, APPROVED_TARGET).await.unwrap();
         f.api.admins.lock().unwrap().insert(UNCERTAIN_TARGET);
         f.dispatch("callback_query", callback(&ban, ADMIN, CARD_CHAT, 101))
@@ -563,9 +607,6 @@ async fn nominated_sweep_rechecks_the_owner_and_each_selected_member() {
                 .is_some_and(|body| body.matches("已略過").count() == 2 && body.contains("已處置"))
         })
         .await;
-        // Once claimed, the captured username is retired. Even the final status
-        // must still link the original member, regardless of later handle changes.
-        members[1].2 = None;
         let edits = f.calls("editMessageText");
         assert!(edits.len() >= before_claim.len() + 2);
         for edit in &edits[before_claim.len()..] {

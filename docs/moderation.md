@@ -147,6 +147,36 @@ The bot cannot detect manual changes it missed on Telegram. Unstamped buttons re
 moderator checks. If the bot cannot verify a button, the review group owner can check the current ban and send
 `/unban <negative-group-ID> <positive-user-ID>` privately or in any group where the bot receives commands.
 
+### Permanent bans from the review group
+
+**A cross-group `/kick` permanently bans the selected members.** Send a new text message
+from the current owner's own account in the group configured by `ADMIN_CHAT_ID`. The bot rejects
+anonymous, forwarded or edited commands and checks that the command is at most 60 seconds old.
+Both the owner and the bot need live ban rights in the source supergroup. The source must be listed in
+`ALLOWED_CHAT_IDS`, separate from the review group, outside the profile attribution test and running a
+moderation mode other than `off`. The target must still be a human member without admin rights.
+
+| How to send it | Example | Target |
+|---|---|---|
+| Send a standalone command | `/kick -100111 42` | One negative source group ID followed by one positive user ID |
+| Reply to the original A/B nomination card | `/kick A1 A3` or `/kick B2` | The exact labels on that card, including the capital letter |
+| Reply to the original ordinary sweep card | `/kick 1 2` | The numbered rows on that page |
+| Reply to an original single-member ad review card | `/kick` | The member in the current open or muted case. A confirmed ban completes the ad decision. |
+
+Check the numeric IDs before sending. The bot uses the stored binding to the original card. Forwarded
+cards and `/sweepstatus` reports cannot authorize a ban. A superseded ad case or a subsequent rejoin
+invalidates the old card for that member.
+
+For [sweeps](pattern-learner.md#member-sweep), the owner must also have initiated the batch. Separate
+labels with spaces. The command acts only on the listed rows, regardless of checkmarks. Duplicate,
+unknown, previously attempted or ineligible rows stop the whole request during validation. Once the
+batch is accepted, the bot rechecks each member separately and records the outcome. Other pending
+rows stay available. Check the source group's ban list before acting on an uncertain result.
+
+After a confirmed ban the bot tries to delete up to 200 indexed messages from that member in the source
+group over the last 48 hours. [Automatic teaching](#automatic-teaching-after-a-removal) follows the source
+group's existing settings. A sweep label or pair of IDs does not identify a particular post as an ad.
+
 ## Manual examples
 
 Send commands from your own account in the private group designated by `ADMIN_CHAT_ID`. The bot checks the
@@ -246,7 +276,7 @@ Permanently banning someone who has already left or is under a temporary ban doe
 Member votes, anonymous commands, channel bans, voluntary departures and automatic bans cannot initiate this process.
 
 The bot checks available posts by that person in **the source group** during the 48 hours preceding removal.
-When a moderator replies with `/kick`, the bot prioritizes the selected version if it is still current and eligible.
+When a moderator replies to a source post with `/kick`, the bot prioritizes the selected version if it is still current and eligible.
 For all qualifying removals, groups that enable [bio assessment](decision-ai.md)
 include every available nonblank bio, even when no posts are available. The bot prepares a de-identified
 summary for a separate Gemini assessment. The summary and fixed account signals may also inform a post
@@ -340,9 +370,11 @@ one configured review pool and starts no poller. These operations have no chat c
   A superseded case, release, rejoin or previously processed event blocks the import.
 - `nominate` sends a private review card for up to 12 ordinary members in one source group. A and B are
   manual priority labels. Nobody is preselected. Only the initiating review group owner with current
-  source moderation rights can act on the bound card within **15 minutes**. The owner can skip it or
-  select members for a 60-second removal or a permanent ban. The bot rechecks permissions, membership and
-  protections before acting. It skips administrators, members undergoing verification, approved or previously
+  source moderation rights can act on the bound card. New [sweep cards](pattern-learner.md#member-sweep)
+  remain open until decided. The owner can skip the card, select members for a 60-second removal or a
+  permanent ban, or [reply with `/kick`](#permanent-bans-from-the-review-group) for a permanent ban.
+  The bot rechecks permissions, membership and protections before acting. It skips administrators,
+  members undergoing verification, approved or previously
   cleared members, prior verification passers, veterans and members with at least three clean messages.
   A stale card or a changed membership cannot authorize action.
 
@@ -353,7 +385,7 @@ to two per-group registries.
 
 | Event | Label |
 |---|---|
-| `🔨 確認廣告` on a card; `/kick` by a named admin | Confirmed |
+| `🔨 確認廣告` or `/kick` on a single-member ad review card, or `/kick` by a named admin in the source group | Confirmed |
 | An admin bans the user in Telegram's own interface (moderation on) | Provisional admin vote |
 | `/kick` by a member or an anonymous admin, or an automatic ban eligible for learning | Provisional |
 

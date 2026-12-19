@@ -35,8 +35,8 @@ or failed assessment does not prevent a later retry. Each removal keeps its own 
 **[Automatic teaching after a removal](moderation.md#automatic-teaching-after-a-removal)** uses a dedicated
 Gemini assessment for native moderator removals, `/kick` and successful bans recorded after a human
 decision on a join profile review card. The bot assesses each eligible post
-separately, including posts that scored low during ordinary moderation. A reply with `/kick` gives the
-selected version priority if it is still current and eligible. Original attachments require `LLM_MEDIA_CHAT_IDS`.
+separately, including posts that scored low during ordinary moderation. Replying to a source post with
+`/kick` gives that version priority if it is still current and eligible. Original attachments require `LLM_MEDIA_CHAT_IDS`.
 
 In groups with `ACCOUNT_SCAN` enabled and listed in `LLM_BIO_CHAT_IDS`, every nonblank bio the bot
 retrieves gets a separate Gemini assessment, even without a local advertising match. The bot first builds

@@ -1,6 +1,7 @@
 //! SQLite access on one worker connection shared by all cloned handles.
 
 mod account;
+mod central_kick;
 pub(crate) mod feature_rules;
 mod gate;
 pub(crate) mod join_rules;
@@ -208,6 +209,7 @@ impl Db {
             probe::prune(&tx, now)?;
             status::prune(&tx, now)?;
             teaching::prune(&tx, now)?;
+            central_kick::prune(&tx, now)?;
             sweep_state::prune(&tx, now)?;
             tx.commit()
         })

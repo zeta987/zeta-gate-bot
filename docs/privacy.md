@@ -14,6 +14,8 @@ Everything is stored in the SQLite file at `DB_PATH`. Pruning runs at most every
 | Message index (chat, message id, sender id, date) used to delete a user's recent messages | 48 h |
 | Join and voluntary departure evidence used for the 10-second first-message rule | 48 h |
 | `/kick` confirmations / cooldowns | 24 h / until expiry |
+| [Review group `/kick`](moderation.md#permanent-bans-from-the-review-group) replay protection (`central_kick_commands`) stores the review group ID, command message ID and claim time. | Eligible for cleanup 30 days after the claim. The same Telegram message cannot repeat a claimed action. |
+| For sweep replies, `central_kick_pending` links those two IDs to the batch, card version and user ID. The sweep entry records the attempt and starts with an uncertain outcome. | The bot removes the link when it saves the outcome. Interrupted links disappear when the command or sweep entry is pruned. An uncertain result is not retried automatically. |
 | Active moderation mutes and the permissions to restore | Until expiry |
 | Scored message revisions: digest, destinations, score. Flagged revisions (score 4 or more, or any registry or campaign hit) also keep the reasons and the message text | 48 h |
 | Moderation cases, labels, and the flagged revision behind each case **including its message text** | 30 days |
@@ -38,8 +40,8 @@ Everything is stored in the SQLite file at `DB_PATH`. Pruning runs at most every
 | [Manual examples](moderation.md#manual-examples) (`teaching_samples`): sample ID, scope digest, mode, format, keyed fingerprints, optional score, command message ID and creation time. No original text, URLs or attachments. | Survive restarts until removed from that scope. |
 | Replay protection (`teaching_commands`) stores review group ID, command message ID and an optional sample reference. | Removal clears the reference. The two IDs remain so replaying an old command cannot restore the sample. |
 | Manual duplicate counts (`teaching_duplicates`) store a scope, an existing material fingerprint and the count. | Removing the final use of a material clears its count. No historical message content is needed. |
-| [Member sweeps](pattern-learner.md#member-sweep) and A/B nominations store source and review chats, operator, card binding, member IDs and names, evidence or nomination labels, selections and outcomes. | Cards expire after 15 minutes. Sweep records become eligible for cleanup 30 days after expiry. |
-| A valid username may be kept on a sweep entry to link the displayed name to a profile. | Cleared when the batch leaves the open state or at the next cleanup after expiry. Previously sent Telegram messages may retain a link. |
+| [Member sweeps](pattern-learner.md#member-sweep) and A/B nominations store source and review chats, operator, card binding, member IDs and names, membership history references, evidence or nomination labels, selections, attempts and outcomes. | Newly bound pending cards have no fixed expiry. Closed batches are eligible for cleanup 30 days after closure. Unbound batches expire after 15 minutes. Older bound cards retain their original expiry. |
+| Sweep entries may temporarily store usernames. New cards link names by numeric user ID. | Cleared when a reply command reserves the entry, when the batch closes or at the next cleanup after 15 minutes from creation. Previously sent Telegram messages may retain a username link. |
 | [Emoji statuses](moderation.md#emoji-statuses) store keyed hashes for matching, rule numbers, source flags and event times. `status_rules.display_emoji_id` also keeps the selected Telegram design ID for owner previews. Account identifiers and other designs in the same set remain hashed in the status tables. | The preview ID follows the rule. Explicit rules and their set snapshots last until removal. Evidence and withdrawal markers expire after 30 days. Periodic cleanup removes unused automatic rules. |
 
 Unflagged revisions in SQLite keep only a digest, destinations, the score and a category list. capd keeps its own analytics for 30 days and anonymises them after 7 days (set by the bot). The decision AI receives message text only when it is enabled.
@@ -52,7 +54,8 @@ link information and, for supported media in opted-in groups, Telegram file refe
 original posting date against a 48-hour window, uses the latest eligible version and expires older entries
 periodically. The limits are 512 entries per account per group, 4,096 per group, 8,192 total and 16 MiB of
 accounted payload. Capacity eviction and restarts can shorten coverage. The bot cannot fetch missing history
-from Telegram. When a moderator replies to a post with `/kick`, the command can supply that specific post.
+from Telegram. When a moderator replies to a source post with `/kick`, the command can supply that specific post.
+Replies to review cards identify members through saved bindings. The card text is not submitted as their post.
 
 After a qualifying removal, the bot may send individual posts to Google, including ordinary conversation.
 The post text, links and attachments can identify people. Only groups that enable bio assessment can

@@ -1,5 +1,6 @@
 mod actions;
 mod card;
+mod direct;
 mod nominated;
 
 use std::sync::Arc;
@@ -140,7 +141,7 @@ impl Dispatcher {
                 candidates.push(SweepCandidate {
                     user_id: user,
                     name: super::targets::full_name(&member.user),
-                    username: card::profile_username(member.user.username.as_deref()).map(str::to_owned),
+                    username: None,
                     joined_at: row.joined_at,
                     generation: row.generation,
                     score: score.score,
@@ -367,18 +368,9 @@ impl Dispatcher {
         for entry in batch
             .entries
             .iter()
-            .filter(|entry| entry.selected && entry.result.is_none())
+            .filter(|entry| entry.selected && !entry.attempted && entry.result.is_none())
         {
-            let result = self
-                .apply_sweep_target(
-                    batch.id,
-                    batch.source_chat_id,
-                    batch.actor_id,
-                    batch.created_at,
-                    &entry.candidate,
-                    action,
-                )
-                .await;
+            let result = self.apply_sweep_target(&batch, &entry.candidate, action).await;
             self.db
                 .record_sweep_result(batch.id, entry.candidate.user_id, result)
                 .await?;
@@ -395,7 +387,7 @@ impl Dispatcher {
         Ok(())
     }
 
-    async fn render_sweep(&self, batch: &SweepBatch, source: &str, username: Option<&str>) -> HandlerResult {
+    pub(super) async fn render_sweep(&self, batch: &SweepBatch, source: &str, username: Option<&str>) -> HandlerResult {
         if let Some(id) = batch.card_message_id {
             let (body, markup, entities) = card::render(batch, source, username, Some(self.clock.unix_seconds()));
             self.bot
@@ -420,7 +412,7 @@ impl Dispatcher {
         )
     }
 
-    async fn sweep_access(&self, batch: &SweepBatch) -> bool {
+    pub(super) async fn sweep_access(&self, batch: &SweepBatch) -> bool {
         self.sweep_enabled(batch.source_chat_id, batch.card_chat_id)
             && self.sweep_authorized(batch.source_chat_id, batch.actor_id).await
             && if batch.nominated() {

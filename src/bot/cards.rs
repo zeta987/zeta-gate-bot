@@ -1,3 +1,5 @@
+mod central;
+
 use std::time::Duration;
 
 use crate::config::ModerationMode;
@@ -732,12 +734,36 @@ impl Dispatcher {
                 .answer_moderation_button(query, texts::MOD_ACTION_FAILED, true)
                 .await;
         }
+        let (_, learning_note) = self
+            .record_moderation_decision(&case, action, actor, profile_handle, now)
+            .await?;
+        if let Err(error) = self
+            .answer_moderation_button(query, learning_note.unwrap_or(texts::DONE), learning_note.is_some())
+            .await
+        {
+            tracing::debug!(case_id = case.id, %error, "could not acknowledge moderation callback");
+        }
+        self.complete_moderation_card(message, &case, action, learning_note)
+            .await;
+        Ok(())
+    }
+
+    // The caller holds the member lock, owns the processing claim, and has
+    // already received confirmation of the requested Telegram action.
+    async fn record_moderation_decision(
+        &self,
+        case: &Case,
+        action: CardAction,
+        actor: i64,
+        profile_handle: Option<&str>,
+        now: i64,
+    ) -> Result<(bool, Option<&'static str>), DbError> {
         let mut learning_note = if matches!(action, CardAction::Confirm) {
-            match self.moderation.learn_case(&case, actor, now).await {
+            match self.moderation.learn_case(case, actor, now).await {
                 Ok(true) => None,
                 Ok(false) => Some(LEARNING_UNAVAILABLE),
                 Err(error) => {
-                    tracing::warn!(case_id = id, %error, "could not learn from the confirmed moderation case");
+                    tracing::warn!(case_id = case.id, %error, "could not learn from the confirmed moderation case");
                     Some(LEARNING_FAILED)
                 }
             }
@@ -745,11 +771,11 @@ impl Dispatcher {
             None
         };
         if let Some(handle) = profile_handle {
-            match self.db.learn_profile_handle(&case, handle, actor, now).await {
+            match self.db.learn_profile_handle(case, handle, actor, now).await {
                 Ok(true) => {}
                 Ok(false) => learning_note = learning_note.or(Some(PROFILE_LEARNING_SKIPPED)),
                 Err(error) => {
-                    tracing::warn!(case_id = id, %error, "could not learn a confirmed profile destination");
+                    tracing::warn!(case_id = case.id, %error, "could not learn a confirmed profile destination");
                     learning_note = learning_note.or(Some(PROFILE_LEARNING_SKIPPED));
                 }
             }
@@ -772,7 +798,7 @@ impl Dispatcher {
             }
         }
         if decided && matches!(action, CardAction::Confirm | CardAction::Legit | CardAction::Undo(_)) {
-            self.moderation.record_learner_case(&case, decided_at).await;
+            self.moderation.record_learner_case(case, decided_at).await;
         }
         if decided && matches!(action, CardAction::Legit) {
             self.revoke_status_evidence(case.chat_id, case.user_id, decided_at)
@@ -780,17 +806,21 @@ impl Dispatcher {
             self.suspend_join_rules_for_human(case.chat_id, case.user_id, decided_at, texts::JOIN_RULE_LEGIT_REASON)
                 .await;
         }
-        if let Err(error) = self
-            .answer_moderation_button(query, learning_note.unwrap_or(texts::DONE), learning_note.is_some())
-            .await
-        {
-            tracing::debug!(case_id = case.id, %error, "could not acknowledge moderation callback");
-        }
+        Ok((decided, learning_note))
+    }
+
+    async fn complete_moderation_card(
+        &self,
+        message: &Message,
+        case: &Case,
+        action: CardAction,
+        learning_note: Option<&str>,
+    ) {
         let original = message.text.as_deref().unwrap_or_default();
         // A bound card may still be actionable after the admin chat has changed.
         let mode = self.settings.moderation_mode_for(case.chat_id);
         let audit = case.state == "banned" && mode == ModerationMode::Confirmed;
-        let current = self.moderation_card_destination(&case, mode, audit) == Some(message.chat.id);
+        let current = self.moderation_card_destination(case, mode, audit) == Some(message.chat.id);
         let empty = InlineKeyboardMarkup::default();
         if !message.raw["rich_message"].is_null() {
             if current
@@ -798,7 +828,7 @@ impl Dispatcher {
                 && message.chat.id != case.chat_id
                 && let Some(body) = texts::completed_rich_moderation_card(
                     message,
-                    &case,
+                    case,
                     matches!(action, CardAction::Legit | CardAction::Mute),
                     learning_note,
                 )
@@ -808,21 +838,21 @@ impl Dispatcher {
                     .await
                     .is_ok()
             {
-                return Ok(());
+                return;
             }
             // Never overwrite an unrecognized rich body with an empty text completion.
             let _ = self
                 .bot
                 .clear_message_keyboard(message.chat.id, message.message_id)
                 .await;
-            return Ok(());
+            return;
         }
-        let mut completed = if current && let Some((heading, tail)) = texts::legacy_moderation_body(original, &case) {
+        let mut completed = if current && let Some((heading, tail)) = texts::legacy_moderation_body(original, case) {
             let identity = texts::CardIdentity::resolve(&self.db, &self.bot, case.chat_id, "", case.user_id, "").await;
             texts::legacy_moderation_done(heading, tail, case.message_id, &identity)
         } else if current
             && let Some(named) =
-                texts::named_moderation_done(message, &case, matches!(action, CardAction::Legit | CardAction::Mute))
+                texts::named_moderation_done(message, case, matches!(action, CardAction::Legit | CardAction::Mute))
         {
             named
         } else {
@@ -836,7 +866,6 @@ impl Dispatcher {
             .bot
             .edit_message_text(message.chat.id, message.message_id, &completed, Some(&empty))
             .await;
-        Ok(())
     }
 
     pub(super) async fn private_profile_card_chat(&self, source: i64, destination: i64) -> bool {

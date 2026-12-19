@@ -543,6 +543,7 @@ pub(super) fn apply(conn: &mut Connection) -> rusqlite::Result<()> {
     tx.execute_batch(POST_AND_LEAVE)?;
     super::probe::migrate(&tx)?;
     super::sweep_state::migrate(&tx)?;
+    tx.execute_batch(super::central_kick::SCHEMA)?;
     tx.execute_batch(super::teaching::SCHEMA)?;
     if !has_column(&tx, "kick_teaching_sources", "source_tier")? {
         // Before independent Teach samples, every sub-98% source required an owner anchor.

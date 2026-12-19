@@ -31,6 +31,8 @@ mod bio_gate;
 mod body_edits;
 #[path = "moderation_bot/carrier_differential.rs"]
 mod carrier_differential;
+#[path = "moderation_bot/central_kick.rs"]
+mod central_kick;
 #[path = "moderation_bot/decision_posts.rs"]
 mod decision_posts;
 #[path = "moderation_bot/join_rule_actions.rs"]

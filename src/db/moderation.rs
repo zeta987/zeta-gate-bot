@@ -149,7 +149,7 @@ impl Case {
             .any(|reason| matches!(reason.code.as_str(), "carrier_only" | "media_only"))
     }
 
-    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+    pub(super) fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
             id: row.get("id")?,
             chat_id: row.get("chat_id")?,

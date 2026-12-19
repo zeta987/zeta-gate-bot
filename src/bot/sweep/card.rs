@@ -47,14 +47,6 @@ pub(super) fn parse(data: &str) -> Option<(i64, i64, bool, SweepChoice)> {
     Some((id, version, nominated, choice))
 }
 
-pub(super) fn profile_username(raw: Option<&str>) -> Option<&str> {
-    raw.filter(|name| {
-        (4..=32).contains(&name.len())
-            && name.as_bytes()[0].is_ascii_alphabetic()
-            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    })
-}
-
 pub(super) fn render(
     batch: &SweepBatch,
     source: &str,
@@ -65,23 +57,23 @@ pub(super) fn render(
     let mut entities: Vec<_> = texts::group_link_entity(&text, batch.source_chat_id, group_username, None)
         .into_iter()
         .collect();
-    // Status copies outlive the mutable card and cannot be refreshed when a username changes.
     let live = batch.state == SweepState::Open
         && interactive_at.is_some_and(|now| (batch.created_at..batch.expires_at).contains(&now));
     // Older workers reject the extra field instead of treating this as an ordinary sweep.
     let marker = if batch.nominated() { ":n" } else { "" };
     let prefix = format!("sw:{}:{}{marker}", batch.id, batch.version);
     let mut keyboard = Vec::new();
+    let mut example = Vec::new();
     if let Some((tier, _)) = batch.entries.first().and_then(|entry| entry.candidate.nomination) {
         let priority = if tier == 'A' { "A 優先" } else { "B 待核實" };
         text.push_str(&format!(
-            "{priority} · 人工提名，未裁定\n未自動處分。僅限審核群群主操作，卡片有效 15 分鐘。\n"
+            "{priority} · 人工提名，未裁定\n未自動處分。僅限審核群群主操作。\n"
         ));
     }
     let selected = batch
         .entries
         .iter()
-        .filter(|entry| entry.selected && entry.result.is_none())
+        .filter(|entry| entry.selected && !entry.attempted && entry.result.is_none())
         .count();
     if batch.state == SweepState::Open {
         text.push_str(&format!(
@@ -100,15 +92,12 @@ pub(super) fn render(
             .map_or_else(|| (index + 1).to_string(), |(tier, ordinal)| format!("{tier}{ordinal}"));
         text.push_str(&format!("\n{number}. "));
         if candidate.user_id > 0 {
-            let url = match profile_username(candidate.username.as_deref()) {
-                Some(handle) if live && entry.result.is_none() => format!("https://t.me/{handle}?profile"),
-                _ => format!("tg://user?id={}", candidate.user_id),
-            };
+            // A permanent card must not follow a username that later changes hands.
             entities.push(json!({
                 "type":"text_link",
                 "offset":text.encode_utf16().count(),
                 "length":display.encode_utf16().count(),
-                "url":url,
+                "url":format!("tg://user?id={}", candidate.user_id),
             }));
         }
         let label = format!("{display}（{}）", candidate.user_id);
@@ -146,15 +135,24 @@ pub(super) fn render(
                 reasons.join("、")
             ));
         }
-        if live && entry.result.is_none() {
+        if live && !entry.attempted && entry.result.is_none() {
             let name = if name.is_empty() { &label } else { &name };
             keyboard.push(vec![callback_button(
                 format!("{} {number}. {name}", if entry.selected { "☑" } else { "☐" }),
                 format!("{prefix}:t{index},{}", u8::from(!entry.selected)),
             )]);
+            if example.len() < 2 && candidate.user_id > 0 {
+                example.push(number);
+            }
         }
     }
     if live {
+        if !example.is_empty() {
+            text.push_str(&format!(
+                "\n\n僅限發起巡查的審核群群主。回覆此卡 /kick {} 會立即永久封鎖指定成員，無須勾選。",
+                example.join(" ")
+            ));
+        }
         keyboard.push(vec![
             callback_button("全選", format!("{prefix}:all")),
             callback_button("略過", format!("{prefix}:skip")),
@@ -259,8 +257,9 @@ mod tests {
         let (text, keyboard, entities) = render(&batch, source, Some("example_group"), Some(1));
         assert_eq!(entities.len(), 3);
         assert_eq!(entities[0]["url"], "https://t.me/example_group");
-        assert_eq!(entities[1]["url"], "https://t.me/Example_User?profile");
+        assert_eq!(entities[1]["url"], "tg://user?id=42");
         assert_eq!(entities[2]["url"], "tg://user?id=43");
+        assert!(text.contains("回覆此卡 /kick 1 2 會立即永久封鎖"));
         assert_eq!(json!(keyboard.inline_keyboard[0][0])["callback_data"], "sw:1:0:t0,1");
         for (index, entity) in entities.iter().enumerate() {
             assert_eq!(entity["type"], "text_link");
@@ -269,34 +268,70 @@ mod tests {
                 assert!(entity["offset"].as_u64() > entities[index - 1]["offset"].as_u64());
             }
         }
-        let (_, keys, expired) = render(&batch, source, None, Some(batch.expires_at));
+        let (expired_body, keys, expired) = render(&batch, source, None, Some(batch.expires_at));
+        assert!(!expired_body.contains("/kick"));
         assert!(keys.inline_keyboard.is_empty());
         assert_eq!(expired[1]["url"], "tg://user?id=42");
         batch.state = SweepState::Skipped;
-        let (_, _, closed) = render(&batch, source, None, Some(1));
+        let (closed_body, _, closed) = render(&batch, source, None, Some(1));
+        assert!(!closed_body.contains("/kick"));
         assert_eq!(closed[1]["url"], "tg://user?id=42");
     }
 
     #[test]
-    fn malformed_profile_names_never_become_links() {
-        for invalid in [
-            "",
-            "@alice",
-            "a/bcd",
-            "a?bcd",
-            "alice#fragment",
-            "a.bcd",
-            "1alice",
-            "Alice\n",
-            "alice\u{202e}",
-        ] {
-            assert_eq!(profile_username(Some(invalid)), None);
+    fn permanent_cards_keep_controls_but_drop_stale_names_and_attempted_buttons() {
+        let mut batch = batch();
+        batch.expires_at = i64::MAX;
+        batch.entries[0].candidate.username = Some("Example_User".into());
+        let mut frozen = batch.entries[0].clone();
+        frozen.attempted = true;
+        frozen.candidate.user_id = 43;
+        batch.entries.push(frozen);
+        let (text, keyboard, entities) =
+            render(&batch, "Example Group（-100123）", None, Some(batch.created_at + 86400));
+        assert!(text.contains("/kick 1 會立即永久封鎖"));
+        assert_eq!(entities[1]["url"], "tg://user?id=42");
+        assert_eq!(entities[2]["url"], "tg://user?id=43");
+        let markup = json!(keyboard).to_string();
+        assert!(markup.contains(":t0,1") && markup.contains(":skip"));
+        assert!(!markup.contains(":t1,1"));
+    }
+
+    #[test]
+    fn reply_hint_tracks_only_remaining_labels_on_the_original_card() {
+        let mut batch = batch();
+        let template = batch.entries.pop().unwrap();
+        for ordinal in [1, 2, 3, 8] {
+            let mut entry = template.clone();
+            entry.candidate.user_id += i64::from(ordinal);
+            entry.candidate.nomination = Some(('A', ordinal));
+            batch.entries.push(entry);
         }
+        batch.entries[1].attempted = true;
+        batch.entries[3].result = Some(SweepTargetResult::Skipped);
+        let source = "Example Group（-100123）";
+        let (body, _, _) = render(&batch, source, None, Some(1));
+        assert!(body.contains("僅限發起巡查的審核群群主。回覆此卡 /kick A1 A3 會立即永久封鎖"));
+        let (status, _, _) = render(&batch, source, None, None);
+        assert!(!status.contains("/kick"));
+        batch.entries[0].result = Some(SweepTargetResult::Succeeded);
+        assert!(
+            render(&batch, source, None, Some(1))
+                .0
+                .contains("/kick A3 會立即永久封鎖")
+        );
+        batch.entries[2].attempted = true;
+        assert!(!render(&batch, source, None, Some(1)).0.contains("/kick"));
+    }
+
+    #[test]
+    fn invalid_ids_never_become_links_or_command_examples() {
         let mut batch = batch();
         batch.entries[0].candidate.user_id = -42;
         batch.entries[0].candidate.username = Some("example_user".into());
-        let (_, _, entities) = render(&batch, "Example Group（-100123）", None, Some(1));
+        let (text, _, entities) = render(&batch, "Example Group（-100123）", None, Some(1));
         assert_eq!(entities.len(), 1);
+        assert!(!text.contains("/kick"));
     }
 
     #[test]

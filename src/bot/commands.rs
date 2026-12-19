@@ -1,3 +1,5 @@
+mod central;
+
 use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;
 
@@ -11,7 +13,7 @@ use crate::gate::policy::{InitiatorCheck, TargetVerdict, check_initiator, check_
 use crate::learner_features::Event;
 use crate::tg::TgError;
 use crate::tg::types::{
-    ButtonAction, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, SendMessageOptions, User,
+    ButtonAction, CallbackQuery, Chat, InlineKeyboardButton, InlineKeyboardMarkup, Message, SendMessageOptions, User,
 };
 
 use super::dispatch::{Dispatcher, HandlerError, HandlerResult};
@@ -21,6 +23,18 @@ use super::texts;
 
 pub(super) const REPLY_TTL: u64 = 30;
 const KICK_PROMPT_TTL: i64 = 180;
+
+pub(super) enum CentralKick {
+    /// No ban was sent. The original card can remain available for review.
+    Rejected,
+    /// Telegram did not confirm the ban. Never resubmit it automatically.
+    Uncertain,
+    Banned(usize),
+}
+
+pub(super) fn central_fresh(message: &Message, now: i64) -> bool {
+    message.date > 0 && (-5..=60).contains(&now.saturating_sub(message.date))
+}
 
 pub(super) struct CommandThrottle {
     limit: usize,
@@ -278,42 +292,44 @@ impl Dispatcher {
             } else {
                 None
             };
-            let requested_at = self.clock.unix_seconds();
-            // Zero attributes an anonymous moderator's ban without a user identity.
-            if !self
-                .ban_member_and_freeze(chat_id, &target, Some(learning_actor), admin_kick)
-                .await?
-            {
-                drop(guard);
-                self.reply_temp(message, catalog.kick_failed, REPLY_TTL).await;
-                return Ok(());
-            }
-            if admin_kick
+            let banned = if admin_kick
                 && message.chat.kind == "supergroup"
                 && message.sender_chat.is_none()
                 && actor.is_some_and(|actor| actor.raw["is_bot"] == false)
                 && !target.is_bot
                 && let Some(member) = present.filter(|member| member.user.raw["is_bot"] == false)
-                && self.can_collect_removal(chat_id, message.date)
             {
                 let reply = targets::explicit_reply(message).filter(|reply| Some(reply.message_id) == anchor);
-                self.collect_removal(
+                self.ban_and_collect_removal(
                     &message.chat,
+                    &target,
+                    learning_actor,
                     &member.user,
                     message.date,
-                    super::kick_teaching::Removal::Command { requested_at },
                     reply,
                 )
-                .await;
-            } else if automatic_teaching {
-                let reason = if present.is_none() {
-                    "target_not_present"
-                } else if !self.can_collect_removal(chat_id, message.date) {
-                    "stale_event"
-                } else {
-                    "unverified_participants"
-                };
-                tracing::info!(kind = "command", reason, "kick teaching skipped");
+                .await?
+            } else {
+                // Zero attributes an anonymous moderator's ban without a user identity.
+                let banned = self
+                    .ban_member_and_freeze(chat_id, &target, Some(learning_actor), admin_kick)
+                    .await?;
+                if banned && automatic_teaching {
+                    let reason = if present.is_none() {
+                        "target_not_present"
+                    } else if !self.can_collect_removal(chat_id, message.date) {
+                        "stale_event"
+                    } else {
+                        "unverified_participants"
+                    };
+                    tracing::info!(kind = "command", reason, "kick teaching skipped");
+                }
+                banned
+            };
+            if !banned {
+                drop(guard);
+                self.reply_temp(message, catalog.kick_failed, REPLY_TTL).await;
+                return Ok(());
             }
             let purge = self.messages_to_purge(chat_id, target.id, anchor).await?;
             self.db.clear_failures(chat_id, target.id).await?;
@@ -595,6 +611,36 @@ impl Dispatcher {
             return Ok(None);
         }
         Ok(Some(self.purge_banned_member(chat_id, target.id, anchor).await?))
+    }
+
+    // A named moderator and an ordinary member have both been verified under the
+    // member lock. Only an explicit reply in the source group can be evidence.
+    async fn ban_and_collect_removal(
+        &self,
+        source: &Chat,
+        target: &User,
+        actor: i64,
+        member: &User,
+        at: i64,
+        reply: Option<&Message>,
+    ) -> Result<bool, DbError> {
+        let requested_at = self.clock.unix_seconds();
+        if !self.ban_member_and_freeze(source.id, target, Some(actor), true).await? {
+            return Ok(false);
+        }
+        if self.can_collect_removal(source.id, at) {
+            self.collect_removal(
+                source,
+                member,
+                at,
+                super::kick_teaching::Removal::Command { requested_at },
+                reply,
+            )
+            .await;
+        } else if crate::kick_history::enabled(&self.settings, source.id) {
+            tracing::info!(kind = "command", reason = "stale_event", "kick teaching skipped");
+        }
+        Ok(true)
     }
 
     async fn ban_member_and_freeze(

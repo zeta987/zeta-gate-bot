@@ -3,7 +3,7 @@
 English · [正體中文](zh-TW/pattern-learner.md) · [README](../README.md)
 
 The learner collects examples from admin decisions. Confirming an ad supplies a positive example.
-Where [automatic teaching](moderation.md#automatic-teaching-after-a-removal) applies, a reply `/kick` goes
+Where [automatic teaching](moderation.md#automatic-teaching-after-a-removal) applies, replying to a source post with `/kick` goes
 through Gemini instead of directly supplying a positive example. Elsewhere a reply `/kick` positive is used
 only while the sender remains banned in the source group. If a message has ever been marked normal, undone
 or marked not an ad, every positive example for that message is excluded. The learner also backfills examples
@@ -256,8 +256,22 @@ From the configured private admin chat, a source-group moderator can run `/sweep
 
 On ordinary sweeps and [A/B nomination cards](moderation.md#host-maintenance-and-manual-nominations),
 tap a name to open the profile. Telegram link offsets and lengths use UTF-16, so emoji in a name stay
-within the link. Open cards use a valid username when available. Otherwise the link uses the numeric ID.
+within the link. New long-lived cards use `tg://user?id=` links with the recorded numeric user ID, so
+a reassigned username cannot redirect the link to another account.
 Use the buttons to select members. Selection alone changes no permissions. Actions target the recorded
 numeric ID. Check it before acting, since usernames can change.
 
-Cards start with an empty selection and expire after 15 minutes. The initiating moderator can select individuals or the entire page, then choose Kick for a 60-second removal from a verified supergroup or Ban for an indefinite ban. Telegram can also remove the user's messages when it bans them from a supergroup. The bot checks authority, membership and protection again before each action. Use `/sweepstatus <number>` to inspect saved per-user results, including any uncertain response after a restart.
+New cards start with an empty selection. Once the bot binds the batch to the original Telegram message,
+it stays open until decided, including across restarts. An unbound batch expires after 15 minutes. Older
+cards keep their original expiry. An expired card cannot be reopened.
+
+The initiating moderator can select individuals or all pending entries on the page, then choose **Kick**
+for a 60-second removal or **Ban** for a permanent ban. A button decision closes the card. Each action
+must start within 15 minutes of that decision. Telegram can also remove the member's messages on a ban.
+The bot rechecks permissions, membership and protections before acting, even if the card has been open
+for a long time. A later rejoin invalidates the old entry.
+
+The review group owner can also [reply with `/kick`](moderation.md#permanent-bans-from-the-review-group)
+on a sweep they initiated. This permanently bans the named rows and leaves other pending rows available.
+Use `/sweepstatus <number>` to inspect saved results. If a result is uncertain, check the source group's
+ban list before taking further action.

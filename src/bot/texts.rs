@@ -644,6 +644,31 @@ pub(super) const OWNER_UNBAN_FAILED: &str = "無法完成解封，請核對群�
 pub(super) const OWNER_UNBAN_STALE: &str =
     "此按鈕已無法核對目前的封鎖。請確認成員狀態，審核群群主可用 /unban 群組ID 使用者ID 解封。";
 pub const ADMIN_ONLY_COMMAND: &str = "只有能封鎖成員的管理員可以操作。";
+pub(super) const CENTRAL_KICK_USAGE: &str = concat!(
+    "<b>永久封鎖</b>（限審核群群主，且須有來源群封鎖權）\n",
+    "指定成員　<code>/kick 群組ID 使用者ID</code>\n",
+    "回覆巡查卡　<code>/kick A1 A3</code> 或 <code>/kick 1 2</code>\n",
+    "回覆單人廣告審核卡　<code>/kick</code>\n",
+    "只處理指定的來源群，並嘗試清除近 48 小時的訊息。"
+);
+pub(super) const CENTRAL_KICK_DENIED: &str = "未執行。請確認來源群權限、成員狀態和卡片編號，並使用本人帳號回覆原卡。";
+
+pub(super) fn central_kick_result(chat: i64, user: i64, deleted: Option<usize>) -> String {
+    let outcome = match deleted {
+        Some(count) => format!("已永久封鎖，清除 {count} 則訊息。"),
+        None => "封鎖結果未確認，請先核對來源群的封鎖名單。".into(),
+    };
+    format!("{outcome}\n來源群 <code>{chat}</code>　成員 <code>{user}</code>")
+}
+
+pub(super) fn central_batch_result(chat: i64, success: usize, skipped: usize, uncertain: usize) -> String {
+    let mut result =
+        format!("來源群 <code>{chat}</code>\n永久封鎖 {success} 位　略過 {skipped} 位　結果未確認 {uncertain} 位");
+    if uncertain > 0 {
+        result.push_str("\n請先核對來源群的封鎖名單，再處理未確認的項目。");
+    }
+    result
+}
 pub const BTN_REJOIN: &str = "重新加入群組";
 pub const ENABLED: &str = group(Locale::ZhTw).enabled;
 pub const NOT_ALLOWED_CHAT: &str = group(Locale::ZhTw).not_allowed_chat;
@@ -662,10 +687,28 @@ pub(super) fn admin_help(review_group: bool, teaching: bool, learner: bool, auto
     }
     text.push_str(
         "\n| `/sweep 群組ID` | 巡查，續查加游標 |\n\
-         | `/sweepstatus 巡查編號` | 發起人查進度 |\n\
-         | `/help` | 查看指令 |\n\n\
+         | `/sweepstatus 巡查編號` | 發起人查進度 |",
+    );
+    if review_group {
+        text.push_str("\n| `/kick 群組ID 使用者ID` | 群主跨群永久封鎖 |");
+    } else {
+        text.push_str("\n| `/help` | 查看指令 |");
+    }
+    text.push_str(
+        "\n\n\
          巡查限來源群群主或有封鎖權限的管理員，請用本人帳號並保留群組 ID 的負號。",
     );
+    if review_group {
+        text.push_str(
+            "\n\n<details><summary>回覆審核卡永久封鎖 · 限審核群群主</summary>\n\n\
+             | 回覆原卡 | 指令 |\n| --- | --- |\n\
+             | 人工提名 | `/kick A1 A3` |\n\
+             | 一般巡查 | `/kick 1 2` |\n\
+             | 單人廣告審核 | `/kick` |\n\n\
+             須有來源群封鎖權。只封鎖指令指定的成員，嘗試清除近 48 小時的訊息。待審巡查卡沒有期限。\n\n\
+             </details>",
+        );
+    }
     if review_group && teaching {
         text.push_str(
             "\n\n<details><summary>共用清單 · 限審核群群主</summary>\n\n\
@@ -697,7 +740,8 @@ pub(super) fn admin_help(review_group: bool, teaching: bool, learner: bool, auto
              | `/raid status` | 查看突襲模式 |\n\
              | `/raid on 群組ID` | 開啟，須手動關閉 |\n\
              | `/raid off 群組ID` | 關閉突襲 |\n\
-             | `/unban 群組ID 使用者ID` | 跨群解封，限審核群群主 |",
+             | `/unban 群組ID 使用者ID` | 跨群解封，限審核群群主 |\n\
+             | `/help` | 查看指令 |",
         );
         if learner {
             text.push_str("\n| `/digest` | 產生學習摘要 |\n| `/learned` | 查看已學習的規則 |");
@@ -791,16 +835,11 @@ fn admin_help_fits_one_message_and_lists_only_available_features() {
         }
         assert_eq!(text.contains("/raid"), review_group);
         assert_eq!(text.contains("/unban 群組ID"), review_group);
-        for signal in [
-            "踢人後自動學習",
-            "48 小時",
-            "98%",
-            "85%",
-            "60%",
-            "90%",
-            "換網址",
-            "1 至 60 秒",
-        ] {
+        assert_eq!(text.contains("48 小時"), review_group || auto_teaching);
+        for example in ["/kick 群組ID 使用者ID", "/kick A1 A3", "/kick 1 2"] {
+            assert_eq!(text.contains(example), review_group);
+        }
+        for signal in ["踢人後自動學習", "98%", "85%", "60%", "90%", "換網址", "1 至 60 秒"] {
             assert_eq!(text.contains(signal), auto_teaching, "{signal} flags={flags}");
         }
         assert!(text.contains("永久封鎖") && text.contains("負號") && text.contains("封鎖權限"));

@@ -9,14 +9,51 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::judge::{JudgeInput, JudgeOutcome, KickContext};
+use crate::model::{Authored, TextEntity};
 use crate::teaching::Scope;
 use crate::{judge, moderation, spam, teaching};
+
+// An operator can reproduce Telegram's visible URL boundaries, never a hidden link target.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Original {
+    Text(i64, String),
+    WithUrls(i64, String, Vec<(usize, usize)>),
+}
+
+impl Original {
+    fn into_sample(self) -> Result<(i64, Authored), Error> {
+        let (id, text, spans) = match self {
+            Self::Text(id, text) => (id, text, Vec::new()),
+            Self::WithUrls(id, text, spans) if !spans.is_empty() && spans.len() <= 100 => (id, text, spans),
+            Self::WithUrls(..) => return Err(invalid("invalid URL count")),
+        };
+        // The backfill validates the spans against the original UTF-16 text.
+        let entities = spans
+            .into_iter()
+            .map(|(offset, length)| TextEntity {
+                kind: "url".into(),
+                offset,
+                length,
+                ..Default::default()
+            })
+            .collect();
+        Ok((
+            id,
+            Authored {
+                text,
+                entities,
+                ..Default::default()
+            },
+        ))
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
     Templates {
-        originals: Vec<(i64, String)>,
+        originals: Vec<Original>,
         #[serde(default)]
         apply: bool,
     },
@@ -54,6 +91,10 @@ pub async fn maintain() -> Result<(), Error> {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let result = match request {
         Request::Templates { originals, apply } => {
+            let originals = originals
+                .into_iter()
+                .map(Original::into_sample)
+                .collect::<Result<_, _>>()?;
             let rows = db.backfill_teaching_templates(&scope, originals, apply).await?;
             json!({"apply":apply,"rows":rows})
         }
@@ -150,6 +191,30 @@ mod tests {
             r#"{"operation":"templates","originals":[]} {}"#,
         ] {
             assert!(request(invalid.as_bytes()).is_err());
+        }
+    }
+
+    #[test]
+    fn maintenance_carries_url_offsets_without_accepting_link_targets() {
+        let raw = r#"{"operation":"templates","originals":[[1,"plain"],[2,"💡 example.org",[[3,11]]]]}"#;
+        let Request::Templates { originals, .. } = request(raw.as_bytes()).unwrap() else {
+            panic!()
+        };
+        let rows: Vec<_> = originals.into_iter().map(|x| x.into_sample().unwrap()).collect();
+        assert!(rows[0].1.entities.is_empty());
+        let url = &rows[1].1.entities[0];
+        assert_eq!((url.offset, url.length, url.kind.as_str()), (3, 11, "url"));
+        assert!(url.url.is_none() && url.user_id.is_none());
+        assert!(
+            request(br#"{"operation":"templates","originals":[[2,"label",[[0,5,"https://example.org"]]]]}"#.as_slice())
+                .is_err()
+        );
+        for spans in [vec![], vec![(3, 11); 101]] {
+            assert!(
+                Original::WithUrls(1, "💡 example.org".into(), spans)
+                    .into_sample()
+                    .is_err()
+            );
         }
     }
 }

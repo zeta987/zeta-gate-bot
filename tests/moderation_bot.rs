@@ -94,6 +94,8 @@ struct FixtureTelegram {
     left: Mutex<HashSet<i64>>,
     admins: Mutex<HashSet<i64>>,
     chat_admins: Mutex<HashSet<(i64, i64)>>,
+    chat_overrides: Mutex<HashMap<i64, Value>>,
+    member_overrides: Mutex<HashMap<(i64, i64), Result<Value, TgError>>>,
     review_owner: Mutex<Option<i64>>,
     restrict_revoked: Mutex<HashSet<i64>>,
     restrictions: Mutex<HashMap<i64, Value>>,
@@ -177,6 +179,19 @@ impl TelegramApi for FixtureTelegram {
                 }
             }
             let mut result = response?;
+            if let Some(chat) = body["chat_id"].as_i64() {
+                if method == "getChat"
+                    && let Some(value) = self.chat_overrides.lock().unwrap().get(&chat)
+                {
+                    return Ok(value.clone());
+                }
+                if method == "getChatMember"
+                    && let Some(user) = body["user_id"].as_i64()
+                    && let Some(value) = self.member_overrides.lock().unwrap().get(&(chat, user))
+                {
+                    return value.clone();
+                }
+            }
             if let Some(owner) = *self.review_owner.lock().unwrap() {
                 match (method, body["chat_id"].as_i64()) {
                     ("getChat", Some(chat @ (CHAT | CARD_CHAT))) => return Ok(group(chat)),

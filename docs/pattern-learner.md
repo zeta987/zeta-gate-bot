@@ -266,8 +266,10 @@ it stays open until decided, including across restarts. An unbound batch expires
 cards keep their original expiry. An expired card cannot be reopened.
 
 The initiating moderator can select individuals or all pending entries on the page, then choose **Kick**
-for a 60-second removal or **Ban** for a permanent ban. A button decision closes the card. Each action
-must start within 15 minutes of that decision. Telegram can also remove the member's messages on a ban.
+for a 60-second removal or **Ban** for a permanent ban. Each action must start within 15 minutes of that
+decision. Unselected members keep their original row numbers on the same card. An attempted entry cannot
+be submitted again, even if the result is uncertain. The card closes when all entries have been handled
+or the moderator chooses **Skip** for the rest. Telegram can also remove the member's messages on a ban.
 The bot rechecks permissions, membership and protections before acting, even if the card has been open
 for a long time. A later rejoin invalidates the old entry.
 

@@ -20,19 +20,21 @@ impl Dispatcher {
         claimed: &SweepBatch,
         candidate: &SweepCandidate,
         action: SweepAction,
+        decided_at: i64,
     ) -> SweepTargetResult {
         let batch = claimed.id;
         let chat = claimed.source_chat_id;
         let actor = claimed.actor_id;
         let created_at = claimed.created_at;
-        // The decision closes the card. Only that recent decision can start an action,
-        // while clearance checks still cover the entire interval since nomination.
-        let in_time =
-            || (claimed.expires_at..claimed.expires_at.saturating_add(SWEEP_TTL)).contains(&self.clock.unix_seconds());
+        // A partial claim leaves the original card live. Time this operation from
+        // the button decision while checking clearances from the original card.
+        let in_time = || (decided_at..decided_at.saturating_add(SWEEP_TTL)).contains(&self.clock.unix_seconds());
         let user = candidate.user_id;
         let _guard = self.verifier.user_lock(chat, user).await;
-        if !matches!(self.db.claim_sweep_target(batch, user).await, Ok(true))
-            || !in_time()
+        // A separate owner command may have completed the ban while we waited for this lock.
+        let reserved = || self.db.sweep_button_reserved(batch, user, action);
+        if !in_time()
+            || !matches!(reserved().await, Ok(true))
             || actor <= 0
             || user <= 0
             || actor == user
@@ -70,7 +72,10 @@ impl Dispatcher {
                 let Some(until) = now.checked_add(PROBE_KICK_SECONDS) else {
                     return SweepTargetResult::Skipped;
                 };
-                if !self.sweep_target_is_current(batch, chat, created_at, candidate).await || !in_time() {
+                if !self.sweep_target_is_current(batch, chat, created_at, candidate).await
+                    || !matches!(reserved().await, Ok(true))
+                    || !in_time()
+                {
                     return SweepTargetResult::Skipped;
                 }
                 if verified_kick_time(date, self.clock.now(), began.elapsed())
@@ -86,6 +91,7 @@ impl Dispatcher {
                 };
                 if !ordinary_probe_member(&member, user)
                     || !self.sweep_target_is_current(batch, chat, created_at, candidate).await
+                    || !matches!(reserved().await, Ok(true))
                     || !in_time()
                 {
                     return SweepTargetResult::Skipped;

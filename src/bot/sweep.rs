@@ -9,7 +9,7 @@ use std::time::Duration;
 use tokio::time::timeout;
 
 use crate::config::ModerationMode;
-use crate::db::sweep_state::{NewSweep, SweepAction, SweepBatch, SweepCallback, SweepCandidate, SweepState};
+use crate::db::sweep_state::{NewSweep, SweepAction, SweepBatch, SweepCallback, SweepCandidate};
 use crate::learner_features::{self, Identity};
 use crate::tg::TgError;
 use crate::tg::types::{CallbackQuery, ChatMember, Message, SendMessageOptions};
@@ -332,12 +332,16 @@ impl Dispatcher {
                 } else {
                     (None, None)
                 };
-                let Some(claimed) = self.db.claim_sweep(callback, action, self.clock.unix_seconds()).await? else {
+                let decided_at = self.clock.unix_seconds();
+                let Some(claimed) = self.db.claim_sweep(callback, action, decided_at).await? else {
                     return self.answer_sweep(query, STALE).await;
                 };
                 let task = self.clone();
                 tokio::spawn(async move {
-                    if let Err(error) = task.finish_sweep(claimed, action, title, username.as_deref()).await {
+                    if let Err(error) = task
+                        .finish_sweep(claimed, action, decided_at, title, username.as_deref())
+                        .await
+                    {
                         tracing::warn!(%error, "could not complete sweep batch");
                     }
                 });
@@ -356,6 +360,7 @@ impl Dispatcher {
         &self,
         batch: SweepBatch,
         action: SweepAction,
+        decided_at: i64,
         title: Option<String>,
         username: Option<&str>,
     ) -> HandlerResult {
@@ -365,31 +370,48 @@ impl Dispatcher {
         };
         let username = username.or(resolved_username.as_deref());
         self.render_sweep(&batch, &source, username).await.ok();
-        for entry in batch
-            .entries
-            .iter()
-            .filter(|entry| entry.selected && !entry.attempted && entry.result.is_none())
-        {
-            let result = self.apply_sweep_target(&batch, &entry.candidate, action).await;
-            self.db
-                .record_sweep_result(batch.id, entry.candidate.user_id, result)
-                .await?;
+        let mut save_error = None;
+        for entry in &batch.entries {
+            let result = self
+                .apply_sweep_target(&batch, &entry.candidate, action, decided_at)
+                .await;
+            if let Err(error) = self
+                .db
+                .record_sweep_result(
+                    batch.id,
+                    entry.candidate.user_id,
+                    result,
+                    action,
+                    self.clock.unix_seconds(),
+                )
+                .await
+            {
+                save_error = Some(error);
+                break;
+            }
         }
-        if let Some(updated) = self
-            .db
-            .sweep_status(batch.id, batch.actor_id, batch.card_chat_id)
-            .await?
-            && matches!(updated.state, SweepState::Claimed(_))
-            && self.sweep_admin_chat_is_private(updated.card_chat_id).await
-        {
-            self.render_sweep(&updated, &source, username).await?;
+        if self.sweep_admin_chat_is_private(batch.card_chat_id).await {
+            self.render_sweep(&batch, &source, username).await?;
+        }
+        if let Some(error) = save_error {
+            return Err(error.into());
         }
         Ok(())
     }
 
     pub(super) async fn render_sweep(&self, batch: &SweepBatch, source: &str, username: Option<&str>) -> HandlerResult {
-        if let Some(id) = batch.card_message_id {
-            let (body, markup, entities) = card::render(batch, source, username, Some(self.clock.unix_seconds()));
+        // A claim contains only the frozen work list. Serialize edits and reload the
+        // bound card here so a slower worker cannot replace a newer selection.
+        let _guard = self.sweep_edits.lock().await;
+        if let Some(id) = batch.card_message_id
+            && let Some(current) = self
+                .db
+                .sweep_status(batch.id, batch.actor_id, batch.card_chat_id)
+                .await?
+            && current.card_message_id == Some(id)
+            && current.source_chat_id == batch.source_chat_id
+        {
+            let (body, markup, entities) = card::render(&current, source, username, Some(self.clock.unix_seconds()));
             self.bot
                 .edit_plain_card(batch.card_chat_id, id, &body, &markup, entities)
                 .await?;

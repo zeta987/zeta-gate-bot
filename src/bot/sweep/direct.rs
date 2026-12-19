@@ -44,6 +44,38 @@ fn requested_positions(batch: &SweepBatch, args: &str) -> Option<Vec<usize>> {
 }
 
 impl Dispatcher {
+    /// Called under the source member lock after Telegram confirms a standalone ban.
+    pub(in crate::bot) async fn sync_kicked_sweeps(&self, source: i64, user: i64) {
+        let Some(admin) = self.settings.admin_chat_id else {
+            return;
+        };
+        let cards = match self
+            .db
+            .resolve_kicked_sweeps(admin, source, user, self.clock.unix_seconds())
+            .await
+        {
+            Ok(cards) if cards.is_empty() => return,
+            Ok(cards) => cards,
+            Err(error) => {
+                tracing::warn!(%error, "could not update sweep entries after a confirmed ban");
+                return;
+            }
+        };
+        let task = self.clone();
+        tokio::spawn(async move {
+            let (title, username) = texts::CardIdentity::resolve_chat(&task.db, &task.bot, source).await;
+            for (id, actor) in cards {
+                if let Ok(Some(batch)) = task.db.sweep_status(id, actor, admin).await
+                    && batch.source_chat_id == source
+                    && task.sweep_access(&batch).await
+                    && let Err(error) = task.render_sweep(&batch, &title, username.as_deref()).await
+                {
+                    tracing::warn!(%error, "could not refresh the sweep card after a confirmed ban");
+                }
+            }
+        });
+    }
+
     // The central command handler has already authenticated the review owner
     // and rejected forwarded commands and cards.
     pub(in crate::bot) async fn cmd_sweep_kick(&self, message: &Message, args: &str, actor: i64) -> HandlerResult {
@@ -204,6 +236,7 @@ mod tests {
                         nomination,
                     },
                     selected: false,
+                    action: None,
                     attempted: false,
                     result: None,
                 })

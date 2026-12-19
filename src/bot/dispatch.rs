@@ -53,6 +53,7 @@ pub struct Dispatcher {
     pub(super) learner_edits: Arc<tokio::sync::Mutex<()>>,
     pub(super) kick_tasks: Arc<Mutex<tokio::task::JoinSet<()>>>,
     pub(super) sweep_slot: Arc<tokio::sync::Semaphore>,
+    pub(super) sweep_edits: Arc<tokio::sync::Mutex<()>>,
     pub(super) profile_attribution_test: Arc<Mutex<Option<TestAttribution>>>,
 }
 
@@ -79,6 +80,7 @@ impl Dispatcher {
             learner_edits: Arc::default(),
             kick_tasks: Arc::default(),
             sweep_slot: Arc::new(tokio::sync::Semaphore::new(1)),
+            sweep_edits: Arc::default(),
             profile_attribution_test: Arc::default(),
         }
     }

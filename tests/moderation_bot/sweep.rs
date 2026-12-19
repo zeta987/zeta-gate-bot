@@ -430,6 +430,170 @@ async fn sweep_binds_the_card_rechecks_trust_and_records_each_target_once() {
 }
 
 #[tokio::test]
+async fn partial_sweep_buttons_survive_restart_and_mix_with_replies_on_the_original_card() {
+    for action in [":ban", ":kick"] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sweep.db");
+        let f = Fixture::open_at("enforce", true, &[], &path).await;
+        let (card, id) = ready_sweep(&f, &path, &[51, 52, 53], None).await;
+        f.enable_review_owner(ADMIN);
+        let select = Fixture::callback_data(&card, ":t1,1");
+        f.dispatch("callback_query", callback(&select, ADMIN, CARD_CHAT, id))
+            .await;
+        let selected = f.calls("editMessageText").pop().unwrap();
+        let apply = Fixture::callback_data(&selected, action);
+        let old = callback(&apply, ADMIN, CARD_CHAT, id);
+        if action == ":kick" {
+            f.api
+                .dated_member_lookups
+                .lock()
+                .unwrap()
+                .insert(52, UNIX_EPOCH + Duration::from_secs(NOW as u64));
+        }
+        f.dispatch("callback_query", old.clone()).await;
+        let partial = wait_for_call(&f, "editMessageText", |edit| {
+            edit["message_id"] == id
+                && edit["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("已處置") && text.contains("回覆此卡 /kick 1 3 "))
+        })
+        .await;
+        let body = partial["text"].as_str().unwrap();
+        assert!(
+            body.lines()
+                .any(|line| line.starts_with("2. Test（52）") && line.contains("已處置")),
+            "{body}"
+        );
+        assert!(body.contains("已選 0 位"), "{body}");
+        let markup = partial["reply_markup"].to_string();
+        assert!(
+            markup.contains(":t0,1") && markup.contains(":t2,1") && !markup.contains(":t1,"),
+            "{markup}"
+        );
+        let mut ban = json!({"chat_id":CHAT,"user_id":52});
+        if action == ":kick" {
+            ban["until_date"] = json!(NOW + 60);
+        }
+        assert_eq!(f.calls("banChatMember"), [ban]);
+        f.db.close().await.unwrap();
+
+        // The fresh fake considers all three accounts present. A stale button
+        // must still fail even though Telegram would accept another ban.
+        let f = Fixture::open_at("enforce", true, &[], &path).await;
+        f.enable_review_owner(ADMIN);
+        f.api
+            .dated_member_lookups
+            .lock()
+            .unwrap()
+            .insert(52, UNIX_EPOCH + Duration::from_secs(NOW as u64));
+        f.dispatch("callback_query", old).await;
+        assert_eq!(
+            f.calls("answerCallbackQuery").last().unwrap()["text"],
+            "這個巡查操作已失效。"
+        );
+        assert!(f.calls("banChatMember").is_empty());
+
+        let reply = |mid, text: &str, card: &Value| {
+            let target = json!({
+                "message_id":id, "date":NOW, "chat":group(CARD_CHAT), "from":user(BOT),
+                "text":card["text"], "reply_markup":card["reply_markup"]
+            });
+            let mut command = learner::admin_command(mid, ADMIN, text);
+            command["entities"] = json!([{"type":"bot_command","offset":0,"length":5}]);
+            reply_to(command, target)
+        };
+        f.dispatch("message", reply(101_001, "/kick 3", &partial)).await;
+        assert_eq!(f.calls("banChatMember"), [json!({"chat_id":CHAT,"user_id":53})]);
+        let remaining = f.calls("editMessageText").pop().unwrap();
+        assert_eq!(remaining["message_id"], id);
+        assert!(remaining["text"].as_str().unwrap().contains("回覆此卡 /kick 1 "));
+        let markup = remaining["reply_markup"].to_string();
+        assert!(
+            markup.contains(":t0,1") && !markup.contains(":t1,") && !markup.contains(":t2,"),
+            "{markup}"
+        );
+
+        if action == ":kick" {
+            f.dispatch("message", reply(101_002, "/kick 1", &remaining)).await;
+        } else {
+            let all = Fixture::callback_data(&remaining, ":all");
+            f.dispatch("callback_query", callback(&all, ADMIN, CARD_CHAT, id)).await;
+            let selected = f.calls("editMessageText").pop().unwrap();
+            assert!(selected["text"].as_str().unwrap().contains("已選 1 位"));
+            let final_ban = Fixture::callback_data(&selected, ":ban");
+            f.dispatch("callback_query", callback(&final_ban, ADMIN, CARD_CHAT, id))
+                .await;
+        }
+        let finished = wait_for_call(&f, "editMessageText", |edit| {
+            edit["message_id"] == id
+                && edit["text"]
+                    .as_str()
+                    .is_some_and(|text| text.matches("已處置").count() == 3)
+        })
+        .await;
+        assert_eq!(finished["reply_markup"]["inline_keyboard"], json!([]));
+        assert!(!finished["text"].as_str().unwrap().contains("/kick"));
+        assert_eq!(
+            f.calls("banChatMember"),
+            [
+                json!({"chat_id":CHAT,"user_id":53}),
+                json!({"chat_id":CHAT,"user_id":51}),
+            ]
+        );
+    }
+}
+
+#[tokio::test]
+async fn partial_sweep_keeps_uncertain_rows_inert_and_skip_closes_the_remainder() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("sweep.db");
+    let f = Fixture::open_at("enforce", true, &[], &path).await;
+    let (card, id) = ready_sweep(&f, &path, &[51, 52], None).await;
+    f.enable_review_owner(ADMIN);
+    let first = Fixture::callback_data(&card, ":t0,1");
+    f.dispatch("callback_query", callback(&first, ADMIN, CARD_CHAT, id))
+        .await;
+    let apply = Fixture::callback_data(&f.calls("editMessageText").pop().unwrap(), ":ban");
+    f.api
+        .wire
+        .push_result("banChatMember", Err(TgError::new(503, "fixture delivery unknown")));
+    // The in-flight render can already show an uncertain result. Wait for the
+    // worker's final card before using its versioned skip button.
+    let before = f.calls("editMessageText").len();
+    f.dispatch("callback_query", callback(&apply, ADMIN, CARD_CHAT, id))
+        .await;
+    let partial = wait_for_call(&f, "editMessageText", |edit| {
+        f.calls("editMessageText").len() >= before + 2
+            && edit["message_id"] == id
+            && edit["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("結果待人工確認") && text.contains("回覆此卡 /kick 2 "))
+    })
+    .await;
+    assert!(!partial["reply_markup"].to_string().contains(":t0,"));
+    let remaining = Fixture::callback_data(&partial, ":t1,1");
+    let skip = Fixture::callback_data(&partial, ":skip");
+    f.dispatch("callback_query", callback(&skip, ADMIN, CARD_CHAT, id))
+        .await;
+    let closed = f.calls("editMessageText").pop().unwrap();
+    assert_eq!(closed["reply_markup"]["inline_keyboard"], json!([]));
+    let body = closed["text"].as_str().unwrap();
+    assert!(
+        !body.contains("/kick") && body.contains("結果待人工確認") && body.contains("已略過"),
+        "{body}"
+    );
+    for stale in [first, apply, remaining] {
+        f.dispatch("callback_query", callback(&stale, ADMIN, CARD_CHAT, id))
+            .await;
+        assert_eq!(
+            f.calls("answerCallbackQuery").last().unwrap()["text"],
+            "這個巡查操作已失效。"
+        );
+    }
+    assert_eq!(f.calls("banChatMember"), [json!({"chat_id":CHAT,"user_id":51})]);
+}
+
+#[tokio::test]
 async fn sweep_kick_needs_a_trusted_date_and_applies_only_a_sixty_second_ban() {
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("sweep.db");

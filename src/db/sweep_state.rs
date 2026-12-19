@@ -42,6 +42,7 @@ CREATE TABLE IF NOT EXISTS member_sweep_entries (
     reasons INTEGER NOT NULL CHECK (reasons BETWEEN 0 AND 255),
     selected INTEGER NOT NULL DEFAULT 0 CHECK (selected IN (0, 1)),
     attempted INTEGER NOT NULL DEFAULT 0 CHECK (attempted IN (0, 1)),
+    action TEXT CHECK (action IN ('kick','ban')),
     result TEXT CHECK (result IN ('succeeded', 'succeeded_without_record', 'skipped', 'failed', 'uncertain')),
     PRIMARY KEY (sweep_id, position),
     UNIQUE (sweep_id, user_id)
@@ -206,6 +207,7 @@ pub(crate) struct SweepEntry {
     pub candidate: SweepCandidate,
     pub selected: bool,
     pub attempted: bool,
+    pub action: Option<SweepAction>,
     pub result: Option<SweepTargetResult>,
 }
 
@@ -255,6 +257,11 @@ pub(super) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     if !super::migrate::has_column(conn, "member_sweep_entries", "username")? {
         conn.execute_batch("ALTER TABLE member_sweep_entries ADD COLUMN username TEXT;")?;
     }
+    if !super::migrate::has_column(conn, "member_sweep_entries", "action")? {
+        conn.execute_batch(
+            "ALTER TABLE member_sweep_entries ADD COLUMN action TEXT CHECK (action IN ('kick','ban'));",
+        )?;
+    }
     Ok(())
 }
 
@@ -284,6 +291,16 @@ pub(super) fn advance_member_generation(conn: &Connection, chat_id: i64, user_id
         "UPDATE member_sweep_generations SET generation=generation+1 WHERE chat_id=? AND user_id=?",
         params![chat_id, user_id],
     )?;
+    // The generation trigger already retired this entry and advanced the version.
+    // No result writer may remain to close the card when its last pending user leaves.
+    conn.execute(
+        "UPDATE member_sweeps SET state='skipped',expires_at=max(created_at,unixepoch())
+         WHERE state='open' AND source_chat_id=?1 AND expires_at>unixepoch()
+           AND id IN (SELECT sweep_id FROM member_sweep_entries WHERE user_id=?2 AND attempted=0 AND result='skipped')
+           AND NOT EXISTS (SELECT 1 FROM member_sweep_entries
+                           WHERE sweep_id=member_sweeps.id AND attempted=0 AND result IS NULL)",
+        [chat_id, user_id],
+    )?;
     Ok(())
 }
 
@@ -311,7 +328,7 @@ pub(super) fn batch_from_row(row: &Row<'_>) -> rusqlite::Result<SweepBatch> {
 
 pub(super) fn load_entries(conn: &Connection, id: i64) -> rusqlite::Result<Vec<SweepEntry>> {
     conn.prepare(
-        "SELECT user_id,name,joined_at,generation,score,reasons,selected,attempted,result,tier,ordinal,username
+        "SELECT user_id,name,joined_at,generation,score,reasons,selected,attempted,result,tier,ordinal,username,action
          FROM member_sweep_entries LEFT JOIN member_sweep_nominations USING(sweep_id,user_id)
          WHERE sweep_id=? ORDER BY position",
     )?
@@ -335,6 +352,12 @@ pub(super) fn load_entries(conn: &Connection, id: i64) -> rusqlite::Result<Vec<S
             },
             selected: row.get(6)?,
             attempted: row.get(7)?,
+            action: match row.get::<_, Option<String>>(12)?.as_deref() {
+                Some("kick") => Some(SweepAction::Kick),
+                Some("ban") => Some(SweepAction::Ban),
+                None => None,
+                _ => return Err(rusqlite::Error::InvalidQuery),
+            },
             result: result.as_deref().map(SweepTargetResult::parse).transpose()?,
         })
     })?
@@ -479,6 +502,7 @@ impl Db {
                         candidate,
                         selected: false,
                         attempted: false,
+                        action: None,
                         result: None,
                     });
                 }
@@ -586,7 +610,8 @@ impl Db {
             .await
     }
 
-    /// Returns the frozen selection only to the caller that first commits the claim.
+    /// Only the winning caller receives the pre-claim selection. This is a work
+    /// list, not a card snapshot. Reload the bound card before rendering it.
     pub(crate) async fn claim_sweep(
         &self,
         callback: SweepCallback,
@@ -641,13 +666,32 @@ impl Db {
                     ("open", changed)
                 }
                 SweepDecision::Claim(action) => {
-                    if !batch.entries.iter().any(|entry| entry.selected && !entry.attempted && entry.result.is_none()) {
+                    let remaining = batch.entries.iter().any(|e| !e.selected && !e.attempted && e.result.is_none());
+                    batch.entries.retain(|e| e.selected && !e.attempted && e.result.is_none());
+                    if batch.entries.is_empty() || tx.execute(
+                        "UPDATE member_sweep_entries SET attempted=1,selected=0,username=NULL,action=?
+                         WHERE sweep_id=? AND selected=1 AND attempted=0 AND result IS NULL",
+                        params![action.key(),batch.id],
+                    )? != batch.entries.len() {
                         return Ok(None);
                     }
-                    batch.state = SweepState::Claimed(action);
-                    (action.key(), true)
+                    if remaining {
+                        ("open", true)
+                    } else {
+                        batch.state = SweepState::Claimed(action);
+                        (action.key(), true)
+                    }
                 }
                 SweepDecision::Skip => {
+                    tx.execute(
+                        "UPDATE member_sweep_entries SET selected=0,result='skipped'
+                         WHERE sweep_id=? AND attempted=0 AND result IS NULL",
+                        [batch.id],
+                    )?;
+                    for entry in batch.entries.iter_mut().filter(|e| !e.attempted && e.result.is_none()) {
+                        entry.selected = false;
+                        entry.result = Some(SweepTargetResult::Skipped);
+                    }
                     batch.state = SweepState::Skipped;
                     ("skipped", true)
                 }
@@ -681,25 +725,6 @@ impl Db {
         .await
     }
 
-    /// Reserve a selected target at most once. Call while holding the target lock.
-    pub(crate) async fn claim_sweep_target(&self, id: i64, user_id: i64) -> Result<bool, DbError> {
-        self.call(move |conn| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if !target_generation_is_current(&tx, id, user_id)? {
-                return Ok(false);
-            }
-            let changed = tx.execute(
-                "UPDATE member_sweep_entries SET attempted=1
-                 WHERE sweep_id=?1 AND user_id=?2 AND selected=1 AND attempted=0 AND result IS NULL
-                 AND EXISTS (SELECT 1 FROM member_sweeps WHERE id=?1 AND state IN ('kick','ban'))",
-                params![id, user_id],
-            )?;
-            tx.commit()?;
-            Ok(changed == 1)
-        })
-        .await
-    }
-
     /// Record a confirmed service-message transition even if the member snapshot is unchanged.
     pub(crate) async fn observe_sweep_member_transition(&self, chat_id: i64, user_id: i64) -> Result<(), DbError> {
         self.call(move |conn| {
@@ -720,21 +745,52 @@ impl Db {
             .await
     }
 
-    /// Keep the first result for each selected target. A duplicate may confirm the same result.
+    pub(crate) async fn sweep_button_reserved(&self, id: i64, user: i64, action: SweepAction) -> Result<bool, DbError> {
+        self.call(move |conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM member_sweep_entries
+                 WHERE sweep_id=? AND user_id=? AND attempted=1 AND selected=0 AND result IS NULL AND action=?)",
+                params![id, user, action.key()],
+                |row| row.get(0),
+            )
+        })
+        .await
+    }
+
+    /// A button reservation starts with a NULL result. Central command reservations
+    /// start as uncertain and can only be completed by their owning command.
     pub(crate) async fn record_sweep_result(
         &self,
         id: i64,
         user_id: i64,
         result: SweepTargetResult,
+        action: SweepAction,
+        now: i64,
     ) -> Result<bool, DbError> {
         self.call(move |conn| {
-            let changed = conn.execute(
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if tx.execute(
                 "UPDATE member_sweep_entries SET result=?1
-                 WHERE sweep_id=?2 AND user_id=?3 AND selected=1 AND attempted=1 AND (result IS NULL OR result=?1)
-                 AND EXISTS (SELECT 1 FROM member_sweeps WHERE id=?2 AND state IN ('kick','ban'))",
-                params![result.key(), id, user_id],
+                 WHERE sweep_id=?2 AND user_id=?3 AND selected=0 AND attempted=1 AND result IS NULL AND action=?4",
+                params![result.key(), id, user_id, action.key()],
+            )? != 1 {
+                return Ok(false);
+            }
+            // A membership change can retire the last unclaimed member while a
+            // button action is in flight. Never extend an earlier close or skip.
+            if tx.execute(
+                "UPDATE member_sweeps SET state=?2,expires_at=?3 WHERE id=?1 AND state='open'
+                 AND NOT EXISTS(SELECT 1 FROM member_sweep_entries WHERE sweep_id=?1 AND attempted=0 AND result IS NULL)",
+                params![id, action.key(), now],
+            )? == 1 {
+                tx.execute("UPDATE member_sweep_entries SET username=NULL WHERE sweep_id=?", [id])?;
+            }
+            tx.execute(
+                "UPDATE member_sweeps SET version=version+1 WHERE id=?",
+                [id],
             )?;
-            Ok(changed == 1)
+            tx.commit()?;
+            Ok(true)
         })
         .await
     }
@@ -806,7 +862,11 @@ mod tests {
     #[test]
     fn older_sweep_cards_migrate_without_guessing_profile_names() {
         let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(&SCHEMA.replace("    username TEXT,", "")).unwrap();
+        let legacy = SCHEMA
+            .replace("    username TEXT,", "")
+            .replace("    action TEXT CHECK (action IN ('kick','ban')),", "");
+        conn.execute_batch(&legacy).unwrap();
+        assert!(!super::super::migrate::has_column(&conn, "member_sweep_entries", "action").unwrap());
         conn.execute_batch(
             "INSERT INTO member_sweeps(id,source_chat_id,actor_id,card_chat_id,created_at,expires_at) VALUES(1,-101,8,-102,1,901);
              INSERT INTO member_sweep_entries(sweep_id,position,user_id,name,generation,score,reasons)
@@ -817,6 +877,7 @@ mod tests {
         let old = load_entries(&conn, 1).unwrap();
         assert_eq!(old[0].candidate.name, "@example_user");
         assert!(old[0].candidate.username.is_none());
+        assert_eq!(old[0].action, None);
     }
 
     #[tokio::test]
@@ -960,6 +1021,11 @@ mod tests {
         );
         let (kick, ban) = (kick.unwrap(), ban.unwrap());
         assert_ne!(kick.is_some(), ban.is_some());
+        let action = if kick.is_some() {
+            SweepAction::Kick
+        } else {
+            SweepAction::Ban
+        };
         let claim = kick.or(ban).unwrap();
         assert_eq!(
             claim
@@ -970,22 +1036,238 @@ mod tests {
                 .collect::<Vec<_>>(),
             [1, 3]
         );
-        assert!(db.skip_sweep(callback(&claim), NOW).await.unwrap().is_none());
-        assert!(!db.claim_sweep_target(claim.id, 2).await.unwrap());
-        assert!(db.claim_sweep_target(claim.id, 1).await.unwrap());
-        assert!(!db.claim_sweep_target(claim.id, 1).await.unwrap());
-        for result in [SweepTargetResult::Uncertain, SweepTargetResult::Uncertain] {
-            assert!(db.record_sweep_result(claim.id, 1, result).await.unwrap());
-        }
+        assert_eq!((claim.state, claim.expires_at), (SweepState::Open, i64::MAX));
+        let reserved = db.sweep_callback_batch(original, NOW).await.unwrap().unwrap();
+        assert_eq!(reserved.version, subset.version + 1);
+        assert!(reserved.entries.iter().all(|e| !e.selected && e.result.is_none()));
+        assert_eq!(
+            reserved.entries.iter().map(|e| e.attempted).collect::<Vec<_>>(),
+            [true, false, true]
+        );
         assert!(
-            !db.record_sweep_result(claim.id, 1, SweepTargetResult::Succeeded)
+            db.claim_sweep(callback(&reserved), action, NOW)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !db.record_sweep_result(claim.id, 2, SweepTargetResult::Skipped, action, NOW)
                 .await
                 .unwrap()
         );
-        assert!(db.sweep_callback_batch(original, NOW).await.unwrap().is_none());
+        assert!(
+            db.record_sweep_result(claim.id, 1, SweepTargetResult::Uncertain, action, NOW)
+                .await
+                .unwrap()
+        );
+        for result in [SweepTargetResult::Uncertain, SweepTargetResult::Succeeded] {
+            assert!(!db.record_sweep_result(claim.id, 1, result, action, NOW).await.unwrap());
+        }
         let refreshed = db.sweep_status(claim.id, ACTOR, CARD_CHAT).await.unwrap().unwrap();
         assert_eq!(refreshed.entries[0].result, Some(SweepTargetResult::Uncertain));
         assert!(refreshed.entries[0].attempted);
+        let late = NOW + SWEEP_TTL + 1;
+        let all = db
+            .select_sweep(callback(&refreshed), SweepSelection::All, late)
+            .await
+            .unwrap()
+            .unwrap();
+        let final_claim = db
+            .claim_sweep(callback(&all), SweepAction::Ban, late)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(final_claim.entries.len(), 1);
+        assert_eq!(final_claim.entries[0].candidate.user_id, 2);
+        assert_eq!(final_claim.state, SweepState::Claimed(SweepAction::Ban));
+        assert_eq!(final_claim.expires_at, late);
+        assert!(db.sweep_callback_batch(original, late).await.unwrap().is_none());
+        assert!(
+            db.record_sweep_result(claim.id, 3, SweepTargetResult::Succeeded, action, late + 1)
+                .await
+                .unwrap()
+        );
+        let closed = db.sweep_status(claim.id, ACTOR, CARD_CHAT).await.unwrap().unwrap();
+        assert_eq!(closed.expires_at, late);
+        assert_eq!(closed.entries[2].result, Some(SweepTargetResult::Succeeded));
+    }
+
+    #[tokio::test]
+    async fn interrupted_partial_button_claim_survives_restart_and_skip_preserves_the_reservation() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("partial.db");
+        let db = Db::open(&path).await.unwrap();
+        let open = create(&db).await;
+        db.anchor_sweep(open.id, CARD_CHAT, CARD_MESSAGE, NOW).await.unwrap();
+        let selected = db
+            .select_sweep(
+                callback(&open),
+                SweepSelection::Set {
+                    index: 1,
+                    selected: true,
+                },
+                NOW,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let original = callback(&selected);
+        let claim = db.claim_sweep(original, SweepAction::Kick, NOW).await.unwrap().unwrap();
+        assert_eq!(claim.entries.len(), 1);
+        assert_eq!(claim.entries[0].candidate.user_id, 2);
+        db.close().await.unwrap();
+
+        let db = Db::open(&path).await.unwrap();
+        let late = NOW + SWEEP_TTL + 1;
+        assert!(
+            db.claim_sweep(original, SweepAction::Ban, late)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let remaining = db
+            .sweep_by_card(CARD_CHAT, CARD_MESSAGE, ACTOR, late)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(remaining.state, SweepState::Open);
+        assert!(remaining.entries[1].attempted && !remaining.entries[1].selected);
+        assert!(remaining.entries[1].result.is_none());
+        assert!(
+            db.select_sweep(
+                callback(&remaining),
+                SweepSelection::Set {
+                    index: 1,
+                    selected: true
+                },
+                late
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+        let closed = db.skip_sweep(callback(&remaining), late).await.unwrap().unwrap();
+        assert_eq!(closed.state, SweepState::Skipped);
+        assert_eq!(closed.entries[0].result, Some(SweepTargetResult::Skipped));
+        assert_eq!(closed.entries[2].result, Some(SweepTargetResult::Skipped));
+        assert!(closed.entries[1].attempted && closed.entries[1].result.is_none());
+        assert!(
+            db.sweep_by_card(CARD_CHAT, CARD_MESSAGE, ACTOR, late)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_last_departure_closes_the_card_before_or_after_a_button_result() {
+        for finish_first in [false, true] {
+            let db = Db::open(":memory:").await.unwrap();
+            let open = create(&db).await;
+            db.anchor_sweep(open.id, CARD_CHAT, CARD_MESSAGE, NOW).await.unwrap();
+            let selected = db
+                .select_sweep(
+                    callback(&open),
+                    SweepSelection::Set {
+                        index: 0,
+                        selected: true,
+                    },
+                    NOW,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            let claim = db
+                .claim_sweep(callback(&selected), SweepAction::Ban, NOW)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(claim.state, SweepState::Open);
+            db.record_leave(GROUP, 2).await.unwrap();
+            let finish =
+                || db.record_sweep_result(claim.id, 1, SweepTargetResult::Succeeded, SweepAction::Ban, NOW + 1);
+            if finish_first {
+                assert!(finish().await.unwrap());
+            }
+            assert!(
+                db.sweep_by_card(CARD_CHAT, CARD_MESSAGE, ACTOR, NOW)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            db.record_leave(GROUP, 3).await.unwrap();
+            let retired = db.sweep_status(claim.id, ACTOR, CARD_CHAT).await.unwrap().unwrap();
+            assert_eq!(retired.state, SweepState::Skipped);
+            assert!((NOW..i64::MAX).contains(&retired.expires_at));
+            assert!(
+                db.sweep_by_card(CARD_CHAT, CARD_MESSAGE, ACTOR, NOW)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            if !finish_first {
+                assert!(finish().await.unwrap());
+            }
+            let closed = db.sweep_status(claim.id, ACTOR, CARD_CHAT).await.unwrap().unwrap();
+            assert_eq!(closed.state, SweepState::Skipped);
+            assert_eq!(closed.expires_at, retired.expires_at);
+            assert_eq!(closed.entries[0].action, Some(SweepAction::Ban));
+            assert_eq!(closed.entries[0].result, Some(SweepTargetResult::Succeeded));
+            assert!(
+                closed.entries[1..]
+                    .iter()
+                    .all(|entry| entry.result == Some(SweepTargetResult::Skipped))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_superseded_button_cannot_send_or_replace_a_separate_ban() {
+        let db = Db::open(":memory:").await.unwrap();
+        let open = create(&db).await;
+        db.anchor_sweep(open.id, CARD_CHAT, CARD_MESSAGE, NOW).await.unwrap();
+        let selected = db
+            .select_sweep(callback(&open), SweepSelection::All, NOW)
+            .await
+            .unwrap()
+            .unwrap();
+        let claim = db
+            .claim_sweep(callback(&selected), SweepAction::Kick, NOW)
+            .await
+            .unwrap()
+            .unwrap();
+        let id = claim.id;
+        assert!(db.sweep_button_reserved(id, 1, SweepAction::Kick).await.unwrap());
+        assert!(!db.sweep_button_reserved(id, 1, SweepAction::Ban).await.unwrap());
+        db.call(move |conn| {
+            conn.execute(
+                "UPDATE member_sweep_entries SET action='ban',result='succeeded' WHERE sweep_id=? AND user_id=1",
+                [id],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(!db.sweep_button_reserved(id, 1, SweepAction::Kick).await.unwrap());
+        assert!(!db.sweep_button_reserved(id, 1, SweepAction::Ban).await.unwrap());
+        assert!(
+            !db.record_sweep_result(id, 1, SweepTargetResult::Skipped, SweepAction::Kick, NOW)
+                .await
+                .unwrap()
+        );
+        assert!(
+            db.record_sweep_result(id, 2, SweepTargetResult::Succeeded, SweepAction::Kick, NOW)
+                .await
+                .unwrap()
+        );
+        let current = db.sweep_status(id, ACTOR, CARD_CHAT).await.unwrap().unwrap();
+        assert_eq!(current.entries[0].action, Some(SweepAction::Ban));
+        assert_eq!(current.entries[1].action, Some(SweepAction::Kick));
+        assert!(
+            current.entries[..2]
+                .iter()
+                .all(|e| e.result == Some(SweepTargetResult::Succeeded))
+        );
     }
 
     #[tokio::test]
@@ -1029,15 +1311,16 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(db.claim_sweep_target(claim.id, 2).await.unwrap());
+        assert_eq!(claim.entries.len(), 2);
         db.record_leave(GROUP, 2).await.unwrap();
         db.record_leave(GROUP, 3).await.unwrap();
         let changed = db.sweep_status(claim.id, ACTOR, CARD_CHAT).await.unwrap().unwrap();
         assert_eq!(changed.version, claim.version);
         assert!(changed.entries[1].attempted && changed.entries[1].result.is_none());
-        assert!(changed.entries[2].selected && !changed.entries[2].attempted);
-        assert_eq!(changed.entries[2].result, Some(SweepTargetResult::Skipped));
-        assert!(!db.claim_sweep_target(claim.id, 3).await.unwrap());
+        assert!(changed.entries[2].attempted && !changed.entries[2].selected);
+        assert!(changed.entries[2].result.is_none());
+        assert!(!db.sweep_target_generation_is_current(claim.id, 2).await.unwrap());
+        assert!(!db.sweep_target_generation_is_current(claim.id, 3).await.unwrap());
     }
 
     #[tokio::test]
@@ -1073,12 +1356,12 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(db.claim_sweep_target(claim.id, 3).await.unwrap());
+        assert_eq!(claim.entries[0].candidate.user_id, 3);
         assert!(db.sweep_target_generation_is_current(claim.id, 3).await.unwrap());
         db.observe_sweep_member_transition(GROUP, 3).await.unwrap();
         assert!(!db.sweep_target_generation_is_current(claim.id, 3).await.unwrap());
         assert!(
-            db.record_sweep_result(claim.id, 3, SweepTargetResult::Skipped)
+            db.record_sweep_result(claim.id, 3, SweepTargetResult::Skipped, SweepAction::Kick, NOW)
                 .await
                 .unwrap()
         );
@@ -1223,9 +1506,8 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        for user in 1..=3 {
-            assert_eq!(db.claim_sweep_target(claimed.id, user).await.unwrap(), user == 3);
-        }
+        assert_eq!(claimed.entries.len(), 1);
+        assert_eq!(claimed.entries[0].candidate.user_id, 3);
     }
 
     #[tokio::test]

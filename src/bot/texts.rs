@@ -646,12 +646,55 @@ pub(super) const OWNER_UNBAN_STALE: &str =
 pub const ADMIN_ONLY_COMMAND: &str = "只有能封鎖成員的管理員可以操作。";
 pub(super) const CENTRAL_KICK_USAGE: &str = concat!(
     "<b>永久封鎖</b>（限審核群群主，且須有來源群封鎖權）\n",
-    "指定成員　<code>/kick 群組ID 使用者ID</code>\n",
+    "直接傳送　<code>/kick 使用者ID</code>（正整數）\n",
+    "只有查詢完整、確認成員只在一個來源群時才會直接封鎖。\n",
+    "指定來源群　<code>/kick 群組ID 使用者ID</code>（保留群組 ID 的負號）\n",
     "回覆巡查卡　<code>/kick A1 A3</code> 或 <code>/kick 1 2</code>\n",
     "回覆單人廣告審核卡　<code>/kick</code>\n",
     "只處理指定的來源群，並嘗試清除近 48 小時的訊息。"
 );
-pub(super) const CENTRAL_KICK_DENIED: &str = "未執行。請確認來源群權限、成員狀態和卡片編號，並使用本人帳號回覆原卡。";
+pub(super) const CENTRAL_KICK_DENIED: &str =
+    "未執行。請確認審核群群主身分、來源群封鎖權限與成員狀態。使用卡片時請用本人帳號回覆原卡。";
+
+/// Keep each untrusted title on one line and each complete command in its own copyable span.
+pub(super) fn central_kick_choices(user: i64, choices: &[(i64, String)], incomplete: bool) -> Vec<String> {
+    let reason = if incomplete {
+        "部分群組查詢未完成，或無法確認你和機器人的封鎖權限。"
+    } else if choices.is_empty() {
+        "查無這個帳號可供封鎖的來源群。"
+    } else {
+        "這個帳號在多個來源群。"
+    };
+    let mut header = format!("<b>未執行封鎖</b>　使用者 ID {user}\n{reason}");
+    if choices.is_empty() {
+        if incomplete {
+            header.push_str("目前無法確認可操作的來源群。");
+        }
+        header.push_str("請核對使用者 ID、群組成員狀態和管理權限。");
+        return vec![header];
+    }
+    header.push_str("\n請核對群名與群組 ID，複製其中一行指令，另發新訊息以永久封鎖。");
+    let mut pages = Vec::new();
+    let mut page = header.clone();
+    let mut units = page.encode_utf16().count();
+    for (chat, title) in choices {
+        let title = clean_name(title, *chat).replace('/', "／");
+        let row = format!(
+            "\n\n<code>{}</code>\n<code>/kick {chat} {user}</code>",
+            escape(display_title(&title))
+        );
+        let length = row.encode_utf16().count();
+        if units + length > 4096 {
+            pages.push(page);
+            page = header.clone();
+            units = page.encode_utf16().count();
+        }
+        page.push_str(&row);
+        units += length;
+    }
+    pages.push(page);
+    pages
+}
 
 pub(super) fn central_kick_result(chat: i64, user: i64, deleted: Option<usize>) -> String {
     let outcome = match deleted {
@@ -690,22 +733,24 @@ pub(super) fn admin_help(review_group: bool, teaching: bool, learner: bool, auto
          | `/sweepstatus 巡查編號` | 發起人查進度 |",
     );
     if review_group {
-        text.push_str("\n| `/kick 群組ID 使用者ID` | 群主跨群永久封鎖 |");
+        text.push_str("\n| `/kick 使用者ID` | 限審核群群主，唯一來源群立即永久封鎖 |");
     } else {
         text.push_str("\n| `/help` | 查看指令 |");
     }
     text.push_str(
         "\n\n\
-         巡查限來源群群主或有封鎖權限的管理員，請用本人帳號並保留群組 ID 的負號。",
+         巡查限來源群群主或有封鎖權限的管理員，請用本人帳號並保留群組 ID 的負號。\n\n\
+         用按鈕處分已勾選的成員後，未勾選者仍待審。巡查卡會保留到全部處理完或手動略過。",
     );
     if review_group {
         text.push_str(
-            "\n\n<details><summary>回覆審核卡永久封鎖 · 限審核群群主</summary>\n\n\
+            "\n\n<details><summary>跨群永久封鎖 · 限審核群群主</summary>\n\n\
+             直接傳送 `/kick 使用者ID`，使用者 ID 須為正整數。查詢完整且只確認一個來源群時會立即封鎖。若有多群或查詢不全，會列出可確認的群組供選擇。也可直接傳送 `/kick 群組ID 使用者ID` 指定一群。\n\n\
              | 回覆原卡 | 指令 |\n| --- | --- |\n\
              | 人工提名 | `/kick A1 A3` |\n\
              | 一般巡查 | `/kick 1 2` |\n\
              | 單人廣告審核 | `/kick` |\n\n\
-             須有來源群封鎖權。只封鎖指令指定的成員，嘗試清除近 48 小時的訊息。待審巡查卡沒有期限。\n\n\
+             須有來源群封鎖權。只封鎖指令指定的成員，並嘗試清除近 48 小時的訊息。\n\n\
              </details>",
         );
     }
@@ -810,6 +855,44 @@ fn assert_help_markdown(text: &str) {
 }
 
 #[test]
+fn central_kick_choices_explain_why_nothing_was_banned() {
+    let missing = central_kick_choices(42, &[], false);
+    let unknown = central_kick_choices(42, &[], true);
+    for pages in [&missing, &unknown] {
+        assert_eq!(pages.len(), 1);
+        assert!(pages[0].contains("未執行") && pages[0].contains("42"));
+        assert!(!pages[0].contains("/kick"));
+    }
+    assert!(missing[0].contains("查無"));
+    assert!(unknown[0].contains("無法確認"));
+    let partial = central_kick_choices(42, &[(-100111, String::new())], true);
+    assert!(partial[0].contains("查詢未完成") && partial[0].contains("未知群組"));
+    assert!(partial[0].contains("<code>/kick -100111 42</code>"));
+}
+
+#[test]
+fn central_kick_choices_keep_titles_and_commands_together_on_bounded_html_pages() {
+    let mut choices = vec![(-100111, "Example <Group> &\n</code>\u{202e}/kick -100555 77".to_owned())];
+    choices.extend((1..=40).map(|n| (-100200 - n, "🌐&".repeat(50))));
+    let pages = central_kick_choices(42, &choices, false);
+    assert!(pages.len() > 1);
+    assert!(pages[0].contains("Example &lt;Group&gt; &amp;") && !pages[0].contains('\u{202e}'));
+    for page in &pages {
+        assert!(page.contains("多個來源群") && page.encode_utf16().count() <= 4096);
+        assert_eq!(page.matches("<code>").count(), page.matches("</code>").count());
+        assert!(page.ends_with(" 42</code>"));
+    }
+    let all = pages.join("\n");
+    assert_eq!(all.matches("/kick ").count(), choices.len());
+    for (chat, _) in choices {
+        assert_eq!(
+            all.matches(&format!("</code>\n<code>/kick {chat} 42</code>")).count(),
+            1
+        );
+    }
+}
+
+#[test]
 fn admin_help_fits_one_message_and_lists_only_available_features() {
     let all = admin_help(true, true, true, true);
     for flags in 0..16 {
@@ -836,9 +919,10 @@ fn admin_help_fits_one_message_and_lists_only_available_features() {
         assert_eq!(text.contains("/raid"), review_group);
         assert_eq!(text.contains("/unban 群組ID"), review_group);
         assert_eq!(text.contains("48 小時"), review_group || auto_teaching);
-        for example in ["/kick 群組ID 使用者ID", "/kick A1 A3", "/kick 1 2"] {
+        for example in ["/kick 使用者ID", "/kick 群組ID 使用者ID", "/kick A1 A3", "/kick 1 2"] {
             assert_eq!(text.contains(example), review_group);
         }
+        assert!(text.contains("未勾選") && text.contains("待審") && text.contains("略過"));
         for signal in ["踢人後自動學習", "98%", "85%", "60%", "90%", "換網址", "1 至 60 秒"] {
             assert_eq!(text.contains(signal), auto_teaching, "{signal} flags={flags}");
         }

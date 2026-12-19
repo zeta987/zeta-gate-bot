@@ -66,9 +66,19 @@ pub(super) fn render(
     let mut example = Vec::new();
     if let Some((tier, _)) = batch.entries.first().and_then(|entry| entry.candidate.nomination) {
         let priority = if tier == 'A' { "A 優先" } else { "B 待核實" };
-        text.push_str(&format!(
-            "{priority} · 人工提名，未裁定\n未自動處分。僅限審核群群主操作。\n"
-        ));
+        if batch.state != SweepState::Open {
+            text.push_str(&format!("{priority} · 人工提名，已結案\n"));
+        } else if batch
+            .entries
+            .iter()
+            .any(|entry| entry.attempted || entry.result.is_some())
+        {
+            text.push_str(&format!("{priority} · 人工提名，部分已處理\n僅限審核群群主操作。\n"));
+        } else {
+            text.push_str(&format!(
+                "{priority} · 人工提名，未裁定\n未自動處分。僅限審核群群主操作。\n"
+            ));
+        }
     }
     let selected = batch
         .entries
@@ -115,13 +125,21 @@ pub(super) fn render(
         .filter_map(|(flag, label)| (candidate.reasons & flag != 0).then_some(label))
         .collect();
         let status = match entry.result {
-            Some(SweepTargetResult::Succeeded) => "已處置",
+            Some(SweepTargetResult::Succeeded) => match entry.action {
+                Some(SweepAction::Kick) => "已處置（移出 60 秒）",
+                Some(SweepAction::Ban) => "已處置（永久封鎖）",
+                None => "已處置",
+            },
+            Some(SweepTargetResult::SucceededWithoutRecord) if entry.action == Some(SweepAction::Ban) => {
+                "已處置（永久封鎖），封鎖紀錄未寫入"
+            }
             Some(SweepTargetResult::SucceededWithoutRecord) => "已處置，封鎖紀錄未寫入",
             Some(SweepTargetResult::Skipped) => "已略過",
             Some(SweepTargetResult::Failed) => "未完成",
             Some(SweepTargetResult::Uncertain) => "結果待人工確認",
             None if entry.attempted => "結果待人工確認",
-            None if matches!(batch.state, SweepState::Claimed(_)) && entry.selected => "尚未處置",
+            None if batch.state == SweepState::Skipped => "已略過",
+            None if matches!(batch.state, SweepState::Claimed(_)) => "未處置（已結案）",
             None if entry.selected => "已勾選",
             None => "待審",
         };
@@ -211,6 +229,7 @@ mod tests {
                 },
                 selected: false,
                 attempted: false,
+                action: None,
                 result: None,
             }],
         }
@@ -322,6 +341,37 @@ mod tests {
         );
         batch.entries[2].attempted = true;
         assert!(!render(&batch, source, None, Some(1)).0.contains("/kick"));
+    }
+
+    #[test]
+    fn mixed_actions_and_legacy_successes_keep_their_own_labels() {
+        let mut batch = batch();
+        let mut entry = batch.entries.pop().unwrap();
+        entry.result = Some(SweepTargetResult::Succeeded);
+        entry.attempted = true;
+        for action in [Some(SweepAction::Kick), Some(SweepAction::Ban), None] {
+            entry.action = action;
+            batch.entries.push(entry.clone());
+        }
+        let (text, _, _) = render(&batch, "Example Group（-100123）", None, None);
+        let statuses: Vec<_> = text
+            .lines()
+            .filter_map(|line| line.split_once("分 · ").map(|(_, s)| s))
+            .collect();
+        assert_eq!(statuses, ["已處置（移出 60 秒）", "已處置（永久封鎖）", "已處置"]);
+    }
+
+    #[test]
+    fn closed_cards_do_not_present_unprocessed_rows_as_pending() {
+        let mut batch = batch();
+        batch.entries[0].candidate.nomination = Some(('A', 2));
+        for state in [SweepState::Skipped, SweepState::Claimed(SweepAction::Ban)] {
+            batch.state = state;
+            let (body, markup, _) = render(&batch, "Example Group（-100123）", None, Some(1));
+            assert!(body.contains("已結案"));
+            assert!(!body.contains("未裁定") && !body.contains("待審") && !body.contains("/kick"));
+            assert!(markup.inline_keyboard.is_empty());
+        }
     }
 
     #[test]

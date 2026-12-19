@@ -41,7 +41,7 @@ pub(super) fn prune(conn: &Connection, now: i64) -> rusqlite::Result<()> {
              SELECT p.sweep_id FROM central_kick_pending p
              JOIN central_kick_commands c USING(admin_chat_id,command_message_id)
              GROUP BY p.sweep_id HAVING max(c.claimed_at)<=?2
-         ) AND NOT EXISTS(SELECT 1 FROM member_sweep_entries WHERE sweep_id=member_sweeps.id AND result IS NULL)",
+         ) AND NOT EXISTS(SELECT 1 FROM member_sweep_entries WHERE sweep_id=member_sweeps.id AND attempted=0 AND result IS NULL)",
         [now, cutoff],
     )?;
     conn.execute("DELETE FROM central_kick_commands WHERE claimed_at<=?", [cutoff])?;
@@ -128,6 +128,48 @@ impl Db {
         .await
     }
 
+    /// The caller holds the member lock. A waiting button can have reserved this
+    /// membership, but cannot start a second action after this confirmed ban.
+    pub(crate) async fn resolve_kicked_sweeps(
+        &self,
+        admin: i64,
+        source: i64,
+        user: i64,
+        now: i64,
+    ) -> Result<Vec<(i64, i64)>, DbError> {
+        self.call(move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let cards = tx
+                .prepare(
+                    "SELECT s.id,s.actor_id FROM member_sweeps s JOIN member_sweep_entries e ON e.sweep_id=s.id
+                 WHERE s.card_chat_id=? AND s.source_chat_id=? AND s.card_message_id IS NOT NULL
+                   AND s.created_at<=? AND e.user_id=? AND e.result IS NULL
+                   AND ((s.state='open' AND s.expires_at>? AND e.attempted=0)
+                     OR (e.attempted=1 AND e.selected=0 AND e.action IS NOT NULL))",
+                )?
+                .query_map(params![admin, source, now, user, now], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<(i64, i64)>>>()?;
+            let mut changed = Vec::new();
+            for (id, actor) in cards {
+                if !target_generation_is_current(&tx, id, user)? {
+                    continue;
+                }
+                tx.execute(
+                    "UPDATE member_sweep_entries SET attempted=1,selected=0,result='succeeded',action='ban',username=NULL
+                     WHERE sweep_id=? AND user_id=?",
+                    [id, user],
+                )?;
+                advance_after_ban(&tx, id, now)?;
+                changed.push((id, actor));
+            }
+            tx.commit()?;
+            Ok(changed)
+        })
+        .await
+    }
+
     /// Either all requested members are reserved or none are. Persist uncertainty
     /// before Telegram so that cancellation, restart and stale buttons cannot repeat an action.
     pub(crate) async fn claim_central_sweep(
@@ -182,7 +224,7 @@ impl Db {
                      VALUES(?,?,?,?,?)", [id,user,version,card_chat_id,command],
                 )?;
                 tx.execute(
-                    "UPDATE member_sweep_entries SET attempted=1,selected=0,result='uncertain',username=NULL
+                    "UPDATE member_sweep_entries SET attempted=1,selected=0,result='uncertain',action='ban',username=NULL
                      WHERE sweep_id=? AND user_id=?", [id,user],
                 )?;
             }
@@ -217,23 +259,28 @@ impl Db {
             )? != 1 {
                 return Ok(false);
             }
-            // Never revive or extend an already closed card.
-            let closed = tx.execute(
-                "UPDATE member_sweeps SET state='ban',expires_at=?2,version=version+1
-                 WHERE id=?1 AND state='open'
-                   AND NOT EXISTS(SELECT 1 FROM member_sweep_entries WHERE sweep_id=?1 AND result IS NULL)
-                   AND NOT EXISTS(SELECT 1 FROM central_kick_pending WHERE sweep_id=?1)",
-                [id,now],
-            )?;
-            if closed == 1 {
-                tx.execute("UPDATE member_sweep_entries SET username=NULL WHERE sweep_id=?", [id])?;
-            } else {
-                tx.execute("UPDATE member_sweeps SET version=version+1 WHERE id=?", [id])?;
-            }
+            advance_after_ban(&tx,id,now)?;
             tx.commit()?;
             Ok(true)
         }).await
     }
+}
+
+// Never revive or extend an already closed card.
+fn advance_after_ban(tx: &Connection, id: i64, now: i64) -> rusqlite::Result<()> {
+    let closed = tx.execute(
+                "UPDATE member_sweeps SET state='ban',expires_at=?2,version=version+1
+                 WHERE id=?1 AND state='open'
+                   AND NOT EXISTS(SELECT 1 FROM member_sweep_entries WHERE sweep_id=?1 AND attempted=0 AND result IS NULL)
+                   AND NOT EXISTS(SELECT 1 FROM central_kick_pending WHERE sweep_id=?1)",
+                [id,now],
+            )?;
+    if closed == 1 {
+        tx.execute("UPDATE member_sweep_entries SET username=NULL WHERE sweep_id=?", [id])?;
+    } else {
+        tx.execute("UPDATE member_sweeps SET version=version+1 WHERE id=?", [id])?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -285,6 +332,58 @@ mod tests {
 
     async fn status(db: &Db, card: SweepCallback) -> SweepBatch {
         db.sweep_status(card.id, ACTOR, ADMIN).await.unwrap().unwrap()
+    }
+
+    #[tokio::test]
+    async fn confirmed_ban_supersedes_a_waiting_button_but_never_an_owned_reply() {
+        let db = Db::open(":memory:").await.unwrap();
+        let card = sweep(&db).await;
+        assert!(db.claim_central_sweep(card, 10, SOURCE, &[42], NOW).await.unwrap());
+        let current = SweepCallback {
+            version: status(&db, card).await.version,
+            ..card
+        };
+        let selected = db
+            .select_sweep(current, SweepSelection::All, NOW)
+            .await
+            .unwrap()
+            .unwrap();
+        let selected = SweepCallback {
+            version: selected.version,
+            ..card
+        };
+        assert!(
+            db.claim_sweep(selected, SweepAction::Kick, NOW)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            db.resolve_kicked_sweeps(ADMIN, SOURCE, 42, NOW)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            db.resolve_kicked_sweeps(ADMIN, -100222, 43, NOW)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            db.resolve_kicked_sweeps(ADMIN, SOURCE, 43, NOW).await.unwrap(),
+            [(card.id, ACTOR)]
+        );
+        assert!(
+            !db.record_sweep_result(card.id, 43, SweepTargetResult::Skipped, SweepAction::Kick, NOW)
+                .await
+                .unwrap()
+        );
+        let result = status(&db, card).await;
+        assert_eq!(result.entries[0].result, Some(SweepTargetResult::Uncertain));
+        assert_eq!(result.entries[1].result, Some(SweepTargetResult::Succeeded));
+        assert_eq!(result.entries[1].action, Some(SweepAction::Ban));
+        assert_eq!(result.entries[2].result, None);
     }
 
     async fn review(db: &Db) -> Case {
@@ -514,9 +613,21 @@ mod tests {
             version: selected.version,
             ..card
         };
-        assert!(db.claim_sweep(latest, SweepAction::Kick, NOW).await.unwrap().is_some());
-        assert!(!db.claim_sweep_target(card.id, 42).await.unwrap());
-        assert!(db.claim_sweep_target(card.id, 43).await.unwrap());
+        let claim = db.claim_sweep(latest, SweepAction::Kick, NOW).await.unwrap().unwrap();
+        assert_eq!(
+            claim.entries.iter().map(|e| e.candidate.user_id).collect::<Vec<_>>(),
+            [43, 44]
+        );
+        assert!(
+            !db.record_sweep_result(card.id, 42, SweepTargetResult::Succeeded, SweepAction::Kick, NOW)
+                .await
+                .unwrap()
+        );
+        assert!(
+            db.record_sweep_result(card.id, 43, SweepTargetResult::Succeeded, SweepAction::Kick, NOW)
+                .await
+                .unwrap()
+        );
         assert!(!db.claim_central_sweep(latest, 101, SOURCE, &[44], NOW).await.unwrap());
         assert!(
             db.finish_central_sweep(card, 100, 42, SweepTargetResult::Failed, NOW + 2)

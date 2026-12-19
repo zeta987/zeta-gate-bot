@@ -158,12 +158,19 @@ moderation mode other than `off`. The target must still be a human member withou
 
 | How to send it | Example | Target |
 |---|---|---|
-| Send a standalone command | `/kick -100111 42` | One negative source group ID followed by one positive user ID |
+| Send only a positive user ID | `/kick 42` | The sole eligible source group after a complete check |
+| Specify the source group | `/kick -100111 42` | One negative source group ID followed by one positive user ID |
 | Reply to the original A/B nomination card | `/kick A1 A3` or `/kick B2` | The exact labels on that card, including the capital letter |
 | Reply to the original ordinary sweep card | `/kick 1 2` | The numbered rows on that page |
 | Reply to an original single-member ad review card | `/kick` | The member in the current open or muted case. A confirmed ban completes the ad decision. |
 
-Check the numeric IDs before sending. The bot uses the stored binding to the original card. Forwarded
+Only the owner can use `/kick 42` in the review group. It never bans locally. The bot checks live membership
+and ban rights across the listed sources above. It excludes a group if Telegram confirms the bot is not
+an admin. An unknown bot role counts as an incomplete check. **Multiple matches or incomplete checks
+mean no ban.** For each verified option, the bot lists the group name and full two-ID command. Send
+the chosen command as a new message.
+
+For replies, the bot uses the stored binding to the original card. Forwarded
 cards and `/sweepstatus` reports cannot authorize a ban. A superseded ad case or a subsequent rejoin
 invalidates the old card for that member.
 
@@ -175,7 +182,8 @@ rows stay available. Check the source group's ban list before acting on an uncer
 
 After a confirmed ban the bot tries to delete up to 200 indexed messages from that member in the source
 group over the last 48 hours. [Automatic teaching](#automatic-teaching-after-a-removal) follows the source
-group's existing settings. A sweep label or pair of IDs does not identify a particular post as an ad.
+group's settings. Successful standalone commands with one or two IDs also mark pending sweep entries
+as handled for that member's current stay in the same source group.
 
 ## Manual examples
 

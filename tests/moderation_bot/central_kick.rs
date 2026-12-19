@@ -31,6 +31,274 @@ fn assert_bans(f: &Fixture, expected: &[i64]) {
     assert!(f.calls("banChatSenderChat").is_empty());
 }
 
+async fn managed_hq() -> Fixture {
+    let f = Fixture::open_with(
+        "enforce",
+        true,
+        &[
+            ("ALLOWED_CHAT_IDS", "-100123,-100321,-100999,-100111,-100222"),
+            ("MODERATION_MODE_OVERRIDES", "-100111:off,-100222:shadow"),
+            ("PROFILE_ATTRIBUTION_TEST_CHAT_ID", "-100222"),
+        ],
+    )
+    .await;
+    f.enable_review_owner(ADMIN);
+    // Local authority in HQ must not allow a bare numeric target to fall
+    // through to the local kick handler when source selection fails.
+    f.api
+        .chat_admins
+        .lock()
+        .unwrap()
+        .extend([(CARD_CHAT, ADMIN), (CARD_CHAT, BOT), (CHANNEL, ADMIN), (CHANNEL, BOT)]);
+    for (id, title) in [(CHAT, "Example <Main>"), (CHANNEL, "Example & Peer")] {
+        f.api
+            .chat_overrides
+            .lock()
+            .unwrap()
+            .insert(id, json!({"id":id,"type":"supergroup","title":title}));
+    }
+    f
+}
+
+fn member_status(f: &Fixture, chat: i64, status: &str) {
+    f.api.member_overrides.lock().unwrap().insert(
+        (chat, SENDER),
+        Ok(json!({"status":status,"user":user(SENDER),"is_member":false})),
+    );
+}
+
+fn choice_text(f: &Fixture) -> String {
+    let replies = f.calls("sendMessage");
+    assert!(!replies.is_empty());
+    replies
+        .iter()
+        .map(|body| {
+            assert_eq!(body["chat_id"], CARD_CHAT);
+            assert!(body["reply_markup"].is_null());
+            body["text"].as_str().unwrap()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[tokio::test]
+async fn single_id_bans_only_the_unique_live_source_and_never_replays() {
+    for absent in ["left", "kicked", "restricted"] {
+        let f = managed_hq().await;
+        member_status(&f, CHANNEL, absent);
+        // Local observations in the other group may be stale.
+        f.db.record_seen(CHANNEL, SENDER, None, "Alice", NOW).await.unwrap();
+        f.db.index_message(CHAT, 41, SENDER, NOW, false).await.unwrap();
+        f.db.index_message(CHANNEL, 41, SENDER, NOW, false).await.unwrap();
+        let kick = command(301, "/kick 50");
+        f.dispatch("message", kick.clone()).await;
+        assert_bans(&f, &[SENDER]);
+        assert_eq!(f.calls("deleteMessages"), [json!({"chat_id":CHAT,"message_ids":[41]})]);
+        let searched: HashSet<_> = f
+            .calls("getChatMember")
+            .iter()
+            .filter(|call| call["user_id"] == SENDER)
+            .map(|call| call["chat_id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(searched, HashSet::from([CHAT, CHANNEL]));
+        assert!(f.db.ban_record(CHAT, SENDER).await.unwrap().is_some());
+        assert!(f.db.ban_record(CARD_CHAT, SENDER).await.unwrap().is_none());
+        f.api.banned.lock().unwrap().remove(&SENDER);
+        f.db.remove_ban(CHAT, SENDER).await.unwrap();
+        f.dispatch("message", kick).await;
+        assert_bans(&f, &[SENDER]);
+    }
+}
+
+#[tokio::test]
+async fn single_id_rechecks_uniqueness_after_waiting_for_the_member_lock() {
+    let f = managed_hq().await;
+    member_status(&f, CHANNEL, "left");
+    let held = f.verifier.user_lock(CHAT, SENDER).await;
+    // This fixture has no other lock users. A new strong reference means the
+    // command has selected the unique source and queued on this exact member.
+    let lock = tokio::sync::OwnedMutexGuard::mutex(&held);
+    let before = Arc::strong_count(lock);
+    let kick = f.dispatch("message", command(301, "/kick 50"));
+    tokio::pin!(kick);
+    tokio::select! {
+        () = &mut kick => panic!("single-ID command did not wait for the member lock"),
+        () = learner::wait_for(|| (Arc::strong_count(lock) > before).then_some(())) => {}
+    }
+    let peer_lookups = || {
+        f.calls("getChatMember")
+            .iter()
+            .filter(|body| body["chat_id"] == CHANNEL && body["user_id"] == SENDER)
+            .count()
+    };
+    assert_eq!(peer_lookups(), 1);
+    f.api.member_overrides.lock().unwrap().remove(&(CHANNEL, SENDER));
+    drop(held);
+    kick.await;
+    assert!(peer_lookups() > 1);
+    assert_bans(&f, &[]);
+    assert!(f.calls("deleteMessages").is_empty());
+}
+
+#[tokio::test]
+async fn single_id_rejects_a_numeric_text_mention_before_looking_up_either_account() {
+    let f = managed_hq().await;
+    member_status(&f, CHANNEL, "left");
+    let mut request = command(301, "/kick 50");
+    request["entities"].as_array_mut().unwrap().push(json!({
+        "type":"text_mention", "offset":6, "length":2, "user":user(77)
+    }));
+    f.dispatch("message", request).await;
+    assert!(
+        f.calls("getChatMember")
+            .iter()
+            .all(|call| call["user_id"] != SENDER && call["user_id"] != 77)
+    );
+    assert_bans(&f, &[]);
+    assert!(f.calls("deleteMessages").is_empty());
+}
+
+#[tokio::test]
+async fn single_id_lists_each_confirmed_group_and_only_a_new_explicit_command_acts() {
+    let f = managed_hq().await;
+    let request = command(301, "/kick 50");
+    f.dispatch("message", request.clone()).await;
+    assert_bans(&f, &[]);
+    let choices = choice_text(&f);
+    for (chat, escaped) in [(CHAT, "Example &lt;Main&gt;"), (CHANNEL, "Example &amp; Peer")] {
+        assert!(
+            choices.contains(&format!("<code>{escaped}</code>\n<code>/kick {chat} {SENDER}</code>")),
+            "{choices}"
+        );
+    }
+    assert_eq!(choices.matches("<code>/kick ").count(), 2);
+    // A redelivery after membership changes must not silently turn a choice into a ban.
+    member_status(&f, CHAT, "left");
+    f.dispatch("message", request).await;
+    assert_bans(&f, &[]);
+    f.dispatch("message", command(302, &format!("/kick {CHANNEL} {SENDER}")))
+        .await;
+    assert_eq!(f.calls("banChatMember"), [json!({"chat_id":CHANNEL,"user_id":SENDER})]);
+}
+
+#[tokio::test]
+async fn single_id_ignores_a_source_where_the_bot_is_confirmed_as_an_ordinary_member() {
+    let f = managed_hq().await;
+    // The target is present in both chats, but the bot only manages CHAT.
+    f.api.chat_admins.lock().unwrap().remove(&(CHANNEL, BOT));
+    f.dispatch("message", command(301, "/kick 50")).await;
+    assert!(
+        f.calls("getChatMember")
+            .contains(&json!({"chat_id":CHANNEL,"user_id":BOT}))
+    );
+    assert_bans(&f, &[SENDER]);
+    assert!(f.db.ban_record(CHANNEL, SENDER).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn single_id_distinguishes_zero_memberships_from_partial_results_and_never_guesses() {
+    for scenario in [
+        "absent",
+        "error",
+        "wrong_user",
+        "unknown_status",
+        "admin",
+        "bot_lookup_error",
+    ] {
+        let f = managed_hq().await;
+        match scenario {
+            "absent" => {
+                member_status(&f, CHAT, "left");
+                member_status(&f, CHANNEL, "kicked");
+            }
+            "error" => {
+                f.api
+                    .member_overrides
+                    .lock()
+                    .unwrap()
+                    .insert((CHANNEL, SENDER), Err(TgError::new(503, "fixture")));
+            }
+            "wrong_user" => {
+                f.api
+                    .member_overrides
+                    .lock()
+                    .unwrap()
+                    .insert((CHANNEL, SENDER), Ok(json!({"status":"left","user":user(77)})));
+            }
+            "unknown_status" => member_status(&f, CHANNEL, "unexpected"),
+            "admin" => {
+                // The target is present, but the owner cannot ban in this managed group.
+                f.api.member_overrides.lock().unwrap().insert(
+                    (CHANNEL, ADMIN),
+                    Ok(json!({"status":"administrator", "user":user(ADMIN), "can_restrict_members":false})),
+                );
+            }
+            "bot_lookup_error" => {
+                f.api
+                    .member_overrides
+                    .lock()
+                    .unwrap()
+                    .insert((CHANNEL, BOT), Err(TgError::new(503, "bot membership unavailable")));
+            }
+            _ => unreachable!(),
+        }
+        f.dispatch("message", command(301, "/kick 50")).await;
+        assert_bans(&f, &[]);
+        assert!(f.calls("deleteMessages").is_empty());
+        let choices = choice_text(&f);
+        if scenario == "absent" {
+            assert!(choices.contains("查無") && !choices.contains("/kick "), "{choices}");
+        } else {
+            assert!(
+                choices.contains("未完成") && choices.contains("Example &lt;Main&gt;"),
+                "{scenario}: {choices}"
+            );
+            assert!(choices.contains(&format!("<code>/kick {CHAT} {SENDER}</code>")));
+            assert!(
+                !choices.contains("Peer") && !choices.contains(&CHANNEL.to_string()),
+                "{choices}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn single_id_does_not_disclose_sources_to_a_nonowner_or_act_on_a_reply() {
+    let f = managed_hq().await;
+    f.enable_review_owner(CENTER_ADMIN);
+    f.dispatch("message", command(301, "/kick 50")).await;
+    assert!(f.calls("getChatMember").iter().all(|call| call["user_id"] != SENDER));
+    assert!(!choice_text(&f).contains("Example"));
+    f.enable_review_owner(ADMIN);
+    member_status(&f, CHANNEL, "left");
+    f.dispatch(
+        "message",
+        reply_to(command(302, "/kick 50"), original_card(100, &Value::Null)),
+    )
+    .await;
+    assert_bans(&f, &[]);
+}
+
+#[tokio::test]
+async fn single_id_updates_only_the_matching_pending_sweep_entry() {
+    let (_dir, f, db, card) = nominated_card().await;
+    f.dispatch("message", command(301, "/kick 61")).await;
+    assert_bans(&f, &[61]);
+    assert_eq!(outcomes(&db), [Some("succeeded".into()), None, None]);
+    let edit = learner::wait_for(|| {
+        f.calls("editMessageText")
+            .into_iter()
+            .find(|edit| edit["message_id"] == card["message_id"])
+    })
+    .await;
+    assert_eq!(edit["chat_id"], CARD_CHAT);
+    assert_eq!(edit["message_id"], card["message_id"]);
+    let text = edit["text"].as_str().unwrap();
+    assert!(text.contains("A1. Alice（61） · 已處置"), "{text}");
+    assert_eq!(text.matches("待審").count(), 2);
+    assert!(!edit["reply_markup"].to_string().contains(":t0,"));
+}
+
 async fn single_card() -> (Fixture, Value, String) {
     let f = Fixture::open("confirmed", true).await;
     f.enable_review_owner(ADMIN);

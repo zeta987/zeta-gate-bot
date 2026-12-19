@@ -220,9 +220,10 @@ Member votes, anonymous commands, channel bans, voluntary departures and automat
 
 The bot checks available posts by that person in **the source group** during the 48 hours preceding removal.
 When a moderator replies with `/kick`, the bot prioritizes the selected version if it is still current and eligible.
-For both native removals and `/kick`, groups that enable bio assessment allow Gemini to consider fixed
-account signals and a redacted bio when available.
-Each post and the bio receive separate assessments. A strong result for one cannot validate the others.
+For both native removals and `/kick`, groups that enable [bio assessment](decision-ai.md)
+include every available nonblank bio, even when no posts are available. The bot prepares a de-identified
+summary for a separate Gemini assessment. The summary and fixed account signals may also inform a post
+assessment. A strong result for one item cannot validate another.
 Neither a removal nor repeated posting alone establishes advertising. Every automatic teaching or blacklist
 entry requires a valid primary Gemini verdict and the local checks below. A refusal, timeout, missing score
 or exhausted budget adds nothing.
@@ -254,14 +255,15 @@ The marker alone cannot trigger a penalty. Withdrawing the source removes its ma
 can still support the same observation.
 
 For example, if a member posts a sales pitch followed by a greeting, removing that member can teach the pitch
-without teaching the greeting. A qualifying bio is assessed separately using redacted phrases. The bot can
-compare a confirmed destination when someone else joins. [Emoji status evidence](#emoji-statuses) keeps its
-own review threshold. The profile lookup observes the current bio and status, not earlier versions.
+without teaching the greeting. The bot can compare a confirmed destination when someone else joins.
+[Emoji status evidence](#emoji-statuses) keeps its own review threshold. The profile lookup observes
+the current bio and status, not earlier versions.
 
-The bot skips protected content, forwarded material, quotations and commands. A member with no available posts
-can still have a bio assessed. The removal check recognizes terms such as `API`, `中轉` (relay) and `VIP`.
-Gemini receives selected phrases and placeholders for each eligible Telegram contact, invite and HTTP(S)
-link. A product label, invitation or link alone cannot create a sample. A bio with multiple contacts can
+For posts, the bot skips protected content, forwarded material, quotations and commands. For bios,
+the [summary](privacy.md#profile-and-media-checks) uses a fixed vocabulary and destination types.
+Sensitive content or a lack of usable information yields a neutral marker. Before storing any example,
+the bot still checks the original bio locally for commercial evidence and exclusions. A product label,
+invitation or link alone cannot create a sample, even with a high score. A bio with multiple contacts can
 qualify as a whole. A bio with an external link also needs a clear offer and an explicit referral to a
 destination. A strong verdict can add the full bio fingerprint to both lists. The external URL never
 becomes a standalone rule. Only a strong verdict and a single unambiguous Telegram destination

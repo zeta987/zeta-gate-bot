@@ -242,6 +242,9 @@ async fn kick_request_has_one_subject_separate_auxiliary_evidence_and_no_raw_his
                 "flooding",
                 "60 seconds",
                 "trusted_edit_pattern",
+                "[no recognized content]",
+                "[sensitive content omitted]",
+                "Respect negation",
             ] {
                 assert!(instructions.contains(phrase), "{phrase}");
             }

@@ -33,13 +33,13 @@ enum Evidence {
     RoutedOffer,
 }
 
-// Assessment uses only extracted terms. Only a standalone destination requires both
-// parsers to identify exactly the same single Telegram address.
+// Admission runs after assessment. Only a standalone destination requires both parsers
+// to identify exactly the same single Telegram address.
 fn profile_sample(
     authored: &Authored,
     prepared: &Prepared,
     registry: &RegistrySnapshot,
-) -> Option<(JudgeInput, Option<Authored>, Evidence)> {
+) -> Option<(Option<Authored>, Evidence)> {
     if !authored.entities.is_empty()
         || !authored.button_urls.is_empty()
         || authored.has_media
@@ -55,10 +55,6 @@ fn profile_sample(
             && teaching::destinations(authored).as_slice() == std::slice::from_ref(target)
     });
     Some((
-        JudgeInput {
-            text: offer.text,
-            ..Default::default()
-        },
         target.map(|text| Authored {
             text,
             ..Default::default()
@@ -126,10 +122,7 @@ impl Dispatcher {
             return;
         }
         let Some(judge) = &self.moderation.judge else { return };
-        let Ok(key) = self.db.teaching_key(scope, self.clock.unix_seconds()).await else {
-            tracing::warn!(reason = "teaching_key_unavailable", "kick teaching skipped");
-            return;
-        };
+        let key = self.db.teaching_key(scope, self.clock.unix_seconds()).await;
         let mut allowed = moderation::allowlist(chat.username.as_deref(), &self.bot.username);
         for name in &author.aliases {
             allowed.insert(name.trim_start_matches('@').to_ascii_lowercase());
@@ -156,29 +149,15 @@ impl Dispatcher {
         let profile = author
             .bio
             .as_ref()
-            .filter(|_| self.settings.llm_bio_enabled_for(chat.id))
+            .filter(|text| self.settings.llm_bio_enabled_for(chat.id) && !text.trim().is_empty())
             .map(|text| Authored {
                 text: text.clone(),
                 ..Default::default()
             });
-        // A selected reply can be judged before the bio. Supply only the eligible,
-        // redacted extract as context, never a verdict about another subject.
-        let redacted_bio = if let Some(bio) = &profile
-            && !items.is_empty()
-            && !bio.text.trim_start().starts_with('/')
-            && !moderation::manual_caution(&bio.text)
-        {
-            let prepared = spam::prepare(bio);
-            self.db
-                .registry_snapshot(chat.id, &prepared, allowed.clone(), self.clock.unix_seconds(), None)
-                .await
-                .ok()
-                .filter(|registry| !exempt(&prepared, registry))
-                .and_then(|registry| profile_sample(bio, &prepared, &registry))
-                .map(|(input, _, _)| input.text)
-        } else {
-            None
-        };
+        // The same extract is the sole profile text permitted as a subject or as context.
+        let redacted_bio = profile
+            .as_ref()
+            .map(|bio| spam::profile_offer::redact_kick_bio(&spam::prepare(bio)));
         let media_enabled = self.settings.llm_media_enabled_for(chat.id);
         if profile.is_none() {
             tracing::info!(kind = "bio", reason = "no_eligible_bio", "kick sample skipped");
@@ -201,107 +180,115 @@ impl Dispatcher {
             };
             let span = tracing::info_span!("kick_assessment", kind, ordinal = index + 1);
             let skip = |reason: &'static str| tracing::info!(parent: &span, reason, "kick sample skipped");
-            if file.is_some() && !media_enabled
-                || file.is_none() && authored.text.trim().is_empty()
-                || authored
-                    .entities
-                    .iter()
-                    .any(|e| matches!(e.kind.as_str(), "code" | "pre" | "email" | "phone_number"))
-                || !authored.button_urls.is_empty()
-                || authored.text.trim_start().starts_with('/')
-                || moderation::manual_caution(&authored.text)
-            {
-                skip("ineligible_content");
-                continue;
-            }
             let prepared = spam::prepare(authored);
             let snapshot = || {
                 self.db
                     .registry_snapshot(chat.id, &prepared, allowed.clone(), self.clock.unix_seconds(), None)
             };
-            let Ok(registry) = snapshot().await else {
-                skip("registry_unavailable");
-                return;
-            };
-            if exempt(&prepared, &registry) {
-                skip("exempt");
-                continue;
-            }
-            let (input, target, evidence) = if is_bio {
-                let Some(sample) = profile_sample(authored, &prepared, &registry) else {
-                    skip("no_eligible_bio");
+            let mut version = item.map(version_of);
+            let message_id = version.as_ref().map(|v| v.message_id);
+            let (input, post, bytes) = if let Some(item) = item {
+                if file.is_some() && !media_enabled
+                    || file.is_none() && authored.text.trim().is_empty()
+                    || authored
+                        .entities
+                        .iter()
+                        .any(|e| matches!(e.kind.as_str(), "code" | "pre" | "email" | "phone_number"))
+                    || !authored.button_urls.is_empty()
+                    || authored.text.trim_start().starts_with('/')
+                    || moderation::manual_caution(&authored.text)
+                {
+                    skip("ineligible_content");
+                    continue;
+                }
+                let Ok(registry) = snapshot().await else {
+                    skip("registry_unavailable");
                     continue;
                 };
-                sample
+                if exempt(&prepared, &registry) {
+                    skip("exempt");
+                    continue;
+                }
+                let Ok(key) = &key else {
+                    skip("teaching_key_unavailable");
+                    continue;
+                };
+                let Some(signature) = Signature::build(key, authored, file, None) else {
+                    skip("invalid_signature");
+                    continue;
+                };
+                let identity = signature.identity();
+                if signature.format == teaching::Format::Destination || seen.contains(&identity) {
+                    skip("bare_route_or_duplicate");
+                    continue;
+                }
+                // A selected, unedited reply remains the judged subject. A separate
+                // current version may attest to an edit of the very same material.
+                if let Some(primary) = &mut version
+                    && item.explicit_reply
+                    && !primary.rapid_edit
+                    && file.is_none()
+                {
+                    for other in history {
+                        let duplicate = version_of(other);
+                        if duplicate.rapid_edit
+                            && duplicate.message_id != primary.message_id
+                            && duplicate.current()
+                            && Signature::build(key, &other.authored, other.file.as_ref(), None)
+                                .is_some_and(|candidate| candidate.same_material(&signature))
+                            && current(Some(duplicate.message_id)).await.unwrap_or(false)
+                        {
+                            primary.rapid_duplicate = Some(Box::new(duplicate));
+                            break;
+                        }
+                    }
+                }
+                let (signature, bytes) = if let Some(media) = file {
+                    if !current(message_id).await.unwrap_or(false) || version.as_ref().is_some_and(|v| !v.current()) {
+                        skip("stale_media");
+                        continue;
+                    }
+                    let Ok(Ok(bytes)) = timeout(Duration::from_secs(4), media.download(&self.bot)).await else {
+                        skip("media_unavailable");
+                        continue;
+                    };
+                    // Compare the same full-content signature that will be saved. Move the
+                    // download through the blocking task to avoid a second copy of the file.
+                    let (key, authored, media) = (key.clone(), authored.clone(), media.clone());
+                    let Ok((Some(signature), bytes)) = tokio::task::spawn_blocking(move || {
+                        (Signature::build(&key, &authored, Some(&media), Some(&bytes)), bytes)
+                    })
+                    .await
+                    else {
+                        skip("media_signature_failed");
+                        continue;
+                    };
+                    (signature, Some(bytes))
+                } else {
+                    (signature, None)
+                };
+                let input = JudgeInput {
+                    text: authored.text.clone(),
+                    destinations: teaching::destinations(authored),
+                    ..Default::default()
+                };
+                (
+                    input,
+                    Some((identity, signature, text_evidence(&prepared, &registry))),
+                    bytes,
+                )
             } else {
+                let Some(text) = &redacted_bio else { continue };
                 (
                     JudgeInput {
-                        text: authored.text.clone(),
-                        destinations: teaching::destinations(authored),
+                        text: text.clone(),
                         ..Default::default()
                     },
                     None,
-                    text_evidence(&prepared, &registry),
+                    None,
                 )
             };
-            let Some(signature) = Signature::build(&key, authored, file, None) else {
-                skip("invalid_signature");
-                continue;
-            };
-            // A redacted profile and a message require independent verdicts.
-            let identity = (is_bio, signature.identity());
-            if signature.format == teaching::Format::Destination || seen.contains(&identity) {
-                skip("bare_route_or_duplicate");
-                continue;
-            }
-            let mut version = item.map(version_of);
-            // A selected, unedited reply remains the judged subject. A separate
-            // current version may attest to an edit of the very same material.
-            if let Some(primary) = &mut version
-                && item.is_some_and(|i| i.explicit_reply)
-                && !primary.rapid_edit
-                && file.is_none()
-            {
-                for other in history {
-                    let duplicate = version_of(other);
-                    if duplicate.rapid_edit
-                        && duplicate.message_id != primary.message_id
-                        && duplicate.current()
-                        && Signature::build(&key, &other.authored, other.file.as_ref(), None)
-                            .is_some_and(|candidate| candidate.same_material(&signature))
-                        && current(Some(duplicate.message_id)).await.unwrap_or(false)
-                    {
-                        primary.rapid_duplicate = Some(Box::new(duplicate));
-                        break;
-                    }
-                }
-            }
-            let message_id = version.as_ref().map(|v| v.message_id);
             let latest = || version.as_ref().is_none_or(|v| v.current());
-            let (signature, bytes) = if let Some(media) = file {
-                if !current(message_id).await.unwrap_or(false) || !latest() {
-                    skip("stale_media");
-                    continue;
-                }
-                let Ok(Ok(bytes)) = timeout(Duration::from_secs(4), media.download(&self.bot)).await else {
-                    skip("media_unavailable");
-                    continue;
-                };
-                // Compare the same full-content signature that will be saved. Move the
-                // download through the blocking task to avoid a second copy of the file.
-                let (key, authored, media) = (key.clone(), authored.clone(), media.clone());
-                let Ok((Some(signature), bytes)) = tokio::task::spawn_blocking(move || {
-                    (Signature::build(&key, &authored, Some(&media), Some(&bytes)), bytes)
-                })
-                .await
-                else {
-                    skip("media_signature_failed");
-                    continue;
-                };
-                (signature, Some(bytes))
-            } else {
-                (signature, None)
-            };
             let context = KickContext {
                 scope: cache_scope.clone(),
                 is_bio,
@@ -309,12 +296,19 @@ impl Dispatcher {
                 account_features: author.account_features.clone(),
                 reply_target: item.is_some_and(|i| i.explicit_reply),
                 edited_within_60s: version.as_ref().is_some_and(|v| v.rapid_edit),
-                trusted_edit_pattern: self.db.has_rapid_edit(scope, &signature).await.unwrap_or(false),
+                trusted_edit_pattern: match &post {
+                    Some((_, signature, _)) => self.db.has_rapid_edit(scope, signature).await.unwrap_or(false),
+                    None => false,
+                },
             };
-            if !current(message_id).await.unwrap_or(false) {
+            let Ok(active) = current(message_id).await else {
+                skip("job_check_failed");
+                continue;
+            };
+            if !active {
                 // A human release may apply to only this message. A revoked job
                 // or a later membership episode cancels the entire batch.
-                if message_id.is_some() && current(None).await.unwrap_or(false) {
+                if message_id.is_some() && !matches!(current(None).await, Ok(false)) {
                     skip("message_ineligible");
                     continue;
                 }
@@ -325,7 +319,9 @@ impl Dispatcher {
                 skip("superseded");
                 continue;
             }
-            seen.insert(identity);
+            if let Some((identity, _, _)) = &post {
+                seen.insert(identity.clone());
+            }
             let assessment = judge.assess_kick(&input, &context, file.map(MediaRef::mime_type).zip(bytes.as_deref()));
             tracing::info!(parent: &span, "kick assessment started");
             let (verdict, p_spam) = match timeout(deadline, assessment.instrument(span.clone())).await {
@@ -344,13 +340,52 @@ impl Dispatcher {
                 }
             };
             let strong = moderation::strong_decision(&self.settings, &verdict);
+            tracing::info!(parent: &span, p_spam, strong, "kick assessment completed");
+            let Ok(key) = &key else {
+                skip("teaching_key_unavailable");
+                continue;
+            };
+            let (signature, target, evidence) = if let Some((_, signature, evidence)) = post {
+                (signature, None, evidence)
+            } else {
+                // A valid opt-in bio is assessed even if it cannot supply a reusable sample.
+                if matches!(
+                    input.text.as_str(),
+                    "[no recognized content]" | "[sensitive content omitted]"
+                ) || authored.text.trim_start().starts_with('/')
+                    || moderation::manual_caution(&authored.text)
+                {
+                    skip("ineligible_bio");
+                    continue;
+                }
+                let Ok(registry) = snapshot().await else {
+                    skip("registry_unavailable");
+                    continue;
+                };
+                if exempt(&prepared, &registry) {
+                    skip("exempt");
+                    continue;
+                }
+                let Some((target, evidence)) = profile_sample(authored, &prepared, &registry) else {
+                    skip("no_eligible_bio");
+                    continue;
+                };
+                let Some(signature) = Signature::build(key, authored, None, None) else {
+                    skip("invalid_signature");
+                    continue;
+                };
+                if signature.format == teaching::Format::Destination {
+                    skip("bare_route");
+                    continue;
+                }
+                (signature, target, evidence)
+            };
             // Below the strong tier a file match still needs an explicit offer and a route in the caption.
             let can_learn = if file.is_some() {
                 strong || evidence == Evidence::RoutedOffer
             } else {
                 evidence != Evidence::Insufficient
             };
-            tracing::info!(parent: &span, p_spam, strong, can_learn, "kick assessment completed");
             if !can_learn {
                 skip("weak_local_evidence");
                 continue;
@@ -373,7 +408,7 @@ impl Dispatcher {
             // Only the strong tier can promote a standalone profile route.
             let destination = target
                 .filter(|_| strong)
-                .and_then(|target| Signature::build(&key, &target, None, None));
+                .and_then(|target| Signature::build(key, &target, None, None));
             for sample in std::iter::once(signature).chain(destination) {
                 if !latest() {
                     skip("superseded");
@@ -409,7 +444,7 @@ impl Dispatcher {
                     }
                     Err(_) => {
                         skip("storage_error");
-                        return;
+                        break;
                     }
                 }
             }
@@ -763,7 +798,83 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn author_aliases_exempt_own_routes_without_adding_metadata_to_other_assessments() {
+    async fn opt_in_bios_are_redacted_for_each_subject_before_local_admission() {
+        for (raw, expected) in [
+            ("Example Person 🪴", "[no recognized content]"),
+            (
+                "出售會員 密碼 example，請聯絡 @example_shop",
+                "[sensitive content omitted]",
+            ),
+            ("@example_shop", "[Telegram contact]"),
+            ("我不出售 API key，只交流", "不 出售 api key 只交流"),
+            ("已下單，等待收貨 @example_store", "已下单 等待收货 [Telegram contact]"),
+            (
+                "Example Person 提供服務，接單 @example_shop",
+                "提供服务 接单 [Telegram contact]",
+            ),
+            (
+                "/start 出售會員 請聯絡 @example_shop",
+                "出售 会员 联络 [Telegram contact]",
+            ),
+        ] {
+            let f = Fixture::new().await;
+            f.run(Some(raw), vec![post("今天的天氣很好，一起去散步。")]).await;
+            assert_eq!(
+                *f.judge.profiles.lock().unwrap(),
+                [JudgeInput {
+                    text: expected.into(),
+                    ..Default::default()
+                }],
+                "{raw}"
+            );
+            let contexts = f.judge.contexts.lock().unwrap().clone();
+            assert_eq!(contexts.len(), 2);
+            assert!(contexts[0].is_bio && !contexts[1].is_bio);
+            assert_eq!(contexts[1].redacted_bio.as_deref(), Some(expected));
+            assert!(f.d.db.teaching_samples(&f.scope).await.unwrap().is_empty(), "{raw}");
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_disabled_and_superseded_bios_do_not_reach_the_judge() {
+        let mut f = Fixture::new().await;
+        f.run(Some("  "), vec![]).await;
+        Arc::make_mut(&mut f.d.settings).llm_bio_chats.clear();
+        f.run(Some(SALE), vec![post("今天天氣很好")]).await;
+        assert!(f.judge.contexts.lock().unwrap()[0].redacted_bio.is_none());
+        Arc::make_mut(&mut f.d.settings).llm_bio_chats.insert(CHAT);
+        f.d.db.begin_kick_teaching(&f.scope, CHAT, 43, 101).await.unwrap();
+        f.run(Some(SALE), vec![]).await;
+        assert!(f.judge.profiles.lock().unwrap().is_empty());
+        assert!(f.d.db.teaching_samples(&f.scope).await.unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reply_timeout_does_not_suppress_the_separate_profile_assessment() {
+        let f = Fixture::new().await;
+        let selected = post("timeout");
+        let reply =
+            f.d.moderation
+                .kick_history
+                .reply(&f.d.settings, &selected, 100)
+                .unwrap();
+        let chat = Chat::from_raw(json!({"id": CHAT, "type": "supergroup"}));
+        let author = KickAuthor {
+            id: 43,
+            aliases: vec![],
+            bio: Some(SALE.into()),
+            account_features: vec![],
+        };
+        f.d.judge_kick_samples(&f.scope, f.job, &chat, &author, vec![reply])
+            .await;
+        let contexts = f.judge.contexts.lock().unwrap().clone();
+        assert_eq!(contexts.len(), 2);
+        assert!(contexts[0].reply_target && contexts[1].is_bio);
+        assert_eq!(f.d.db.teaching_samples(&f.scope).await.unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn author_aliases_are_redacted_before_review_and_exempt_from_teaching() {
         let f = Fixture::new().await;
         f.run(
             Some("出售 API key，請私訊 @example_alias"),
@@ -774,8 +885,12 @@ mod tests {
             ],
         )
         .await;
-        assert!(f.judge.profiles.lock().unwrap().is_empty());
-        assert!(f.judge.contexts.lock().unwrap()[0].redacted_bio.is_none());
+        let redacted = "出售 api key 私讯 [Telegram contact]";
+        assert_eq!(f.judge.profiles.lock().unwrap()[0].text, redacted);
+        assert_eq!(
+            f.judge.contexts.lock().unwrap()[1].redacted_bio.as_deref(),
+            Some(redacted)
+        );
         assert_eq!(
             *f.judge.posts.lock().unwrap(),
             [JudgeInput {
@@ -967,7 +1082,7 @@ mod tests {
             f.run(Some(bio), vec![]).await;
         }
         f.run(None, updates.into_iter().map(post).collect()).await;
-        assert_eq!(f.judge.profiles.lock().unwrap().len(), weak.len());
+        assert_eq!(f.judge.profiles.lock().unwrap().len(), weak.len() + updates.len());
         assert_eq!(f.judge.posts.lock().unwrap().len(), updates.len());
         assert!(f.d.db.teaching_samples(&f.scope).await.unwrap().is_empty());
         f.run(Some("徵集貨源 @example_shop"), vec![]).await;

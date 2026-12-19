@@ -73,13 +73,16 @@ keyed withdrawal markers prevent pending jobs from restoring a sample removed by
 
 ### Profile and media checks
 
-The shared profile denylist compares hashes locally. An optional Gemini bio check sends selected phrases and
+The shared profile denylist compares hashes locally. An optional Gemini join-time bio check sends selected phrases and
 contact placeholders. The bot can store a chat-keyed HMAC of the destination with its existing membership episode.
 
-After a removal, the bio check can recognize several Telegram contacts or invites and external HTTP(S) links
-in the same bio. It replaces each with `[Telegram contact]`, `[private Telegram invite]` or `[external link]`
-before sending the selected phrases to Google. Full bio destinations stay local. This masking applies to
-the bio check only. A post or caption sent separately for assessment may include its original links.
+After a qualifying removal in an opted-in group, the bot summarizes every nonblank bio it retrieves.
+The summary contains only terms from a fixed vocabulary, such as `API`, `中轉` (relay) and `VIP`, and
+destination types such as Telegram contacts, private invites and external links. The bot uses
+`[sensitive content omitted]` when it detects sensitive content and `[no recognized content]` when it
+finds no usable information. The original bio and its full destinations stay
+local. This applies both to the bio's own assessment and to the summary attached to a post assessment.
+A separately assessed post or caption may include its own original links.
 
 Opting into media assessment sends the actual attachment bytes and caption to Google, even in shadow mode. A file may contain faces, voices, text or metadata that identifies someone. The bot does not store the bytes, download link or Telegram file ID in moderation records. It stores a chat-keyed HMAC of the media identity with the revision. An archived case can retain that snapshot for 30 days. A matching verdict cache entry contains a digest and a score.
 

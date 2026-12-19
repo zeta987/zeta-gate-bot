@@ -33,18 +33,21 @@ identical teaching or supplemental input share one in-flight assessment under th
 or failed assessment does not prevent a later retry. Each removal keeps its own authorization and withdrawal checks.
 
 **[Automatic teaching after a removal](moderation.md#automatic-teaching-after-a-removal)** uses a dedicated
-Gemini assessment for both native moderator removals and `/kick`. Gemini scores each eligible post and bio
-separately. It can reassess posts that scored low during ordinary moderation. A reply with `/kick` gives the
+Gemini assessment for both native moderator removals and `/kick`. The bot assesses each eligible post
+separately, including posts that scored low during ordinary moderation. A reply with `/kick` gives the
 selected version priority if it is still current and eligible. Original attachments require `LLM_MEDIA_CHAT_IDS`.
 
-Only groups with `ACCOUNT_SCAN` enabled and listed in `LLM_BIO_CHAT_IDS` can include
-[account signals](privacy.md#removal-history), such as whether a display name or username suggests a
-business. In those groups a post assessment can also include selected bio phrases and
-[masked contacts and links](privacy.md#profile-and-media-checks).
+In groups with `ACCOUNT_SCAN` enabled and listed in `LLM_BIO_CHAT_IDS`, every nonblank bio the bot
+retrieves gets a separate Gemini assessment, even without a local advertising match. The bot first builds
+a [de-identified summary](privacy.md#profile-and-media-checks). Post assessments may also use that summary
+and [account signals](privacy.md#removal-history), such as commercial wording in a display name or username.
+
 Gemini can see whether the moderator selected the post, whether it changed rapidly and whether a similar
 ad previously appeared through a rapid edit. These hints cannot authorize enforcement. The exact cache key
-includes the assessment context. The shared daily limit and timeout apply, with no fallback provider.
-Flooding alone cannot add an example.
+includes the assessment context. Identical requests can share an in-flight assessment or a cached verdict.
+The shared daily limit, timeout and circuit breaker still apply, with no fallback provider.
+Neither flooding nor a high bio score alone can add an example. Local commercial evidence and all
+[exclusions and thresholds](moderation.md#automatic-teaching-after-a-removal) still apply.
 
 Automatic blacklisting requires strong local evidence and a Gemini score of at least
 `max(0.98, LLM_DELETE_THRESHOLD)`. Below 0.98, only the full example can be saved for review. It must meet

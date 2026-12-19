@@ -137,6 +137,139 @@ pub(crate) fn candidate(prepared: &Prepared, registry: &RegistrySnapshot) -> Opt
     })
 }
 
+pub(crate) struct KickCandidate {
+    pub(crate) text: String,
+    pub(crate) can_learn: bool,
+    // Only the original, stricter single-address candidate may supply an independent target.
+    pub(crate) target: Option<String>,
+}
+
+/// Check the intact wording before redaction can turn a buyer's update into a sales pitch.
+pub(crate) fn buyer_update(prepared: &Prepared) -> bool {
+    static BUYER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?:已(?:经)?|刚(?:刚)?|我(?:想|要|准备)?|想要|打算)(?:在此|完成)?(?:下单|购买|订购|付款|支付|收货|取货|签收)",
+            r"|(?:下单|购买|订购|付款|支付)(?:了|过|成功|完成)|(?:等候?|等待|待|准备|正在)(?:收货|取货|发货|到货|配送|签收)",
+            r"|(?:取货|收货|到货|发货|配送|物流|签收)(?:通知|提醒|进度|状态|查询|地址|编号|码)|订单(?:编号|查询|状态|进度)",
+        )).unwrap()
+    });
+    BUYER.is_match(&prepared.dense)
+}
+
+/// A human removal allows a wider assessment than a join. Keep the additional
+/// vocabulary out of the join gate and never pass through unmatched prose.
+pub(crate) fn kick_candidate(prepared: &Prepared, registry: &RegistrySnapshot) -> Option<KickCandidate> {
+    static KICK_TERMS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r"{}|(?P<order>购买|下单购买|立即订购|购买请找)|(?P<recruit>招募代理|招代理|招商加盟|招收代理)|(?P<route>频道|群聊|主页|点此|点击|进频道|联系我)|(?P<goods>商品|产品|服务商|游戏币|点卡|充值卡|礼品卡|独享号|成品号|机场订阅|代理服务)",
+            TERMS.as_str()
+        )).unwrap()
+    });
+    static SENSITIVE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)密码|验证码|口令|助记词|私钥|银行卡|身份证|护照|(?:password|secret|token|otp)\b|\bsk-|(?:api[ _-]?key)\s*[:=]|\b(?:tel|sms|mailto|tg):").unwrap()
+    });
+    if buyer_update(prepared)
+        || super::excluded_offer(prepared)
+        || SENSITIVE.is_match(&prepared.norm)
+        || prepared.destinations.iter().any(|d| registry.exempts(d))
+    {
+        return None;
+    }
+    // Match every visible route, preserving its position, without ever including
+    // the handle, invite, or an arbitrary URL in the assessment.
+    let raw = &prepared.original;
+    let mut visible = destinations::visible_occurrences(raw, &prepared.destinations);
+    visible.sort_by_key(|(span, _)| span.start);
+    if prepared.destinations.iter().any(|dest| {
+        !visible
+            .iter()
+            .any(|(_, shown)| shown.kind == dest.kind && shown.value == dest.value)
+    }) {
+        return None;
+    }
+    let mut start = 0;
+    let mut parts = Vec::new();
+    for (span, dest) in visible {
+        if !ADDRESS.is_match(raw.get(span.clone())?) {
+            return None;
+        }
+        let marker = match dest.kind {
+            DestKind::Handle => "[Telegram contact]",
+            DestKind::Tme
+                if dest
+                    .value
+                    .strip_prefix("t.me/+")?
+                    .contains(|c: char| c.is_ascii_alphabetic()) =>
+            {
+                "[private Telegram invite]"
+            }
+            _ => return None,
+        };
+        parts.push((normalization::normalize(raw.get(start..span.start)?), Some(marker)));
+        start = span.end;
+    }
+    parts.push((normalization::normalize(&raw[start..]), None));
+    let prose: String = parts
+        .iter()
+        .flat_map(|(part, _)| part.chars())
+        .filter(|c| c.is_alphanumeric())
+        .collect();
+    if parts.iter().any(|(part, _)| EXCLUDE.is_match(part)) || NON_OFFER.is_match(&INCIDENTAL.replace_all(&prose, "")) {
+        return None;
+    }
+    let mut words = Vec::new();
+    let (mut sale, mut product, mut order, mut contact) = (false, false, false, false);
+    let (mut recruit, mut trade, mut group) = (false, false, false);
+    let (mut receipt, mut commercial) = (false, false);
+    for (part, marker) in &parts {
+        for term in KICK_TERMS.captures_iter(part) {
+            sale |= term.name("sale").is_some();
+            product |= term.name("product").is_some() || term.name("goods").is_some();
+            let ordering = term.name("order").is_some() || matches!(&term[0], "下单" | "订购" | "下单请找");
+            order |= ordering;
+            contact |= !ordering && term.name("contact").is_some() || term.name("route").is_some();
+            // Receiving a parcel or mentioning a purchase does not solicit suppliers.
+            // A bare contact alongside those words is not independent evidence either.
+            let ambiguous = matches!(&term[0], "收货" | "收购");
+            receipt |= ambiguous;
+            commercial |= matches!(&term[0], "大量" | "高价" | "长期");
+            recruit |= !ambiguous && term.name("source").is_some() || term.name("recruit").is_some();
+            trade |= term.name("trade").is_some();
+            group |= term.name("group").is_some();
+            words.push(term.get(0)?.as_str());
+        }
+        words.extend(*marker);
+    }
+    let routed = !prepared.destinations.is_empty();
+    let can_learn = sale && (product || contact || routed)
+        || order && contact
+        || recruit
+        || trade && (contact || group)
+        || receipt && commercial && (product || trade || contact);
+    // A single address plus an ambiguous receipt term qualifies at join time.
+    // Never turn that combination into a reusable independent destination.
+    if can_learn
+        && !receipt
+        && let Some(offer) = candidate(prepared, registry)
+    {
+        let target = match prepared.destinations[0].kind {
+            DestKind::Handle => format!("@{}", offer.destination),
+            DestKind::Tme => offer.destination,
+            _ => return None,
+        };
+        return Some(KickCandidate {
+            text: offer.text,
+            can_learn: true,
+            target: Some(target),
+        });
+    }
+    (sale || product || order || contact || recruit || trade || group || receipt).then(|| KickCandidate {
+        text: words.join(" "),
+        can_learn,
+        target: None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -148,6 +281,86 @@ mod tests {
             text: text.into(),
             ..Authored::default()
         })
+    }
+
+    #[test]
+    fn wider_kick_evidence_does_not_change_join_candidates_or_learn_individual_addresses() {
+        let registry = RegistrySnapshot::default();
+        for (raw, expected, can_learn) in [
+            (
+                "Example Person 代开会员 请联系 @example_shop 或 @example_store",
+                "代开 会员 联系 [Telegram contact] [Telegram contact]",
+                true,
+            ),
+            (
+                "代开 @example_shop https://t.me/+Fake_invite",
+                "代开 [Telegram contact] [private Telegram invite]",
+                true,
+            ),
+            ("Example Person 購買聯繫客服", "购买 联系 客服", true),
+            ("交流群 @example_shop", "交流群 [Telegram contact]", false),
+            ("官key https://t.me/example_shop", "官key [Telegram contact]", false),
+            ("客服 @example_shop", "客服 [Telegram contact]", false),
+            ("Example Person 會員", "会员", false),
+            ("Example Person 群組", "群组", false),
+        ] {
+            let input = bio(raw);
+            assert!(candidate(&input, &registry).is_none(), "{raw}");
+            let found = kick_candidate(&input, &registry).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(found.text, expected, "{raw}");
+            assert_eq!(found.can_learn, can_learn, "{raw}");
+            assert!(found.target.is_none(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn kick_sourcing_needs_corroboration_even_when_the_join_candidate_has_an_address() {
+        let registry = RegistrySnapshot::default();
+        let receipt = bio("等待收貨 @example_shop");
+        assert!(candidate(&receipt, &registry).is_some());
+        assert!(kick_candidate(&receipt, &registry).is_none());
+        for raw in ["下單 @example_shop", "購買 @example_shop", "收購 @example_shop"] {
+            let weak = kick_candidate(&bio(raw), &registry).unwrap();
+            assert!(!weak.can_learn && weak.target.is_none(), "{raw}");
+        }
+        let commercial = kick_candidate(&bio("高價收購手機，請聯絡 @example_shop"), &registry).unwrap();
+        assert!(commercial.can_learn && commercial.target.is_none());
+        for raw in ["徵集貨源 @example_shop", "代開會員，請聯絡 @example_shop"] {
+            let strong = kick_candidate(&bio(raw), &registry).unwrap();
+            assert!(strong.can_learn, "{raw}");
+            assert_eq!(strong.target.as_deref(), Some("@example_shop"));
+        }
+        let mut carrier = bio("徵集貨源 @example_shop");
+        carrier.carrier = Some("contact".into());
+        assert!(kick_candidate(&carrier, &registry).is_none());
+    }
+
+    #[test]
+    fn kick_evidence_rejects_private_or_unverified_material_even_with_sales_terms() {
+        let registry = RegistrySnapshot {
+            member_handles: ["alice".into()].into(),
+            allowlist: ["example_bot".into()].into(),
+            ..Default::default()
+        };
+        for raw in [
+            "Alice @example_shop https://t.me/example_store",
+            "購買聯絡客服 @example_shop @Alice",
+            "代開 @example_shop https://t.me/example_bot",
+            "代開 @example_shop https://example.org/shop",
+            "代開 @example_shop https://t.me/example_shop?start=anything",
+            "代開 https://t.me/+886900000000",
+            "代開 @example_shop user@example.com",
+            "購買聯絡客服 +886900000000",
+            "購買聯絡客服 密碼",
+            "請勿購買聯繫客服",
+            "提醒大家，代開會員 @example_shop @example_store",
+            "「代開會員 @example_shop @example_store」",
+            "不代開會員 @example_shop @example_store",
+            "詐騙舉報 代開 @example_shop",
+            "無關內容",
+        ] {
+            assert!(kick_candidate(&bio(raw), &registry).is_none(), "{raw}");
+        }
     }
 
     #[test]

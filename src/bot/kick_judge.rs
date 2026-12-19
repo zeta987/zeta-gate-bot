@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use tokio::time::timeout;
+use tracing::Instrument;
 
 use super::Dispatcher;
 use super::kick_teaching::KickAuthor;
@@ -31,15 +32,22 @@ fn profile_sample(
     authored: &Authored,
     prepared: &Prepared,
     registry: &RegistrySnapshot,
-) -> Option<(JudgeInput, Authored)> {
-    let offer = spam::profile_offer::candidate(prepared, registry)?;
-    let [target]: [String; 1] = teaching::destinations(authored).try_into().ok()?;
-    let expected = match prepared.destinations.first()?.kind {
-        spam::DestKind::Handle => format!("@{}", offer.destination),
-        spam::DestKind::Tme => offer.destination,
-        _ => return None,
-    };
-    if target != expected {
+) -> Option<(JudgeInput, Option<Authored>, bool)> {
+    if !authored.entities.is_empty()
+        || !authored.button_urls.is_empty()
+        || authored.has_media
+        || authored.has_rich_message
+    {
+        return None;
+    }
+    let offer = spam::profile_offer::kick_candidate(prepared, registry)?;
+    let targets = teaching::destinations(authored);
+    if targets.len() != prepared.destinations.len()
+        || offer
+            .target
+            .as_ref()
+            .is_some_and(|target| targets.as_slice() != std::slice::from_ref(target))
+    {
         return None;
     }
     Some((
@@ -47,15 +55,21 @@ fn profile_sample(
             text: offer.text,
             ..Default::default()
         },
-        Authored {
-            text: target,
+        offer.target.map(|text| Authored {
+            text,
             ..Default::default()
-        },
+        }),
+        offer.can_learn,
     ))
 }
 
 fn can_learn_text(prepared: &Prepared, registry: &RegistrySnapshot) -> bool {
-    if spam::explicit_offer(prepared, registry) || spam::profile_offer::candidate(prepared, registry).is_some() {
+    if spam::profile_offer::buyer_update(prepared) {
+        return false;
+    }
+    if spam::explicit_offer(prepared, registry)
+        || spam::profile_offer::kick_candidate(prepared, registry).is_some_and(|offer| offer.target.is_some())
+    {
         return true;
     }
     // Reject unrelated conversation and standalone destinations even if a judge
@@ -82,6 +96,7 @@ impl Dispatcher {
         }
         let Some(judge) = &self.moderation.judge else { return };
         let Ok(key) = self.db.teaching_key(scope, self.clock.unix_seconds()).await else {
+            tracing::warn!(reason = "teaching_key_unavailable", "kick teaching skipped");
             return;
         };
         let mut allowed = moderation::allowlist(chat.username.as_deref(), &self.bot.username);
@@ -90,7 +105,7 @@ impl Dispatcher {
         }
         let current = |id| self.db.kick_teaching_current(scope, job, self.clock.unix_seconds(), id);
         let deadline = judge::call_timeout(&self.settings) + Duration::from_millis(250);
-        let cache_scope = digest(&format!("join-profile:{}", chat.id));
+        let cache_scope = digest(&format!("kick-profile-v1:{}", chat.id));
         let mut seen = HashSet::new();
         // Spend the bounded job's time on likely promotions and recent evidence first.
         items.sort_by_cached_key(|item| {
@@ -108,10 +123,22 @@ impl Dispatcher {
                 ..Default::default()
             });
         let media_enabled = self.settings.llm_media_enabled_for(chat.id);
+        if profile.is_none() {
+            tracing::info!(kind = "bio", reason = "no_eligible_bio", "kick sample skipped");
+        }
         let posts = items.iter().map(|item| (&item.authored, Some(item)));
-        for (authored, item) in profile.iter().map(|bio| (bio, None)).chain(posts) {
+        for (index, (authored, item)) in profile.iter().map(|bio| (bio, None)).chain(posts).enumerate() {
             let is_bio = item.is_none();
             let file = item.and_then(|i| i.file.as_ref());
+            let kind = if is_bio {
+                "bio"
+            } else if file.is_some() {
+                "media"
+            } else {
+                "text"
+            };
+            let span = tracing::info_span!("kick_assessment", kind, ordinal = index + 1);
+            let skip = |reason: &'static str| tracing::info!(parent: &span, reason, "kick sample skipped");
             if file.is_some() && !media_enabled
                 || file.is_none() && authored.text.trim().is_empty()
                 || authored
@@ -122,6 +149,7 @@ impl Dispatcher {
                 || authored.text.trim_start().starts_with('/')
                 || moderation::manual_caution(&authored.text)
             {
+                skip("ineligible_content");
                 continue;
             }
             let prepared = spam::prepare(authored);
@@ -129,15 +157,20 @@ impl Dispatcher {
                 self.db
                     .registry_snapshot(chat.id, &prepared, allowed.clone(), self.clock.unix_seconds(), None)
             };
-            let Ok(registry) = snapshot().await else { return };
+            let Ok(registry) = snapshot().await else {
+                skip("registry_unavailable");
+                return;
+            };
             if exempt(&prepared, &registry) {
+                skip("exempt");
                 continue;
             }
-            let (input, target) = if is_bio {
-                let Some((input, target)) = profile_sample(authored, &prepared, &registry) else {
+            let (input, target, can_learn) = if is_bio {
+                let Some(sample) = profile_sample(authored, &prepared, &registry) else {
+                    skip("no_eligible_bio");
                     continue;
                 };
-                (input, Some(target))
+                sample
             } else {
                 (
                     JudgeInput {
@@ -146,14 +179,17 @@ impl Dispatcher {
                         ..Default::default()
                     },
                     None,
+                    file.is_some() || can_learn_text(&prepared, &registry),
                 )
             };
             let Some(signature) = Signature::build(&key, authored, file, None) else {
+                skip("invalid_signature");
                 continue;
             };
             // A redacted profile and a message require independent verdicts.
             let identity = (is_bio, signature.identity());
             if signature.format == teaching::Format::Destination || seen.contains(&identity) {
+                skip("bare_route_or_duplicate");
                 continue;
             }
             let version = item.map(|i| self.moderation.kick_history.version(chat.id, author.id, i));
@@ -162,19 +198,24 @@ impl Dispatcher {
                 // A human release may apply to only this message. A revoked job
                 // or a later membership episode cancels the entire batch.
                 if message_id.is_some() && current(None).await.unwrap_or(false) {
+                    skip("message_ineligible");
                     continue;
                 }
+                skip("job_inactive");
                 return;
             }
             let latest = || version.as_ref().is_none_or(|v| v.current());
             if !latest() {
+                skip("superseded");
                 continue;
             }
             let bytes = if let Some(media) = file {
                 let Ok(Ok(bytes)) = timeout(Duration::from_secs(4), media.download(&self.bot)).await else {
+                    skip("media_unavailable");
                     continue;
                 };
                 if !current(message_id).await.unwrap_or(false) || !latest() {
+                    skip("stale_media");
                     continue;
                 }
                 Some(bytes)
@@ -187,22 +228,42 @@ impl Dispatcher {
             } else {
                 judge.assess_teaching(&input, file.map(MediaRef::mime_type).zip(bytes.as_deref()))
             };
-            let Ok(verdict @ JudgeOutcome::Verdict { p_spam, .. }) = timeout(deadline, assessment).await else {
-                continue;
+            tracing::info!(parent: &span, "kick assessment started");
+            let (verdict, p_spam) = match timeout(deadline, assessment.instrument(span.clone())).await {
+                Ok(verdict @ JudgeOutcome::Verdict { p_spam, .. }) => (verdict, p_spam),
+                Ok(JudgeOutcome::Refused { .. }) => {
+                    skip("refused");
+                    continue;
+                }
+                Ok(JudgeOutcome::NoOpinion { .. }) => {
+                    skip("no_opinion");
+                    continue;
+                }
+                Err(_) => {
+                    skip("timeout");
+                    continue;
+                }
             };
-            if !moderation::strong_decision(&self.settings, &verdict)
-                || !is_bio && file.is_none() && !can_learn_text(&prepared, &registry)
-            {
+            let strong = moderation::strong_decision(&self.settings, &verdict);
+            tracing::info!(parent: &span, p_spam, strong, can_learn, "kick assessment completed");
+            if !strong || !can_learn {
+                skip(if !strong {
+                    "insufficient_verdict"
+                } else {
+                    "weak_local_evidence"
+                });
                 continue;
             }
             if !prepared.destinations.is_empty() && !snapshot().await.is_ok_and(|current| !exempt(&prepared, &current))
             {
+                skip("exempt_or_registry_unavailable");
                 continue;
             }
             let signature = if file.is_some() {
                 let Some(signature) =
                     teaching::prepare_signature(key.clone(), authored.clone(), file.cloned(), bytes).await
                 else {
+                    skip("media_signature_failed");
                     continue;
                 };
                 signature
@@ -212,15 +273,20 @@ impl Dispatcher {
             let destination = target.and_then(|target| Signature::build(&key, &target, None, None));
             for sample in std::iter::once(signature).chain(destination) {
                 if !latest() {
+                    skip("superseded");
                     break;
                 }
-                if self
+                let destination = sample.format == teaching::Format::Destination;
+                match self
                     .db
                     .save_kick_teaching(scope, job, sample, p_spam, self.clock.unix_seconds(), version.clone())
                     .await
-                    .is_err()
                 {
-                    return;
+                    Ok(saved) => tracing::info!(parent: &span, saved, destination, "kick teaching result"),
+                    Err(_) => {
+                        skip("storage_error");
+                        return;
+                    }
                 }
             }
         }
@@ -259,6 +325,7 @@ mod tests {
     struct Recorder {
         posts: Mutex<Vec<JudgeInput>>,
         profiles: Mutex<Vec<JudgeInput>>,
+        profile_outcome: Mutex<Option<JudgeOutcome>>,
         started: tokio::sync::Notify,
         resume: tokio::sync::Notify,
     }
@@ -308,12 +375,21 @@ mod tests {
             input: &'a JudgeInput,
             extra: Supplement<'a>,
         ) -> BoxFuture<'a, JudgeOutcome> {
-            assert!(matches!(extra, Supplement::Profile { .. }));
+            let Supplement::Profile { scope } = extra else {
+                panic!("expected profile")
+            };
+            assert_eq!(scope, digest(&format!("kick-profile-v1:{CHAT}")));
             self.profiles.lock().unwrap().push(input.clone());
-            Box::pin(std::future::ready(JudgeOutcome::Verdict {
-                provider: "gemini".into(),
-                p_spam: 1.0,
-            }))
+            let verdict = self
+                .profile_outcome
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or_else(|| JudgeOutcome::Verdict {
+                    provider: "gemini".into(),
+                    p_spam: 1.0,
+                });
+            Box::pin(std::future::ready(verdict))
         }
     }
 
@@ -553,12 +629,94 @@ mod tests {
         assert!(matches("另一段簡介 https://t.me/example_else").await.is_none());
     }
 
+    #[tokio::test]
+    async fn kick_without_posts_can_teach_promotional_bios_but_never_their_individual_contacts() {
+        let f = Fixture::new().await;
+        for bio in [
+            "代开会员 请联系 @example_shop 或 @example_store",
+            "代开 @example_shop @example_store",
+            "購買聯繫客服",
+        ] {
+            f.run(Some(bio), vec![]).await;
+        }
+        let samples = f.d.db.teaching_samples(&f.scope).await.unwrap();
+        assert_eq!(samples.len(), 6);
+        assert!(samples.iter().all(|s| s.signature.format == Format::Text));
+        assert!(!teaching::has_bio_rules(&f.d.db, &f.d.settings, CHAT).await);
+        let profiles = f.judge.profiles.lock().unwrap();
+        assert_eq!(profiles.len(), 3);
+        for input in profiles.iter() {
+            assert!(!input.text.contains("example"));
+            assert!(input.destinations.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_perfect_score_cannot_promote_ordinary_receipt_words_or_their_contact() {
+        let f = Fixture::new().await;
+        let weak = [
+            "收貨",
+            "收購",
+            "下單 @example_shop",
+            "收購 @example_store",
+            "客服",
+            "下單",
+            "購買",
+        ];
+        for bio in weak {
+            f.run(Some(bio), vec![]).await;
+        }
+        let updates = [
+            "已下單，等待收貨 @example_shop",
+            "已經購買會員，等候收貨 @example_shop",
+            "取貨通知，請聯絡客服 @example_shop",
+            "已 購 買，訂單查詢 @example_shop",
+        ];
+        for bio in updates {
+            f.run(Some(bio), vec![]).await;
+        }
+        f.run(None, updates.into_iter().map(post).collect()).await;
+        assert_eq!(f.judge.profiles.lock().unwrap().len(), weak.len());
+        assert_eq!(f.judge.posts.lock().unwrap().len(), updates.len());
+        assert!(f.d.db.teaching_samples(&f.scope).await.unwrap().is_empty());
+        f.run(Some("徵集貨源 @example_shop"), vec![]).await;
+        assert_eq!(f.d.db.teaching_samples(&f.scope).await.unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn weak_local_signals_and_unconfirmed_profile_decisions_do_not_write() {
+        let f = Fixture::new().await;
+        for bio in ["交流群 @example_shop", "官key @example_store"] {
+            f.run(Some(bio), vec![]).await;
+        }
+        for verdict in [
+            JudgeOutcome::Refused {
+                provider: "gemini".into(),
+            },
+            JudgeOutcome::Verdict {
+                provider: "gemini".into(),
+                p_spam: 0.5,
+            },
+            JudgeOutcome::Verdict {
+                provider: "openai".into(),
+                p_spam: 1.0,
+            },
+            JudgeOutcome::NoOpinion {
+                reason: "unavailable".into(),
+            },
+        ] {
+            *f.judge.profile_outcome.lock().unwrap() = Some(verdict);
+            f.run(Some("購買聯繫客服"), vec![]).await;
+        }
+        assert_eq!(f.judge.profiles.lock().unwrap().len(), 6);
+        assert!(f.d.db.teaching_samples(&f.scope).await.unwrap().is_empty());
+    }
+
     #[test]
-    fn profile_never_promotes_a_bare_handle_generic_host_or_ambiguous_target() {
+    fn profile_never_promotes_a_bare_handle_or_generic_host() {
         for text in [
             "@example_seller",
             "出售 API key，請私訊 https://example.org/shop",
-            "出售 API key，請私訊 @example_seller 或 @example_other",
             "出售 API key，請私訊 https://t.me/example_seller?start=1",
         ] {
             let item = post(text);

@@ -5,7 +5,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use super::{Db, DbError};
 use crate::config::{ModerationMode, Settings};
 use crate::learner_features::hashed;
-use crate::status::valid_id;
+use crate::status::{StatusRule, valid_id};
 use crate::teaching::Scope;
 
 const WINDOW: i64 = 30 * 86400;
@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS status_rules (
     scope TEXT NOT NULL,
     emoji TEXT NOT NULL,
     explicit INTEGER NOT NULL,
+    display_emoji_id TEXT,
     UNIQUE(scope,emoji)
 );
 CREATE TABLE IF NOT EXISTS status_pack_members (
@@ -76,6 +77,12 @@ pub(super) fn has_source(conn: &Connection, key: &[u8], chat: i64, user: i64, no
     )
 }
 
+// The HMAC remains the identity. A fresh observation can restore the original
+// display id on a legacy rule without replacing it or demoting an owner rule.
+const SAVE_RULE: &str = "INSERT INTO status_rules(scope,emoji,explicit,display_emoji_id) VALUES(?,?,?,?)
+    ON CONFLICT(scope,emoji) DO UPDATE SET explicit=max(status_rules.explicit,excluded.explicit),
+        display_emoji_id=excluded.display_emoji_id RETURNING id";
+
 /// The owner holds the teaching writer across authorization and this change.
 pub(crate) async fn teach(
     db: &Db,
@@ -95,19 +102,15 @@ pub(crate) async fn teach(
         .filter(|id| id.as_str() != emoji && valid_id(id))
         .map(|id| emoji_hash(&key, &pool, id))
         .collect();
-    let emoji = emoji_hash(&key, &pool, emoji);
+    let digest = emoji_hash(&key, &pool, emoji);
+    let emoji = emoji.to_owned();
     db.call(move |conn| {
         let tx = conn.transaction()?;
         tx.execute(
             "INSERT INTO teaching_commands(admin,command_id) VALUES(?,?)",
             [admin, command],
         )?;
-        let id = tx.query_row(
-            "INSERT INTO status_rules(scope,emoji,explicit) VALUES(?,?,1)
-             ON CONFLICT(scope,emoji) DO UPDATE SET explicit=1 RETURNING id",
-            params![pool, emoji],
-            |r| r.get::<_, i64>(0),
-        )?;
+        let id = tx.query_row(SAVE_RULE, params![pool, digest, true, emoji], |r| r.get::<_, i64>(0))?;
         if !pack.is_empty() {
             tx.execute("DELETE FROM status_pack_members WHERE rule_id=?", [id])?;
             let mut insert =
@@ -145,16 +148,36 @@ pub(crate) async fn remove(db: &Db, scope: &Scope, command: i64, rule: i64, now:
     .await
 }
 
-pub(crate) async fn list(db: &Db, scope: &Scope, now: i64) -> Result<Vec<(i64, bool, usize)>, DbError> {
-    let pool = scope.key();
+pub(crate) async fn list(db: &Db, scope: &Scope, now: i64) -> Result<Vec<StatusRule>, DbError> {
+    let (admin, pool) = (scope.admin, scope.key());
     db.call(move |conn| {
+        let key = conn
+            .query_row(
+                "SELECT secret FROM learner_feature_chat_keys WHERE chat_id=?",
+                [admin],
+                |r| r.get::<_, Vec<u8>>(0),
+            )
+            .optional()?;
         conn.prepare_cached(
-            "SELECT r.id,r.explicit,count(e.account) FROM status_rules r
+            "SELECT r.id,r.explicit,count(e.account),r.emoji,r.display_emoji_id FROM status_rules r
              LEFT JOIN status_evidence e ON e.rule_id=r.id AND e.at>? AND e.at<=?
              WHERE r.scope=? GROUP BY r.id HAVING r.explicit OR count(e.account)>0 ORDER BY r.id DESC",
         )?
         .query_map(params![now.saturating_sub(WINDOW), now, pool], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get::<_, u32>(2)? as usize))
+            let digest = r.get_ref(3)?.as_str().ok();
+            let emoji_id = r.get_ref(4)?.as_str().ok().filter(|id| {
+                valid_id(id)
+                    && key
+                        .as_deref()
+                        .zip(digest)
+                        .is_some_and(|(key, digest)| emoji_hash(key, &pool, id) == digest)
+            });
+            Ok(StatusRule {
+                id: r.get(0)?,
+                explicit: r.get(1)?,
+                count: r.get::<_, u32>(2)? as usize,
+                emoji_id: emoji_id.map(str::to_owned),
+            })
         })?
         .collect()
     })
@@ -197,12 +220,13 @@ pub(crate) async fn record(
     chat: i64,
     user: i64,
     emoji: &str,
+    event_at: i64,
     at: i64,
 ) -> Result<(), DbError> {
     let Some(scope) = scanning(settings, chat).filter(|_| user > 0 && valid_id(emoji)) else {
         return Ok(());
     };
-    observe(db, Some(scope), chat, user, Some(emoji), at, false).await
+    observe(db, Some(scope), chat, user, Some((emoji, event_at)), at, false).await
 }
 
 pub(crate) async fn revoke(db: &Db, settings: &Settings, chat: i64, user: i64, at: i64) -> Result<(), DbError> {
@@ -228,11 +252,11 @@ async fn observe(
     scope: Option<Scope>,
     chat: i64,
     user: i64,
-    emoji: Option<&str>,
+    emoji: Option<(&str, i64)>,
     at: i64,
     teaching_enabled: bool,
 ) -> Result<(), DbError> {
-    let emoji = emoji.map(str::to_owned);
+    let emoji = emoji.map(|(id, event_at)| (id.to_owned(), event_at));
     let guard = db.teaching_guard.clone().write_owned().await;
     let mut cache = if emoji.is_none() {
         Some(db.teaching_cache.clone().lock_owned().await)
@@ -254,25 +278,19 @@ async fn observe(
         let pool = scope.key();
         let key = super::learner_features::ensure_chat_key(&tx, scope.admin, at)?;
         let account = account_hash(&key, &pool, user);
-        let rule = if let Some(emoji) = emoji {
-            let emoji = emoji_hash(&key, &pool, &emoji);
+        let rule = if let Some((emoji, event_at)) = emoji {
+            let digest = emoji_hash(&key, &pool, &emoji);
+            // Telegram redeliveries have the same event date but may execute
+            // much later. Order by event date and retain the actual action time.
             if tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM status_withdrawals WHERE scope=?1 AND emoji=?2 AND at>=?3)
                      OR EXISTS(SELECT 1 FROM status_evidence WHERE scope=?1 AND account=?4 AND at>=?3)",
-                params![pool, emoji, at, account],
+                params![pool, digest, event_at, account],
                 |r| r.get::<_, bool>(0),
             )? {
                 return Ok(());
             }
-            tx.execute(
-                "INSERT INTO status_rules(scope,emoji,explicit) VALUES(?,?,0) ON CONFLICT(scope,emoji) DO NOTHING",
-                params![pool, emoji],
-            )?;
-            Some(tx.query_row(
-                "SELECT id FROM status_rules WHERE scope=? AND emoji=?",
-                params![pool, emoji],
-                |r| r.get::<_, i64>(0),
-            )?)
+            Some(tx.query_row(SAVE_RULE, params![pool, digest, false, emoji], |r| r.get::<_, i64>(0))?)
         } else {
             None
         };
@@ -283,12 +301,16 @@ async fn observe(
             None
         };
         // A release wins ties even when the corresponding removal arrives first.
-        tx.execute(
+        let accepted = tx.execute(
             "INSERT INTO status_evidence(scope,account,rule_id,at,source) VALUES(?,?,?,?,?)
              ON CONFLICT(scope,account) DO UPDATE SET at=excluded.at,rule_id=excluded.rule_id,source=excluded.source
              WHERE excluded.at>=at",
             params![pool, account, rule, at, source],
         )?;
+        // Roll back the display id too if the action predates a newer observation.
+        if rule.is_some() && accepted == 0 {
+            return Ok(());
+        }
         tx.commit()
     })
     .await
@@ -374,7 +396,7 @@ mod tests {
         let s = settings();
         let scope = Scope::configured(&s).unwrap();
         db.begin_kick_teaching(&scope, A, 42, 100).await.unwrap().unwrap();
-        record(&db, &s, A, 42, ID, 100).await.unwrap();
+        record(&db, &s, A, 42, ID, 100, 100).await.unwrap();
         db.prune(221).await.unwrap();
         assert!(db.has_kick_teaching(A, 42, 221).await.unwrap());
         assert!(!db.has_kick_teaching(B, 42, 221).await.unwrap());
@@ -399,14 +421,14 @@ mod tests {
         })
         .await
         .unwrap();
-        record(&db, &s, B, 42, ID, 222).await.unwrap();
+        record(&db, &s, B, 42, ID, 222, 222).await.unwrap();
         assert!(!db.has_kick_teaching(B, 42, 221).await.unwrap());
         assert!(!db.has_kick_teaching(A, 42, 222).await.unwrap());
         assert!(db.has_kick_teaching(B, 42, 222).await.unwrap());
         revoke(&db, &s, B, 42, 223).await.unwrap();
         assert!(!db.has_kick_teaching(B, 42, 223).await.unwrap());
-        record(&db, &s, A, 42, ID, 224).await.unwrap();
-        let rule = list(&db, &scope, 224).await.unwrap()[0].0;
+        record(&db, &s, A, 42, ID, 224, 224).await.unwrap();
+        let rule = list(&db, &scope, 224).await.unwrap()[0].id;
         assert!(remove(&db, &scope, 11, rule, 225).await.unwrap());
         assert!(!db.has_kick_teaching(A, 42, 225).await.unwrap());
     }
@@ -432,12 +454,110 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn legacy_rules_gain_a_display_id_only_on_a_matching_new_teach_or_observation() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("legacy-status.db");
+        let settings = settings();
+        let scope = Scope::configured(&settings).unwrap();
+        let pool = scope.key();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE status_rules (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, emoji TEXT NOT NULL,
+                    explicit INTEGER NOT NULL, UNIQUE(scope,emoji)
+                 );
+                 CREATE TABLE learner_feature_chat_keys (
+                    chat_id INTEGER PRIMARY KEY,secret BLOB NOT NULL CHECK(length(secret)=32),created_at INTEGER NOT NULL
+                 );",
+            ).unwrap();
+            let key = crate::db::learner_features::ensure_chat_key(&conn, scope.admin, 99).unwrap();
+            for (rule, id) in [(17, ID), (18, "321")] {
+                conn.execute(
+                    "INSERT INTO status_rules(id,scope,emoji,explicit) VALUES(?,?,?,1)",
+                    params![rule, pool, emoji_hash(&key, &pool, id)],
+                )
+                .unwrap();
+            }
+        }
+        let db = Db::open(&path).await.unwrap();
+        let legacy = list(&db, &scope, 100).await.unwrap();
+        assert_eq!(legacy.len(), 2);
+        assert!(legacy.iter().all(|rule| rule.emoji_id.is_none()));
+        assert_eq!(active_rule(&db, &settings, A, 42, ID, 100).await.unwrap(), Some(17));
+        assert_eq!(teach(&db, &scope, 1, ID, &["321".into()], 101).await.unwrap(), 17);
+        let taught = list(&db, &scope, 101).await.unwrap();
+        assert_eq!(taught[1].emoji_id.as_deref(), Some(ID));
+        assert_eq!(taught[0].emoji_id, None);
+        revoke(&db, &settings, B, 42, 102).await.unwrap();
+        record(&db, &settings, A, 42, "321", 101, 103).await.unwrap();
+        record(&db, &settings, A, 42, "321", 103, 101).await.unwrap();
+        assert_eq!(list(&db, &scope, 103).await.unwrap()[0].emoji_id, None);
+        record(&db, &settings, B, 42, "321", 104, 105).await.unwrap();
+        db.close().await.unwrap();
+        let db = Db::open(&path).await.unwrap();
+        let restored = list(&db, &scope, 106).await.unwrap();
+        assert_eq!(
+            restored[0],
+            StatusRule {
+                id: 18,
+                explicit: true,
+                count: 1,
+                emoji_id: Some("321".into())
+            }
+        );
+        assert_eq!(restored[1], taught[1]);
+    }
+
+    #[tokio::test]
+    async fn a_wrong_or_malformed_display_id_cannot_change_matching_or_leak_into_the_list() {
+        let db = Db::open(":memory:").await.unwrap();
+        let s = settings();
+        let scope = Scope::configured(&s).unwrap();
+        let id = teach(&db, &scope, 1, ID, &[], 100).await.unwrap();
+        for invalid in ["456", "0012", "bad"] {
+            db.call(move |conn| {
+                conn.execute("UPDATE status_rules SET display_emoji_id=?", [invalid])?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+            assert_eq!(list(&db, &scope, 100).await.unwrap()[0].emoji_id, None);
+            assert_eq!(active_rule(&db, &s, A, 42, ID, 100).await.unwrap(), Some(id));
+            assert_eq!(active_rule(&db, &s, B, 42, invalid, 100).await.unwrap(), None);
+        }
+        let mut other = scope.clone();
+        other.chats.push(OUTSIDE);
+        let other_pool = other.key();
+        db.call(move |conn| {
+            conn.execute(
+                "UPDATE status_rules SET scope=?,display_emoji_id=?",
+                params![other_pool, ID],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(list(&db, &scope, 100).await.unwrap().is_empty());
+        assert_eq!(list(&db, &other, 100).await.unwrap()[0].emoji_id, None);
+    }
+
+    #[tokio::test]
     async fn pack_snapshots_are_scoped_references_only_and_follow_their_rule() {
         let db = Db::open(":memory:").await.unwrap();
         let s = settings();
         let scope = Scope::configured(&s).unwrap();
         let pack = [ID.into(), "123".into(), "123".into(), "bad".into()];
         let id = teach(&db, &scope, 1, ID, &pack, 100).await.unwrap();
+        assert_eq!(list(&db, &scope, 100).await.unwrap()[0].emoji_id.as_deref(), Some(ID));
+        db.call(|conn| {
+            let stored: String = conn.query_row("SELECT emoji FROM status_pack_members", [], |r| r.get(0))?;
+            assert_eq!(stored.len(), 32);
+            assert_ne!(stored, "123");
+            Ok(())
+        })
+        .await
+        .unwrap();
         assert!(!same_pack(&db, &s, A, ID, 100).await.unwrap());
         assert!(same_pack(&db, &s, B, "123", 100).await.unwrap());
         assert!(!same_pack(&db, &s, OUTSIDE, "123", 100).await.unwrap());
@@ -451,6 +571,11 @@ mod tests {
         assert!(remove(&db, &scope, 4, id, 103).await.unwrap());
         assert!(!same_pack(&db, &s, B, "456", 103).await.unwrap());
         db.call(|conn| {
+            assert_eq!(
+                conn.query_row("SELECT count(display_emoji_id) FROM status_rules", [], |r| r
+                    .get::<_, i64>(0))?,
+                0
+            );
             assert_eq!(
                 conn.query_row("SELECT count(*) FROM status_pack_members", [], |r| r.get::<_, i64>(0))?,
                 0
@@ -466,7 +591,7 @@ mod tests {
         let db = Db::open(":memory:").await.unwrap();
         let mut s = settings();
         for user in 1..=3 {
-            record(&db, &s, A, user, ID, 100).await.unwrap();
+            record(&db, &s, A, user, ID, 100, 100).await.unwrap();
         }
         for (scan, mode) in [
             (true, ModerationMode::Shadow),
@@ -477,13 +602,13 @@ mod tests {
             s.moderation_mode = mode;
             assert!(!enabled(&db, &s, A, 101).await.unwrap());
             assert_eq!(active_rule(&db, &s, B, 4, ID, 101).await.unwrap(), None);
-            record(&db, &s, A, 4, ID, 101).await.unwrap();
+            record(&db, &s, A, 4, ID, 101, 101).await.unwrap();
         }
         revoke(&db, &s, B, 1, 102).await.unwrap();
         s.account_scan = true;
         s.moderation_mode = ModerationMode::Confirmed;
         assert!(!enabled(&db, &s, A, 102).await.unwrap());
-        record(&db, &s, A, 4, ID, 103).await.unwrap();
+        record(&db, &s, A, 4, ID, 103, 103).await.unwrap();
         assert!(enabled(&db, &s, B, 103).await.unwrap());
     }
 
@@ -492,17 +617,25 @@ mod tests {
         let db = Db::open(":memory:").await.unwrap();
         let s = settings();
         let scope = Scope::configured(&s).unwrap();
-        record(&db, &s, OUTSIDE, 1, ID, 100).await.unwrap();
-        record(&db, &s, A, 1, "invalid", 100).await.unwrap();
-        record(&db, &s, A, 0, ID, 100).await.unwrap();
+        record(&db, &s, OUTSIDE, 1, ID, 100, 100).await.unwrap();
+        record(&db, &s, A, 1, "invalid", 100, 100).await.unwrap();
+        record(&db, &s, A, 0, ID, 100, 100).await.unwrap();
         assert!(list(&db, &scope, 100).await.unwrap().is_empty());
         for (chat, user, at) in [(A, 1, 99), (B, 1, 100), (A, 2, 101), (B, 3, 102)] {
-            record(&db, &s, chat, user, ID, at).await.unwrap();
+            record(&db, &s, chat, user, ID, at, at).await.unwrap();
         }
         assert!(!enabled(&db, &s, A, 101).await.unwrap());
         assert!(enabled(&db, &s, B, 102).await.unwrap());
         let id = active_rule(&db, &s, A, 4, ID, 102).await.unwrap().unwrap();
-        assert_eq!(list(&db, &scope, 102).await.unwrap(), vec![(id, false, 3)]);
+        assert_eq!(
+            list(&db, &scope, 102).await.unwrap(),
+            vec![StatusRule {
+                id,
+                explicit: false,
+                count: 3,
+                emoji_id: Some(ID.into()),
+            }]
+        );
         assert_eq!(active_rule(&db, &s, B, 3, ID, 102).await.unwrap(), None);
         assert_eq!(active_rule(&db, &s, OUTSIDE, 4, ID, 102).await.unwrap(), None);
         assert_eq!(active_rule(&db, &s, A, 4, "456", 102).await.unwrap(), None);
@@ -528,27 +661,28 @@ mod tests {
         let s = settings();
         let scope = Scope::configured(&s).unwrap();
         for user in 1..=3 {
-            record(&db, &s, A, user, ID, 100).await.unwrap();
+            record(&db, &s, A, user, ID, 100, 100).await.unwrap();
         }
         revoke(&db, &s, B, 3, 100).await.unwrap();
-        record(&db, &s, B, 3, ID, 100).await.unwrap();
+        record(&db, &s, B, 3, ID, 100, 100).await.unwrap();
         assert!(!enabled(&db, &s, A, 101).await.unwrap());
         revoke(&db, &s, A, 4, 102).await.unwrap();
-        record(&db, &s, B, 4, ID, 101).await.unwrap();
-        assert_eq!(list(&db, &scope, 102).await.unwrap()[0].2, 2);
-        record(&db, &s, B, 4, ID, 103).await.unwrap();
+        record(&db, &s, B, 4, ID, 101, 101).await.unwrap();
+        assert_eq!(list(&db, &scope, 102).await.unwrap()[0].count, 2);
+        record(&db, &s, B, 4, ID, 103, 103).await.unwrap();
         revoke(&db, &s, A, 4, 102).await.unwrap();
         assert!(enabled(&db, &s, A, 103).await.unwrap());
-        let rule = list(&db, &scope, 103).await.unwrap()[0].0;
+        let rule = list(&db, &scope, 103).await.unwrap()[0].id;
         assert!(remove(&db, &scope, 1, rule, 110).await.unwrap());
         for user in 5..=7 {
-            record(&db, &s, B, user, ID, 110).await.unwrap();
+            record(&db, &s, B, user, ID, 110, 110).await.unwrap();
         }
         assert!(list(&db, &scope, 110).await.unwrap().is_empty());
-        record(&db, &s, B, 5, ID, 111).await.unwrap();
+        record(&db, &s, B, 5, ID, 111, 111).await.unwrap();
         let rows = list(&db, &scope, 111).await.unwrap();
-        assert!(rows[0].0 > rule);
-        assert_eq!(rows[0].2, 1);
+        assert!(rows[0].id > rule);
+        assert_eq!(rows[0].count, 1);
+        assert_eq!(rows[0].emoji_id.as_deref(), Some(ID));
         assert!(!enabled(&db, &s, B, 111).await.unwrap());
     }
 
@@ -559,8 +693,8 @@ mod tests {
         let db = Db::open(&path).await.unwrap();
         let s = settings();
         let scope = Scope::configured(&s).unwrap();
-        record(&db, &s, A, 42, ID, 100).await.unwrap();
-        let id = list(&db, &scope, 100).await.unwrap()[0].0;
+        record(&db, &s, A, 42, ID, 100, 100).await.unwrap();
+        let id = list(&db, &scope, 100).await.unwrap()[0].id;
         assert!(teach(&db, &scope, 1, "invalid", &[], 100).await.is_err());
         assert_eq!(teach(&db, &scope, 1, ID, &[], 101).await.unwrap(), id);
         assert!(db.seen_teaching_command(scope.admin, 1).await.unwrap());
@@ -580,7 +714,15 @@ mod tests {
         .unwrap();
         let now = WINDOW + 101;
         db.prune(now).await.unwrap();
-        assert_eq!(list(&db, &scope, now).await.unwrap(), vec![(id, true, 0)]);
+        assert_eq!(
+            list(&db, &scope, now).await.unwrap(),
+            vec![StatusRule {
+                id,
+                explicit: true,
+                count: 0,
+                emoji_id: Some(ID.into()),
+            }]
+        );
         assert_eq!(active_rule(&db, &s, B, 42, ID, now).await.unwrap(), Some(id));
         let mut other = scope.clone();
         other.chats.push(OUTSIDE);

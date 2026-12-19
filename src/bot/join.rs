@@ -524,8 +524,34 @@ impl Dispatcher {
                     .await;
             }
             if collect_removal {
-                self.collect_removal(chat, user, event.date, None).await;
+                let removal = if new.status == "kicked" {
+                    super::kick_teaching::Removal::NativeBan
+                } else {
+                    super::kick_teaching::Removal::NativeKick
+                };
+                self.collect_removal(chat, user, event.date, removal, None).await;
             }
+        } else if collect_removal {
+            tracing::info!(
+                kind = "native",
+                reason = "moderator_not_verified",
+                "kick teaching skipped"
+            );
+        }
+        if !collect_removal
+            && human_actor.is_some()
+            && new.status == "kicked"
+            && !user.is_bot
+            && crate::kick_history::enabled(&self.settings, chat.id)
+        {
+            let reason = if !was_in {
+                "target_not_present"
+            } else if !self.can_collect_removal(chat.id, event.date) {
+                "stale_event"
+            } else {
+                "unverified_participants"
+            };
+            tracing::info!(kind = "native_ban", reason, "kick teaching skipped");
         }
         if was_in {
             if now_in {
@@ -711,8 +737,7 @@ impl Dispatcher {
             self.send_to_message(message, &text, markup.as_ref(), false).await?;
         } else if !args.is_empty() || !self.on_join_rule_appeal(message).await? {
             let locale = self.private_fallback_locale(message);
-            self.send_to_message(message, texts::group(locale).help_private, None, false)
-                .await?;
+            self.send_help(message, texts::group(locale).help_private).await?;
         }
         Ok(())
     }

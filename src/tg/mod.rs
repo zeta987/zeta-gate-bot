@@ -115,6 +115,31 @@ impl Bot {
             .await
     }
 
+    /// Fetch fallback glyphs for precisely the custom stickers on one rule page.
+    pub(crate) async fn status_icons(&self, ids: &[&str]) -> std::collections::HashMap<String, String> {
+        let mut icons = std::collections::HashMap::new();
+        let Ok(stickers) = self
+            .profile_call::<Vec<Value>>("getCustomEmojiStickers", json!({"custom_emoji_ids": ids}))
+            .await
+        else {
+            return icons;
+        };
+        // The API may omit stickers or return them in a different order.
+        for sticker in stickers {
+            if sticker["type"] == "custom_emoji"
+                && let Some(id) = sticker["custom_emoji_id"].as_str()
+                && ids.contains(&id)
+                && let Some(emoji) = sticker["emoji"].as_str()
+                && !emoji.trim().is_empty()
+                && !emoji.chars().any(char::is_control)
+                && emoji.encode_utf16().count() <= 32
+            {
+                icons.insert(id.to_owned(), emoji.to_owned());
+            }
+        }
+        icons
+    }
+
     /// Return siblings only when both Telegram lookups agree on the taught emoji and its set.
     pub(crate) async fn status_pack(&self, emoji: &str) -> Vec<String> {
         #[derive(serde::Deserialize)]
@@ -185,7 +210,17 @@ impl Bot {
         text: &str,
         options: SendMessageOptions<'_>,
     ) -> Result<Message, TgError> {
-        self.send_text(chat_id, text, options, true, false, None).await
+        self.send_text(chat_id, text, options, Some("HTML"), false, None).await
+    }
+
+    pub(crate) async fn send_markdown_v2(
+        &self,
+        chat_id: i64,
+        text: &str,
+        options: SendMessageOptions<'_>,
+    ) -> Result<Message, TgError> {
+        self.send_text(chat_id, text, options, Some("MarkdownV2"), false, None)
+            .await
     }
 
     pub(crate) async fn send_plain_message(
@@ -205,7 +240,7 @@ impl Bot {
         entity: Option<Value>,
         silent: bool,
     ) -> Result<Message, TgError> {
-        self.send_text(chat_id, text, options, false, silent, entity).await
+        self.send_text(chat_id, text, options, None, silent, entity).await
     }
 
     async fn send_text(
@@ -213,7 +248,7 @@ impl Bot {
         chat_id: i64,
         text: &str,
         options: SendMessageOptions<'_>,
-        html: bool,
+        parse_mode: Option<&str>,
         silent: bool,
         entity: Option<Value>,
     ) -> Result<Message, TgError> {
@@ -222,8 +257,8 @@ impl Bot {
             "text": text,
             "link_preview_options": {"is_disabled": true}
         });
-        if html {
-            body["parse_mode"] = json!("HTML");
+        if let Some(mode) = parse_mode {
+            body["parse_mode"] = json!(mode);
         } else if let Some(entity) = entity {
             body["entities"] = Value::Array(vec![entity]);
         }

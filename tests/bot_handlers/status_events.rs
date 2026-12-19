@@ -124,6 +124,43 @@ async fn only_successful_admin_kick_records_at_action_time_and_unban_retracts() 
 }
 
 #[tokio::test]
+async fn command_replay_cannot_refresh_or_revive_status_without_a_judge() {
+    let (mut h, conn, _dir) = setup("enforce", "true").await;
+    let kick = h.message(ADMIN, "/kick 30");
+    h.clock.advance(Duration::from_secs(7));
+    h.update("message", kick.clone()).await;
+    h.clock.advance(Duration::from_secs(2));
+    h.update("message", kick.clone()).await;
+    let at: i64 = conn
+        .query_row("SELECT at FROM status_evidence", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(at, NOW + 7);
+
+    h.mark_banned(NEWBIE);
+    h.send(ADMIN, "/unban 30").await;
+    assert_eq!(evidence(&conn), 0);
+    h.api.statuses.lock().unwrap().insert(NEWBIE, "member");
+    h.clock.advance(Duration::from_secs(1));
+    h.update("message", kick).await;
+    assert_eq!(h.calls("banChatMember").len(), 3);
+    assert_eq!(evidence(&conn), 0);
+}
+
+#[tokio::test]
+async fn a_command_predating_rejoin_cannot_learn_from_the_current_profile() {
+    let (mut h, conn, _dir) = setup("confirmed", "true").await;
+    let kick = h.message(ADMIN, "/kick 30");
+    h.clock.advance(Duration::from_secs(10));
+    h.db.record_join(CHAT, NEWBIE, NOW + 5, "join", None, "alice")
+        .await
+        .unwrap();
+    h.update("message", kick).await;
+    assert_eq!(h.ids("banChatMember", "user_id"), [NEWBIE]);
+    assert!(h.calls("getChat").is_empty());
+    assert_eq!(evidence(&conn), 0);
+}
+
+#[tokio::test]
 async fn unrelated_peer_and_channel_unbans_leave_status_evidence_intact() {
     let (mut h, conn, _dir) = setup("confirmed", "true").await;
     h.send(ADMIN, "/kick 30").await;

@@ -182,6 +182,11 @@ send `/teachstatus 123456` with a user ID to look up their **current** status, o
 with the custom emoji ID to select a specific design. Use `/teachstatus list`, `/teachstatus list 2` and
 `/teachstatus remove 7` to inspect or withdraw a rule by its number. The rules use the same shared pool.
 
+Each list page shows up to eight rules. Previews use the emoji ID observed at removal or teaching time.
+The bot requests the corresponding designs from Telegram without looking up the removed accounts again.
+Older rules may lack an ID. Teaching the same known design again restores its preview and retains the
+explicit rule number. A missing preview has no effect on matching. Some clients show a fallback emoji.
+
 An explicit rule takes effect immediately. The bot also checks a member's status after a successful removal by
 a named human moderator through Telegram or `/kick`. Three distinct removed accounts using the same emoji in
 30 days qualify it for review. A repeat across groups counts once. The account being checked cannot count as
@@ -199,7 +204,8 @@ designs in that set lets the bot add a note to an existing bio review. This note
 
 With one [shared pool](#manual-examples), Gemini as the primary provider, `LLM_MODE=assist` and a source group
 in `confirmed` or `enforce`, a successful removal by a named human moderator starts automatic teaching.
-Both Telegram's native remove or ban action and an administrator's `/kick` qualify. No extra command is needed.
+Both Telegram's native remove or ban action and an administrator's `/kick` against a current member qualify.
+Permanently banning someone who has already left or is under a temporary ban does not start a new assessment.
 Member votes, anonymous commands, channel bans, voluntary departures and automatic bans cannot initiate this process.
 
 The bot checks available posts by that person in **the source group** during the 48 hours preceding removal.
@@ -213,9 +219,19 @@ without teaching the greeting. A qualifying bio is assessed separately using red
 compare a confirmed destination when someone else joins. [Emoji status evidence](#emoji-statuses) keeps its
 own review threshold. The profile lookup observes the current bio and status, not earlier versions.
 
-The bot skips protected content, forwarded material, quotations and commands. It checks a bio only when it
-can isolate an eligible promotion with one unambiguous Telegram destination. The same verdict can support
-both the bio fingerprint and that destination. It does not blacklist every link mentioned in a post.
+The bot skips protected content, forwarded material, quotations and commands. A member with no available posts
+can still have a bio assessed. After a removal, Gemini may see selected phrases about products, groups,
+orders or recruitment and generic contact markers. A group invitation or product label alone cannot create
+a sample, even with a high score. A commercial bio with several contacts can contribute its own fingerprint
+without listing any individual contact. Only an unambiguous Telegram destination that also passes the
+stricter join-time offer checks can become a separate entry. The join-time checks are unchanged.
+
+The `kick_teaching` log span identifies the job, removal type and available inputs. Within it, `kick_assessment`
+identifies the kind and sequence of a candidate. A started assessment can use a cached verdict. Look for
+`decision judge verdict` for a new provider result, `decision judge cache hit` for reuse, and
+`kick teaching result` for the storage outcome. A skipped candidate has a reason. These diagnostics omit
+message bodies, profile text and contact addresses.
+
 The removal must arrive within 60 seconds. At most four assessments of removed accounts run concurrently,
 each with a 120-second deadline from removal. The bot prioritizes likely ads. Capacity, shared daily budget,
 missing media or a restart may leave some items unprocessed. These limits never cause a default ad verdict.

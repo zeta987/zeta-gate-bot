@@ -21,6 +21,14 @@ impl Judge for Recorder {
         panic!("teaching commands must not enter ordinary assessment")
     }
 
+    fn assess_supplement<'a>(
+        &'a self,
+        _: &'a JudgeInput,
+        _: zeta_gate::judge::Supplement<'a>,
+    ) -> BoxFuture<'a, JudgeOutcome> {
+        panic!("teaching commands must not submit profiles or sticker previews")
+    }
+
     fn assess_teaching<'a>(
         &'a self,
         input: &'a JudgeInput,
@@ -401,6 +409,10 @@ async fn teachall_cannot_write_after_transfer_or_treat_management_as_an_example(
     assert_saved(h, &dir, &[]).await;
 }
 
+fn preview_sticker(id: &str, emoji: &str) -> Value {
+    json!({"type":"custom_emoji","custom_emoji_id":id,"emoji":emoji})
+}
+
 #[tokio::test]
 async fn status_uses_current_private_profile_and_replays_cannot_restore_a_removed_rule() {
     let (mut h, judge, _dir) = setup("gemini", POOL).await;
@@ -417,10 +429,20 @@ async fn status_uses_current_private_profile_and_replays_cannot_restore_a_remove
     assert!(h.texts().contains("/teachstatus remove 1"));
     let same = submit(&mut h, OWNER, "/teachstatus emoji 123456", &[OWNER, OWNER]).await;
     assert!(same.contains("#1"), "{same}");
-    let rules = submit(&mut h, OWNER, "/teachstatus list", &[OWNER]).await;
+    h.api
+        .transport
+        .push_result("getCustomEmojiStickers", Ok(json!([preview_sticker("123456", "⭐")])));
+    let rules = submit(&mut h, OWNER, "/teachstatus list", &[OWNER, OWNER]).await;
     assert!(
-        rules.contains("#1") && rules.contains("群主指定") && !rules.contains("123456"),
+        rules
+            .lines()
+            .any(|line| line == "<tg-emoji emoji-id=\"123456\">⭐</tg-emoji>　#1 · 群主指定 · 近 30 天 0 個不同帳號"),
         "{rules}"
+    );
+    assert_eq!(
+        rules.matches("123456").count(),
+        1,
+        "only the HTML attribute may contain the id"
     );
     let removed = submit(&mut h, OWNER, "/teachstatus remove 1", &[OWNER, OWNER]).await;
     assert!(removed.contains("已移除"), "{removed}");
@@ -428,12 +450,214 @@ async fn status_uses_current_private_profile_and_replays_cannot_restore_a_remove
     h.update("message", command).await;
     assert!(h.texts().contains("已處理過"));
     assert_eq!(h.ids("getChat", "chat_id").iter().filter(|&&id| id == 43).count(), 1);
-    assert_eq!(h.calls("getCustomEmojiStickers").len(), 2);
+    assert_eq!(h.calls("getCustomEmojiStickers").len(), 3);
     assert!(h.calls("getStickerSet").is_empty());
     let empty = submit(&mut h, OWNER, "/teachstatus list", &[OWNER]).await;
     assert!(empty.contains("目前沒有"), "{empty}");
+    assert_eq!(h.calls("getCustomEmojiStickers").len(), 3);
     assert!(judge.calls.lock().unwrap().is_empty());
     assert!(h.calls("banChatMember").is_empty());
+}
+
+#[tokio::test]
+async fn legacy_status_rules_need_no_sticker_lookup_or_invented_preview() {
+    let (mut h, judge, dir) = setup("gemini", POOL).await;
+    submit(&mut h, OWNER, "/teachstatus emoji 123456", &[OWNER, OWNER]).await;
+    let db = rusqlite::Connection::open(dir.path().join("fixture.db")).unwrap();
+    assert_eq!(
+        db.execute("UPDATE status_rules SET display_emoji_id=NULL WHERE id=1", [])
+            .unwrap(),
+        1
+    );
+    drop(db);
+    let rules = submit(&mut h, OWNER, "/teachstatus list", &[OWNER]).await;
+    assert!(
+        rules.contains("舊版未留圖示") && rules.contains("#1 · 群主指定"),
+        "{rules}"
+    );
+    assert!(!rules.contains("<tg-emoji") && !rules.contains("123456"), "{rules}");
+    assert_eq!(h.ids("getChatAdministrators", "chat_id"), [HQ; 3]);
+    assert_eq!(h.calls("getCustomEmojiStickers").len(), 1);
+    assert!(judge.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn status_previews_fetch_one_page_and_match_reordered_stickers_by_id() {
+    let (mut h, judge, _dir) = setup("gemini", POOL).await;
+    for id in 1..=9 {
+        if id == 6 {
+            tokio::time::advance(Duration::from_secs(61)).await;
+        }
+        let saved = submit(&mut h, OWNER, &format!("/teachstatus emoji 12345{id}"), &[OWNER, OWNER]).await;
+        assert!(saved.contains(&format!("#{id}")), "{saved}");
+    }
+    let before = h.calls("getCustomEmojiStickers").len();
+    h.api.transport.push_result(
+        "getCustomEmojiStickers",
+        Ok(json!([
+            preview_sticker("123452", "🌙"),
+            preview_sticker("123451", "🚀"),
+            {"type":"regular","custom_emoji_id":"123458","emoji":"🔥"},
+            {"type":"custom_emoji","custom_emoji_id":"123457"},
+            preview_sticker("123459", "⭐")
+        ])),
+    );
+    let first = submit(&mut h, OWNER, "/teachstatus list", &[OWNER, OWNER]).await;
+    assert!(
+        first.contains("第 1/2 頁") && first.contains("/teachstatus list 2"),
+        "{first}"
+    );
+    assert_eq!(first.matches("<tg-emoji").count(), 2, "{first}");
+    assert_eq!(first.matches("圖示暫時無法取得").count(), 6, "{first}");
+    assert!(
+        first.contains("<tg-emoji emoji-id=\"123459\">⭐</tg-emoji>　#9 · 群主指定"),
+        "{first}"
+    );
+    assert!(
+        first.contains("<tg-emoji emoji-id=\"123452\">🌙</tg-emoji>　#2 · 群主指定"),
+        "{first}"
+    );
+    for hidden in ["#1 ", "🚀", "🔥", "123451", "123458", "123457"] {
+        assert!(!first.contains(hidden), "{first}");
+    }
+    let calls = h.calls("getCustomEmojiStickers");
+    assert_eq!(calls.len(), before + 1);
+    let mut ids: Vec<String> = serde_json::from_value(calls[before]["custom_emoji_ids"].clone()).unwrap();
+    ids.sort();
+    assert_eq!(ids, (2..=9).map(|id| format!("12345{id}")).collect::<Vec<_>>());
+
+    tokio::time::advance(Duration::from_secs(61)).await;
+    h.api
+        .transport
+        .push_result("getCustomEmojiStickers", Ok(json!([preview_sticker("123451", "🚀")])));
+    let second = submit(&mut h, OWNER, "/teachstatus list 2", &[OWNER, OWNER]).await;
+    assert!(second.contains("第 2/2 頁") && !second.contains("下一頁"), "{second}");
+    assert!(
+        second.contains("<tg-emoji emoji-id=\"123451\">🚀</tg-emoji>　#1 · 群主指定"),
+        "{second}"
+    );
+    assert_eq!(second.matches("<tg-emoji").count(), 1);
+    let invalid = submit(&mut h, OWNER, "/teachstatus list 3", &[OWNER]).await;
+    assert!(invalid.contains("有效頁碼"), "{invalid}");
+    let calls = h.calls("getCustomEmojiStickers");
+    assert_eq!(calls.len(), before + 2);
+    assert_eq!(calls[before + 1]["custom_emoji_ids"], json!(["123451"]));
+    assert_eq!(h.ids("getChatAdministrators", "chat_id"), [HQ; 23]);
+    assert!(h.calls("getStickerSet").is_empty());
+    assert!(judge.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn status_previews_recheck_ownership_even_if_the_sticker_lookup_fails() {
+    let (mut h, judge, _dir) = setup("gemini", POOL).await;
+    submit(&mut h, OWNER, "/teachstatus emoji 123456", &[OWNER, OWNER]).await;
+    let before = h.calls("getCustomEmojiStickers").len();
+    let denied = submit(&mut h, OWNER, "/teachstatus list", &[NEXT]).await;
+    assert!(denied.contains("現任群主") && !denied.contains("#1"));
+    assert_eq!(h.calls("getCustomEmojiStickers").len(), before);
+    for response in [
+        Ok(json!([preview_sticker("123456", "⭐")])),
+        Err(TgError::new(429, "busy")),
+    ] {
+        h.api.transport.push_result("getCustomEmojiStickers", response);
+        let denied = submit(&mut h, OWNER, "/teachstatus list", &[OWNER, NEXT]).await;
+        assert!(
+            denied.contains("現任群主") && !denied.contains("#1") && !denied.contains("⭐"),
+            "{denied}"
+        );
+    }
+    h.api
+        .transport
+        .push_result("getCustomEmojiStickers", Err(TgError::new(429, "busy")));
+    let fallback = submit(&mut h, OWNER, "/teachstatus list", &[OWNER, OWNER]).await;
+    assert!(
+        fallback.contains("圖示暫時無法取得") && fallback.contains("#1 · 群主指定"),
+        "{fallback}"
+    );
+    assert!(
+        !fallback.contains("<tg-emoji") && !fallback.contains("123456"),
+        "{fallback}"
+    );
+    assert_eq!(h.calls("getCustomEmojiStickers").len(), before + 3);
+    assert_eq!(h.ids("getChatAdministrators", "chat_id"), [HQ; 9]);
+    assert!(judge.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn rejected_custom_emoji_retry_once_with_the_matching_glyph_only_for_the_current_owner() {
+    let (mut h, judge, _dir) = setup("gemini", POOL).await;
+    submit(&mut h, OWNER, "/teachstatus emoji 123456", &[OWNER, OWNER]).await;
+    for (reason, current) in [
+        ("Bad Request: can't parse entities", OWNER),
+        ("CUSTOM_EMOJI_INVALID", OWNER),
+        ("CUSTOM_EMOJI_NOT_ALLOWED", OWNER),
+        ("CUSTOM_EMOJI_INVALID", NEXT),
+    ] {
+        h.api
+            .transport
+            .push_result("getCustomEmojiStickers", Ok(json!([preview_sticker("123456", "⭐")])));
+        h.api
+            .transport
+            .push_result("sendMessage", Err(TgError::new(400, reason)));
+        let before = h.calls("sendMessage").len();
+        let first = submit(&mut h, OWNER, "/teachstatus list", &[OWNER, OWNER, current]).await;
+        assert!(first.contains("<tg-emoji emoji-id=\"123456\">⭐</tg-emoji>"), "{first}");
+        let sent = h.calls("sendMessage");
+        assert_eq!(sent.len(), before + 2, "{reason}");
+        assert_eq!(sent[before]["parse_mode"], "HTML");
+        assert_eq!(sent[before + 1]["chat_id"], HQ);
+        assert_eq!(sent[before + 1]["reply_parameters"], sent[before]["reply_parameters"]);
+        let fallback = sent[before + 1]["text"].as_str().unwrap();
+        assert!(
+            !fallback.contains("<tg-emoji") && !fallback.contains("123456"),
+            "{fallback}"
+        );
+        if current == OWNER {
+            assert!(fallback.contains("改用一般表情符號"), "{fallback}");
+            assert!(
+                fallback.contains("⭐　#1 · 群主指定 · 近 30 天 0 個不同帳號"),
+                "{fallback}"
+            );
+        } else {
+            assert!(
+                fallback.contains("現任群主") && !fallback.contains("#1") && !fallback.contains("⭐"),
+                "{fallback}"
+            );
+        }
+    }
+    assert_eq!(h.ids("getChatAdministrators", "chat_id"), [HQ; 14]);
+    assert_eq!(h.calls("getCustomEmojiStickers").len(), 5);
+    assert!(judge.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn status_list_does_not_retry_uncertain_sends_or_an_error_without_custom_emoji() {
+    let (mut h, judge, _dir) = setup("gemini", POOL).await;
+    submit(&mut h, OWNER, "/teachstatus emoji 123456", &[OWNER, OWNER]).await;
+    for (code, reason, preview) in [
+        (0, "timeout", true),
+        (503, "CUSTOM_EMOJI_INVALID", true),
+        (400, "Bad Request: message thread not found", true),
+        (400, "Bad Request: can't parse entities", false),
+    ] {
+        let stickers = if preview {
+            vec![preview_sticker("123456", "⭐")]
+        } else {
+            vec![]
+        };
+        h.api
+            .transport
+            .push_result("getCustomEmojiStickers", Ok(json!(stickers)));
+        h.api
+            .transport
+            .push_result("sendMessage", Err(TgError::new(code, reason)));
+        let before = h.calls("sendMessage").len();
+        let first = submit(&mut h, OWNER, "/teachstatus list", &[OWNER, OWNER]).await;
+        assert_eq!(first.contains("<tg-emoji"), preview);
+        assert_eq!(h.calls("sendMessage").len(), before + 1, "{code} {reason}");
+    }
+    assert_eq!(h.ids("getChatAdministrators", "chat_id"), [HQ; 10]);
+    assert!(judge.calls.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -498,7 +722,7 @@ async fn status_requires_owner_before_lookup_and_rechecks_before_add_or_withdraw
     assert!(added.contains("#1"), "{added}");
     let denied = submit(&mut h, OWNER, "/teachstatus remove 1", &[OWNER, NEXT]).await;
     assert!(denied.contains("現任群主"), "{denied}");
-    let list = submit(&mut h, OWNER, "/teachstatus list", &[OWNER]).await;
+    let list = submit(&mut h, OWNER, "/teachstatus list", &[OWNER, OWNER]).await;
     assert!(list.contains("#1") && !list.contains("#2"), "{list}");
     assert!(judge.calls.lock().unwrap().is_empty());
 }

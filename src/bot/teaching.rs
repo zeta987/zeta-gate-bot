@@ -150,6 +150,12 @@ impl Dispatcher {
         let response = if !self.is_review_owner(actor, true).await {
             texts::TEACHING_DENIED.to_owned()
         } else if let Some(scope) = Scope::configured(&self.settings) {
+            if name == "teachstatus"
+                && message.caption.is_none()
+                && let Some(Action::List(page)) = requested
+            {
+                return self.send_status_list(&scope, actor, message, page).await;
+            }
             match self
                 .teaching_action(&scope, name, actor, message, args, requested)
                 .await
@@ -310,6 +316,55 @@ impl Dispatcher {
         }
     }
 
+    async fn send_status_list(&self, scope: &Scope, actor: i64, message: &Message, page: usize) -> HandlerResult {
+        const PAGE: usize = 8;
+        let Ok(rules) = status::list(&self.db, scope, self.clock.unix_seconds()).await else {
+            self.send_to_message(message, texts::TEACHING_FAILED, None, true)
+                .await?;
+            return Ok(());
+        };
+        let pages = rules.len().div_ceil(PAGE);
+        let rows = rules.chunks(PAGE).nth(page - 1).unwrap_or_default();
+        let ids: Vec<_> = rows
+            .iter()
+            .filter_map(|rule| rule.emoji_id.as_deref())
+            .filter(|id| status::valid_id(id))
+            .collect();
+        let icons = if ids.is_empty() {
+            Default::default()
+        } else {
+            let icons = timeout(Duration::from_secs(4), self.bot.status_icons(&ids))
+                .await
+                .unwrap_or_default();
+            if !self.is_review_owner(actor, true).await {
+                self.send_to_message(message, texts::TEACHING_DENIED, None, true)
+                    .await?;
+                return Ok(());
+            }
+            icons
+        };
+        let text = texts::status_list(rows, page, pages, &icons, true);
+        if let Err(error) = self.send_to_message(message, &text, None, true).await {
+            // Only a definitive entity rejection proves that Telegram did not deliver the first reply.
+            let description = error.description.to_ascii_lowercase();
+            if icons.is_empty()
+                || error.code != 400
+                || !["can't parse entities", "custom_emoji", "custom emoji", "tg-emoji"]
+                    .iter()
+                    .any(|reason| description.contains(reason))
+            {
+                return Err(error.into());
+            }
+            let fallback = if self.is_review_owner(actor, true).await {
+                texts::status_list(rows, page, pages, &icons, false)
+            } else {
+                texts::TEACHING_DENIED.to_owned()
+            };
+            self.send_to_message(message, &fallback, None, true).await?;
+        }
+        Ok(())
+    }
+
     async fn status_action(
         &self,
         scope: &Scope,
@@ -323,11 +378,7 @@ impl Dispatcher {
             return Ok(texts::TEACH_STATUS_HELP.to_owned());
         }
         match requested {
-            None | Some(Action::Help) => return Ok(texts::TEACH_STATUS_HELP.to_owned()),
-            Some(Action::List(page)) => {
-                let rules = status::list(&self.db, scope, self.clock.unix_seconds()).await?;
-                return Ok(texts::status_list(&rules, page));
-            }
+            None | Some(Action::Help | Action::List(_)) => return Ok(texts::TEACH_STATUS_HELP.to_owned()),
             Some(Action::Remove(_) | Action::Add) => {}
         }
         let command = message.message_id;

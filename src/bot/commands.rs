@@ -297,8 +297,23 @@ impl Dispatcher {
                 && self.can_collect_removal(chat_id, message.date)
             {
                 let reply = targets::explicit_reply(message).filter(|reply| Some(reply.message_id) == anchor);
-                self.collect_removal(&message.chat, &member.user, requested_at, reply)
-                    .await;
+                self.collect_removal(
+                    &message.chat,
+                    &member.user,
+                    message.date,
+                    super::kick_teaching::Removal::Command { requested_at },
+                    reply,
+                )
+                .await;
+            } else if automatic_teaching {
+                let reason = if present.is_none() {
+                    "target_not_present"
+                } else if !self.can_collect_removal(chat_id, message.date) {
+                    "stale_event"
+                } else {
+                    "unverified_participants"
+                };
+                tracing::info!(kind = "command", reason, "kick teaching skipped");
             }
             let purge = self.messages_to_purge(chat_id, target.id, anchor).await?;
             self.db.clear_failures(chat_id, target.id).await?;

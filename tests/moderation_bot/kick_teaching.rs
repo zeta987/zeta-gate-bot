@@ -15,6 +15,7 @@ const FALLBACK: &str = "出售手機，請私訊 @example_mobile";
 struct Teacher {
     messages: Mutex<Vec<String>>,
     profiles: Mutex<Vec<JudgeInput>>,
+    profile_verdict: Mutex<Option<JudgeOutcome>>,
     pause: Mutex<Option<PausedCall>>,
 }
 
@@ -64,6 +65,9 @@ impl Judge for Teacher {
     ) -> BoxFuture<'a, JudgeOutcome> {
         assert!(matches!(supplement, Supplement::Profile { .. }));
         self.profiles.lock().unwrap().push(input.clone());
+        if let Some(verdict) = self.profile_verdict.lock().unwrap().clone() {
+            return Box::pin(ready(verdict));
+        }
         Box::pin(ready(JudgeOutcome::Verdict {
             provider: "gemini".into(),
             p_spam: 1.0,
@@ -186,6 +190,109 @@ async fn named_removals_recheck_only_the_senders_recent_history_and_enforce_it_i
         assert_eq!((case.chat_id, case.message_id), (CHANNEL, 263));
         assert!(case.reasons.iter().any(|reason| reason.code == "manual_blacklist"));
     }
+}
+
+#[tokio::test]
+async fn silent_members_get_redacted_profile_review_without_promoting_ambiguous_contacts() {
+    for native in [true, false] {
+        for (bio, redacted, pairs) in [
+            (
+                "歡迎加入交流群 https://t.me/+AbC_fIx-42",
+                "欢迎 加入 交流群 [private Telegram invite]",
+                0,
+            ),
+            (
+                "代开会员 请联系 @example_shop 或 @example_store",
+                "代开 会员 联系 [Telegram contact] [Telegram contact]",
+                1,
+            ),
+            ("會員 @example_shop", "会员 [Telegram contact]", 0),
+        ] {
+            let (f, judge, dir) = setup("confirmed", &[]).await;
+            f.api.wire.push_result(
+                "getChat",
+                Ok(json!({
+                    "id":SENDER,"type":"private","bio":format!("Example Person {bio}")
+                })),
+            );
+            if native {
+                f.dispatch("chat_member", change("member", "left", NOW)).await;
+            } else {
+                f.dispatch("message", message(101, ADMIN, "/kick 50")).await;
+                assert_eq!(f.calls("banChatMember")[0]["user_id"], SENDER);
+            }
+            f.bot.wait_for_kick_teaching().await;
+            assert!(judge.messages.lock().unwrap().is_empty());
+            assert_eq!(
+                *judge.profiles.lock().unwrap(),
+                [JudgeInput {
+                    text: redacted.into(),
+                    ..Default::default()
+                }],
+                "native = {native}, {bio}"
+            );
+            assert_evidence(&dir, pairs, 0);
+            if pairs > 0 {
+                let db = Connection::open_with_flags(dir.path().join("fixture.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)
+                    .unwrap();
+                let routes: i64 = db
+                    .query_row(
+                        "SELECT count(json_extract(signature,'$.destination')) FROM teaching_samples",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(routes, 0, "multi-contact copy must not blacklist either address");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn disabled_invalid_and_refused_profiles_never_become_samples() {
+    for (opt_in, profile, refused) in [
+        ("", json!({"id":SENDER,"type":"private","bio":COPY}), false),
+        ("-100123", json!({"id":SENDER + 1,"type":"private","bio":COPY}), false),
+        ("-100123", json!({"id":SENDER,"type":"supergroup","bio":COPY}), false),
+        (
+            "-100123",
+            json!({"id":SENDER,"type":"private","bio":"小心詐騙，請勿聯絡 @example_shop"}),
+            false,
+        ),
+        ("-100123", json!({"id":SENDER,"type":"private","bio":COPY}), true),
+    ] {
+        let (f, judge, dir) = setup("enforce", &[("LLM_BIO_CHAT_IDS", opt_in)]).await;
+        if refused {
+            *judge.profile_verdict.lock().unwrap() = Some(JudgeOutcome::Refused {
+                provider: "gemini".into(),
+            });
+        }
+        f.api.wire.push_result("getChat", Ok(profile));
+        f.dispatch("chat_member", change("member", "kicked", NOW)).await;
+        f.bot.wait_for_kick_teaching().await;
+        assert_eq!(judge.profiles.lock().unwrap().len(), usize::from(refused));
+        assert!(judge.messages.lock().unwrap().is_empty());
+        assert_evidence(&dir, 0, 0);
+    }
+}
+
+#[tokio::test]
+async fn replaying_a_successful_kick_later_does_not_resubmit_the_profile() {
+    let (f, judge, dir) = setup("enforce", &[]).await;
+    let command = message(101, ADMIN, "/kick 50");
+    for _ in 0..2 {
+        // Keep the target eligible on redelivery so a "kicked" lookup cannot mask a duplicate job.
+        f.api.banned.lock().unwrap().remove(&SENDER);
+        f.api
+            .wire
+            .push_result("getChat", Ok(json!({"id":SENDER,"type":"private","bio":COPY})));
+        f.dispatch("message", command.clone()).await;
+        f.bot.wait_for_kick_teaching().await;
+        assert_eq!(judge.profiles.lock().unwrap().len(), 1);
+        assert_evidence(&dir, 2, 0);
+        f.clock.advance(Duration::from_secs(15));
+    }
+    assert_eq!(f.calls("banChatMember")[0]["user_id"], SENDER);
 }
 
 #[tokio::test]

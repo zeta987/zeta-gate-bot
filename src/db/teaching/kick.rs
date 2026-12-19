@@ -10,7 +10,7 @@ const JOB_SECONDS: i64 = 120;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct KickJob {
-    id: i64,
+    pub(crate) id: i64,
     chat: i64,
     user: i64,
     pub(crate) at: i64,

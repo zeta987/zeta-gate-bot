@@ -210,11 +210,15 @@ impl Guard {
             return Ok(Answer::Spam(p));
         }
         if !self.breaker.allow(now) {
+            tracing::info!(provider = name, reason = "breaker_open", "decision judge call skipped");
             return Err(Failure::BreakerOpen);
         }
         match self.db.judge_reserve_call(name, now, self.limits.daily_calls).await {
             Ok(true) => {}
-            Ok(false) => return Err(Failure::Budget),
+            Ok(false) => {
+                tracing::info!(provider = name, reason = "budget", "decision judge call skipped");
+                return Err(Failure::Budget);
+            }
             Err(error) => {
                 tracing::warn!(provider = name, %error, "decision judge usage table unavailable");
                 return Err(Failure::Storage);

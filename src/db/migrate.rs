@@ -545,6 +545,9 @@ pub(super) fn apply(conn: &mut Connection) -> rusqlite::Result<()> {
     super::sweep_state::migrate(&tx)?;
     tx.execute_batch(super::teaching::SCHEMA)?;
     tx.execute_batch(super::status::SCHEMA)?;
+    if !has_column(&tx, "status_rules", "display_emoji_id")? {
+        tx.execute_batch("ALTER TABLE status_rules ADD COLUMN display_emoji_id TEXT")?;
+    }
     if !has_column(&tx, "status_evidence", "source")? {
         // Existing pooled evidence has no trustworthy source group.
         tx.execute_batch("ALTER TABLE status_evidence ADD COLUMN source TEXT")?;

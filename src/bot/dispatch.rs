@@ -316,16 +316,14 @@ impl Dispatcher {
             (true, _, Some(("help", _))) => {
                 if self.command_allowed(message) {
                     let locale = self.settings.group_language_for(message.chat.id);
-                    self.reply_temp(message, texts::group(locale).help_group, 60).await;
+                    self.send_help(message, texts::group(locale).help_group).await?;
                 }
                 Ok(())
             }
             (false, "private", Some(("start", args))) => self.on_private_start(message, args).await,
             (false, "private", Some(("help", _))) => {
                 let locale = self.private_fallback_locale(message);
-                self.send_to_message(message, texts::group(locale).help_private, None, false)
-                    .await?;
-                Ok(())
+                self.send_help(message, texts::group(locale).help_private).await
             }
             (false, "private", None)
                 if message
@@ -362,12 +360,7 @@ impl Dispatcher {
             });
         let learner = self.learner.is_some() && self.settings.chat_allowed(message.chat.id);
         let text = texts::admin_help(group, scope.is_some(), learner, auto_teaching);
-        if group {
-            self.reply_temp(message, &text, 60).await;
-        } else {
-            self.send_to_message(message, &text, None, false).await?;
-        }
-        Ok(())
+        self.send_help(message, &text).await
     }
 
     async fn group_message(&self, message: &Message) -> Result<bool, DbError> {
@@ -457,34 +450,56 @@ impl Dispatcher {
         markup: Option<&InlineKeyboardMarkup>,
         reply: bool,
     ) -> Result<Message, TgError> {
-        let message_thread_id = if message.raw["is_topic_message"].as_bool() == Some(true) {
-            message.raw["message_thread_id"].as_i64()
-        } else {
-            None
-        };
         self.bot
-            .send_message(
-                message.chat.id,
-                text,
-                SendMessageOptions {
-                    reply_markup: markup,
-                    reply_parameters: reply.then_some(ReplyParameters {
-                        message_id: message.message_id,
-                        allow_sending_without_reply: None,
-                    }),
-                    message_thread_id,
-                },
-            )
+            .send_message(message.chat.id, text, message_options(message, markup, reply))
             .await
     }
 
+    pub(super) async fn send_help(&self, message: &Message, text: &str) -> HandlerResult {
+        let group = is_group(&message.chat);
+        let result = self
+            .bot
+            .send_markdown_v2(message.chat.id, text, message_options(message, None, group))
+            .await;
+        if group {
+            self.expire_reply(message, result, 60);
+        } else {
+            result?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn reply_temp(&self, message: &Message, text: &str, ttl: u64) {
-        match self.send_to_message(message, text, None, true).await {
+        let result = self.send_to_message(message, text, None, true).await;
+        self.expire_reply(message, result, ttl);
+    }
+
+    fn expire_reply(&self, message: &Message, result: Result<Message, TgError>, ttl: u64) {
+        match result {
             Ok(sent) => self
                 .verifier
                 .delete_later(message.chat.id, vec![message.message_id, sent.message_id], ttl),
             Err(error) => tracing::warn!(chat_id = message.chat.id, code = error.code, "Telegram reply failed"),
         }
+    }
+}
+
+fn message_options<'a>(
+    message: &Message,
+    markup: Option<&'a InlineKeyboardMarkup>,
+    reply: bool,
+) -> SendMessageOptions<'a> {
+    SendMessageOptions {
+        reply_markup: markup,
+        reply_parameters: reply.then_some(ReplyParameters {
+            message_id: message.message_id,
+            allow_sending_without_reply: None,
+        }),
+        message_thread_id: if message.raw["is_topic_message"] == true {
+            message.raw["message_thread_id"].as_i64()
+        } else {
+            None
+        },
     }
 }
 

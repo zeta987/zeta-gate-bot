@@ -649,60 +649,94 @@ pub const HELP_PRIVATE: &str = group(Locale::ZhTw).help_private;
 pub const HELP_GROUP: &str = group(Locale::ZhTw).help_group;
 
 pub(super) fn admin_help(review_group: bool, teaching: bool, learner: bool, auto_teaching: bool) -> String {
-    let mut text = String::from("<b>管理指令</b>\n請用本人帳號操作，群組 ID 要保留開頭的負號。");
+    let mut text = String::from("*🛡 管理指令*\n請用本人帳號操作，群組 ID 要保留負號。");
     if review_group && teaching {
         text.push_str(
-            "\n\n<b>廣告教學與黑名單</b> · 限審核群群主\n\
-             <code>/teachall 廣告文案或網址</code>\n\
-             貼一次就能加入兩份共用清單。也可用 <code>/teachall</code> 回覆廣告，或把指令放在媒體說明開頭。\n\
-             啟用 Gemini 評分時，選定的文案、連結和附件會送交 Google。即使沒有分數，黑名單仍會生效。\n\n\
-             <b>查詢與撤回</b> · 限群主\n\
-             <code>/blacklist</code> 只在本機比對，<code>/teach</code> 可由 Gemini 評分。兩者都能接文案或回覆素材。\n\
-             <code>/blacklist list</code>　<code>/blacklist remove 編號</code>\n\
-             <code>/teach list</code>　<code>/teach remove 編號</code>\n\
-             撤回 <code>/teachall</code> 時，請用回覆中的兩個編號分別移除。\n\n\
-             <b>名稱旁的表情狀態</b> · 限群主\n\
-             <code>/teachstatus 使用者ID</code> 加入對方目前的表情。\n\
-             <code>/teachstatus emoji 表情ID</code> 指定單顆表情。入群命中只送審。\n\
-             <code>/teachstatus list</code>　<code>/teachstatus remove 編號</code>",
+            "\n\n*📌 教學與黑名單*  ·  審核群群主\n\
+             `/teachall 廣告文案或網址`\n\
+             一次加入兩份共用清單。也能用 `/teachall` 回覆廣告，或放在媒體說明開頭。\n\
+             >啟用 Gemini 時，選定的內容會送交 Google。即使沒有分數，黑名單仍會生效。\n\n\
+             *📋 查詢與撤回*  ·  審核群群主\n\
+             `/blacklist list`  查看本機黑名單\n\
+             `/teach list`  查看教學樣本與分數\n\
+             `/blacklist remove 編號`  移除黑名單項目\n\
+             `/teach remove 編號`  移除教學樣本\n\
+             >撤回整筆教學時，請用回覆中的兩個編號分別移除。\n\
+             只加一份可用 `/blacklist` 或 `/teach` 回覆素材。前者只在本機比對，後者可交由 Gemini 評分。\n\n\
+             *✨ 名稱旁的表情狀態*  ·  審核群群主\n\
+             `/teachstatus 使用者ID`  學習對方目前的表情\n\
+             `/teachstatus emoji 表情ID`  指定單顆表情\n\
+             `/teachstatus list`  查看規則\n\
+             `/teachstatus remove 編號`  撤回規則\n\
+             單靠表情命中只會送審。",
         );
     }
     text.push_str(
-        "\n\n<b>成員巡查</b> · 限來源群群主或可封鎖成員的管理員\n\
-         <code>/sweep 群組ID</code> 開始巡查，續查可在後面加上上一頁的游標。\n\
-         <code>/sweepstatus 巡查編號</code> 由發起人查進度。",
+        "\n\n*🔎 成員巡查*  ·  來源群群主或有封鎖權限的管理員\n\
+         `/sweep 群組ID`  開始巡查，續查可附上前頁游標\n\
+         `/sweepstatus 巡查編號`  由發起人查看進度",
     );
     if review_group {
-        text.push_str("\n\n<b>審核群管理員</b>");
+        text.push_str("\n\n*⚙️ 審核群管理*  ·  審核群管理員");
         if learner {
-            text.push_str("\n<code>/digest</code> 產生學習摘要，<code>/learned</code> 查看已學習的廣告規則。");
+            text.push_str("\n`/digest`  產生學習摘要\n`/learned`  查看已學習的廣告規則");
         }
         text.push_str(
-            "\n<code>/raid status</code> 查看突襲模式。對受管理的超級群組用 <code>/raid on 群組ID</code> 開啟，須手動用 <code>/raid off 群組ID</code> 關閉。\n\
-             <code>/unban 群組ID 使用者ID</code> 跨群解封，限審核群群主。機器人須有目標群的封鎖權限。",
+            "\n`/raid status`  查看突襲模式\n\
+             `/raid on 群組ID`  手動開啟，須手動關閉\n\
+             `/raid off 群組ID`  關閉指定超級群組的突襲模式\n\
+             `/unban 群組ID 使用者ID`  跨群解封，限審核群群主",
         );
     }
     text.push_str(
-        "\n\n<b>在來源群操作</b>\n\
-         有封鎖權限的管理員可回覆廣告用 <code>/kick</code> 封鎖，或用 <code>/unban</code> 查看封鎖名單並解封。",
+        "\n\n*🔨 在來源群操作*  ·  有封鎖權限的管理員\n\
+         `/kick`  回覆廣告，永久封鎖發送者\n\
+         `/unban`  查看封鎖名單\n\
+         `/unban 使用者ID`  解除指定帳號的封鎖",
     );
     if auto_teaching {
         text.push_str(
-            "\n\n<b>踢人後自動學習</b>\n\
-             已啟用的群組中，具名管理員用 Telegram 移除成員或執行 <code>/kick</code> 後，Gemini 會判讀近 48 小時可取得的發言與符合條件的簡介。確認為廣告才加入兩份清單。\n\
-             表情狀態另行累積。誤踢時在原群用 <code>/unban 使用者ID</code> 撤回自動學習紀錄，手動樣本會保留。",
+            "\n\n*🧠 踢人後自動學習*\n\
+             在已啟用的群組，具名管理員用 Telegram 移除成員或執行 `/kick` 後，Gemini 會判讀近 48 小時可取得的發言與符合條件的簡介。確認為廣告才加入兩份清單，表情另計。\n\
+             >誤踢後在原群解封，會撤回該帳號的自動教學紀錄，保留手動樣本。",
         );
     }
-    text.push_str("\n\n<code>/help</code> 再次查看指令。");
+    text.push_str("\n\n`/help`  再次查看指令");
     text
+}
+
+// Help uses only a small, non-nested subset of Telegram MarkdownV2.
+#[cfg(test)]
+fn assert_help_markdown(text: &str) {
+    assert!(text.encode_utf16().count() <= 4096);
+    assert!(text.contains('*') && text.contains('`') && !text.contains("<code>") && !text.contains("<b>"));
+    for line in text.lines() {
+        let mut delimiter = None;
+        let mut chars = line.strip_prefix('>').unwrap_or(line).chars();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\\' => assert!(chars.next().is_some_and(|c| c.is_ascii()), "{line}"),
+                c if delimiter == Some(c) => delimiter = None,
+                _ if delimiter == Some('`') => {}
+                '*' | '`' if delimiter.is_none() => delimiter = Some(ch),
+                _ => assert!(!"_*[]()~`>#+-=|{}.!".contains(ch), "unescaped {ch} in {line}"),
+            }
+        }
+        assert!(delimiter.is_none(), "unclosed markup in {line}");
+    }
 }
 
 #[test]
 fn admin_help_fits_one_message_and_lists_only_available_features() {
     let all = admin_help(true, true, true, true);
-    assert!(all.encode_utf16().count() <= 4096);
-    assert_eq!(all.matches("<code>").count(), all.matches("</code>").count());
-    assert_eq!(all.matches("<b>").count(), all.matches("</b>").count());
+    for flags in 0..16 {
+        assert_help_markdown(&admin_help(
+            flags & 1 != 0,
+            flags & 2 != 0,
+            flags & 4 != 0,
+            flags & 8 != 0,
+        ));
+    }
     for command in [
         "/teachall",
         "/blacklist remove",
@@ -822,21 +856,39 @@ pub(super) fn status_removed(rule: i64, removed: bool) -> String {
     }
 }
 
-pub(super) fn status_list(rules: &[(i64, bool, usize)], page: usize) -> String {
-    const PAGE: usize = 8;
-    if rules.is_empty() {
+pub(super) fn status_list(
+    rows: &[crate::status::StatusRule],
+    page: usize,
+    pages: usize,
+    icons: &std::collections::HashMap<String, String>,
+    custom: bool,
+) -> String {
+    if pages == 0 {
         return "目前沒有共用表情符號狀態規則。".to_owned();
     }
-    let pages = rules.len().div_ceil(PAGE);
     if page == 0 || page > pages {
         return format!("共用表情符號狀態規則共有 {pages} 頁，請輸入有效頁碼。");
     }
     let mut text = format!(
         "<b>共用表情符號狀態規則</b> · 第 {page}/{pages} 頁\n自動規則需要近 30 天內至少 3 個其他帳號的移除紀錄。"
     );
-    for &(rule, explicit, count) in rules.iter().skip((page - 1) * PAGE).take(PAGE) {
-        let source = if explicit { "群主指定" } else { "自動" };
-        let _ = write!(text, "\n#{rule} · {source} · 近 30 天 {count} 個不同帳號");
+    if !custom {
+        text.push_str("\n無法顯示自訂表情符號，已改用一般表情符號。");
+    }
+    for rule in rows {
+        let source = if rule.explicit { "群主指定" } else { "自動" };
+        text.push('\n');
+        match rule.emoji_id.as_deref() {
+            None => text.push_str("舊版未留圖示"),
+            Some(id) => match icons.get(id) {
+                Some(emoji) if custom => {
+                    let _ = write!(text, "<tg-emoji emoji-id=\"{id}\">{}</tg-emoji>", escape(emoji));
+                }
+                Some(emoji) => text.push_str(&escape(emoji)),
+                None => text.push_str("圖示暫時無法取得"),
+            },
+        }
+        let _ = write!(text, "　#{} · {source} · 近 30 天 {} 個不同帳號", rule.id, rule.count);
     }
     if page < pages {
         let _ = write!(text, "\n\n下一頁 <code>/teachstatus list {}</code>", page + 1);
@@ -1911,19 +1963,23 @@ mod tests {
         assert_eq!(
             HELP_GROUP,
             concat!(
-                "<b>群組指令</b>\n",
-                "回覆廣告訊息輸入 <code>/kick</code>，或輸入 <code>/kick @對方</code>。\n",
-                "這會永久封鎖對方，並嘗試刪除對方近 48 小時的訊息。\n",
-                "• 管理員可立即封鎖非管理員成員。\n",
-                "• 預設入群滿 30 天的群友可對入群未滿 30 天的人使用。需按確認，使用後有冷卻時間。\n\n",
-                "<b>管理員專用</b>\n",
-                "<code>/unban</code> 列出近期封鎖名單，點按鈕即可解除。\n",
-                "也可輸入 <code>/unban @對方</code> 或 <code>/unban 名字</code>。\n\n",
-                "<b>突襲模式 · 限超級群組管理員</b>\n",
-                "請用有封鎖權限的個人帳號操作。\n",
-                "<code>/raid status</code> 查看狀態\n",
-                "<code>/raid on</code> 手動開啟，需用 <code>/raid off</code> 關閉\n\n",
-                "<code>/help</code> 查看這份說明。",
+                "🎯 *在群組封鎖廣告帳號*\n",
+                "`/kick`　回覆廣告訊息\n",
+                "`/kick @對方`　指定帳號\n",
+                "> 永久封鎖，並嘗試刪除對方近 48 小時的訊息。\n",
+                "管理員可立即封鎖非管理員成員。\n",
+                "群友預設須入群滿 30 天，對方須未滿 30 天。\n",
+                "需按確認，使用後有冷卻時間。\n\n",
+                "🔓 *解除封鎖 · 限管理員*\n",
+                "`/unban`　列出近期封鎖名單，點按鈕解封\n",
+                "`/unban @對方`　指定帳號\n",
+                "`/unban 名字`　指定姓名\n\n",
+                "🚨 *突襲模式 · 限超級群組管理員*\n",
+                "請用有封鎖權限的個人帳號。\n",
+                "`/raid status`　查看狀態\n",
+                "`/raid on`　開啟，需手動關閉\n",
+                "`/raid off`　關閉\n\n",
+                "`/help`　查看群組指令",
             )
         );
         assert_eq!(MOD_AUTO_BAN_NOTICE, zh.mod_auto_ban_notice);
@@ -1943,19 +1999,34 @@ mod tests {
         assert_eq!(
             HELP_PRIVATE,
             concat!(
-                "<b>🛡️ 入群驗證</b>\n",
-                "為了攔下廣告機器人，新成員入群後會先被禁言。請點自己那則歡迎訊息裡的按鈕，完成 Cap 工作量證明和瀏覽器檢查。通過後會自動解除禁言。\n\n",
-                "<b>入群時被誤封？</b>\n",
-                "若你在近 30 天內因入群規則遭封鎖，可在這裡傳「我要申訴」等不以斜線開頭的一般訊息。若沒收到受理回覆，請聯絡群組管理員。\n\n",
-                "<b>在群組中使用</b>\n",
-                "回覆廣告訊息輸入 <code>/kick</code>，或輸入 <code>/kick @對方</code>。\n",
-                "這會永久封鎖對方，並嘗試刪除對方近 48 小時的訊息。\n",
-                "• 管理員可立即封鎖非管理員成員。\n",
-                "• 預設入群滿 30 天的群友可對入群未滿 30 天的人使用。需按確認，使用後有冷卻時間。\n",
-                "管理員用 <code>/unban</code> 查看近期封鎖名單，點按鈕解除封鎖。也可輸入 <code>/unban @對方</code> 或 <code>/unban 名字</code>。\n",
-                "超級群組管理員可用 <code>/raid status</code> 查看突襲模式，<code>/raid on</code> 開啟，<code>/raid off</code> 關閉。\n",
-                "在群組輸入 <code>/help</code> 查看詳細用法。\n\n",
-                "已設定私密審核群時，僅該群群主可在群內使用 <code>/teachall</code> 和 <code>/teachstatus</code>。其他管理指令請在該群輸入 <code>/help</code> 查看。",
+                "🛡️ *入群驗證*\n",
+                "為防廣告機器人，新成員會先被禁言。\n",
+                "請點你那則歡迎訊息裡的按鈕。通過 Cap 工作量證明與瀏覽器檢查後，會自動解除禁言。\n\n",
+                "📨 *入群時被誤封？*\n",
+                "近 30 天內因入群規則遭封鎖，可在這裡傳「我要申訴」等一般訊息，請勿以斜線開頭。\n",
+                "> 沒收到受理回覆，請聯絡群組管理員。\n\n",
+                "🎯 *在群組封鎖廣告帳號*\n",
+                "`/kick`　回覆廣告訊息\n",
+                "`/kick @對方`　指定帳號\n",
+                "> 永久封鎖，並嘗試刪除對方近 48 小時的訊息。\n",
+                "管理員可立即封鎖非管理員成員。\n",
+                "群友預設須入群滿 30 天，對方須未滿 30 天。\n",
+                "需按確認，使用後有冷卻時間。\n\n",
+                "🔓 *解除封鎖 · 限管理員*\n",
+                "`/unban`　列出近期封鎖名單，點按鈕解封\n",
+                "`/unban @對方`　指定帳號\n",
+                "`/unban 名字`　指定姓名\n\n",
+                "🚨 *突襲模式 · 限超級群組管理員*\n",
+                "請用有封鎖權限的個人帳號。\n",
+                "`/raid status`　查看狀態\n",
+                "`/raid on`　開啟，需手動關閉\n",
+                "`/raid off`　關閉\n\n",
+                "`/help`　查看群組指令\n\n",
+                "📚 *僅限已設定的私密審核群*\n",
+                "以下教學指令限該群群主在群內使用。\n",
+                "`/teachall`　加入黑名單和教學樣本\n",
+                "`/teachstatus`　設定表情符號狀態規則\n",
+                "`/help`　在審核群查看其他管理指令",
             )
         );
     }
@@ -2270,18 +2341,15 @@ mod tests {
             assert!(!catalog.link_invalid.is_empty());
             assert!(!catalog.link_not_yours.is_empty());
             assert!(!catalog.already_passed.is_empty());
-            assert!(!catalog.help_private.is_empty());
-            assert_balanced_bold_tags(catalog.help_private, &format!("help_private {locale}"));
             for text in [catalog.help_group, catalog.help_private] {
+                super::assert_help_markdown(text);
                 for command in ["/kick", "/unban", "/raid status", "/raid on", "/raid off", "/help"] {
-                    assert!(text.contains(command), "{locale} missing {command}");
+                    assert!(text.contains(&format!("`{command}`")), "{locale} missing {command}");
                 }
-                assert_eq!(text.matches("<code>").count(), text.matches("</code>").count());
-                assert!(text.encode_utf16().count() <= 4096);
             }
             for command in ["/teachall", "/teachstatus"] {
                 assert!(!catalog.help_group.contains(command));
-                assert!(catalog.help_private.contains(command));
+                assert!(catalog.help_private.contains(&format!("`{command}`")));
             }
 
             let verify = private_verify_in(locale, "Example <Group> & {timeout}", 0);

@@ -4,6 +4,14 @@ use crate::tg::types::Chat;
 
 pub(crate) use crate::db::status::{active_rule, enabled, list, record, remove, revoke, same_pack, scanning, teach};
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StatusRule {
+    pub(crate) id: i64,
+    pub(crate) explicit: bool,
+    pub(crate) count: usize,
+    pub(crate) emoji_id: Option<String>,
+}
+
 pub(crate) fn valid_id(id: &str) -> bool {
     !id.starts_with('0') && id.bytes().all(|b| b.is_ascii_digit()) && id.parse::<u64>().is_ok()
 }

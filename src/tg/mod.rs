@@ -237,7 +237,8 @@ impl Bot {
         text: &str,
         options: SendMessageOptions<'_>,
     ) -> Result<Message, TgError> {
-        self.send_text(chat_id, text, options, Some("HTML"), false, None).await
+        self.send_text(chat_id, text, options, Some("HTML"), false, Vec::new())
+            .await
     }
 
     pub(crate) async fn send_rich_message(
@@ -298,10 +299,11 @@ impl Bot {
         chat_id: i64,
         text: &str,
         options: SendMessageOptions<'_>,
-        entity: Option<Value>,
+        entities: impl IntoIterator<Item = Value>,
         silent: bool,
     ) -> Result<Message, TgError> {
-        self.send_text(chat_id, text, options, None, silent, entity).await
+        self.send_text(chat_id, text, options, None, silent, entities.into_iter().collect())
+            .await
     }
 
     async fn send_text(
@@ -311,7 +313,7 @@ impl Bot {
         options: SendMessageOptions<'_>,
         parse_mode: Option<&str>,
         silent: bool,
-        entity: Option<Value>,
+        entities: Vec<Value>,
     ) -> Result<Message, TgError> {
         let mut body = json!({
             "chat_id": chat_id,
@@ -320,8 +322,8 @@ impl Bot {
         });
         if let Some(mode) = parse_mode {
             body["parse_mode"] = json!(mode);
-        } else if let Some(entity) = entity {
-            body["entities"] = Value::Array(vec![entity]);
+        } else if !entities.is_empty() {
+            body["entities"] = Value::Array(entities);
         }
         if silent {
             body["disable_notification"] = json!(true);
@@ -335,7 +337,7 @@ impl Bot {
         if let Some(parameters) = options.reply_parameters {
             body["reply_parameters"] = json!(parameters);
         }
-        self.call("sendMessage", body).await
+        self.submit_text("sendMessage", body).await
     }
 
     pub async fn edit_message_text(
@@ -345,7 +347,7 @@ impl Bot {
         text: &str,
         reply_markup: Option<&InlineKeyboardMarkup>,
     ) -> Result<Message, TgError> {
-        self.edit_text(chat_id, message_id, text, reply_markup, true, None)
+        self.edit_text(chat_id, message_id, text, reply_markup, true, Vec::new())
             .await
     }
 
@@ -366,10 +368,17 @@ impl Bot {
         message_id: i64,
         text: &str,
         reply_markup: &InlineKeyboardMarkup,
-        entity: Option<Value>,
+        entities: impl IntoIterator<Item = Value>,
     ) -> Result<(), TgError> {
         match self
-            .edit_text(chat_id, message_id, text, Some(reply_markup), false, entity)
+            .edit_text(
+                chat_id,
+                message_id,
+                text,
+                Some(reply_markup),
+                false,
+                entities.into_iter().collect(),
+            )
             .await
         {
             Ok(_) => Ok(()),
@@ -385,7 +394,7 @@ impl Bot {
         text: &str,
         reply_markup: Option<&InlineKeyboardMarkup>,
         html: bool,
-        entity: Option<Value>,
+        entities: Vec<Value>,
     ) -> Result<Message, TgError> {
         let mut body = json!({
             "chat_id": chat_id,
@@ -395,13 +404,51 @@ impl Bot {
         });
         if html {
             body["parse_mode"] = json!("HTML");
-        } else if let Some(entity) = entity {
-            body["entities"] = Value::Array(vec![entity]);
+        } else if !entities.is_empty() {
+            body["entities"] = Value::Array(entities);
         }
         if let Some(markup) = reply_markup {
             body["reply_markup"] = json!(markup);
         }
-        self.call("editMessageText", body).await
+        self.submit_text("editMessageText", body).await
+    }
+
+    /// Telegram may reject an ID mention outside the user's chat. Preserve the
+    /// keyboard and ordinary links, and never retry an ambiguous delivery.
+    async fn submit_text(&self, method: &str, mut body: Value) -> Result<Message, TgError> {
+        let id_link = |entity: &Value| {
+            entity["type"] == "text_link"
+                && entity["url"]
+                    .as_str()
+                    .is_some_and(|url| url.starts_with("tg://user?id="))
+        };
+        if !body["entities"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(id_link))
+        {
+            return self.call(method, body).await;
+        }
+        match self.call(method, body.clone()).await {
+            Err(error) if error.code == 400 && error.migrate_to_chat_id.is_none() && error.retry_after.is_none() => {
+                let description = error.description.trim().to_ascii_lowercase().replace('_', " ");
+                let reason = description.strip_prefix("bad request: ").unwrap_or(&description);
+                if !matches!(
+                    reason,
+                    "user not found" | "user missing" | "user id invalid" | "entity mention user invalid"
+                ) && !reason.starts_with("can't parse entities")
+                    && !reason.starts_with("cannot parse entities")
+                {
+                    return Err(error);
+                }
+                let links = body["entities"].as_array_mut().expect("checked card entities");
+                links.retain(|entity| !id_link(entity));
+                if links.is_empty() {
+                    body.as_object_mut().expect("text request").remove("entities");
+                }
+                self.call(method, body).await
+            }
+            result => result,
+        }
     }
 
     pub async fn delete_message(&self, chat_id: i64, message_id: i64) -> Result<bool, TgError> {
@@ -669,6 +716,87 @@ impl Bot {
             json!({"offset": offset, "timeout": timeout, "allowed_updates": update::ALLOWED_UPDATES}),
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod card_entity_tests {
+    use super::testing::FakeTelegram;
+    use super::*;
+
+    fn links() -> Vec<Value> {
+        vec![
+            json!({"type":"text_link","offset":0,"length":1,"url":"https://t.me/example_group"}),
+            json!({"type":"text_link","offset":2,"length":1,"url":"tg://user?id=42"}),
+            json!({"type":"text_link","offset":4,"length":1,"url":"https://t.me/example_user?profile"}),
+        ]
+    }
+
+    #[tokio::test]
+    async fn rejected_mentions_drop_only_id_links_on_send_and_edit() {
+        let api = Arc::new(FakeTelegram::default());
+        let bot = Bot::new(api.clone(), 1, "test");
+        let markup = InlineKeyboardMarkup::default();
+        api.push_result("sendMessage", Err(TgError::new(400, "Bad Request: USER_MISSING")));
+        bot.send_plain_card(
+            -100111,
+            "G A B",
+            SendMessageOptions {
+                reply_markup: Some(&markup),
+                ..Default::default()
+            },
+            links(),
+            false,
+        )
+        .await
+        .unwrap();
+        api.push_result(
+            "editMessageText",
+            Err(TgError::new(400, "Bad Request: can't parse entities: invalid mention")),
+        );
+        bot.edit_plain_card(-100111, 1, "G A B", &markup, links())
+            .await
+            .unwrap();
+        let calls = api.calls();
+        assert_eq!(calls.len(), 4);
+        for pair in calls.as_chunks::<2>().0 {
+            assert_eq!(pair[0].0, pair[1].0);
+            assert_eq!(pair[0].1["entities"], json!(links()));
+            let mut expected = pair[0].1.clone();
+            expected["entities"].as_array_mut().unwrap().remove(1);
+            assert_eq!(pair[1].1, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn preserve_single_entity_and_never_retry_uncertain_or_unrelated_errors() {
+        let api = Arc::new(FakeTelegram::default());
+        let bot = Bot::new(api.clone(), 1, "test");
+        let group = links().remove(0);
+        bot.send_plain_card(-100111, "G", SendMessageOptions::default(), Some(group.clone()), false)
+            .await
+            .unwrap();
+        assert_eq!(api.calls()[0].1["entities"], json!([group]));
+        for (code, reason) in [
+            (0, "timeout"),
+            (503, "user missing"),
+            (400, "chat not found"),
+            (429, "user not found"),
+        ] {
+            api.push_result("sendMessage", Err(TgError::new(code, reason)));
+            assert!(
+                bot.send_plain_card(-100111, "G A B", SendMessageOptions::default(), links(), false)
+                    .await
+                    .is_err()
+            );
+        }
+        api.push_result("sendMessage", Err(TgError::new(400, "can't parse entities")));
+        assert!(
+            bot.send_plain_card(-100111, "G", SendMessageOptions::default(), Some(group), false)
+                .await
+                .is_err()
+        );
+        assert_eq!(api.calls().len(), 6);
     }
 }
 

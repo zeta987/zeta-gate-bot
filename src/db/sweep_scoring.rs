@@ -134,7 +134,7 @@ ORDER BY m.user_id";
 
 // A finalized not-ad review retains its decision time only if it produced a negative example.
 // Treat a finalized clearance with unknown timing as applicable to an in-flight sweep.
-const CLEARANCE: &str = "
+pub(super) const CLEARANCE: &str = "
 SELECT EXISTS (
     SELECT 1 FROM learner_reviews r WHERE r.chat_id=?1 AND r.user_id=?2 AND r.state='not_ad'
       AND coalesce((

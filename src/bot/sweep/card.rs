@@ -1,5 +1,7 @@
+use serde_json::{Value, json};
+
 use crate::bot::card_identity::clean_name;
-use crate::bot::texts::CardIdentity;
+use crate::bot::texts;
 use crate::db::sweep_scoring::{
     SWEEP_BIO_DEST, SWEEP_CHANNEL_DEST, SWEEP_CONFIRMED_DEST, SWEEP_NAME_LATIN, SWEEP_NAME_STYLED,
     SWEEP_REPEAT_REJECTION, SWEEP_SHARED_AVATAR,
@@ -45,8 +47,27 @@ pub(super) fn parse(data: &str) -> Option<(i64, i64, bool, SweepChoice)> {
     Some((id, version, nominated, choice))
 }
 
-pub(super) fn render(batch: &SweepBatch, source: &str) -> (String, InlineKeyboardMarkup) {
+pub(super) fn profile_username(raw: Option<&str>) -> Option<&str> {
+    raw.filter(|name| {
+        (4..=32).contains(&name.len())
+            && name.as_bytes()[0].is_ascii_alphabetic()
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    })
+}
+
+pub(super) fn render(
+    batch: &SweepBatch,
+    source: &str,
+    group_username: Option<&str>,
+    interactive_at: Option<i64>,
+) -> (String, InlineKeyboardMarkup, Vec<Value>) {
     let mut text = format!("成員巡查 #{}\n來源群組 {source}\n", batch.id);
+    let mut entities: Vec<_> = texts::group_link_entity(&text, batch.source_chat_id, group_username, None)
+        .into_iter()
+        .collect();
+    // Status copies outlive the mutable card and cannot be refreshed when a username changes.
+    let live = batch.state == SweepState::Open
+        && interactive_at.is_some_and(|now| (batch.created_at..batch.expires_at).contains(&now));
     // Older workers reject the extra field instead of treating this as an ordinary sweep.
     let marker = if batch.nominated() { ":n" } else { "" };
     let prefix = format!("sw:{}:{}{marker}", batch.id, batch.version);
@@ -64,7 +85,7 @@ pub(super) fn render(batch: &SweepBatch, source: &str) -> (String, InlineKeyboar
         .count();
     if batch.state == SweepState::Open {
         text.push_str(&format!(
-            "已選 {selected} 位。移出維持 60 秒，封鎖會持續到管理員解除。\n"
+            "點姓名可查看檔案，請核對數字 ID。\n已選 {selected} 位。移出維持 60 秒，封鎖會持續到管理員解除。\n"
         ));
     }
     for (index, entry) in batch.entries.iter().enumerate() {
@@ -73,11 +94,25 @@ pub(super) fn render(batch: &SweepBatch, source: &str) -> (String, InlineKeyboar
             .chars()
             .take(36)
             .collect();
-        let label = if name.is_empty() {
-            CardIdentity::new(batch.source_chat_id, "", candidate.user_id, "").user_plain()
-        } else {
-            format!("{name}（{}）", candidate.user_id)
-        };
+        let display = if name.is_empty() { "未知成員" } else { &name };
+        let number = candidate
+            .nomination
+            .map_or_else(|| (index + 1).to_string(), |(tier, ordinal)| format!("{tier}{ordinal}"));
+        text.push_str(&format!("\n{number}. "));
+        if candidate.user_id > 0 {
+            let url = match profile_username(candidate.username.as_deref()) {
+                Some(handle) if live && entry.result.is_none() => format!("https://t.me/{handle}?profile"),
+                _ => format!("tg://user?id={}", candidate.user_id),
+            };
+            entities.push(json!({
+                "type":"text_link",
+                "offset":text.encode_utf16().count(),
+                "length":display.encode_utf16().count(),
+                "url":url,
+            }));
+        }
+        let label = format!("{display}（{}）", candidate.user_id);
+        text.push_str(&label);
         let reasons: Vec<_> = [
             (SWEEP_NAME_LATIN, "拉丁文字名稱"),
             (SWEEP_NAME_STYLED, "特殊字體名稱"),
@@ -101,21 +136,17 @@ pub(super) fn render(batch: &SweepBatch, source: &str) -> (String, InlineKeyboar
             None if entry.selected => "已勾選",
             None => "待審",
         };
-        let number = if let Some((tier, ordinal)) = candidate.nomination {
-            let number = format!("{tier}{ordinal}");
-            text.push_str(&format!("\n{number}. {label} · {status}"));
-            number
+        if candidate.nomination.is_some() {
+            text.push_str(&format!(" · {status}"));
         } else {
-            let number = (index + 1).to_string();
             text.push_str(&format!(
-                "\n{number}. {label} · {} 分 · {}\n{}",
+                " · {} 分 · {}\n{}",
                 candidate.score,
                 status,
                 reasons.join("、")
             ));
-            number
-        };
-        if batch.state == SweepState::Open && entry.result.is_none() {
+        }
+        if live && entry.result.is_none() {
             let name = if name.is_empty() { &label } else { &name };
             keyboard.push(vec![callback_button(
                 format!("{} {number}. {name}", if entry.selected { "☑" } else { "☐" }),
@@ -123,7 +154,7 @@ pub(super) fn render(batch: &SweepBatch, source: &str) -> (String, InlineKeyboar
             )]);
         }
     }
-    if batch.state == SweepState::Open {
+    if live {
         keyboard.push(vec![
             callback_button("全選", format!("{prefix}:all")),
             callback_button("略過", format!("{prefix}:skip")),
@@ -140,6 +171,7 @@ pub(super) fn render(batch: &SweepBatch, source: &str) -> (String, InlineKeyboar
         InlineKeyboardMarkup {
             inline_keyboard: keyboard,
         },
+        entities,
     )
 }
 
@@ -148,9 +180,17 @@ mod tests {
     use super::*;
     use crate::db::sweep_state::{SweepCandidate, SweepEntry};
 
-    #[test]
-    fn candidate_names_are_single_line_and_defanged_in_text_and_buttons() {
-        let mut batch = SweepBatch {
+    fn entity_text<'a>(text: &'a str, entity: &Value) -> &'a str {
+        crate::tg::extract::utf16_slice(
+            text,
+            entity["offset"].as_u64().unwrap() as usize,
+            entity["length"].as_u64().unwrap() as usize,
+        )
+        .unwrap()
+    }
+
+    fn batch() -> SweepBatch {
+        SweepBatch {
             id: 1,
             source_chat_id: -100123,
             actor_id: 9,
@@ -164,6 +204,7 @@ mod tests {
                 candidate: SweepCandidate {
                     user_id: 42,
                     name: String::new(),
+                    username: None,
                     joined_at: None,
                     generation: 1,
                     score: 1,
@@ -174,7 +215,12 @@ mod tests {
                 attempted: false,
                 result: None,
             }],
-        };
+        }
+    }
+
+    #[test]
+    fn candidate_names_are_single_line_and_defanged_in_text_and_buttons() {
+        let mut batch = batch();
         for (raw, body_name, button_name) in [
             (
                 "Alice\u{2028}\u{202e}@test\u{2066} https://example.org",
@@ -189,10 +235,68 @@ mod tests {
             ("\u{2067}\u{2028}", "未知成員（42）", "未知成員（42）"),
         ] {
             batch.entries[0].candidate.name = raw.to_owned();
-            let (text, keyboard) = render(&batch, "Example Group（-100123）");
+            let (text, keyboard, entities) = render(&batch, "Example Group（-100123）", None, Some(1));
             assert!(text.contains(&format!("\n1. {body_name} · 1 分 · 待審\n")));
             assert_eq!(keyboard.inline_keyboard[0][0].text, format!("☐ 1. {button_name}"));
+            assert_eq!(entities[1]["url"], "tg://user?id=42");
+            assert_eq!(
+                entity_text(&text, &entities[1]),
+                body_name.strip_suffix("（42）").unwrap()
+            );
         }
+    }
+
+    #[test]
+    fn repeated_names_and_astral_characters_keep_distinct_utf16_spans() {
+        let mut batch = batch();
+        batch.entries[0].candidate.name = "🦉 Alice".into();
+        batch.entries[0].candidate.username = Some("Example_User".into());
+        let mut other = batch.entries[0].clone();
+        other.candidate.user_id = 43;
+        other.candidate.username = Some("invalid?start=example".into());
+        batch.entries.push(other);
+        let source = "🦉 Alice（-100123）";
+        let (text, keyboard, entities) = render(&batch, source, Some("example_group"), Some(1));
+        assert_eq!(entities.len(), 3);
+        assert_eq!(entities[0]["url"], "https://t.me/example_group");
+        assert_eq!(entities[1]["url"], "https://t.me/Example_User?profile");
+        assert_eq!(entities[2]["url"], "tg://user?id=43");
+        assert_eq!(json!(keyboard.inline_keyboard[0][0])["callback_data"], "sw:1:0:t0,1");
+        for (index, entity) in entities.iter().enumerate() {
+            assert_eq!(entity["type"], "text_link");
+            assert_eq!(entity_text(&text, entity), "🦉 Alice");
+            if index > 0 {
+                assert!(entity["offset"].as_u64() > entities[index - 1]["offset"].as_u64());
+            }
+        }
+        let (_, keys, expired) = render(&batch, source, None, Some(batch.expires_at));
+        assert!(keys.inline_keyboard.is_empty());
+        assert_eq!(expired[1]["url"], "tg://user?id=42");
+        batch.state = SweepState::Skipped;
+        let (_, _, closed) = render(&batch, source, None, Some(1));
+        assert_eq!(closed[1]["url"], "tg://user?id=42");
+    }
+
+    #[test]
+    fn malformed_profile_names_never_become_links() {
+        for invalid in [
+            "",
+            "@alice",
+            "a/bcd",
+            "a?bcd",
+            "alice#fragment",
+            "a.bcd",
+            "1alice",
+            "Alice\n",
+            "alice\u{202e}",
+        ] {
+            assert_eq!(profile_username(Some(invalid)), None);
+        }
+        let mut batch = batch();
+        batch.entries[0].candidate.user_id = -42;
+        batch.entries[0].candidate.username = Some("example_user".into());
+        let (_, _, entities) = render(&batch, "Example Group（-100123）", None, Some(1));
+        assert_eq!(entities.len(), 1);
     }
 
     #[test]

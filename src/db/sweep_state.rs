@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS member_sweep_entries (
     position INTEGER NOT NULL CHECK (position BETWEEN 0 AND 11),
     user_id INTEGER NOT NULL,
     name TEXT NOT NULL CHECK (length(name) <= 64),
+    username TEXT,
     joined_at INTEGER,
     generation INTEGER NOT NULL,
     score INTEGER NOT NULL CHECK (score BETWEEN 0 AND 255),
@@ -81,6 +82,8 @@ END;
 pub(crate) struct SweepCandidate {
     pub user_id: i64,
     pub name: String,
+    /// Navigation only. An action always targets user_id and the captured membership generation.
+    pub username: Option<String>,
     pub joined_at: Option<i64>,
     pub generation: i64,
     pub score: u8,
@@ -248,10 +251,19 @@ enum SweepDecision {
 }
 
 pub(super) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute_batch(SCHEMA)
+    conn.execute_batch(SCHEMA)?;
+    if !super::migrate::has_column(conn, "member_sweep_entries", "username")? {
+        conn.execute_batch("ALTER TABLE member_sweep_entries ADD COLUMN username TEXT;")?;
+    }
+    Ok(())
 }
 
 pub(super) fn prune(conn: &Connection, now: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE member_sweep_entries SET username=NULL WHERE username IS NOT NULL
+         AND sweep_id IN (SELECT id FROM member_sweeps WHERE expires_at<=?)",
+        [now],
+    )?;
     conn.execute(
         "DELETE FROM member_sweeps WHERE expires_at<=?",
         [now.saturating_sub(SWEEP_RETENTION)],
@@ -299,7 +311,7 @@ fn batch_from_row(row: &Row<'_>) -> rusqlite::Result<SweepBatch> {
 
 fn load_entries(conn: &Connection, id: i64) -> rusqlite::Result<Vec<SweepEntry>> {
     conn.prepare(
-        "SELECT user_id,name,joined_at,generation,score,reasons,selected,attempted,result,tier,ordinal
+        "SELECT user_id,name,joined_at,generation,score,reasons,selected,attempted,result,tier,ordinal,username
          FROM member_sweep_entries LEFT JOIN member_sweep_nominations USING(sweep_id,user_id)
          WHERE sweep_id=? ORDER BY position",
     )?
@@ -309,6 +321,7 @@ fn load_entries(conn: &Connection, id: i64) -> rusqlite::Result<Vec<SweepEntry>>
             candidate: SweepCandidate {
                 user_id: row.get(0)?,
                 name: row.get(1)?,
+                username: row.get(11)?,
                 joined_at: row.get(2)?,
                 generation: row.get(3)?,
                 score: row.get(4)?,
@@ -429,10 +442,10 @@ impl Db {
                     candidate.generation = generation;
                 }
                 let inserted = tx.execute(
-                    "INSERT INTO member_sweep_entries (sweep_id,position,user_id,name,joined_at,generation,score,reasons)
-                     SELECT ?1,?2,?3,?4,?5,?6,?7,?8 FROM members m
+                    "INSERT INTO member_sweep_entries (sweep_id,position,user_id,name,joined_at,generation,score,reasons,username)
+                     SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9 FROM members m
                      LEFT JOIN member_sweep_generations g ON g.chat_id=m.chat_id AND g.user_id=m.user_id
-                     WHERE m.chat_id=?9 AND m.user_id=?3 AND m.source IS NOT 'left'
+                     WHERE m.chat_id=?10 AND m.user_id=?3 AND m.source IS NOT 'left'
                        AND m.joined_at IS ?5 AND COALESCE(g.generation,0)=?6",
                     params![
                         batch.id,
@@ -443,6 +456,7 @@ impl Db {
                         candidate.generation,
                         candidate.score,
                         candidate.reasons,
+                        candidate.username,
                         new.source_chat_id
                     ],
                 )?;
@@ -612,6 +626,15 @@ impl Db {
                 if updated != 1 {
                     return Ok(None);
                 }
+                if batch.state != SweepState::Open {
+                    tx.execute(
+                        "UPDATE member_sweep_entries SET username=NULL WHERE sweep_id=? AND username IS NOT NULL",
+                        [batch.id],
+                    )?;
+                    for entry in &mut batch.entries {
+                        entry.candidate.username = None;
+                    }
+                }
                 batch.version += 1;
             }
             tx.commit()?;
@@ -693,6 +716,7 @@ mod tests {
         SweepCandidate {
             user_id,
             name: format!("User {user_id}"),
+            username: None,
             joined_at: Some(NOW),
             generation,
             score: 30,
@@ -715,6 +739,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn usernames_survive_selection_only_until_close_or_expiry() {
+        for expire in [false, true] {
+            let db = Db::open(":memory:").await.unwrap();
+            db.record_join(GROUP, 1, NOW, "join", None, "Alice").await.unwrap();
+            let mut person = candidate(1, 0);
+            person.username = Some("example_user".into());
+            let batch = create_with_candidates(&db, vec![person]).await;
+            db.anchor_sweep(batch.id, CARD_CHAT, CARD_MESSAGE, NOW).await.unwrap();
+            let selected = db
+                .select_sweep(callback(&batch), SweepSelection::All, NOW)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(selected.entries[0].candidate.username.as_deref(), Some("example_user"));
+            if expire {
+                db.call(|conn| prune(conn, NOW + SWEEP_TTL)).await.unwrap();
+            } else {
+                let closed = db.skip_sweep(callback(&selected), NOW).await.unwrap().unwrap();
+                assert!(closed.entries[0].candidate.username.is_none());
+            }
+            let status = db.sweep_status(batch.id, ACTOR, CARD_CHAT).await.unwrap().unwrap();
+            assert!(status.entries[0].candidate.username.is_none());
+            assert_eq!(status.entries[0].candidate.user_id, 1);
+        }
+    }
+
+    #[test]
+    fn older_sweep_cards_migrate_without_guessing_profile_names() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(&SCHEMA.replace("    username TEXT,", "")).unwrap();
+        conn.execute_batch(
+            "INSERT INTO member_sweeps(id,source_chat_id,actor_id,card_chat_id,created_at,expires_at) VALUES(1,-101,8,-102,1,901);
+             INSERT INTO member_sweep_entries(sweep_id,position,user_id,name,generation,score,reasons)
+             VALUES(1,0,42,'@example_user',0,4,1);",
+        ).unwrap();
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap();
+        let old = load_entries(&conn, 1).unwrap();
+        assert_eq!(old[0].candidate.name, "@example_user");
+        assert!(old[0].candidate.username.is_none());
+    }
+
+    #[tokio::test]
     async fn nominations_reject_cross_connection_observation_and_same_second_rejoin() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("sweep.db");
@@ -731,6 +798,7 @@ mod tests {
                 .map(|(number, user_id)| SweepCandidate {
                     user_id,
                     name: "Alice".into(),
+                    username: None,
                     joined_at: None,
                     generation: 0,
                     score: 0,

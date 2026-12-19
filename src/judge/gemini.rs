@@ -15,6 +15,7 @@ use super::provider::{Answer, AuthHeader, BoxFuture, Failure, Provider, post_jso
 
 pub const NAME: &str = "gemini";
 pub const MODEL: &str = "gemini-decision-2";
+pub(super) const PROMPT_VERSION: &str = "v2-2026-12-04-no-spam-level";
 pub const BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
 
 pub(super) const SUPPLEMENT_VERSION: &str = "supplement-v2";
@@ -175,7 +176,7 @@ impl Provider for Gemini {
     }
 
     fn prompt_version(&self) -> &'static str {
-        "v2-2026-12-04-no-spam-level"
+        PROMPT_VERSION
     }
 
     fn call<'a>(&'a self, evidence: &'a Evidence) -> BoxFuture<'a, Result<Answer, Failure>> {

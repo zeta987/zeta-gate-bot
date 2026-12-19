@@ -60,7 +60,7 @@ fn emoji_hash(key: &[u8], pool: &str, id: &str) -> String {
     hashed(key, b"status-emoji-v1", &format!("{pool}:{id}"))
 }
 
-fn account_hash(key: &[u8], pool: &str, user: i64) -> String {
+pub(super) fn account_hash(key: &[u8], pool: &str, user: i64) -> String {
     hashed(key, b"status-account-v1", &format!("{pool}:{user}"))
 }
 

@@ -44,10 +44,9 @@ impl Dispatcher {
             return Ok(());
         }
         let (source, username) = texts::CardIdentity::resolve_chat(&self.db, &self.bot, batch.source_chat_id).await;
-        let (body, _) = card::render(&batch, &source);
-        let entity = texts::group_link_entity(&body, batch.source_chat_id, username.as_deref(), None);
+        let (body, _, entities) = card::render(&batch, &source, username.as_deref(), None);
         self.bot
-            .send_plain_card(chat, &body, SendMessageOptions::default(), entity, false)
+            .send_plain_card(chat, &body, SendMessageOptions::default(), entities, false)
             .await?;
         Ok(())
     }
@@ -141,6 +140,7 @@ impl Dispatcher {
                 candidates.push(SweepCandidate {
                     user_id: user,
                     name: super::targets::full_name(&member.user),
+                    username: card::profile_username(member.user.username.as_deref()).map(str::to_owned),
                     joined_at: row.joined_at,
                     generation: row.generation,
                     score: score.score,
@@ -173,8 +173,8 @@ impl Dispatcher {
                     .await?;
             } else {
                 let (source, username) = texts::CardIdentity::resolve_chat(&self.db, &self.bot, chat).await;
-                let (body, markup) = card::render(&batch, &source);
-                let entity = texts::group_link_entity(&body, chat, username.as_deref(), None);
+                let (body, markup, entities) =
+                    card::render(&batch, &source, username.as_deref(), Some(self.clock.unix_seconds()));
                 let sent = self
                     .bot
                     .send_plain_card(
@@ -184,7 +184,7 @@ impl Dispatcher {
                             reply_markup: Some(&markup),
                             ..Default::default()
                         },
-                        entity,
+                        entities,
                         false,
                     )
                     .await?;
@@ -397,10 +397,9 @@ impl Dispatcher {
 
     async fn render_sweep(&self, batch: &SweepBatch, source: &str, username: Option<&str>) -> HandlerResult {
         if let Some(id) = batch.card_message_id {
-            let (body, markup) = card::render(batch, source);
-            let entity = texts::group_link_entity(&body, batch.source_chat_id, username, None);
+            let (body, markup, entities) = card::render(batch, source, username, Some(self.clock.unix_seconds()));
             self.bot
-                .edit_plain_card(batch.card_chat_id, id, &body, &markup, entity)
+                .edit_plain_card(batch.card_chat_id, id, &body, &markup, entities)
                 .await?;
         }
         Ok(())

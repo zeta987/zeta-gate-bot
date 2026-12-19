@@ -22,5 +22,6 @@ mod unban_owner;
 pub use dispatch::Dispatcher;
 pub use join::missing_rights;
 pub(crate) use join_rule_actions::append_join_rule_buttons;
+pub(crate) use kick_judge::rotated_bio_sample;
 pub(crate) use learner::learner_digest_markup;
 pub(crate) use learner_review::flush_learner_reviews;

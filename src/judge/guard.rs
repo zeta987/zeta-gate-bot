@@ -69,6 +69,31 @@ impl Prepared {
     }
 }
 
+/// Reproduce a Gemini profile key without creating a provider or reserving a
+/// call. Only the same redacted subject as the live assessment reaches the key.
+pub(crate) fn cached_profile_key(prepared: &crate::spam::Prepared, context: &KickContext) -> Option<String> {
+    if !context.is_bio || prepared.carrier.is_some() || prepared.original.trim().is_empty() {
+        return None;
+    }
+    let input = JudgeInput {
+        text: crate::spam::profile_offer::redact_kick_bio(prepared),
+        ..Default::default()
+    };
+    let (_, material) = Guard::kick_request(
+        &input,
+        context,
+        None,
+        gemini::NAME,
+        gemini::MODEL,
+        gemini::PROMPT_VERSION,
+    )?;
+    Some(exact_key(&material))
+}
+
+fn exact_key(material: &[u8]) -> String {
+    hex::encode(Sha256::digest(material))
+}
+
 type Assessment = OnceCell<Result<Answer, Failure>>;
 
 /// One provider with its cuts, breaker, cache and budget.
@@ -129,6 +154,26 @@ impl Guard {
         context: &KickContext,
         media: Option<(&'static str, &[u8])>,
     ) -> Option<Result<Answer, Failure>> {
+        let (sample, key) = Self::kick_request(
+            input,
+            context,
+            media,
+            self.name(),
+            self.provider.model(),
+            self.provider.prompt_version(),
+        )?;
+        let call = self.provider.call_kick(&sample, media)?;
+        Some(self.assess_exact(key, call).await)
+    }
+
+    fn kick_request(
+        input: &JudgeInput,
+        context: &KickContext,
+        media: Option<(&'static str, &[u8])>,
+        provider: &str,
+        model: &str,
+        prompt_version: &str,
+    ) -> Option<(String, Vec<u8>)> {
         const FEATURES: [&str; 6] = [
             "display_name_commercial",
             "username_commercial",
@@ -145,7 +190,7 @@ impl Guard {
                 || bio.contains(['@', '/', ':', '.'])
                 || bio.chars().any(char::is_numeric)
         };
-        if self.name() != gemini::NAME
+        if provider != gemini::NAME
             || context.scope.trim().is_empty()
             || context.account_features.len() > FEATURES.len()
             || context
@@ -181,19 +226,18 @@ impl Guard {
         if sample.len() > 64 * 1024 {
             return None;
         }
-        let call = self.provider.call_kick(&sample, media)?;
         let key = serde_json::to_vec(&(
             gemini::KICK_VERSION,
-            self.name(),
-            self.provider.model(),
-            self.provider.prompt_version(),
+            provider,
+            model,
+            prompt_version,
             gemini::SUPPLEMENT_VERSION,
             &context.scope,
             &sample,
             media.map(|(mime, bytes)| (mime, hex::encode(Sha256::digest(bytes)))),
         ))
         .expect("serialising kick cache material cannot fail");
-        Some(self.assess_exact(key, call).await)
+        Some((sample, key))
     }
 
     pub(super) async fn assess_teaching(
@@ -270,7 +314,7 @@ impl Guard {
         material: Vec<u8>,
         call: BoxFuture<'_, Result<Answer, Failure>>,
     ) -> Result<Answer, Failure> {
-        let key = hex::encode(Sha256::digest(material));
+        let key = exact_key(&material);
         let flight = {
             let mut active = self.in_flight.lock().expect("assessment map poisoned");
             active.retain(|_, cell| cell.strong_count() != 0);
@@ -460,5 +504,115 @@ impl Breaker {
             return true;
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clock::TestClock;
+    use crate::model::Authored;
+
+    fn profile(raw: &str) -> crate::spam::Prepared {
+        crate::spam::prepare(&Authored {
+            text: raw.into(),
+            ..Default::default()
+        })
+    }
+
+    #[tokio::test]
+    async fn cached_profile_key_is_the_live_gemini_key_with_no_provider_budget() {
+        let db = Db::open(":memory:").await.unwrap();
+        let guard = Guard::new(
+            Arc::new(gemini::Gemini::new(reqwest::Client::new(), "offline", "fixture").unwrap()),
+            Cuts::vendor_default(crate::config::LlmProvider::Gemini),
+            db.clone(),
+            Arc::new(TestClock::new(std::time::UNIX_EPOCH)),
+            Limits {
+                timeout: Duration::from_secs(1),
+                daily_calls: 0,
+            },
+        );
+        let context = KickContext {
+            scope: "synthetic-scope".into(),
+            is_bio: true,
+            account_features: vec!["has_username", "premium"],
+            owner_copy_match: true,
+            ..Default::default()
+        };
+        let prepared = profile("Alice 代開 VIP 會員 @example_shop");
+        let key = cached_profile_key(&prepared, &context).unwrap();
+        assert_eq!(key.len(), 64);
+        assert_eq!(
+            Some(key.clone()),
+            cached_profile_key(&profile("Bob 代開 VIP 會員 @example_store"), &context)
+        );
+        db.judge_cache_put(vec![key], gemini::NAME, CachedVerdict { spam: true, p: 0.93 }, 0, 60)
+            .await
+            .unwrap();
+        let input = JudgeInput {
+            text: "代开 vip 会员 [Telegram contact]".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            guard.assess_kick(&input, &context, None).await,
+            Some(Ok(Answer::Spam(0.93)))
+        );
+        for changed in [
+            KickContext {
+                scope: "different".into(),
+                ..context.clone()
+            },
+            KickContext {
+                owner_copy_match: false,
+                ..context.clone()
+            },
+            KickContext {
+                account_features: vec!["premium"],
+                ..context.clone()
+            },
+        ] {
+            let missing = cached_profile_key(&prepared, &changed).unwrap();
+            assert!(db.judge_cache_get(missing, 0, false).await.unwrap().is_none());
+            assert_eq!(
+                guard.assess_kick(&input, &changed, None).await,
+                Some(Err(Failure::Budget))
+            );
+        }
+        assert!(db.judge_usage(0).await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn cached_profile_key_rejects_other_subjects_and_invalid_context() {
+        let profile_only = KickContext {
+            scope: "local".into(),
+            is_bio: true,
+            ..Default::default()
+        };
+        let prepared = profile("出售會員");
+        for invalid in [
+            KickContext {
+                is_bio: false,
+                ..profile_only.clone()
+            },
+            KickContext {
+                scope: String::new(),
+                ..profile_only.clone()
+            },
+            KickContext {
+                account_features: vec!["unknown"],
+                ..profile_only.clone()
+            },
+            KickContext {
+                redacted_bio: Some("@example_shop".into()),
+                ..profile_only.clone()
+            },
+        ] {
+            assert!(cached_profile_key(&prepared, &invalid).is_none());
+        }
+        assert!(cached_profile_key(&profile(" "), &profile_only).is_none());
+        let mut carrier = prepared;
+        carrier.carrier = Some("contact".into());
+        assert!(cached_profile_key(&carrier, &profile_only).is_none());
     }
 }

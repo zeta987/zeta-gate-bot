@@ -718,7 +718,8 @@ pub(super) fn admin_help(review_group: bool, teaching: bool, learner: bool, auto
              | 條件 | 收錄方式 |\n| --- | --- |\n\
              | 達 98% 及刪文門檻 | 本機證據充分才列入兩份清單 |\n\
              | 達 85% | 明確推銷並導流 |\n\
-             | 達 60% | 推銷文案與群主樣本相似度達 90%，導流相同 |\n\n\
+             | 達 60% | 相似度達 90% 且導流相同 |\n\
+             | 達 60% 且換網址 | 群主文案模板完全相同、有商業證據，只進教學清單 |\n\n\
              低於 98% 須達送審門檻，只收完整素材供送審。洗板不單獨收錄，表情另計。\n\n\
              已見正常初版，1 至 60 秒內改成廣告並獲確認，日後相似命中只提示 Gemini。原群解封只撤回該帳號的自動紀錄。\n\n</details>",
         );
@@ -790,7 +791,16 @@ fn admin_help_fits_one_message_and_lists_only_available_features() {
         }
         assert_eq!(text.contains("/raid"), review_group);
         assert_eq!(text.contains("/unban 群組ID"), review_group);
-        for signal in ["踢人後自動學習", "48 小時", "98%", "85%", "60%", "90%", "1 至 60 秒"] {
+        for signal in [
+            "踢人後自動學習",
+            "48 小時",
+            "98%",
+            "85%",
+            "60%",
+            "90%",
+            "換網址",
+            "1 至 60 秒",
+        ] {
             assert_eq!(text.contains(signal), auto_teaching, "{signal} flags={flags}");
         }
         assert!(text.contains("永久封鎖") && text.contains("負號") && text.contains("封鎖權限"));
@@ -2301,6 +2311,7 @@ mod tests {
             created_at: 100,
             command_id: 0,
             rapid_edit: false,
+            copy_source: false,
         };
         let text = teaching_list(Mode::Teach, &scope, &[sample], 1, 101);
         assert!(text.contains("踢出後自動收錄"));

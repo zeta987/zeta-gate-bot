@@ -254,4 +254,10 @@ a 24-hour exemption from all join rules in that group. A verification pass contr
 
 From the configured private admin chat, a source-group moderator can run `/sweep <group-id>`. Each page checks up to 12 members already observed by the bot. The card lists the evidence behind each score. Name and verification signals only supplement confirmed profile destinations or qualifying avatar matches. The next-page command includes its cursor.
 
+On ordinary sweeps and [A/B nomination cards](moderation.md#host-maintenance-and-manual-nominations),
+tap a name to open the profile. Telegram link offsets and lengths use UTF-16, so emoji in a name stay
+within the link. Open cards use a valid username when available. Otherwise the link uses the numeric ID.
+Use the buttons to select members. Selection alone changes no permissions. Actions target the recorded
+numeric ID. Check it before acting, since usernames can change.
+
 Cards start with an empty selection and expire after 15 minutes. The initiating moderator can select individuals or the entire page, then choose Kick for a 60-second removal from a verified supergroup or Ban for an indefinite ban. Telegram can also remove the user's messages when it bans them from a supergroup. The bot checks authority, membership and protection again before each action. Use `/sweepstatus <number>` to inspect saved per-user results, including any uncertain response after a restart.

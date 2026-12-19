@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::*;
-use crate::judge::{JudgeInput, JudgeOutcome, KickContext};
+use crate::judge::{JudgeInput, JudgeOutcome};
 use crate::model::{Authored, TextEntity};
 use crate::teaching::Scope;
 use crate::{judge, moderation, spam, teaching};
@@ -62,6 +62,14 @@ enum Request {
         card: i64,
         bio: String,
     },
+    ProfileTeach {
+        chat: i64,
+        card: i64,
+        bio: String,
+        owner_sample: i64,
+        #[serde(default)]
+        apply: bool,
+    },
     Nominate {
         actor: i64,
         chat: i64,
@@ -102,8 +110,8 @@ pub async fn maintain() -> Result<(), Error> {
             if !settings.llm_bio_enabled_for(chat) || !crate::kick_history::enabled(&settings, chat) {
                 return Err(invalid("profile assessment disabled"));
             }
-            let features = db
-                .confirmed_review_features(chat, scope.admin, card, bio.clone())
+            let review = db
+                .confirmed_review(chat, scope.admin, card, bio.clone())
                 .await?
                 .ok_or_else(|| invalid("unverified or superseded profile"))?;
             let prepared = spam::prepare(&crate::model::Authored {
@@ -115,13 +123,7 @@ pub async fn maintain() -> Result<(), Error> {
                 .registry_snapshot(chat, &prepared, moderation::allowlist(None, ""), now, None)
                 .await?;
             let sample = teaching::bio_copy_match(&db, &settings, chat, &prepared.original, &registry, now).await;
-            let context = KickContext {
-                scope: crate::gate::verifier::digest(&format!("review-recheck:{chat}:{card}")),
-                is_bio: true,
-                owner_copy_match: sample.is_some(),
-                account_features: features,
-                ..Default::default()
-            };
+            let context = review.context(sample.is_some());
             let input = JudgeInput {
                 text: spam::profile_offer::redact_kick_bio(&prepared),
                 ..Default::default()
@@ -144,6 +146,57 @@ pub async fn maintain() -> Result<(), Error> {
                 });
             }
             result
+        }
+        Request::ProfileTeach {
+            chat,
+            card,
+            bio,
+            owner_sample,
+            apply,
+        } => {
+            if !settings.llm_bio_enabled_for(chat) || !crate::kick_history::enabled(&settings, chat) {
+                return Err(invalid("profile assessment disabled"));
+            }
+            let review = db
+                .confirmed_review(chat, scope.admin, card, bio.clone())
+                .await?
+                .ok_or_else(|| invalid("unverified or superseded profile"))?;
+            let bot = telegram_bot(&settings, http_client()?).await?;
+            let source = bot.get_chat(chat).await?;
+            let member = bot.get_chat_member(chat, review.user).await?;
+            if source.kind != "supergroup"
+                || source.id != chat
+                || member.user.id != review.user
+                || member.user.raw["is_bot"] != false
+                || member.status != "kicked"
+            {
+                return Err(invalid("no current confirmed ban"));
+            }
+            let mut allowed = moderation::allowlist(source.username.as_deref(), &bot.username);
+            for name in member.user.username.iter().map(String::as_str).chain(
+                source.raw["active_usernames"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str),
+            ) {
+                allowed.insert(name.trim_start_matches('@').to_ascii_lowercase());
+            }
+            let prepared = spam::prepare(&Authored {
+                text: bio,
+                ..Default::default()
+            });
+            let now = clock.unix_seconds();
+            let registry = db.registry_snapshot(chat, &prepared, allowed, now, None).await?;
+            let candidate = crate::bot::rotated_bio_sample(&db, &scope, &prepared.original, &registry, now)
+                .await
+                .filter(|(_, id)| *id == owner_sample)
+                .ok_or_else(|| invalid("no eligible rotated owner copy"))?;
+            let (score, stored) = review
+                .teach_cached(&db, &scope, &prepared, candidate, settings.llm_review_threshold, apply)
+                .await?
+                .ok_or_else(|| invalid("missing, stale or ineligible cached assessment"))?;
+            json!({"owner_sample":owner_sample,"p_spam":score,"apply":apply,"stored":stored})
         }
         Request::Nominate {
             actor,

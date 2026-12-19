@@ -257,19 +257,21 @@ or exhausted budget adds nothing.
 
 | Gemini score | Additional requirement | Result |
 |---|---|---|
-| At least `max(0.85, LLM_REVIEW_THRESHOLD)`, including 0.98 and above | A bio soliciting images at a stated per-image rate, with a contact route and a matching trusted owner example, without a separate qualifying sales offer | Full bio in `/teach` only |
+| At least `max(0.60, LLM_REVIEW_THRESHOLD)` | A post or bio matches a trusted owner's active text template with a changed destination. It has a real contact route and a clear offer or a request for images at a stated per-image rate. | Full text in `/teach` only, even at 0.98 or above |
+| At least `max(0.85, LLM_REVIEW_THRESHOLD)` | A per-image solicitation in a bio with the original destination, a trusted owner match and no independent sales offer | Full bio in `/teach` only, even at 0.98 or above |
 | At least `max(0.98, LLM_DELETE_THRESHOLD)` | Existing strong-evidence checks | Blacklist and teaching entries |
 | At least `max(0.85, LLM_REVIEW_THRESHOLD)` and below 0.98 | A clear commercial offer and an actual contact or order destination, verified locally | Full example only, for review |
-| At least `max(0.60, LLM_REVIEW_THRESHOLD)` and below 0.98 | Commercial evidence and a close match to a trusted owner example in the same pool | Full example only, for review |
+| At least `max(0.60, LLM_REVIEW_THRESHOLD)` and below 0.98 | Commercial evidence and a close match to a trusted owner example with the same destinations | Full example only, for review |
 | Otherwise | — | No automatic entry |
 
-The per-image rule takes priority. It requires the specific owner example to remain active. Removing it
-withdraws the dependent evidence, even if another template looks similar. The original Gemini verdict
-remains available for audit. This source contributes at most 0.979 to the effective teaching score.
+The first two rows take priority. A trusted reference is a manual blacklist entry or a manual teaching
+entry scored at least 0.98 in the same pool. A changed destination requires a new route for that template.
+The bot skips a candidate if its supporting owner example changes during assessment. Removing that specific
+example withdraws the dependent evidence. The original Gemini verdict remains available for audit, but
+the effective score from either of these sources is capped at 0.979.
 
-The ordinary 85% route works without an owner example. For the 60% route, the
-reference must be an owner blacklist entry or an owner teaching entry scored at least
-0.98. A standalone destination never qualifies. Text needs at least 15 distinct fingerprint fragments on
+The ordinary 85% route works without an owner example. For the 60% same-destination route, a standalone
+destination never qualifies. Text needs at least 15 distinct fingerprint fragments on
 each side. At least 90% of the larger set must occur in both, with the same complete set of destinations.
 Without a destination the text must also match exactly. Matching media requires identical content and caption.
 Below 98%, an attachment also needs a caption with a clear offer and a destination.
@@ -296,7 +298,7 @@ the [summary](privacy.md#profile-and-media-checks) uses a fixed vocabulary and d
 Sensitive content or a lack of usable information yields a neutral marker. Before storing any example,
 the bot still checks the original bio locally for commercial evidence and exclusions. A product label,
 invitation or link alone cannot create a sample, even with a high score. A bio with multiple contacts can
-qualify as a whole. Outside the per-image rule, a bio with an external link also needs a clear offer
+qualify as a whole. Outside the first two rows, a bio with an external link also needs a clear offer
 and an explicit referral to a destination. A strong verdict can then add the full bio fingerprint to
 both lists. The external URL never
 becomes a standalone rule. Only a strong verdict and a single unambiguous Telegram destination
@@ -332,6 +334,10 @@ one configured review pool and starts no poller. These operations have no chat c
   which can be inactive, and preserves IDs, scores and exact-match behavior.
 - `profile_score` checks a supplied bio against the recorded review and current ban before requesting a
   Gemini score. It cannot teach a sample or take action against a member.
+- `profile_teach` previews a one-time import of a qualifying changed-link bio. It checks the original
+  review, current Telegram ban, owner example and exact unexpired Gemini cache entry. It never calls
+  Gemini. Explicitly applying the import adds only a review example with the original event time.
+  A superseded case, release, rejoin or previously processed event blocks the import.
 - `nominate` sends a private review card for up to 12 ordinary members in one source group. A and B are
   manual priority labels. Nobody is preselected. Only the initiating review group owner with current
   source moderation rights can act on the bound card within **15 minutes**. The owner can skip it or

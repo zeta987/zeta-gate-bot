@@ -9,7 +9,7 @@ use tracing::Instrument;
 
 use super::Dispatcher;
 use super::kick_teaching::KickAuthor;
-use crate::db::KickJob;
+use crate::db::{Db, KickJob};
 use crate::gate::verifier::digest;
 use crate::judge::{self, JudgeInput, JudgeOutcome, KickContext};
 use crate::kick_history::{self, Item};
@@ -34,17 +34,28 @@ enum Evidence {
     PaidImageRequest,
 }
 
+impl Evidence {
+    fn supports_rotation(self) -> bool {
+        matches!(self, Self::RoutedOffer | Self::PaidImageRequest)
+    }
+}
+
 // Admission runs after assessment. Only a standalone destination requires both parsers
 // to identify exactly the same single Telegram address.
 fn profile_sample(
     authored: &Authored,
     prepared: &Prepared,
     registry: &RegistrySnapshot,
+    redacted: &str,
 ) -> Option<(Option<Authored>, Evidence)> {
     if !authored.entities.is_empty()
         || !authored.button_urls.is_empty()
         || authored.has_media
         || authored.has_rich_message
+        || matches!(redacted, "[no recognized content]" | "[sensitive content omitted]")
+        || authored.text.trim_start().starts_with('/')
+        || moderation::manual_caution(&authored.text)
+        || exempt(prepared, registry)
     {
         return None;
     }
@@ -75,6 +86,31 @@ fn profile_sample(
     ))
 }
 
+/// The backfill caller supplies the same source-specific exemptions as a live removal.
+/// Only the review-only writer may use the returned owner ID, and must recheck it.
+pub(crate) async fn rotated_bio_sample(
+    db: &Db,
+    scope: &Scope,
+    bio: &str,
+    registry: &RegistrySnapshot,
+    now: i64,
+) -> Option<(Signature, i64)> {
+    let authored = Authored {
+        text: bio.to_owned(),
+        ..Default::default()
+    };
+    let prepared = spam::prepare(&authored);
+    let redacted = spam::profile_offer::redact_kick_bio(&prepared);
+    let (_, evidence) = profile_sample(&authored, &prepared, registry, &redacted)?;
+    if !evidence.supports_rotation() {
+        return None;
+    }
+    let key = db.teaching_key(scope, now).await.ok()?;
+    let signature = Signature::build(&key, &authored, None, None)?;
+    let owner = teaching::rotated_owner(db, scope, &signature).await?;
+    Some((signature, owner))
+}
+
 fn text_evidence(prepared: &Prepared, registry: &RegistrySnapshot) -> Evidence {
     if spam::profile_offer::buyer_update(prepared) || spam::excluded_offer(prepared) {
         return Evidence::Insufficient;
@@ -85,6 +121,9 @@ fn text_evidence(prepared: &Prepared, registry: &RegistrySnapshot) -> Evidence {
     if let Some(offer) = spam::profile_offer::kick_candidate(prepared, registry) {
         if offer.independent_offer {
             return Evidence::RoutedOffer;
+        }
+        if offer.paid_image_request {
+            return Evidence::PaidImageRequest;
         }
         if offer.can_learn {
             return Evidence::Commercial;
@@ -295,25 +334,32 @@ impl Dispatcher {
                 )
             };
             let latest = || version.as_ref().is_none_or(|v| v.current());
-            // Only the matching fact leaves the process. The ID is kept for
-            // revalidation by the writer if this particular verdict needs it.
-            let owner_sample = if is_bio && let Ok(registry) = snapshot().await {
-                teaching::bio_copy_match(
-                    &self.db,
-                    &self.settings,
-                    chat.id,
-                    &authored.text,
-                    &registry,
-                    self.clock.unix_seconds(),
-                )
-                .await
+            // Both owner IDs must describe the same snapshot. A failed lookup
+            // permits redacted assessment, but cannot establish a safe write.
+            let bio_signature = if is_bio {
+                key.as_ref()
+                    .ok()
+                    .and_then(|key| Signature::build(key, authored, None, None))
+            } else {
+                None
+            };
+            let candidate = post
+                .as_ref()
+                .map(|(_, signature, _)| signature)
+                .or(bio_signature.as_ref());
+            let prior_copy = if let Some(candidate) = candidate
+                && (!is_bio || snapshot().await.is_ok_and(|registry| !exempt(&prepared, &registry)))
+            {
+                teaching::owner_copy_context(&self.db, scope, candidate).await.ok()
             } else {
                 None
             };
             let context = KickContext {
                 scope: cache_scope.clone(),
                 is_bio,
-                owner_copy_match: owner_sample.is_some(),
+                owner_copy_match: is_bio
+                    && !prepared.destinations.is_empty()
+                    && prior_copy.is_some_and(|(owner, _)| owner.is_some()),
                 redacted_bio: if is_bio { None } else { redacted_bio.clone() },
                 account_features: author.account_features.clone(),
                 reply_target: item.is_some_and(|i| i.explicit_reply),
@@ -371,28 +417,15 @@ impl Dispatcher {
                 (signature, None, evidence)
             } else {
                 // A valid opt-in bio is assessed even if it cannot supply a reusable sample.
-                if matches!(
-                    input.text.as_str(),
-                    "[no recognized content]" | "[sensitive content omitted]"
-                ) || authored.text.trim_start().starts_with('/')
-                    || moderation::manual_caution(&authored.text)
-                {
-                    skip("ineligible_bio");
-                    continue;
-                }
                 let Ok(registry) = snapshot().await else {
                     skip("registry_unavailable");
                     continue;
                 };
-                if exempt(&prepared, &registry) {
-                    skip("exempt");
-                    continue;
-                }
-                let Some((target, evidence)) = profile_sample(authored, &prepared, &registry) else {
+                let Some((target, evidence)) = profile_sample(authored, &prepared, &registry, &input.text) else {
                     skip("no_eligible_bio");
                     continue;
                 };
-                let Some(signature) = Signature::build(key, authored, None, None) else {
+                let Some(signature) = bio_signature else {
                     skip("invalid_signature");
                     continue;
                 };
@@ -417,21 +450,55 @@ impl Dispatcher {
                 skip("exempt_or_registry_unavailable");
                 continue;
             }
-            if evidence == Evidence::PaidImageRequest {
-                let Some(owner_id) = owner_sample else {
+            let Some((owner_sample, rotation)) = prior_copy else {
+                skip("owner_copy_unavailable");
+                continue;
+            };
+            let Ok(current_copy) = teaching::owner_copy_context(&self.db, scope, &signature).await else {
+                skip("owner_copy_unavailable");
+                continue;
+            };
+            if !latest() {
+                skip("superseded");
+                continue;
+            }
+            if (owner_sample, rotation) != current_copy {
+                skip("owner_copy_changed");
+                continue;
+            }
+            if rotation.is_some() && !evidence.supports_rotation() {
+                skip("weak_rotated_offer");
+                continue;
+            }
+            let copy = if let Some(owner) = rotation {
+                Some((owner, teaching::MATCH_FLOOR))
+            } else if evidence == Evidence::PaidImageRequest {
+                let Some(owner) = owner_sample.filter(|_| is_bio) else {
                     skip("no_owner_copy");
                     continue;
                 };
+                Some((owner, teaching::INDEPENDENT_FLOOR))
+            } else {
+                None
+            };
+            if let Some((owner_id, floor)) = copy {
                 if !matches!(&verdict, JudgeOutcome::Verdict { provider, .. }
                     if provider == judge::gemini::NAME
-                        && (self.settings.llm_review_threshold.max(teaching::INDEPENDENT_FLOOR)..=1.0).contains(&p_spam))
+                        && (self.settings.llm_review_threshold.max(floor)..=1.0).contains(&p_spam))
                 {
                     skip("insufficient_verdict");
                     continue;
                 }
                 match self
                     .db
-                    .save_copy_teaching(scope, job, signature, p_spam, self.clock.unix_seconds(), owner_id)
+                    .save_copy_teaching(
+                        scope,
+                        job,
+                        signature,
+                        (p_spam, owner_id),
+                        self.clock.unix_seconds(),
+                        version,
+                    )
                     .await
                 {
                     Ok(saved) => {
@@ -445,7 +512,7 @@ impl Dispatcher {
             if !strong
                 && !matches!(&verdict, JudgeOutcome::Verdict { provider, .. }
                     if provider == judge::gemini::NAME
-                        && (self.settings.llm_review_threshold.max(0.60)..moderation::BAN_FLOOR).contains(&p_spam))
+                        && (self.settings.llm_review_threshold.max(teaching::MATCH_FLOOR)..moderation::BAN_FLOOR).contains(&p_spam))
             {
                 skip("insufficient_verdict");
                 continue;
@@ -455,44 +522,40 @@ impl Dispatcher {
             let destination = target
                 .filter(|_| strong)
                 .and_then(|target| Signature::build(key, &target, None, None));
-            for sample in std::iter::once(signature).chain(destination) {
-                if !latest() {
-                    skip("superseded");
-                    break;
-                }
-                let destination = sample.format == teaching::Format::Destination;
-                let now = self.clock.unix_seconds();
-                let (route, result) = if strong {
-                    (
-                        "strong_pair",
-                        self.db
-                            .save_kick_teaching(scope, job, sample, p_spam, now, version.clone())
-                            .await,
-                    )
-                } else if independent {
-                    (
-                        "independent_teach_only",
-                        self.db
-                            .save_independent_teaching(scope, job, sample, p_spam, now, version.clone())
-                            .await,
-                    )
-                } else {
-                    (
-                        "matched_teach_only",
-                        self.db
-                            .save_matched_teaching(scope, job, sample, p_spam, now, version.clone())
-                            .await,
-                    )
-                };
-                match result {
-                    Ok(saved) => {
-                        tracing::info!(parent: &span, route, saved, destination, "kick teaching result");
-                    }
-                    Err(_) => {
-                        skip("storage_error");
-                        break;
-                    }
-                }
+            let now = self.clock.unix_seconds();
+            let (route, result) = if let Some(destination) = destination {
+                // Both writes must see the same owner templates and withdrawal fences.
+                (
+                    "strong_bio_pair",
+                    self.db
+                        .save_kick_bio(scope, job, signature, destination, p_spam, now)
+                        .await,
+                )
+            } else if strong {
+                (
+                    "strong_pair",
+                    self.db
+                        .save_kick_teaching(scope, job, signature, p_spam, now, version)
+                        .await,
+                )
+            } else if independent {
+                (
+                    "independent_teach_only",
+                    self.db
+                        .save_independent_teaching(scope, job, signature, p_spam, now, version)
+                        .await,
+                )
+            } else {
+                (
+                    "matched_teach_only",
+                    self.db
+                        .save_matched_teaching(scope, job, signature, p_spam, now, version)
+                        .await,
+                )
+            };
+            match result {
+                Ok(saved) => tracing::info!(parent: &span, route, saved, "kick teaching result"),
+                Err(_) => skip("storage_error"),
             }
         }
     }
@@ -508,7 +571,6 @@ mod tests {
     use super::*;
     use crate::clock::TestClock;
     use crate::config::Settings;
-    use crate::db::Db;
     use crate::gate::capd::{CapClient, CapConfig};
     use crate::gate::verifier::Verifier;
     use crate::judge::{Judge, provider::BoxFuture};
@@ -678,6 +740,24 @@ mod tests {
             self.d
                 .judge_kick_samples(&self.scope, self.job, &chat, &author, items)
                 .await;
+        }
+
+        async fn blacklist(&self, text: &str) -> i64 {
+            let key = self.d.db.teaching_key(&self.scope, 100).await.unwrap();
+            let authored = Authored {
+                text: text.into(),
+                ..Default::default()
+            };
+            let signature = Signature::build(&key, &authored, None, None).unwrap();
+            self.d
+                .db
+                .teaching_change()
+                .await
+                .save_teaching(&self.scope, Mode::Blacklist, 7, 100, signature, None)
+                .await
+                .unwrap()
+                .unwrap()
+                .0
         }
     }
 
@@ -1172,7 +1252,9 @@ mod tests {
         ] {
             let item = post(text);
             let authored = crate::tg::extract::head_authored(&item.raw);
-            assert!(profile_sample(&authored, &spam::prepare(&authored), &RegistrySnapshot::default()).is_none());
+            let prepared = spam::prepare(&authored);
+            let redacted = spam::profile_offer::redact_kick_bio(&prepared);
+            assert!(profile_sample(&authored, &prepared, &RegistrySnapshot::default(), &redacted).is_none());
         }
     }
 
@@ -1182,7 +1264,10 @@ mod tests {
         for (owner, provider, score, floor, accepted) in [
             (false, "gemini", 1.0, 0.60, false),
             (true, "openai", 1.0, 0.60, false),
-            (true, "gemini", 0.84, 0.60, false),
+            (true, "gemini", 0.599, 0.50, false),
+            (true, "gemini", 0.60, 0.50, true),
+            (true, "gemini", 0.78, 0.78, true),
+            (true, "gemini", 0.84, 0.60, true),
             (true, "gemini", 0.85, 0.60, true),
             (true, "gemini", 0.90, 0.91, false),
             (true, "gemini", 1.0, 0.60, true),
@@ -1192,19 +1277,7 @@ mod tests {
             settings.llm_review_threshold = floor;
             settings.llm_delete_threshold = 0.98;
             if owner {
-                let key = f.d.db.teaching_key(&f.scope, 100).await.unwrap();
-                let authored = Authored {
-                    text: TEMPLATE.into(),
-                    ..Default::default()
-                };
-                let signature = Signature::build(&key, &authored, None, None).unwrap();
-                f.d.db
-                    .teaching_change()
-                    .await
-                    .save_teaching(&f.scope, Mode::Blacklist, 7, 100, signature, None)
-                    .await
-                    .unwrap()
-                    .unwrap();
+                f.blacklist(TEMPLATE).await;
             }
             *f.judge.profile_outcome.lock().unwrap() = Some(JudgeOutcome::Verdict {
                 provider: provider.into(),
@@ -1231,6 +1304,54 @@ mod tests {
                     .iter()
                     .all(|s| s.mode == Mode::Teach && s.signature.format == Format::Text)
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn backfill_and_live_removal_require_the_same_commercial_rotation() {
+        for (body, eligible) in [
+            ("春季募集作品，徵集高畫質圖片，每幅報價壹佰元", true),
+            ("春季限時特惠，代開會員，請聯絡", true),
+            ("城市攝影社本月戶外活動，歡迎加入交流群", false),
+            ("春季商品目錄僅供大家參考，會員請聯絡", false),
+            ("已經購買會員，正在等待收貨", false),
+            ("請勿相信春季特惠代開會員，請聯絡", false),
+        ] {
+            let f = Fixture::new().await;
+            let anchor = format!("{body} https://example.org/spring");
+            let owner = f.blacklist(&anchor).await;
+            let variant = format!("{body} https://example.org/autumn");
+            let registry = RegistrySnapshot::default();
+            let sample = |bio| rotated_bio_sample(&f.d.db, &f.scope, bio, &registry, 100);
+            assert!(sample(&anchor).await.is_none());
+            assert_eq!(
+                sample(&variant).await.map(|(_, id)| id),
+                eligible.then_some(owner),
+                "{body}"
+            );
+            f.run(Some(&variant), vec![post(&variant)]).await;
+            let samples = f.d.db.teaching_samples(&f.scope).await.unwrap();
+            assert_eq!(samples.len(), 1 + usize::from(eligible), "{body}");
+            assert!(
+                samples
+                    .iter()
+                    .all(|s| s.id == owner || s.mode == Mode::Teach && s.copy_source && s.score.unwrap() < 0.98)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn same_route_image_request_retains_the_higher_threshold() {
+        let f = Fixture::new().await;
+        let bio = "徵集高畫質圖片，每幅報價壹佰元 https://example.org/album";
+        f.blacklist(bio).await;
+        for (score, count) in [(0.78, 1), (0.85, 2)] {
+            *f.judge.profile_outcome.lock().unwrap() = Some(JudgeOutcome::Verdict {
+                provider: "gemini".into(),
+                p_spam: score,
+            });
+            f.run(Some(bio), vec![]).await;
+            assert_eq!(f.d.db.teaching_samples(&f.scope).await.unwrap().len(), count);
         }
     }
 

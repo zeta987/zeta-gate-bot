@@ -32,12 +32,20 @@ impl Judge for Teacher {
         media: Option<(&'static str, &'a [u8])>,
     ) -> BoxFuture<'a, JudgeOutcome> {
         self.kicks.lock().unwrap().push((input.clone(), context.clone()));
-        if context.is_bio {
+        let answer = if context.is_bio {
             assert!(media.is_none() && input.destinations.is_empty() && context.redacted_bio.is_none());
             self.assess_supplement(input, Supplement::Profile { scope: &context.scope })
         } else {
             self.assess_teaching(input, media)
-        }
+        };
+        let Some((entered, release)) = self.pause.lock().unwrap().take() else {
+            return answer;
+        };
+        Box::pin(async move {
+            entered.send(()).unwrap();
+            release.await.unwrap();
+            answer.await
+        })
     }
 
     fn assess_offer<'a>(&'a self, _: &'a JudgeInput, _: &'a str) -> BoxFuture<'a, JudgeOutcome> {
@@ -67,30 +75,23 @@ impl Judge for Teacher {
         if let Some(verdict) = self.teaching_verdict.lock().unwrap().clone() {
             return Box::pin(ready(verdict));
         }
-        let pause = self.pause.lock().unwrap().take();
-        Box::pin(async move {
-            if let Some((entered, release)) = pause {
-                entered.send(()).unwrap();
-                release.await.unwrap();
-            }
-            match input.text.as_str() {
-                CONTACT => JudgeOutcome::NoOpinion {
-                    reason: "budget exhausted".into(),
-                },
-                WEAK => JudgeOutcome::Verdict {
-                    provider: "gemini".into(),
-                    p_spam: 0.849,
-                },
-                FALLBACK => JudgeOutcome::Verdict {
-                    provider: "openai".into(),
-                    p_spam: 1.0,
-                },
-                _ => JudgeOutcome::Verdict {
-                    provider: "gemini".into(),
-                    p_spam: if input.text == CHATTER { 0.01 } else { 1.0 },
-                },
-            }
-        })
+        Box::pin(ready(match input.text.as_str() {
+            CONTACT => JudgeOutcome::NoOpinion {
+                reason: "budget exhausted".into(),
+            },
+            WEAK => JudgeOutcome::Verdict {
+                provider: "gemini".into(),
+                p_spam: 0.849,
+            },
+            FALLBACK => JudgeOutcome::Verdict {
+                provider: "openai".into(),
+                p_spam: 1.0,
+            },
+            _ => JudgeOutcome::Verdict {
+                provider: "gemini".into(),
+                p_spam: if input.text == CHATTER { 0.01 } else { 1.0 },
+            },
+        }))
     }
 
     fn assess_supplement<'a>(
@@ -668,6 +669,224 @@ async fn profile_corroboration_never_creates_a_destination_and_withdrawing_the_a
     f.dispatch("message", learner::admin_command(11, CENTER_ADMIN, "/teach remove 1"))
         .await;
     assert!(samples(&dir).is_empty());
+}
+
+#[tokio::test]
+async fn a_rotated_owner_offer_teaches_only_the_complete_copy_for_posts_and_bios() {
+    for (source, variant, bio, score) in [
+        (PHOTO_AD, ROTATED_PHOTO_AD, false, 0.78),
+        (PHOTO_AD, ROTATED_PHOTO_AD, true, 0.78),
+        (PHOTO_AD, ROTATED_PHOTO_AD, false, 0.60),
+        (
+            "春季特惠代開會員，請私訊 @example_shop",
+            "春季特惠代開會員，請私訊 @example_store",
+            false,
+            0.98,
+        ),
+        (
+            "春季特惠代開會員，請私訊 @example_shop",
+            "春季特惠代開會員，請私訊 @example_store",
+            true,
+            1.0,
+        ),
+    ] {
+        let (f, judge, dir) = setup("confirmed", &[]).await;
+        f.enable_review_owner(CENTER_ADMIN);
+        f.dispatch(
+            "message",
+            learner::admin_command(10, CENTER_ADMIN, &format!("/blacklist {source}")),
+        )
+        .await;
+        let verdict = JudgeOutcome::Verdict {
+            provider: "gemini".into(),
+            p_spam: score,
+        };
+        if bio {
+            *judge.profile_verdict.lock().unwrap() = Some(verdict);
+            f.api
+                .wire
+                .push_result("getChat", Ok(json!({"id":SENDER,"type":"private","bio":variant})));
+        } else {
+            *judge.teaching_verdict.lock().unwrap() = Some(verdict);
+            f.dispatch("message", message(101, SENDER, variant)).await;
+        }
+        f.dispatch("chat_member", change("member", "kicked", NOW)).await;
+        f.bot.wait_for_kick_teaching().await;
+        {
+            let calls = judge.kicks.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!((calls[0].1.is_bio, calls[0].1.owner_copy_match), (bio, bio));
+        }
+        let rows = samples(&dir);
+        assert_eq!(rows.len(), 2, "{variant} {score}: {rows:?}");
+        assert!(rows.contains(&("blacklist".into(), None, 10)));
+        assert!(
+            rows.iter()
+                .any(|(mode, rating, command)| mode == "teach" && *command == 0 && rating.is_some_and(|p| p < 0.98))
+        );
+        let db = Connection::open_with_flags(dir.path().join("fixture.db"), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let audit: (i64, f32) = db
+            .query_row("SELECT copy_anchor,copy_score FROM kick_teaching_sources", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(audit, (1, score));
+        let mut peer = message(201, 61, variant);
+        peer["chat"] = group(CHANNEL);
+        f.dispatch("message", peer).await;
+        assert!(f.calls("banChatMember").is_empty());
+        let case = f.case_for(&Fixture::callback_data(&f.card(), ":confirm")).await;
+        assert_eq!(
+            (case.chat_id, case.message_id, case.action.as_str()),
+            (CHANNEL, 201, "review")
+        );
+        f.dispatch(
+            "message",
+            learner::admin_command(11, CENTER_ADMIN, "/blacklist remove 1"),
+        )
+        .await;
+        assert!(samples(&dir).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn weak_manual_teach_at_the_new_route_never_masks_a_rotated_owner_offer() {
+    for bio in [false, true] {
+        let (f, judge, dir) = setup("confirmed", &[]).await;
+        f.enable_review_owner(CENTER_ADMIN);
+        let variant = ANCHOR.replace("example_shop", "example_store");
+        f.dispatch(
+            "message",
+            learner::admin_command(10, CENTER_ADMIN, &format!("/blacklist {ANCHOR}")),
+        )
+        .await;
+        *judge.teaching_verdict.lock().unwrap() = Some(JudgeOutcome::Verdict {
+            provider: "gemini".into(),
+            p_spam: 0.25,
+        });
+        f.dispatch(
+            "message",
+            learner::admin_command(11, CENTER_ADMIN, &format!("/teach {variant}")),
+        )
+        .await;
+        *judge.teaching_verdict.lock().unwrap() = None;
+        let before = samples(&dir);
+        assert_eq!(before.len(), 2);
+        assert!(before.contains(&("teach".into(), Some(0.25), 11)));
+        if bio {
+            f.api
+                .wire
+                .push_result("getChat", Ok(json!({"id":SENDER,"type":"private","bio":variant})));
+        } else {
+            f.dispatch("message", message(101, SENDER, &variant)).await;
+        }
+        f.dispatch("chat_member", change("member", "kicked", NOW)).await;
+        f.bot.wait_for_kick_teaching().await;
+        let calls = judge.kicks.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!((calls[0].1.is_bio, calls[0].1.owner_copy_match), (bio, bio));
+        assert_eq!(
+            samples(&dir),
+            before,
+            "a perfect score cannot add a blacklist or a standalone route"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_unreadable_owner_snapshot_allows_redacted_assessment_but_never_a_strong_write() {
+    let (f, judge, dir) = setup("confirmed", &[]).await;
+    f.enable_review_owner(CENTER_ADMIN);
+    f.dispatch(
+        "message",
+        learner::admin_command(10, CENTER_ADMIN, &format!("/blacklist {ANCHOR}")),
+    )
+    .await;
+    let db = Connection::open(dir.path().join("fixture.db")).unwrap();
+    let signature: String = db
+        .query_row("SELECT signature FROM teaching_samples WHERE command_id=10", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    db.execute(
+        "UPDATE teaching_samples SET signature='invalid' WHERE command_id=10",
+        [],
+    )
+    .unwrap();
+    f.api
+        .wire
+        .push_result("getChat", Ok(json!({"id":SENDER,"type":"private","bio":COPY})));
+    let (entered, waiting) = oneshot::channel();
+    let (resume, paused) = oneshot::channel();
+    *judge.pause.lock().unwrap() = Some((entered, paused));
+    timeout(Duration::from_secs(5), async {
+        f.dispatch("chat_member", change("member", "kicked", NOW)).await;
+        waiting.await.expect("valid bio was not assessed");
+        // A successful second lookup cannot repair the missing pre-verdict snapshot.
+        db.execute(
+            "UPDATE teaching_samples SET signature=? WHERE command_id=10",
+            [signature],
+        )
+        .unwrap();
+        resume.send(()).unwrap();
+        f.bot.wait_for_kick_teaching().await;
+    })
+    .await
+    .unwrap();
+    let calls = judge.kicks.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].1.is_bio && !calls[0].1.owner_copy_match);
+    assert_eq!(calls[0].0.text, "出售 api key 私讯 [Telegram contact]");
+    assert_eq!(samples(&dir), [("blacklist".into(), None, 10)]);
+}
+
+#[tokio::test]
+async fn a_pending_rotated_offer_cannot_become_a_strong_pair_after_withdrawal_or_edit() {
+    for (bio, withdraw) in [(false, true), (true, true), (false, false)] {
+        let (f, judge, dir) = setup("confirmed", &[]).await;
+        f.enable_review_owner(CENTER_ADMIN);
+        f.dispatch(
+            "message",
+            learner::admin_command(10, CENTER_ADMIN, &format!("/blacklist {ANCHOR}")),
+        )
+        .await;
+        let mut variant = message(101, SENDER, &ANCHOR.replace("example_shop", "example_store"));
+        if bio {
+            f.api.wire.push_result(
+                "getChat",
+                Ok(json!({"id":SENDER,"type":"private","bio":variant["text"]})),
+            );
+        } else {
+            f.dispatch("message", variant.clone()).await;
+        }
+        let (entered, waiting) = oneshot::channel();
+        let (resume, paused) = oneshot::channel();
+        *judge.pause.lock().unwrap() = Some((entered, paused));
+        timeout(Duration::from_secs(5), async {
+            f.dispatch("chat_member", change("member", "kicked", NOW)).await;
+            waiting.await.unwrap();
+            assert_eq!(judge.kicks.lock().unwrap()[0].1.owner_copy_match, bio);
+            if withdraw {
+                f.dispatch(
+                    "message",
+                    learner::admin_command(11, CENTER_ADMIN, "/blacklist remove 1"),
+                )
+                .await;
+            } else {
+                f.clock.advance(Duration::from_secs(1));
+                variant["edit_date"] = json!(NOW + 1);
+                variant["has_protected_content"] = json!(true);
+                f.dispatch("edited_message", variant).await;
+            }
+            resume.send(()).unwrap();
+            f.bot.wait_for_kick_teaching().await;
+        })
+        .await
+        .expect("a pending assessment blocked withdrawal");
+        let rows = samples(&dir);
+        assert_eq!(rows.len(), usize::from(!withdraw), "{rows:?}");
+        assert!(rows.iter().all(|(_, _, command)| *command == 10));
+    }
 }
 
 #[tokio::test]

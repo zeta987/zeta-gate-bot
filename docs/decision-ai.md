@@ -50,18 +50,16 @@ The shared daily limit, timeout and circuit breaker still apply, with no fallbac
 Neither flooding nor a high bio score alone can add an example. Local commercial evidence and all
 [exclusions and thresholds](moderation.md#automatic-teaching-after-a-removal) still apply.
 
-Automatic blacklisting requires strong local evidence and a Gemini score of at least
-`max(0.98, LLM_DELETE_THRESHOLD)`. Below 0.98, only the full example can be saved for review. It must meet
-the configured review threshold and either score at least 0.85 with a clear commercial offer and a real
-destination, or score at least 0.60 with [owner corroboration](moderation.md#automatic-teaching-after-a-removal).
-These thresholds apply only to teaching after a removal.
+A commercial post or bio using a trusted owner template with a new destination can qualify at
+`max(0.60, LLM_REVIEW_THRESHOLD)`. Even a 1.0 verdict adds only the full text for review. This includes
+solicitations with a per-image price and a contact route. For these bios, Gemini sees markers for the
+request, price and contact type and a flag for an owner match. The amount and owner example stay local.
+See the [admission table](moderation.md#automatic-teaching-after-a-removal) for same-destination cases,
+independent offers and the separate blacklist threshold.
 
-For a bio soliciting images at a per-image price, Gemini receives markers for the request, price and
-contact type, plus a flag indicating whether it matches a trusted owner example. The literal amount and
-owner example stay local. Without an independent sales offer, this route requires a current owner match
-and at least `max(0.85, LLM_REVIEW_THRESHOLD)`. Even a verdict of 1.0 can add only the full bio for
-review. Its effective score is capped at 0.979. A host-side [profile recheck](moderation.md#host-maintenance-and-manual-nominations)
-can obtain a score without creating an example or changing a ban.
+The host's `profile_score` operation can request an assessment without teaching.
+[`profile_teach`](moderation.md#host-maintenance-and-manual-nominations) can reuse an eligible cached
+assessment for a historical review. It defaults to preview and never calls Gemini.
 
 **Modes.**
 

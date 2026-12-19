@@ -5,6 +5,34 @@ const BANNED_TARGET: i64 = 51;
 const UNCERTAIN_TARGET: i64 = 52;
 const UNRECORDED_TARGET: i64 = 53;
 
+fn assert_sweep_links(card: &Value, title: &str, source_url: &str, members: &[(i64, &str, Option<&str>)]) {
+    assert_eq!(card["chat_id"], CARD_CHAT);
+    assert!(card.get("parse_mode").is_none());
+    let text = card["text"].as_str().unwrap();
+    // Include the ID when locating a label so repeated names cannot satisfy
+    // the assertion by linking the first occurrence more than once.
+    let entity = |name: &str, id: i64, url: &str| {
+        let (before, _) = text
+            .split_once(&format!("{name}（{id}）"))
+            .unwrap_or_else(|| panic!("missing {name} ({id}) in {text}"));
+        json!({
+            "type":"text_link",
+            "offset":before.encode_utf16().count(),
+            "length":name.encode_utf16().count(),
+            "url":url
+        })
+    };
+    let mut expected = vec![entity(title, CHAT, source_url)];
+    for &(id, name, username) in members {
+        let url = match username {
+            Some(handle) => format!("https://t.me/{handle}?profile"),
+            None => format!("tg://user?id={id}"),
+        };
+        expected.push(entity(name, id, &url));
+    }
+    assert_eq!(card["entities"], Value::Array(expected), "{text}");
+}
+
 fn queue_admin_chat(fixture: &Fixture, public: bool) {
     let mut chat = group(CARD_CHAT);
     if public {
@@ -78,7 +106,8 @@ async fn ready_sweep(fixture: &Fixture, database: &Path, targets: &[i64], live_s
         fixture.db.record_seen(CHAT, target, None, "Test", NOW).await.unwrap();
         fixture.api.wire.push_result(
             "getChat",
-            Ok(json!({"id": target, "type": "private", "bio": "https://t.me/fixture_deals_bot"})),
+            // A getChat profile cannot supply a handle missing from getChatMember.
+            Ok(json!({"id": target, "type": "private", "username": "profile_only", "bio": "https://t.me/fixture_deals_bot"})),
         );
     }
     queue_admin_chat(fixture, false);
@@ -87,8 +116,16 @@ async fn ready_sweep(fixture: &Fixture, database: &Path, targets: &[i64], live_s
     }
     sweep_command(fixture, ADMIN).await;
     let card = wait_for_call(fixture, "sendMessage", |call| call["reply_markup"].is_object()).await;
+    let source = live_source.map_or(stored_title, |chat| chat["title"].as_str().unwrap());
+    let url = live_source.and_then(|chat| chat["username"].as_str()).map_or_else(
+        || format!("https://web.telegram.org/k/#{CHAT}"),
+        |username| format!("https://t.me/{username}"),
+    );
+    let members: Vec<_> = targets.iter().map(|&id| (id, "Test", None)).collect();
+    assert_sweep_links(&card, source, &url, &members);
     let all = Fixture::callback_data(&card, ":all");
     let batch_id: i64 = all.split(':').nth(1).unwrap().parse().unwrap();
+    assert_eq!(all, format!("sw:{batch_id}:0:all"));
     let db = rusqlite::Connection::open(database).unwrap();
     let card_id = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -172,6 +209,53 @@ async fn sweep_uses_the_username_already_returned_with_the_source_title() {
 }
 
 #[tokio::test]
+async fn expired_sweep_status_uses_member_ids_before_pruning_stored_handles() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("sweep.db");
+    let fixture = Fixture::open_at("enforce", true, &[], &database).await;
+    let (card, card_id) = ready_sweep(&fixture, &database, &[BANNED_TARGET], None).await;
+    let all = Fixture::callback_data(&card, ":all");
+    let id: i64 = all.split(':').nth(1).unwrap().parse().unwrap();
+    let db = rusqlite::Connection::open(&database).unwrap();
+    // Simulate a handle captured at nomination, still present before the next prune.
+    db.execute(
+        "UPDATE member_sweep_entries SET username='example_member' WHERE sweep_id=?",
+        [id],
+    )
+    .unwrap();
+    let expiry: i64 = db
+        .query_row("SELECT expires_at FROM member_sweeps WHERE id=?", [id], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    for (mid, at) in [(202, expiry - 1), (203, expiry)] {
+        fixture
+            .clock
+            .set(UNIX_EPOCH + Duration::from_secs(at.try_into().unwrap()));
+        queue_admin_chat(&fixture, false);
+        fixture
+            .dispatch(
+                "message",
+                learner::admin_command(mid, ADMIN, &format!("/sweepstatus {id}")),
+            )
+            .await;
+        let snapshot = fixture.calls("sendMessage").pop().unwrap();
+        assert!(snapshot["reply_markup"].is_null());
+        assert_sweep_links(
+            &snapshot,
+            "Example Group",
+            &format!("https://web.telegram.org/k/#{CHAT}"),
+            &[(BANNED_TARGET, "Test", None)],
+        );
+    }
+    fixture
+        .dispatch("callback_query", callback(&all, ADMIN, CARD_CHAT, card_id))
+        .await;
+    assert!(fixture.calls("editMessageText").is_empty());
+    assert!(fixture.calls("banChatMember").is_empty());
+}
+
+#[tokio::test]
 async fn sweep_reports_incomplete_lookup_after_its_deadline() {
     let fixture = Fixture::open("enforce", true).await;
     fixture
@@ -219,16 +303,6 @@ async fn sweep_binds_the_card_rechecks_trust_and_records_each_target_once() {
     assert!(card["text"].as_str().unwrap().contains(&source));
     assert!(card["text"].as_str().unwrap().contains(&member));
     assert!(card.get("parse_mode").is_none());
-    let before_name = card["text"].as_str().unwrap().split_once("Example Group").unwrap().0;
-    assert_eq!(
-        card["entities"],
-        json!([{
-            "type":"text_link",
-            "offset":before_name.encode_utf16().count(),
-            "length":"Example Group".encode_utf16().count(),
-            "url":format!("https://web.telegram.org/k/#{CHAT}")
-        }])
-    );
     assert!(!card["text"].as_str().unwrap().contains("fixture_deals_bot"));
     assert!(fixture.calls("banChatMember").is_empty());
     for (actor, chat, message_id) in [
@@ -247,6 +321,8 @@ async fn sweep_binds_the_card_rechecks_trust_and_records_each_target_once() {
         .dispatch("callback_query", callback(&all, ADMIN, CARD_CHAT, card_id))
         .await;
     let data = Fixture::callback_data(fixture.calls("editMessageText").last().unwrap(), ":ban");
+    let batch = all.split(':').nth(1).unwrap();
+    assert_eq!(data, format!("sw:{batch}:1:ban"));
     let apply = callback(&data, ADMIN, CARD_CHAT, card_id);
     fixture.api.restrict_revoked.lock().unwrap().insert(ADMIN);
     fixture.dispatch("callback_query", apply.clone()).await;
@@ -287,7 +363,17 @@ async fn sweep_binds_the_card_rechecks_trust_and_records_each_target_once() {
         assert!(edit["text"].as_str().unwrap().contains(&source));
         assert!(edit["text"].as_str().unwrap().contains(&member));
         assert!(edit.get("parse_mode").is_none());
-        assert_eq!(edit["entities"], card["entities"]);
+        assert_sweep_links(
+            &edit,
+            "Example Group",
+            &format!("https://web.telegram.org/k/#{CHAT}"),
+            &[
+                (APPROVED_TARGET, "Test", None),
+                (BANNED_TARGET, "Test", None),
+                (UNCERTAIN_TARGET, "Test", None),
+                (UNRECORDED_TARGET, "Test", None),
+            ],
+        );
     }
 
     queue_admin_chat(&fixture, false);
@@ -364,8 +450,12 @@ async fn sweep_kick_needs_a_trusted_date_and_applies_only_a_sixty_second_ban() {
             .unwrap()
             .contains(&format!("來源群組 Test（{CHAT}）"))
     );
-    assert_eq!(finished["entities"][0]["url"], "https://t.me/example_group");
-    assert_eq!(finished["entities"][0]["length"], 4);
+    assert_sweep_links(
+        &finished,
+        "Test",
+        "https://t.me/example_group",
+        &[(dated_target, "Test", None), (undated_target, "Test", None)],
+    );
     assert_eq!(
         fixture.calls("banChatMember"),
         vec![json!({"chat_id": CHAT, "user_id": dated_target, "until_date": NOW + 60})]
@@ -378,80 +468,119 @@ async fn sweep_kick_needs_a_trusted_date_and_applies_only_a_sixty_second_ban() {
 
 #[tokio::test]
 async fn nominated_sweep_rechecks_the_owner_and_each_selected_member() {
-    let directory = tempfile::tempdir().unwrap();
-    let database = directory.path().join("nominations.db");
-    let f = Fixture::open_at("confirmed", true, &[], &database).await;
-    f.db.note_chat(CHAT, "Example Group", NOW).await.unwrap();
-    // Load an already-bound maintenance card, independently of the command-driven scanner.
-    let db = rusqlite::Connection::open(&database).unwrap();
-    db.execute(
-        "INSERT INTO member_sweeps(source_chat_id,actor_id,card_chat_id,card_message_id,created_at,expires_at)
+    for (tier, priority) in [("A", "A 優先"), ("B", "B 待核實")] {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("nominations.db");
+        let f = Fixture::open_at("confirmed", true, &[], &database).await;
+        let title = "Example Group 🧭";
+        let source_url = format!("https://web.telegram.org/k/#{CHAT}");
+        f.db.note_chat(CHAT, title, NOW).await.unwrap();
+        // Load an already-bound maintenance card, independently of the command-driven scanner.
+        let db = rusqlite::Connection::open(&database).unwrap();
+        db.execute(
+            "INSERT INTO member_sweeps(source_chat_id,actor_id,card_chat_id,card_message_id,created_at,expires_at)
          VALUES(?,?,?,101,?,?)",
-        [CHAT, ADMIN, CARD_CHAT, NOW, NOW + 900],
-    )
-    .unwrap();
-    let id = db.last_insert_rowid();
-    for (index, user) in [APPROVED_TARGET, BANNED_TARGET, UNCERTAIN_TARGET]
-        .into_iter()
-        .enumerate()
-    {
-        f.db.record_seen(CHAT, user, None, "Alice", NOW).await.unwrap();
-        db.execute(
-            "INSERT INTO member_sweep_entries(sweep_id,position,user_id,name,generation,score,reasons)
-             VALUES(?,?,?,'Alice',0,0,0)",
-            [id, index as i64, user],
+            [CHAT, ADMIN, CARD_CHAT, NOW, NOW + 900],
         )
         .unwrap();
-        db.execute(
-            "INSERT INTO member_sweep_nominations(sweep_id,user_id,tier,ordinal) VALUES(?,?,'A',?)",
-            [id, user, index as i64 + 1],
-        )
-        .unwrap();
-    }
-    let all = format!("sw:{id}:0:n:all");
-    f.enable_review_owner(CENTER_ADMIN);
-    f.dispatch("callback_query", callback(&all, ADMIN, CARD_CHAT, 101))
-        .await;
-    f.enable_review_owner(ADMIN);
-    for (data, actor, card) in [
-        (format!("sw:{id}:0:all"), ADMIN, 101),
-        (all.clone(), CENTER_ADMIN, 101),
-        (all.clone(), ADMIN, 102),
-    ] {
-        f.dispatch("callback_query", callback(&data, actor, CARD_CHAT, card))
+        let id = db.last_insert_rowid();
+        let mut members = [
+            (APPROVED_TARGET, "Alice 🌸", None),
+            (BANNED_TARGET, "Alice 🌸", Some("example_member")),
+            (UNCERTAIN_TARGET, "未知成員", None),
+        ];
+        for (index, (user, label, username)) in members.into_iter().enumerate() {
+            f.db.record_seen(CHAT, user, None, "Alice", NOW).await.unwrap();
+            let name = if user == UNCERTAIN_TARGET { "" } else { label };
+            db.execute(
+                "INSERT INTO member_sweep_entries(sweep_id,position,user_id,name,username,generation,score,reasons)
+             VALUES(?,?,?,?,?,0,0,0)",
+                rusqlite::params![id, index as i64, user, name, username],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO member_sweep_nominations(sweep_id,user_id,tier,ordinal) VALUES(?,?,?,?)",
+                rusqlite::params![id, user, tier, index as i64 + 1],
+            )
+            .unwrap();
+        }
+        let all = format!("sw:{id}:0:n:all");
+        f.enable_review_owner(CENTER_ADMIN);
+        f.dispatch("callback_query", callback(&all, ADMIN, CARD_CHAT, 101))
             .await;
-    }
-    assert!(f.calls("editMessageText").is_empty());
-    f.dispatch("callback_query", callback(&all, ADMIN, CARD_CHAT, 101))
+        f.enable_review_owner(ADMIN);
+        for (data, actor, card) in [
+            (format!("sw:{id}:0:all"), ADMIN, 101),
+            (all.clone(), CENTER_ADMIN, 101),
+            (all.clone(), ADMIN, 102),
+        ] {
+            f.dispatch("callback_query", callback(&data, actor, CARD_CHAT, card))
+                .await;
+        }
+        assert!(f.calls("editMessageText").is_empty());
+        let status = |mid| learner::admin_command(mid, ADMIN, &format!("/sweepstatus {id}"));
+        f.dispatch("message", status(202)).await;
+        let initial = f.calls("sendMessage").pop().unwrap();
+        let mut snapshot_members = members;
+        snapshot_members[1].2 = None;
+        assert_sweep_links(&initial, title, &source_url, &snapshot_members);
+        assert!(initial["reply_markup"].is_null());
+        f.dispatch("callback_query", callback(&all, ADMIN, CARD_CHAT, 101))
+            .await;
+        let edit = f.calls("editMessageText").pop().unwrap();
+        assert!(
+            edit["text"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("{priority} · 人工提名，未裁定"))
+        );
+        assert_sweep_links(&edit, title, &source_url, &members);
+        assert_eq!(Fixture::callback_data(&edit, ":t1,0"), format!("sw:{id}:1:n:t1,0"));
+        let ban = Fixture::callback_data(&edit, ":ban");
+        assert_eq!(ban, format!("sw:{id}:1:n:ban"));
+        f.dispatch(
+            "callback_query",
+            callback(&format!("sw:{id}:0:n:ban"), ADMIN, CARD_CHAT, 101),
+        )
         .await;
-    let edit = f.calls("editMessageText").pop().unwrap();
-    assert!(edit["text"].as_str().unwrap().contains("A 優先 · 人工提名，未裁定"));
-    let ban = Fixture::callback_data(&edit, ":ban");
-    assert_eq!(ban, format!("sw:{id}:1:n:ban"));
-    f.dispatch(
-        "callback_query",
-        callback(&format!("sw:{id}:0:n:ban"), ADMIN, CARD_CHAT, 101),
-    )
-    .await;
-    f.enable_review_owner(CENTER_ADMIN);
-    f.dispatch("callback_query", callback(&ban, ADMIN, CARD_CHAT, 101))
-        .await;
-    assert!(f.calls("banChatMember").is_empty());
+        f.enable_review_owner(CENTER_ADMIN);
+        f.dispatch("callback_query", callback(&ban, ADMIN, CARD_CHAT, 101))
+            .await;
+        assert!(f.calls("banChatMember").is_empty());
 
-    f.enable_review_owner(ADMIN);
-    f.db.approve_member(CHAT, APPROVED_TARGET).await.unwrap();
-    f.api.admins.lock().unwrap().insert(UNCERTAIN_TARGET);
-    f.dispatch("callback_query", callback(&ban, ADMIN, CARD_CHAT, 101))
+        f.enable_review_owner(ADMIN);
+        let before_claim = f.calls("editMessageText");
+        for edit in &before_claim {
+            assert_sweep_links(edit, title, &source_url, &members);
+        }
+        f.db.approve_member(CHAT, APPROVED_TARGET).await.unwrap();
+        f.api.admins.lock().unwrap().insert(UNCERTAIN_TARGET);
+        f.dispatch("callback_query", callback(&ban, ADMIN, CARD_CHAT, 101))
+            .await;
+        wait_for_call(&f, "editMessageText", |edit| {
+            edit["text"]
+                .as_str()
+                .is_some_and(|body| body.matches("已略過").count() == 2 && body.contains("已處置"))
+        })
         .await;
-    wait_for_call(&f, "editMessageText", |edit| {
-        edit["text"]
-            .as_str()
-            .is_some_and(|body| body.matches("已略過").count() == 2 && body.contains("已處置"))
-    })
-    .await;
-    f.dispatch("callback_query", callback(&ban, ADMIN, CARD_CHAT, 101))
-        .await;
-    let bans = f.calls("banChatMember");
-    assert_eq!(bans.len(), 1);
-    assert_eq!(bans[0]["user_id"], BANNED_TARGET);
+        // Once claimed, the captured username is retired. Even the final status
+        // must still link the original member, regardless of later handle changes.
+        members[1].2 = None;
+        let edits = f.calls("editMessageText");
+        assert!(edits.len() >= before_claim.len() + 2);
+        for edit in &edits[before_claim.len()..] {
+            assert_eq!(edit["message_id"], 101);
+            assert_sweep_links(edit, title, &source_url, &members);
+            assert_eq!(edit["reply_markup"]["inline_keyboard"], json!([]));
+        }
+        f.dispatch("message", status(203)).await;
+        let finished = f.calls("sendMessage").pop().unwrap();
+        assert_sweep_links(&finished, title, &source_url, &members);
+        assert!(finished["reply_markup"].is_null());
+        f.dispatch("callback_query", callback(&ban, ADMIN, CARD_CHAT, 101))
+            .await;
+        let bans = f.calls("banChatMember");
+        assert_eq!(bans.len(), 1);
+        assert_eq!(bans[0]["user_id"], BANNED_TARGET);
+    }
 }

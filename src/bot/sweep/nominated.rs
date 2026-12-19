@@ -59,6 +59,7 @@ impl Dispatcher {
             candidates.push(SweepCandidate {
                 user_id: user,
                 name: super::super::targets::full_name(&member.user),
+                username: card::profile_username(member.user.username.as_deref()).map(str::to_owned),
                 // The creation transaction retrieves the actual membership and generation.
                 joined_at: None,
                 generation: 0,
@@ -84,8 +85,12 @@ impl Dispatcher {
             .await
             .map_err(|_| "batch not created: protected, duplicate, stale or unavailable")?;
         let title = texts::card_chat_plain(chat, source.title.as_deref().unwrap_or_default());
-        let (body, markup) = card::render(&batch, &title);
-        let entity = texts::group_link_entity(&body, chat, source.username.as_deref(), None);
+        let (body, markup, entities) = card::render(
+            &batch,
+            &title,
+            source.username.as_deref(),
+            Some(self.clock.unix_seconds()),
+        );
         let sent = self
             .bot
             .send_plain_card(
@@ -95,7 +100,7 @@ impl Dispatcher {
                     reply_markup: Some(&markup),
                     ..Default::default()
                 },
-                entity,
+                entities,
                 false,
             )
             .await
@@ -196,10 +201,15 @@ mod tests {
         }
         for id in [ACTOR, 42].into_iter().chain(users.iter().copied()).chain([ACTOR]) {
             let admin = id == ACTOR || id == 42;
+            let username = match id {
+                51 => Some("Example_User"),
+                53 => Some("other?start=link"),
+                _ => None,
+            };
             api.push_result(
                 "getChatMember",
                 Ok(json!({
-                    "user":{"id":id,"is_bot":id==42,"first_name":"Alice"},
+                    "user":{"id":id,"is_bot":id==42,"first_name":"🦉 Alice https://example.org","username":username},
                     "status":if admin { "administrator" } else if restricted.is_some() { "restricted" } else { "member" },
                     "is_member":restricted,
                     "can_restrict_members": admin
@@ -265,6 +275,45 @@ mod tests {
         let markup = &body["reply_markup"]["inline_keyboard"];
         assert_eq!(markup[0][0]["callback_data"], format!("sw:{id}:0:n:t0,1"));
         assert!(!markup.to_string().contains(":ban") && !markup.to_string().contains(":kick"));
+    }
+
+    #[tokio::test]
+    async fn both_nomination_tiers_link_verified_profiles_without_using_display_names_as_urls() {
+        for tier in ['A', 'B'] {
+            let (d, api) = fixture().await;
+            authorize(&api, &[51, 52, 53], None);
+            let (id, _) = d
+                .send_nominated_sweep(ACTOR, SOURCE, tier, &[(1, 51), (2, 52), (3, 53)])
+                .await
+                .unwrap();
+            let batch = d.db.sweep_status(id, ACTOR, HQ).await.unwrap().unwrap();
+            assert_eq!(batch.entries[0].candidate.username.as_deref(), Some("Example_User"));
+            assert!(
+                batch.entries[1..]
+                    .iter()
+                    .all(|entry| entry.candidate.username.is_none())
+            );
+            let (_, body) = api
+                .calls()
+                .into_iter()
+                .find(|(method, _)| method == "sendMessage")
+                .unwrap();
+            let links = body["entities"].as_array().unwrap();
+            assert_eq!(links.len(), 4);
+            assert_eq!(links[0]["url"], "https://web.telegram.org/k/#-100111");
+            assert_eq!(links[1]["url"], "https://t.me/Example_User?profile");
+            assert_eq!(links[2]["url"], "tg://user?id=52");
+            assert_eq!(links[3]["url"], "tg://user?id=53");
+            assert!(!body.to_string().contains("https://example.org"));
+            for entity in &links[1..] {
+                let display = crate::tg::extract::utf16_slice(
+                    body["text"].as_str().unwrap(),
+                    entity["offset"].as_u64().unwrap() as usize,
+                    entity["length"].as_u64().unwrap() as usize,
+                );
+                assert_eq!(display, Some("🦉 Alice https：//example．org"));
+            }
+        }
     }
 
     #[tokio::test]

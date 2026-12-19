@@ -15,6 +15,7 @@ mod permissions;
 pub(crate) mod probe;
 mod raid;
 pub mod registry;
+mod review_copy;
 mod sessions;
 pub(crate) mod status;
 pub(crate) mod sweep_scoring;
@@ -88,56 +89,16 @@ impl Db {
         Ok(db)
     }
 
-    /// Recheck only the supplied profile that was observed at a confirmed review.
-    /// No account identifier, raw profile or key is returned to the operator.
-    pub(crate) async fn confirmed_review_features(
+    /// Resolve the original review locally. No account IDs or raw text go into maintenance output.
+    pub(crate) async fn confirmed_review(
         &self,
         chat: i64,
         admin: i64,
         card: i64,
         bio: String,
-    ) -> Result<Option<Vec<&'static str>>, DbError> {
-        if card <= 0 || admin >= 0 || bio.trim().is_empty() {
-            return Ok(None);
-        }
-        self.call(move |conn| {
-            let mut statement = conn.prepare(
-                "SELECT k.secret,f.bio_hmac,f.has_username,f.is_premium,f.pchat_flags,json_extract(s.flags,'$[0]')
-                 FROM sessions s
-                 JOIN learner_member_features f ON f.chat_id=s.chat_id AND f.user_id=s.user_id AND f.outcome_at=s.decided_at
-                 JOIN learner_feature_chat_keys k ON k.chat_id=s.chat_id
-                 JOIN bans b ON b.chat_id=s.chat_id AND b.user_id=s.user_id AND b.banned_at=s.decided_at
-                 WHERE s.chat_id=? AND s.kind='direct' AND s.status='failed' AND s.reason='admin:' || b.by_id
-                   AND json_valid(s.flags) AND json_extract(s.flags,'$[1]')=? AND json_extract(s.flags,'$[2]')=?
-                   AND f.outcome='admin_kick' AND f.reversed_at IS NULL AND f.profile_fetch_kind='outcome'
-                   AND f.profile_fetched_at BETWEEN f.outcome_at AND f.outcome_at+60
-                   AND json_extract(f.join_control_profile,'$.bio_flags') IS NOT NULL AND f.bio_hmac IS NOT NULL
-                   AND NOT EXISTS (SELECT 1 FROM member_joins j WHERE j.chat_id=s.chat_id AND j.user_id=s.user_id
-                                   AND j.joined_at>s.decided_at) LIMIT 2",
-            )?;
-            let mut rows = statement.query(rusqlite::params![chat, admin.to_string(), card.to_string()])?;
-            let Some(row) = rows.next()? else { return Ok(None) };
-            let key: Vec<u8> = row.get(0)?;
-            if crate::learner_features::hashed(&key, b"bio", bio.trim()) != row.get::<_, String>(1)? {
-                return Ok(None);
-            }
-            let mut flags = Vec::new();
-            if row.get::<_, Option<bool>>(2)? == Some(true) {
-                flags.push("has_username");
-            }
-            if row.get::<_, Option<bool>>(3)? == Some(true) {
-                flags.push("premium");
-            }
-            let kind: String = row.get(5)?;
-            if kind.starts_with("status:") || kind.starts_with("sample:") && kind.matches(':').count() == 2 {
-                flags.push("emoji_status");
-            }
-            if row.get::<_, Option<i64>>(4)?.unwrap_or_default() & 1 != 0 {
-                flags.push("personal_channel");
-            }
-            Ok(rows.next()?.is_none().then_some(flags))
-        })
-        .await
+    ) -> Result<Option<review_copy::ConfirmedReview>, DbError> {
+        self.call(move |conn| review_copy::confirmed(conn, chat, admin, card, &bio))
+            .await
     }
 
     #[cfg(test)]
@@ -267,9 +228,14 @@ mod maintenance_tests {
         let db = Db::open(":memory:").await.unwrap();
         let bio = "測試用簡介 https://example.org/profile";
         db.seed_confirmed_profile(bio).await;
-        let verify = |admin, card, text: &str| db.confirmed_review_features(-100111, admin, card, text.to_owned());
+        let verify = |admin, card, text: &str| db.confirmed_review(-100111, admin, card, text.to_owned());
         assert_eq!(
-            verify(-100222, 8, bio).await.unwrap().unwrap(),
+            verify(-100222, 8, bio)
+                .await
+                .unwrap()
+                .unwrap()
+                .context(true)
+                .account_features,
             ["has_username", "emoji_status"]
         );
         for (chat, card, text) in [(-100333, 8, bio), (-100222, 9, bio), (-100222, 8, "another bio")] {

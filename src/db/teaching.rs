@@ -5,7 +5,7 @@ mod kick;
 mod list;
 
 pub(crate) use kick::KickJob;
-pub(super) use kick::{prune, revoke_kick};
+pub(super) use kick::{import_copy_teaching, prune, revoke_kick};
 pub(crate) use list::TeachingListItem;
 
 use std::collections::HashMap;
@@ -120,10 +120,14 @@ impl Db {
             .call(move |conn| {
                 conn.prepare_cached(
                     "SELECT id,mode,signature,score,created_at,command_id,
-                        EXISTS(SELECT 1 FROM kick_teaching_sources WHERE sample_id=s.id AND rapid_edit=1)
-                 FROM teaching_samples s WHERE scope=? ORDER BY id DESC",
+                        EXISTS(SELECT 1 FROM kick_teaching_sources WHERE sample_id=s.id AND rapid_edit=1),
+                        EXISTS(SELECT 1 FROM kick_teaching_sources k JOIN teaching_samples owner ON owner.id=k.copy_anchor
+                          WHERE k.sample_id=s.id AND k.source_tier=0 AND k.copy_score BETWEEN ?2 AND 1
+                            AND owner.scope=s.scope AND owner.command_id>0
+                            AND (owner.mode='blacklist' OR (owner.mode='teach' AND owner.score BETWEEN ?3 AND 1)))
+                 FROM teaching_samples s WHERE scope=?1 ORDER BY id DESC",
                 )?
-                .query_map([scope], |row| {
+                .query_map(params![scope, crate::teaching::MATCH_FLOOR, crate::moderation::BAN_FLOOR], |row| {
                     let mode = match row.get::<_, String>(1)?.as_str() {
                         "blacklist" => Mode::Blacklist,
                         "teach" => Mode::Teach,
@@ -140,6 +144,7 @@ impl Db {
                         created_at: row.get(4)?,
                         command_id: row.get(5)?,
                         rapid_edit: row.get(6)?,
+                        copy_source: row.get(7)?,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()
@@ -200,7 +205,7 @@ pub(crate) struct TeachingChange<'a> {
 
 impl TeachingChange<'_> {
     // Let the SQLite worker own both guards so a cancelled caller cannot expose a stale cache during commit.
-    async fn change_teaching<T, F>(self, scope: &Scope, change: F) -> Result<T, DbError>
+    pub(in crate::db) async fn change_teaching<T, F>(self, scope: &Scope, change: F) -> Result<T, DbError>
     where
         T: Send + 'static,
         F: FnOnce(&Connection, &str) -> rusqlite::Result<T> + Send + 'static,

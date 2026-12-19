@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::config::{ModerationMode, Settings};
-use crate::db::Db;
+use crate::db::{Db, DbError};
 use crate::learner_features::hashed;
 use crate::model::Authored;
 use crate::spam::{self, RegistrySnapshot};
@@ -18,6 +18,7 @@ use crate::tg::media::MediaRef;
 
 pub(crate) use text::destinations;
 
+pub(crate) const MATCH_FLOOR: f32 = 0.60;
 pub(crate) const INDEPENDENT_FLOOR: f32 = 0.85;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,6 +178,19 @@ impl Signature {
         self.has_active_template() && other.format == Format::Text && self.template == other.template
     }
 
+    pub(crate) fn rotated_copy(&self, other: &Self) -> bool {
+        self.same_template(other) && !self.links.is_empty() && !other.links.is_empty() && self.links != other.links
+    }
+
+    pub(crate) fn contains_destination(&self, destination: &Self) -> bool {
+        self.format == Format::Text
+            && destination.format == Format::Destination
+            && destination
+                .destination
+                .as_ref()
+                .is_some_and(|link| self.links.as_slice() == std::slice::from_ref(link))
+    }
+
     /// For display only. A shared destination alone is not a copy of the same post.
     pub(crate) fn variant_of(&self, other: &Self) -> bool {
         self.format != Format::Destination
@@ -269,6 +283,7 @@ pub(crate) struct Sample {
     pub created_at: i64,
     pub command_id: i64,
     pub rapid_edit: bool,
+    pub copy_source: bool,
 }
 
 impl Sample {
@@ -379,14 +394,15 @@ impl Matcher {
                 };
                 let weak_kick =
                     s.command_id == 0 && s.mode == Mode::Teach && !strong_at(crate::moderation::BAN_FLOOR, s.score);
-                // A short independent offer can recur verbatim without enough grams to
-                // corroborate a different example. Never relax media or route matching.
+                // A short offer may lack enough grams to corroborate a different
+                // example. Only an owner-backed copy gets the lower repeat floor.
+                let repeat_floor = if s.copy_source { MATCH_FLOOR } else { INDEPENDENT_FLOOR };
                 let exact_offer = quality == Quality::Exact
                     && post.format == Format::Text
                     && !post.links.is_empty()
                     && s.signature.links == post.links
                     && s.score
-                        .is_some_and(|p| (INDEPENDENT_FLOOR..crate::moderation::BAN_FLOOR).contains(&p));
+                        .is_some_and(|p| (repeat_floor..crate::moderation::BAN_FLOOR).contains(&p));
                 if weak_kick && !exact_offer && !s.signature.corroborates(post) {
                     return None;
                 }
@@ -448,6 +464,40 @@ pub(crate) async fn has_bio_rules(db: &Db, settings: &Settings, chat: i64) -> bo
     })
 }
 
+fn owner_matches(samples: &[Sample], candidate: &Signature) -> (Option<i64>, Option<i64>) {
+    if !candidate.has_active_template() || candidate.links.is_empty() {
+        return (None, None);
+    }
+    let matches = samples
+        .iter()
+        .filter(|s| s.owner_copy() && (s.signature.same_material(candidate) || s.signature.same_template(candidate)));
+    let owner = matches
+        .clone()
+        .max_by_key(|s| (s.mode == Mode::Blacklist, s.signature.same_material(candidate), s.id))
+        .map(|s| s.id);
+    // A known route does not cancel a different trusted route. The writer
+    // separately protects existing manual rows from replacement.
+    let rotated = matches
+        .filter(|s| s.signature.rotated_copy(candidate))
+        .max_by_key(|s| (s.mode == Mode::Blacklist, s.id))
+        .map(|s| s.id);
+    (owner, rotated)
+}
+
+/// Both IDs must reflect the same owner decisions, including concurrent removals.
+pub(crate) async fn owner_copy_context(
+    db: &Db,
+    scope: &Scope,
+    candidate: &Signature,
+) -> Result<(Option<i64>, Option<i64>), DbError> {
+    let samples = db.teaching_samples(scope).await?;
+    Ok(owner_matches(&samples, candidate))
+}
+
+pub(crate) async fn rotated_owner(db: &Db, scope: &Scope, candidate: &Signature) -> Option<i64> {
+    owner_copy_context(db, scope, candidate).await.ok()?.1
+}
+
 /// Return an owner example for review only. A text match does not make its
 /// destination a blacklist entry, even when the example itself was blacklisted.
 pub(crate) async fn bio_copy_match(
@@ -477,14 +527,7 @@ pub(crate) async fn bio_copy_match(
     }
     let key = db.teaching_key(&scope, now).await.ok()?;
     let candidate = Signature::build(&key, &authored, None, None)?;
-    if !candidate.has_active_template() {
-        return None;
-    }
-    samples
-        .iter()
-        .filter(|s| s.owner_copy() && (s.signature.same_material(&candidate) || s.signature.same_template(&candidate)))
-        .max_by_key(|s| (s.mode == Mode::Blacklist, s.signature.same_material(&candidate), s.id))
-        .map(|s| s.id)
+    owner_matches(&samples, &candidate).0
 }
 
 pub(crate) async fn blacklisted_bio(
@@ -626,6 +669,7 @@ mod tests {
             mode: Mode::Blacklist,
             signature: a,
             rapid_edit: false,
+            copy_source: false,
         };
         assert!(!row.owner_copy());
         let matcher = Matcher {
@@ -661,6 +705,7 @@ mod tests {
             created_at: 42,
             command_id: 10,
             rapid_edit: false,
+            copy_source: false,
         };
         let matcher = |row| Matcher {
             samples: Arc::new(vec![row]),
@@ -702,6 +747,7 @@ mod tests {
             created_at: 42,
             command_id: 7,
             rapid_edit: false,
+            copy_source: false,
         };
         let matcher = |samples| Matcher {
             samples: Arc::new(samples),
@@ -852,6 +898,135 @@ mod tests {
     }
 
     #[test]
+    fn rotation_requires_a_live_template_and_two_different_route_sets() {
+        let source = text("招募兼職每天三百元 @example_seller");
+        let other = text("招募兼職每天三百元 @example_other");
+        assert!(source.rotated_copy(&other) && other.rotated_copy(&source));
+        assert!(!source.rotated_copy(&source));
+        assert!(!source.rotated_copy(&text("招募兼職每天三百元 @EXAMPLE_SELLER")));
+        assert!(!source.rotated_copy(&text("招募兼職每天三百元 https://example.org")));
+        assert!(!source.rotated_copy(&text("招募兼職每天五百元 @example_other")));
+        assert!(!text("大家好 @example_seller").rotated_copy(&text("大家好 @example_other")));
+        let mut missing = other.clone();
+        missing.links.clear();
+        assert!(!source.rotated_copy(&missing));
+        assert!(!missing.rotated_copy(&source));
+        let first = text("招募兼職每天三百元 @example_seller @example_other");
+        let reordered = text("招募兼職每天三百元 @example_other @example_seller");
+        assert!(first.same_template(&reordered));
+        assert!(!first.rotated_copy(&reordered));
+    }
+
+    #[tokio::test]
+    async fn owner_context_preserves_rotation_even_when_the_candidate_is_already_known() {
+        let db = Db::open(":memory:").await.unwrap();
+        let scope = Scope {
+            admin: -100999,
+            chats: vec![-100222, -100111],
+        };
+        let pitch = |route: &str| text(&format!("招募兼職每天三百元 @{route}"));
+        let candidate = pitch("example_other");
+        let save = async |command, mode, sample, score| {
+            db.teaching_change()
+                .await
+                .save_teaching(&scope, mode, command, 90, sample, score)
+                .await
+                .unwrap()
+                .unwrap()
+                .0
+        };
+        let job = db.begin_kick_teaching(&scope, -100111, 42, 100).await.unwrap().unwrap();
+        assert!(
+            db.save_kick_teaching(&scope, job, pitch("example_auto"), 1.0, 101, None)
+                .await
+                .unwrap()
+        );
+        save(1, Mode::Teach, pitch("example_weak"), Some(0.97)).await;
+        assert_eq!(rotated_owner(&db, &scope, &candidate).await, None);
+        let blocked = save(2, Mode::Blacklist, pitch("example_seller"), None).await;
+        let original = pitch("example_seller");
+        assert_eq!(
+            owner_copy_context(&db, &scope, &original).await.unwrap(),
+            (Some(blocked), None)
+        );
+        let strong = save(3, Mode::Teach, pitch("example_owner"), Some(0.98)).await;
+        assert_eq!(
+            owner_copy_context(&db, &scope, &original).await.unwrap(),
+            (Some(blocked), Some(strong))
+        );
+        assert_eq!(rotated_owner(&db, &scope, &candidate).await, Some(blocked));
+        let peer = Scope {
+            admin: -100888,
+            ..scope.clone()
+        };
+        assert_eq!(rotated_owner(&db, &peer, &candidate).await, None);
+        assert!(
+            db.teaching_change()
+                .await
+                .remove_teaching(&scope, Mode::Blacklist, blocked, 4)
+                .await
+                .unwrap()
+        );
+        assert_eq!(rotated_owner(&db, &scope, &candidate).await, Some(strong));
+        save(5, Mode::Teach, pitch("EXAMPLE_OTHER"), None).await;
+        assert_eq!(rotated_owner(&db, &scope, &candidate).await, Some(strong));
+        let weak = pitch("example_weak");
+        assert_eq!(
+            owner_copy_context(&db, &scope, &weak).await.unwrap(),
+            (Some(strong), Some(strong))
+        );
+        assert!(
+            db.teaching_change()
+                .await
+                .remove_teaching(&scope, Mode::Teach, strong, 6)
+                .await
+                .unwrap()
+        );
+        assert_eq!(owner_copy_context(&db, &scope, &weak).await.unwrap(), (None, None));
+    }
+
+    #[test]
+    fn exact_repeats_of_short_rotated_offers_only_add_supplemental_review() {
+        let original = text("招募兼職每天三百元 https://example.org/apply");
+        assert!(!original.corroborates(&original));
+        for (copy_source, score, expected) in [
+            (true, 0.599, false),
+            (true, 0.60, true),
+            (true, 0.849, true),
+            (false, 0.849, false),
+        ] {
+            let sample = Sample {
+                id: 11,
+                mode: Mode::Teach,
+                signature: original.clone(),
+                score: Some(score),
+                created_at: 100,
+                command_id: 0,
+                rapid_edit: false,
+                copy_source,
+            };
+            assert!(!sample.owner_copy());
+            let matcher = Matcher {
+                samples: Arc::new(vec![sample]),
+                key: vec![],
+                threshold: 0.8,
+            };
+            let hit = matcher.find(&original);
+            assert_eq!(hit.is_some(), expected);
+            if let Some(hit) = hit {
+                assert_eq!(hit.quality, Quality::Exact);
+                assert!(hit.supplemental && !hit.template_only && !hit.can_ban_at(0.8));
+            }
+            assert!(
+                matcher
+                    .find(&text("招募兼職每天三百元 https://example.com/apply"))
+                    .is_none()
+            );
+            assert!(matcher.find(&text("https://example.org/apply")).is_none());
+        }
+    }
+
+    #[test]
     fn a_short_independent_offer_can_only_add_review_on_an_exact_repeat() {
         let original = text("出售 API key，請私訊 @example_seller");
         assert!(!original.corroborates(&original));
@@ -865,6 +1040,7 @@ mod tests {
                     created_at: 1,
                     command_id: 0,
                     rapid_edit: false,
+                    copy_source: false,
                 }]),
                 key: vec![],
                 threshold: 0.8,
@@ -892,6 +1068,7 @@ mod tests {
             created_at: 1,
             command_id: 0,
             rapid_edit: false,
+            copy_source: false,
         };
         let matcher = |samples| Matcher {
             samples: Arc::new(samples),

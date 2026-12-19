@@ -320,14 +320,14 @@ impl Dispatcher {
                 return Ok((false, Some(texts::MOD_AUTO_FAILED)));
             }
         }
-        // A moderator may have withdrawn the sample during the network lookups.
-        // Serialize the final decision with removal, not the earlier scoring work.
+        // An unban can downgrade an automatic Teach row without changing its ID.
+        // Keep the reader from this final score check through the Telegram action.
         let teaching_guard = if case.is_manual_sample() {
             let guard = self.db.teaching_guard.read().await;
             let Some(sample) = case.reasons.first().and_then(|r| r.evidence.parse::<i64>().ok()) else {
                 return Ok((false, Some(texts::TEACHING_WITHDRAWN)));
             };
-            if !crate::teaching::still_active(&self.db, &self.settings, case.chat_id, sample).await {
+            if !self.db.teaching_ban_active(&self.settings, case.chat_id, sample).await {
                 return Ok((false, Some(texts::TEACHING_WITHDRAWN)));
             }
             Some(guard)

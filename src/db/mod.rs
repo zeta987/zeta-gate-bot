@@ -32,7 +32,7 @@ pub use self::members::{BanRecord, KickPrompt, Member};
 pub use self::permissions::{PermissionAction, PermissionActionResult};
 pub use self::raid::Raid;
 pub use self::sessions::{ACTIVE, NewSession, Session, SessionCounter, Transition};
-pub(crate) use self::teaching::KickJob;
+pub(crate) use self::teaching::{KickJob, TeachingListItem};
 
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {

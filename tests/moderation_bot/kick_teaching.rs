@@ -3,23 +3,54 @@ use rusqlite::{Connection, OpenFlags};
 use tempfile::TempDir;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
-use zeta_gate::judge::{Supplement, provider::BoxFuture};
+use zeta_gate::judge::{KickContext, Supplement, provider::BoxFuture};
 
 const COPY: &str = "出售 API key，請私訊 @example_seller";
 const CHATTER: &str = "山上的櫻花開了，我們明天打算搭第一班車上山。";
 const CONTACT: &str = "出售 API key，請私訊 @example_seller_bot";
 const WEAK: &str = "出售會員，請私訊 @example_offer";
 const FALLBACK: &str = "出售手機，請私訊 @example_mobile";
+const ANCHOR: &str = "春季限定方案，出售會員，從今天起提供多種方案供選擇，詳細清單與開通流程請私訊 @example_shop";
 
 #[derive(Default)]
 struct Teacher {
+    kicks: Mutex<Vec<(JudgeInput, KickContext)>>,
     messages: Mutex<Vec<String>>,
     profiles: Mutex<Vec<JudgeInput>>,
     profile_verdict: Mutex<Option<JudgeOutcome>>,
+    teaching_verdict: Mutex<Option<JudgeOutcome>>,
+    offer_score: Mutex<Option<f32>>,
     pause: Mutex<Option<PausedCall>>,
 }
 
 impl Judge for Teacher {
+    fn assess_kick<'a>(
+        &'a self,
+        input: &'a JudgeInput,
+        context: &'a KickContext,
+        media: Option<(&'static str, &'a [u8])>,
+    ) -> BoxFuture<'a, JudgeOutcome> {
+        self.kicks.lock().unwrap().push((input.clone(), context.clone()));
+        if context.is_bio {
+            assert!(media.is_none() && input.destinations.is_empty() && context.redacted_bio.is_none());
+            self.assess_supplement(input, Supplement::Profile { scope: &context.scope })
+        } else {
+            self.assess_teaching(input, media)
+        }
+    }
+
+    fn assess_offer<'a>(&'a self, _: &'a JudgeInput, _: &'a str) -> BoxFuture<'a, JudgeOutcome> {
+        let score = self
+            .offer_score
+            .lock()
+            .unwrap()
+            .expect("unexpected live offer assessment");
+        Box::pin(ready(JudgeOutcome::Verdict {
+            provider: "gemini".into(),
+            p_spam: score,
+        }))
+    }
+
     fn assess<'a>(&'a self, _: &'a JudgeInput) -> BoxFuture<'a, JudgeOutcome> {
         Box::pin(ready(JudgeOutcome::NoOpinion {
             reason: "ordinary message".into(),
@@ -32,6 +63,9 @@ impl Judge for Teacher {
         _: Option<(&'static str, &'a [u8])>,
     ) -> BoxFuture<'a, JudgeOutcome> {
         self.messages.lock().unwrap().push(input.text.clone());
+        if let Some(verdict) = self.teaching_verdict.lock().unwrap().clone() {
+            return Box::pin(ready(verdict));
+        }
         let pause = self.pause.lock().unwrap().take();
         Box::pin(async move {
             if let Some((entered, release)) = pause {
@@ -44,7 +78,7 @@ impl Judge for Teacher {
                 },
                 WEAK => JudgeOutcome::Verdict {
                     provider: "gemini".into(),
-                    p_spam: 0.97,
+                    p_spam: 0.849,
                 },
                 FALLBACK => JudgeOutcome::Verdict {
                     provider: "openai".into(),
@@ -92,10 +126,9 @@ async fn setup(mode: &str, extra: &[(&str, &str)]) -> (Fixture, Arc<Teacher>, Te
     (f, judge, dir)
 }
 
-fn assert_evidence(dir: &TempDir, pairs: usize, statuses: i64) {
+fn samples(dir: &TempDir) -> Vec<(String, Option<f32>, i64)> {
     let db = Connection::open_with_flags(dir.path().join("fixture.db"), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-    let samples = db
-        .prepare("SELECT mode,score,command_id FROM teaching_samples ORDER BY identity,mode")
+    db.prepare("SELECT mode,score,command_id FROM teaching_samples ORDER BY identity,mode")
         .unwrap()
         .query_map([], |row| {
             Ok((
@@ -106,11 +139,16 @@ fn assert_evidence(dir: &TempDir, pairs: usize, statuses: i64) {
         })
         .unwrap()
         .collect::<Result<Vec<_>, _>>()
-        .unwrap();
+        .unwrap()
+}
+
+fn assert_evidence(dir: &TempDir, pairs: usize, statuses: i64) {
+    let samples = samples(dir);
     assert_eq!(samples.len(), 2 * pairs, "{samples:?}");
     for pair in samples.as_chunks::<2>().0 {
         assert_eq!(pair, &[("blacklist".into(), None, 0), ("teach".into(), Some(1.0), 0)]);
     }
+    let db = Connection::open_with_flags(dir.path().join("fixture.db"), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     let count: i64 = db
         .query_row("SELECT count(rule_id) FROM status_evidence", [], |row| row.get(0))
         .unwrap();
@@ -123,6 +161,468 @@ fn change(old: &str, new: &str, at: i64) -> Value {
         "old_chat_member":{"status":old,"user":user(SENDER)},
         "new_chat_member":{"status":new,"user":user(SENDER)}
     })
+}
+
+#[tokio::test]
+async fn removal_context_masks_the_profile_and_never_transfers_its_offer_to_chatter_or_replies() {
+    const REPLY: &str = "我們約幾點在哪個車站集合？";
+    const REDACTED: &str = "出售 api key 私讯 [Telegram contact]";
+    for native in [false, true] {
+        let (f, judge, dir) = setup("confirmed", &[]).await;
+        // A perfect score on every post cannot turn a separate profile offer into post evidence.
+        *judge.teaching_verdict.lock().unwrap() = Some(JudgeOutcome::Verdict {
+            provider: "gemini".into(),
+            p_spam: 1.0,
+        });
+        *judge.profile_verdict.lock().unwrap() = Some(JudgeOutcome::Refused {
+            provider: "gemini".into(),
+        });
+        let reply = reply_to(message(101, SENDER, REPLY), message(99, 61, COPY));
+        f.dispatch("message", reply.clone()).await;
+        for id in 102..=110 {
+            f.dispatch("message", message(id, SENDER, CHATTER)).await;
+        }
+        f.api.wire.push_result(
+            "getChat",
+            Ok(json!({
+                "id":SENDER,"type":"private","first_name":"Example 客服","username":"example_store",
+                "personal_chat":{"id":CHANNEL,"type":"channel","title":"Example Channel"},
+                "emoji_status_custom_emoji_id":"12345",
+                "bio":"Example Person 出售 API key，請私訊 @example_profile"
+            })),
+        );
+        if native {
+            let mut removal = change("member", "kicked", NOW);
+            removal["new_chat_member"]["user"]["is_premium"] = json!(true);
+            f.dispatch("chat_member", removal).await;
+        } else {
+            f.dispatch("message", reply_to(message(111, ADMIN, "/kick"), reply))
+                .await;
+        }
+        f.bot.wait_for_kick_teaching().await;
+        let kicks = judge.kicks.lock().unwrap();
+        assert_eq!(kicks.len(), 3, "{kicks:?}");
+        if !native {
+            assert_eq!(kicks[0].0.text, REPLY);
+            assert!(kicks[0].1.reply_target);
+        }
+        let mut expected = vec![
+            "display_name_commercial",
+            "username_commercial",
+            "has_username",
+            "emoji_status",
+            "personal_channel",
+        ];
+        if native {
+            expected.push("premium");
+        }
+        expected.sort_unstable();
+        let mut posts = Vec::new();
+        for (input, context) in kicks.iter() {
+            assert!(input.previous_text.is_none() && input.destinations.is_empty());
+            assert!(!context.scope.is_empty() && !context.scope.contains("example"));
+            let mut features = context.account_features.clone();
+            features.sort_unstable();
+            assert_eq!(features, expected);
+            if context.is_bio {
+                assert_eq!(input.text, REDACTED);
+                assert!(!context.reply_target);
+            } else {
+                assert_eq!(context.redacted_bio.as_deref(), Some(REDACTED));
+                assert_eq!(context.reply_target, !native && input.text == REPLY);
+                posts.push(input.text.as_str());
+            }
+        }
+        posts.sort_unstable();
+        assert_eq!(posts, [CHATTER, REPLY]);
+        assert_evidence(&dir, 0, 1);
+    }
+}
+
+#[tokio::test]
+async fn status_lookup_without_bio_opt_in_never_enriches_the_kick_assessment() {
+    let (f, judge, dir) = setup("confirmed", &[("LLM_BIO_CHAT_IDS", "")]).await;
+    f.dispatch("message", message(101, SENDER, COPY)).await;
+    f.api.wire.push_result(
+        "getChat",
+        Ok(json!({
+            "id":SENDER,"type":"private","first_name":"Example 客服","username":"example_store",
+            "emoji_status_custom_emoji_id":"12345","bio":"Example Person 出售會員 @example_profile"
+        })),
+    );
+    f.dispatch("chat_member", change("member", "left", NOW)).await;
+    f.bot.wait_for_kick_teaching().await;
+    let kicks = judge.kicks.lock().unwrap();
+    assert_eq!(kicks.len(), 1);
+    let (input, context) = &kicks[0];
+    assert_eq!(input.text, COPY);
+    assert!(!context.is_bio && context.redacted_bio.is_none() && context.account_features.is_empty());
+    assert_evidence(&dir, 1, 1);
+}
+
+#[tokio::test]
+async fn only_observed_rapid_edits_supply_later_kick_context_and_unban_withdraws_it() {
+    for (observed, delay, rapid) in [(true, 1, true), (true, 60, true), (true, 61, false), (false, 30, false)] {
+        let (f, judge, dir) = setup("confirmed", &[("ACCOUNT_SCAN", "false")]).await;
+        if observed {
+            f.dispatch("message", message(101, SENDER, CHATTER)).await;
+        }
+        let at = NOW + delay;
+        f.clock.set(UNIX_EPOCH + Duration::from_secs(at as u64));
+        let mut edit = message(101, SENDER, COPY);
+        edit["edit_date"] = json!(at);
+        f.dispatch("edited_message", edit).await;
+        f.dispatch("chat_member", change("member", "kicked", at)).await;
+        f.bot.wait_for_kick_teaching().await;
+        assert_evidence(&dir, 1, 0);
+        {
+            let kicks = judge.kicks.lock().unwrap();
+            assert_eq!(kicks.len(), 1);
+            let (input, context) = &kicks[0];
+            assert_eq!(input.text, COPY);
+            assert!(input.previous_text.is_none());
+            assert_eq!(context.edited_within_60s, rapid, "observed={observed}, delay={delay}");
+            assert!(!context.trusted_edit_pattern);
+        }
+        // Use distinct reply targets without a live post, so the existing blacklist
+        // cannot act first. Abstain to avoid introducing a second source.
+        *judge.teaching_verdict.lock().unwrap() = Some(JudgeOutcome::NoOpinion {
+            reason: "fixture".into(),
+        });
+        for (sender, expected) in [(61, rapid), (62, false)] {
+            if sender == 62 {
+                f.clock.advance(Duration::from_secs(6));
+                f.dispatch("chat_member", change("kicked", "left", at + 6)).await;
+                assert_evidence(&dir, 0, 0);
+            }
+            let mut command = message(200 + sender, ADMIN, "/kick");
+            command["date"] = json!(at + if sender == 62 { 6 } else { 0 });
+            f.dispatch("message", reply_to(command, message(100 + sender, sender, COPY)))
+                .await;
+            f.bot.wait_for_kick_teaching().await;
+            let kicks = judge.kicks.lock().unwrap();
+            assert_eq!(kicks.len(), if sender == 61 { 2 } else { 3 });
+            let (input, context) = kicks.last().unwrap();
+            assert_eq!(input.text, COPY);
+            assert!(context.reply_target && !context.edited_within_60s);
+            assert_eq!(context.trusted_edit_pattern, expected);
+        }
+    }
+}
+
+#[tokio::test]
+async fn corroborated_kick_teaches_only_the_variant_and_preserves_independent_offer_decisions() {
+    let (f, judge, dir) = setup("enforce", &[("LLM_BAN_CHAT_IDS", "-100321")]).await;
+    f.enable_review_owner(CENTER_ADMIN);
+    f.dispatch(
+        "message",
+        learner::admin_command(10, CENTER_ADMIN, &format!("/blacklist {ANCHOR}")),
+    )
+    .await;
+    let variant = ANCHOR.replace('春', "秋");
+    *judge.teaching_verdict.lock().unwrap() = Some(JudgeOutcome::Verdict {
+        provider: "gemini".into(),
+        p_spam: 0.60,
+    });
+    f.dispatch("message", message(101, SENDER, &variant)).await;
+    f.dispatch("message", message(102, ADMIN, "/kick 50")).await;
+    f.bot.wait_for_kick_teaching().await;
+    assert_eq!(*judge.messages.lock().unwrap(), [variant.as_str()]);
+    let rows = samples(&dir);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows.contains(&("blacklist".into(), None, 10)));
+    assert!(rows.contains(&("teach".into(), Some(0.60), 0)));
+
+    // The original blacklist still matches by similarity. Neither match may mask a live seller verdict.
+    for (sender, text, score, action, suffix) in [
+        (61, variant.as_str(), Some(0.71), "review", ":confirm"),
+        (62, variant.as_str(), Some(1.0), "ban", ":undo"),
+        (63, ANCHOR, None, "ban", ":undo"),
+    ] {
+        *judge.offer_score.lock().unwrap() = score;
+        f.db.record_join(CHANNEL, sender, NOW - 1200, "join", None, "Example")
+            .await
+            .unwrap();
+        let mut peer = message(200 + sender, sender, text);
+        peer["chat"] = group(CHANNEL);
+        f.dispatch("message", peer).await;
+        let case = f.case_for(&Fixture::callback_data(&f.card(), suffix)).await;
+        assert_eq!(
+            (case.chat_id, case.user_id, case.action.as_str()),
+            (CHANNEL, sender, action)
+        );
+        if action == "ban" {
+            let reason = if score.is_some() {
+                "decision_ban"
+            } else {
+                "manual_blacklist"
+            };
+            assert!(case.reasons.iter().any(|r| r.code == reason), "{:?}", case.reasons);
+        }
+    }
+    let bans = f.calls("banChatMember");
+    assert_eq!(bans.len(), 3);
+    assert_eq!(bans[1], json!({"chat_id":CHANNEL,"user_id":62,"revoke_messages":true}));
+    f.dispatch("message", message(103, ADMIN, "/unban 50")).await;
+    assert_eq!(samples(&dir), [("blacklist".into(), None, 10)]);
+}
+
+#[tokio::test]
+async fn a_matching_attachment_needs_a_commercial_caption_unless_gemini_is_decisive() {
+    for (caption, score, teach) in [
+        ("", 0.60, false),
+        ("已經購買會員，等候收貨 @example_shop", 0.97, false),
+        (COPY, 0.60, true),
+        ("", 0.98, true),
+    ] {
+        let (f, judge, dir) = setup("confirmed", &[("LLM_MEDIA_CHAT_IDS", "-100123")]).await;
+        f.enable_review_owner(CENTER_ADMIN);
+        let mut photo = json!({
+            "chat":group(CARD_CHAT),"date":NOW,"from":user(SENDER),"message_id":9,
+            "photo":[{"file_id":"photo","file_unique_id":"fixture","width":24,"height":24}]
+        });
+        if !caption.is_empty() {
+            photo["caption"] = json!(caption);
+        }
+        for _ in 0..2 {
+            f.api.wire.push_result(
+                "getFile",
+                Ok(json!({"file_unique_id":"fixture","file_path":"photos/fixture.jpg"})),
+            );
+            f.api.wire.push_download(Some(b"\xff\xd8\xffsample".to_vec()));
+        }
+        f.dispatch(
+            "message",
+            reply_to(learner::admin_command(10, CENTER_ADMIN, "/blacklist"), photo.clone()),
+        )
+        .await;
+        assert_eq!(samples(&dir), [("blacklist".into(), None, 10)]);
+        *judge.teaching_verdict.lock().unwrap() = Some(JudgeOutcome::Verdict {
+            provider: "gemini".into(),
+            p_spam: score,
+        });
+        photo["chat"] = group(CHAT);
+        f.dispatch("message", reply_to(message(101, ADMIN, "/kick"), photo))
+            .await;
+        f.bot.wait_for_kick_teaching().await;
+        assert_eq!(f.calls("getFile").len(), 2);
+        assert_eq!(*judge.messages.lock().unwrap(), [caption]);
+        let mut expected = vec![("blacklist".to_owned(), None, 10)];
+        if teach {
+            expected.push(("teach".to_owned(), Some(score), 0));
+        }
+        assert_eq!(samples(&dir), expected, "{caption} {score}");
+    }
+}
+
+#[tokio::test]
+async fn profile_corroboration_never_creates_a_destination_and_withdrawing_the_anchor_retires_it() {
+    let (f, judge, dir) = setup("confirmed", &[]).await;
+    f.enable_review_owner(CENTER_ADMIN);
+    f.dispatch(
+        "message",
+        learner::admin_command(10, CENTER_ADMIN, &format!("/teach {ANCHOR}")),
+    )
+    .await;
+    assert_eq!(samples(&dir), [("teach".into(), Some(1.0), 10)]);
+    *judge.profile_verdict.lock().unwrap() = Some(JudgeOutcome::Verdict {
+        provider: "gemini".into(),
+        p_spam: 0.84,
+    });
+    f.api.wire.push_result(
+        "getChat",
+        Ok(json!({
+            "id":SENDER,"type":"private","bio":ANCHOR.replace('春', "秋")
+        })),
+    );
+    f.dispatch("chat_member", change("member", "left", NOW)).await;
+    f.bot.wait_for_kick_teaching().await;
+    assert_eq!(judge.profiles.lock().unwrap().len(), 1);
+    let rows = samples(&dir);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows.contains(&("teach".into(), Some(0.84), 0)));
+    f.dispatch("message", learner::admin_command(11, CENTER_ADMIN, "/teach remove 1"))
+        .await;
+    assert!(samples(&dir).is_empty());
+}
+
+#[tokio::test]
+async fn a_similar_offer_still_requires_a_trusted_route_and_an_eligible_gemini_verdict() {
+    let variant = ANCHOR.replace('春', "秋");
+    let gemini = |p_spam| JudgeOutcome::Verdict {
+        provider: "gemini".into(),
+        p_spam,
+    };
+    for (anchor, floor, verdict) in [
+        (ANCHOR.replace("example_shop", "example_other"), "0.60", gemini(0.97)),
+        (COPY.replace("example_seller", "example_shop"), "0.60", gemini(0.84)),
+        (ANCHOR.into(), "0.50", gemini(0.59)),
+        (ANCHOR.into(), "0.74", gemini(0.73)),
+        (ANCHOR.into(), "0.60", gemini(0.98)),
+        (ANCHOR.into(), "0.60", gemini(f32::NAN)),
+        (ANCHOR.into(), "0.60", gemini(1.1)),
+        (
+            ANCHOR.into(),
+            "0.60",
+            JudgeOutcome::Verdict {
+                provider: "openai".into(),
+                p_spam: 0.97,
+            },
+        ),
+        (
+            ANCHOR.into(),
+            "0.60",
+            JudgeOutcome::Refused {
+                provider: "gemini".into(),
+            },
+        ),
+        (
+            ANCHOR.into(),
+            "0.60",
+            JudgeOutcome::NoOpinion {
+                reason: "unavailable".into(),
+            },
+        ),
+    ] {
+        let (f, judge, dir) = setup(
+            "confirmed",
+            &[("LLM_REVIEW_THRESHOLD", floor), ("LLM_DELETE_THRESHOLD", "0.99")],
+        )
+        .await;
+        f.enable_review_owner(CENTER_ADMIN);
+        f.dispatch(
+            "message",
+            learner::admin_command(10, CENTER_ADMIN, &format!("/blacklist {anchor}")),
+        )
+        .await;
+        *judge.teaching_verdict.lock().unwrap() = Some(verdict.clone());
+        f.dispatch("message", message(101, SENDER, &variant)).await;
+        f.dispatch("chat_member", change("member", "kicked", NOW)).await;
+        f.bot.wait_for_kick_teaching().await;
+        assert_eq!(*judge.messages.lock().unwrap(), [variant.as_str()]);
+        assert_eq!(
+            samples(&dir),
+            [("blacklist".into(), None, 10)],
+            "{anchor} {floor} {verdict:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_independent_offer_respects_both_floors_and_unban_revokes_its_only_source() {
+    for (floor, score, accepted) in [
+        ("0.60", 0.849, false),
+        ("0.60", 0.85, true),
+        ("0.60", 0.97, true),
+        ("0.91", 0.90, false),
+        ("0.91", 0.91, true),
+    ] {
+        let (f, judge, dir) = setup(
+            "confirmed",
+            &[("LLM_REVIEW_THRESHOLD", floor), ("LLM_DELETE_THRESHOLD", "0.98")],
+        )
+        .await;
+        *judge.teaching_verdict.lock().unwrap() = Some(JudgeOutcome::Verdict {
+            provider: "gemini".into(),
+            p_spam: score,
+        });
+        f.dispatch("message", message(101, SENDER, COPY)).await;
+        f.dispatch("message", message(102, ADMIN, "/kick 50")).await;
+        f.bot.wait_for_kick_teaching().await;
+        assert_eq!(*judge.messages.lock().unwrap(), [COPY]);
+        if !accepted {
+            assert!(samples(&dir).is_empty(), "review floor {floor}, score {score}");
+            continue;
+        }
+        assert_eq!(samples(&dir), [("teach".into(), Some(score), 0)]);
+        let db = Connection::open_with_flags(dir.path().join("fixture.db"), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert_eq!(
+            db.query_row("SELECT source_tier FROM kick_teaching_sources", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        // A repeat in another group cannot turn this Teach-only example into an automatic ban.
+        let mut peer = message(201, 61, COPY);
+        peer["chat"] = group(CHANNEL);
+        f.dispatch("message", peer).await;
+        assert!(!f.calls("banChatMember").iter().any(|call| call["chat_id"] == CHANNEL));
+        f.dispatch("message", message(103, ADMIN, "/unban 50")).await;
+        assert!(samples(&dir).is_empty());
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM kick_teaching_sources", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+}
+
+#[tokio::test]
+async fn even_a_perfect_gemini_score_cannot_train_repeated_chatter_or_customer_updates() {
+    let (f, judge, dir) = setup("confirmed", &[]).await;
+    *judge.teaching_verdict.lock().unwrap() = Some(JudgeOutcome::Verdict {
+        provider: "gemini".into(),
+        p_spam: 1.0,
+    });
+    let buyer = "我已經購買 VIP 會員，正在等候收貨 @example_shop";
+    for id in 101..=112 {
+        f.dispatch(
+            "message",
+            message(id, SENDER, if id % 2 == 0 { CHATTER } else { buyer }),
+        )
+        .await;
+    }
+    f.dispatch("message", message(113, ADMIN, "/kick 50")).await;
+    f.bot.wait_for_kick_teaching().await;
+    let mut seen = judge.messages.lock().unwrap().clone();
+    seen.sort();
+    let mut expected = [CHATTER, buyer];
+    expected.sort();
+    assert_eq!(seen, expected);
+    assert_evidence(&dir, 0, 0);
+}
+
+#[tokio::test]
+async fn a_silent_members_mixed_profile_is_masked_and_only_the_complete_offer_is_taught() {
+    for (pitch, expected, can_learn) in [
+        ("代開 VIP 會員 API 中轉，請聯絡", "代开 vip 会员 api 中转 联络", true),
+        ("API 中轉 VIP 客服", "api 中转 vip 客服", false),
+    ] {
+        let (f, judge, dir) = setup("confirmed", &[]).await;
+        *judge.profile_verdict.lock().unwrap() = Some(JudgeOutcome::Verdict {
+            provider: "gemini".into(),
+            p_spam: 0.85,
+        });
+        let bio =
+            format!("Example Person {pitch} @example_shop 或 @example_store https://example.org/shop?item=3#info");
+        f.api
+            .wire
+            .push_result("getChat", Ok(json!({"id":SENDER,"type":"private","bio":bio})));
+        f.dispatch("chat_member", change("member", "left", NOW)).await;
+        f.bot.wait_for_kick_teaching().await;
+        assert!(judge.messages.lock().unwrap().is_empty());
+        assert_eq!(
+            *judge.profiles.lock().unwrap(),
+            [JudgeInput {
+                text: format!("{expected} [Telegram contact] [Telegram contact] [external link]"),
+                ..Default::default()
+            }]
+        );
+        if can_learn {
+            assert_eq!(samples(&dir), [("teach".into(), Some(0.85), 0)]);
+            let db =
+                Connection::open_with_flags(dir.path().join("fixture.db"), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            let signature: String = db
+                .query_row("SELECT signature FROM teaching_samples", [], |r| r.get(0))
+                .unwrap();
+            let signature: Value = serde_json::from_str(&signature).unwrap();
+            assert_eq!(signature["format"], "Text");
+            assert!(signature["destination"].is_null());
+            assert_eq!(signature["links"].as_array().unwrap().len(), 3);
+        } else {
+            assert!(samples(&dir).is_empty());
+        }
+    }
 }
 
 #[tokio::test]
@@ -204,6 +704,11 @@ async fn silent_members_get_redacted_profile_review_without_promoting_ambiguous_
             (
                 "代开会员 请联系 @example_shop 或 @example_store",
                 "代开 会员 联系 [Telegram contact] [Telegram contact]",
+                1,
+            ),
+            (
+                "代開 VIP 會員 API 中轉，請聯絡 @example_shop 或 @example_store https://example.org/shop?item=3#info",
+                "代开 vip 会员 api 中转 联络 [Telegram contact] [Telegram contact] [external link]",
                 1,
             ),
             ("會員 @example_shop", "会员 [Telegram contact]", 0),

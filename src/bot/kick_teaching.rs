@@ -6,7 +6,9 @@ use tokio::time::timeout;
 use tracing::Instrument;
 
 use super::dispatch::Dispatcher;
+use crate::config::Settings;
 use crate::kick_history;
+use crate::spam;
 use crate::teaching::Scope;
 use crate::tg::types::{Chat, Message, User};
 
@@ -24,6 +26,55 @@ pub(super) struct KickAuthor {
     // Local exemptions only. Never include these aliases in a judge request.
     pub(super) aliases: Vec<String>,
     pub(super) bio: Option<String>,
+    pub(super) account_features: Vec<&'static str>,
+}
+
+fn commercial_name(name: &str) -> bool {
+    let normalized = spam::normalization::normalize(name);
+    spam::profile_ad_lexicon(&normalized)
+        || ["客服", "中转", "代理", "代购", "销售", "接单", "商城", "店铺"]
+            .iter()
+            .any(|term| normalized.contains(term))
+        || normalized.split(|c: char| !c.is_ascii_alphabetic()).any(|word| {
+            matches!(
+                word,
+                "sales" | "seller" | "reseller" | "dealer" | "wholesale" | "shop" | "store"
+            )
+        })
+}
+
+impl KickAuthor {
+    fn include_profile(&mut self, settings: &Settings, chat: i64, user: &User, profile: Chat, emoji: bool) {
+        self.aliases.extend(profile.username);
+        if let Some(active) = profile.raw["active_usernames"].as_array() {
+            self.aliases
+                .extend(active.iter().filter_map(|alias| alias.as_str()).map(str::to_owned));
+        }
+        if !settings.llm_bio_enabled_for(chat) {
+            return;
+        }
+        // Only fixed flags may cross the profile boundary, never the name, alias or channel.
+        let commercial = commercial_name(&super::targets::full_name(user))
+            || ["first_name", "last_name"]
+                .iter()
+                .any(|field| profile.raw[*field].as_str().is_some_and(commercial_name));
+        for (present, feature) in [
+            (commercial, "display_name_commercial"),
+            (
+                self.aliases.iter().any(|name| commercial_name(name)),
+                "username_commercial",
+            ),
+            (self.aliases.iter().any(|name| !name.is_empty()), "has_username"),
+            (user.is_premium, "premium"),
+            (emoji, "emoji_status"),
+            (profile.personal_chat.is_some(), "personal_channel"),
+        ] {
+            if present {
+                self.account_features.push(feature);
+            }
+        }
+        self.bio = profile.bio.filter(|text| !text.trim().is_empty());
+    }
 }
 
 fn fresh(at: i64, now: i64) -> bool {
@@ -98,6 +149,7 @@ impl Dispatcher {
             id: user.id,
             aliases: user.username.iter().cloned().collect(),
             bio: None,
+            account_features: vec![],
         };
         let (profile_state, profile) = if crate::status::scanning(&self.settings, chat.id).is_some() {
             match timeout(Duration::from_secs(3), self.bot.profile_chat(user.id)).await {
@@ -125,15 +177,7 @@ impl Dispatcher {
                     );
                 }
             }
-            author.aliases.extend(profile.username);
-            if let Some(active) = profile.raw["active_usernames"].as_array() {
-                author
-                    .aliases
-                    .extend(active.iter().filter_map(|alias| alias.as_str()).map(str::to_owned));
-            }
-            if self.settings.llm_bio_enabled_for(chat.id) {
-                author.bio = profile.bio.filter(|text| !text.trim().is_empty());
-            }
+            author.include_profile(&self.settings, chat.id, user, profile, emoji_available);
         }
         let Some((scope, job)) = teaching else {
             tracing::info!(
@@ -149,6 +193,9 @@ impl Dispatcher {
         if let Some(reply) = reply
             && reply.chat.id == chat.id
             && reply.from.as_ref().is_some_and(|sender| sender.id == user.id)
+            // A stale reply must not erase a newer eligible revision already in the history.
+            && !items.iter().any(|item| item.message_id == reply.message_id
+                && item.at > reply.edit_date.unwrap_or(reply.date))
         {
             // A sensitive or superseded reply must not revive an older cached version.
             items.retain(|item| item.message_id != reply.message_id);
@@ -221,5 +268,66 @@ impl Dispatcher {
         while let Some(result) = tasks.join_next().await {
             result.expect("kick teaching task failed");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn only_bio_opt_in_allows_fixed_account_features() {
+        let mut settings = Settings::from_pairs([
+            ("BOT_TOKEN", "test-token"),
+            ("PUBLIC_BASE_URL", "https://example.test"),
+            ("CAP_ADMIN_KEY", "test-key"),
+            ("ADMIN_CHAT_ID", "-100999"),
+            ("ALLOWED_CHAT_IDS", "-100111,-100222"),
+            ("MODERATION_MODE", "confirmed"),
+            ("LLM_MODE", "assist"),
+            ("LLM_PROVIDER", "gemini"),
+            ("LLM_BIO_CHAT_IDS", "-100111"),
+        ])
+        .unwrap();
+        let user = User::from_raw(json!({
+            "id":42,"is_bot":false,"is_premium":true,"first_name":"Alice","last_name":"代開會員"
+        }));
+        let profile = Chat::from_raw(json!({
+            "id":42,"type":"private","username":"alice","active_usernames":["example_shop"],
+            "bio":"Example bio","personal_chat":{"id":-100111,"type":"channel","username":"example_channel"}
+        }));
+        let collect = |settings: &Settings, chat| {
+            let mut author = KickAuthor {
+                id: user.id,
+                aliases: vec![],
+                bio: None,
+                account_features: vec![],
+            };
+            author.include_profile(settings, chat, &user, profile.clone(), true);
+            author
+        };
+        let allowed = collect(&settings, -100111);
+        assert_eq!(
+            allowed.account_features,
+            [
+                "display_name_commercial",
+                "username_commercial",
+                "has_username",
+                "premium",
+                "emoji_status",
+                "personal_channel"
+            ]
+        );
+        assert_eq!(allowed.bio.as_deref(), Some("Example bio"));
+        assert!(!commercial_name("workshopper"));
+        assert!(!commercial_name("Alice"));
+        let unlisted = collect(&settings, -100222);
+        assert!(unlisted.account_features.is_empty() && unlisted.bio.is_none());
+        assert_eq!(unlisted.aliases, ["alice", "example_shop"]);
+        settings.account_scan = false;
+        let disabled = collect(&settings, -100111);
+        assert!(disabled.account_features.is_empty() && disabled.bio.is_none());
     }
 }

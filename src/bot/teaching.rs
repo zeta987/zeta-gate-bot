@@ -187,17 +187,19 @@ impl Dispatcher {
             return self.status_action(scope, actor, message, args, requested).await;
         }
         let both = name == "teachall";
-        if both && !matches!(requested, Some(Action::Add)) {
-            return Ok(texts::TEACH_ALL_HELP.to_owned());
-        }
         let mode = if name == "blacklist" {
             Mode::Blacklist
         } else {
             Mode::Teach
         };
         match requested {
+            None | Some(Action::Help) if both => return Ok(texts::TEACH_ALL_HELP.to_owned()),
             None => return Ok(texts::TEACHING_INVALID.to_owned()),
             Some(Action::Help) => return Ok(texts::teaching_help(mode)),
+            Some(Action::List(page)) if both => {
+                let (total, items) = self.db.teaching_list(scope, page).await?;
+                return Ok(texts::teaching_pair_list(scope.admin, total, &items, page));
+            }
             Some(Action::List(page)) => {
                 let samples = self.db.teaching_samples(scope).await?;
                 return Ok(texts::teaching_list(
@@ -210,10 +212,17 @@ impl Dispatcher {
             }
             Some(Action::Remove(id)) => {
                 let change = self.db.teaching_change().await;
+                if self.db.seen_teaching_command(scope.admin, message.message_id).await? {
+                    return Ok(texts::TEACHING_REPLAY.to_owned());
+                }
                 if !self.is_review_owner(actor, true).await {
                     return Ok(texts::TEACHING_DENIED.to_owned());
                 }
-                let removed = change.remove_teaching(scope, mode, id).await?;
+                if both {
+                    let removed = change.remove_teaching_pair(scope, id, message.message_id).await?;
+                    return Ok(texts::teaching_pair_removed(id, removed));
+                }
+                let removed = change.remove_teaching(scope, mode, id, message.message_id).await?;
                 return Ok(texts::teaching_removed(mode, id, removed));
             }
             Some(Action::Add) => {}
@@ -227,6 +236,9 @@ impl Dispatcher {
         let Some((authored, file)) = selected_sample(message, args) else {
             return Ok(texts::TEACHING_INVALID.to_owned());
         };
+        // A withdrawal during getFile must also supersede this request. Keep
+        // the immutable snapshot, never a read lock, across the download.
+        let before = self.db.teaching_samples(scope).await?;
         let key = self.db.teaching_key(scope, self.clock.unix_seconds()).await?;
         let bytes = if let Some(media) = &file {
             let Ok(Ok(bytes)) = timeout(Duration::from_secs(4), media.download(&self.bot)).await else {
@@ -236,7 +248,34 @@ impl Dispatcher {
         } else {
             None
         };
-        let score = if mode == Mode::Teach
+        // Hash the whole selected sample off the runtime thread. Move the original
+        // buffer back for a possible assessment instead of copying the attachment.
+        let prepared = tokio::task::spawn_blocking(move || {
+            let signature = teaching::Signature::build(&key, &authored, file.as_ref(), bytes.as_deref())?;
+            let find = |mode| {
+                before
+                    .iter()
+                    .find(|row| row.mode == mode && row.signature.same_material(&signature))
+            };
+            let blacklist = find(Mode::Blacklist).map(|row| row.id);
+            let teach = find(Mode::Teach);
+            let score = teach
+                .filter(|row| row.command_id > 0)
+                .and_then(|row| row.score)
+                .filter(|score| (0.0..=1.0).contains(score));
+            let state = (blacklist, teach.map(|row| row.id), score);
+            Some((signature, authored, file, bytes, state))
+        })
+        .await;
+        let Ok(Some((signature, authored, file, bytes, (blacklist_before, teach_before, manual_score)))) = prepared
+        else {
+            return Ok(texts::TEACHING_INVALID.to_owned());
+        };
+        let identity = signature.identity();
+        let prior = manual_score.filter(|_| mode == Mode::Teach);
+        let score = if let Some(score) = prior {
+            Some(score)
+        } else if mode == Mode::Teach
             && self.settings.llm_mode != LlmMode::Off
             && self.settings.llm_provider == LlmProvider::Gemini
             && let Some(judge) = &self.moderation.judge
@@ -245,8 +284,8 @@ impl Dispatcher {
                 return Ok(texts::TEACHING_DENIED.to_owned());
             }
             let input = JudgeInput {
-                text: authored.text.clone(),
                 destinations: teaching::destinations(&authored),
+                text: authored.text,
                 ..JudgeInput::default()
             };
             let media = file.as_ref().map(MediaRef::mime_type).zip(bytes.as_deref());
@@ -262,13 +301,21 @@ impl Dispatcher {
         } else {
             None
         };
-        let Some(signature) = teaching::prepare_signature(key, authored, file, bytes).await else {
-            return Ok(texts::TEACHING_INVALID.to_owned());
-        };
+        drop(bytes);
         let change = self.db.teaching_change().await;
         if !self.is_review_owner(actor, true).await {
             return Ok(texts::TEACHING_DENIED.to_owned());
         }
+        // Either use may have been withdrawn or replaced while Gemini was busy.
+        // Consume this command too, so redelivery cannot undo the withdrawal.
+        let (blacklist_now, teach_now, current_score) = self.db.manual_teaching_state(scope, &identity).await?;
+        if blacklist_before.is_some() && blacklist_before != blacklist_now
+            || teach_before.is_some() && teach_before != teach_now
+        {
+            change.discard_teaching(scope, message.message_id).await?;
+            return Ok(texts::TEACHING_CHANGED.to_owned());
+        }
+        let score = current_score.filter(|_| mode == Mode::Teach).or(score);
         let format = signature.format;
         let now = self.clock.unix_seconds();
         let (blocked, (id, inserted)) = if both {
@@ -288,32 +335,25 @@ impl Dispatcher {
             };
             (None, sample)
         };
-        // A duplicate retains its first successful assessment.
-        let score = if inserted {
-            score
-        } else {
-            self.db
-                .teaching_samples(scope)
-                .await?
-                .iter()
-                .find(|s| s.id == id)
-                .and_then(|s| s.score)
-        };
-        let saved = texts::teaching_saved(
+        if let Some(blocked) = blocked {
+            return Ok(texts::teaching_pair_saved(
+                blocked,
+                (id, inserted),
+                format,
+                score,
+                scope.chats.len(),
+                prior.is_some(),
+            ));
+        }
+        Ok(texts::teaching_saved(
             mode,
-            id,
-            inserted,
+            (id, inserted),
             format,
             score,
             scope.chats.len(),
             teaching::strong_score(&self.settings, score),
-        );
-        if let Some((id, inserted)) = blocked {
-            let local = texts::teaching_saved(Mode::Blacklist, id, inserted, format, None, scope.chats.len(), false);
-            Ok(format!("{local}\n\n{saved}"))
-        } else {
-            Ok(saved)
-        }
+            prior.is_some(),
+        ))
     }
 
     async fn send_status_list(&self, scope: &Scope, actor: i64, message: &Message, page: usize) -> HandlerResult {

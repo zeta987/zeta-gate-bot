@@ -544,6 +544,20 @@ pub(super) fn apply(conn: &mut Connection) -> rusqlite::Result<()> {
     super::probe::migrate(&tx)?;
     super::sweep_state::migrate(&tx)?;
     tx.execute_batch(super::teaching::SCHEMA)?;
+    if !has_column(&tx, "kick_teaching_sources", "source_tier")? {
+        // Before independent Teach samples, every sub-98% source required an owner anchor.
+        tx.execute_batch(
+            "ALTER TABLE kick_teaching_sources ADD COLUMN source_tier INTEGER NOT NULL DEFAULT 0
+                 CHECK(source_tier IN (0,1,2));
+             UPDATE kick_teaching_sources SET source_tier=2 WHERE score>=0.98;",
+        )?;
+    }
+    if !has_column(&tx, "kick_teaching_sources", "rapid_edit")? {
+        tx.execute_batch(
+            "ALTER TABLE kick_teaching_sources ADD COLUMN rapid_edit INTEGER NOT NULL DEFAULT 0
+                 CHECK(rapid_edit IN (0,1));",
+        )?;
+    }
     tx.execute_batch(super::status::SCHEMA)?;
     if !has_column(&tx, "status_rules", "display_emoji_id")? {
         tx.execute_batch("ALTER TABLE status_rules ADD COLUMN display_emoji_id TEXT")?;

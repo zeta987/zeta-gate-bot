@@ -5,7 +5,7 @@
 use super::guard::{Guard, Prepared};
 use super::prompt::Evidence;
 use super::provider::{Answer, BoxFuture, Failure};
-use super::{Judge, JudgeInput, JudgeOutcome, Supplement};
+use super::{Judge, JudgeInput, JudgeOutcome, KickContext, Supplement};
 
 fn outcome(provider: &str, result: Result<Answer, Failure>) -> JudgeOutcome {
     match result {
@@ -20,6 +20,22 @@ fn outcome(provider: &str, result: Result<Answer, Failure>) -> JudgeOutcome {
             reason: format!("{provider}: {failure}"),
         },
     }
+}
+
+fn assess_kick<'a>(
+    primary: &'a Guard,
+    input: &'a JudgeInput,
+    context: &'a KickContext,
+    media: Option<(&'static str, &'a [u8])>,
+) -> BoxFuture<'a, JudgeOutcome> {
+    Box::pin(async move {
+        match primary.assess_kick(input, context, media).await {
+            Some(result) => outcome(primary.name(), result),
+            None => JudgeOutcome::NoOpinion {
+                reason: "kick assessment unsupported".into(),
+            },
+        }
+    })
 }
 
 fn assess_teaching<'a>(
@@ -103,6 +119,15 @@ impl Single {
 }
 
 impl Judge for Single {
+    fn assess_kick<'a>(
+        &'a self,
+        input: &'a JudgeInput,
+        context: &'a KickContext,
+        media: Option<(&'static str, &'a [u8])>,
+    ) -> BoxFuture<'a, JudgeOutcome> {
+        assess_kick(&self.guard, input, context, media)
+    }
+
     fn assess_teaching<'a>(
         &'a self,
         input: &'a JudgeInput,
@@ -143,6 +168,15 @@ impl Fallback {
 }
 
 impl Judge for Fallback {
+    fn assess_kick<'a>(
+        &'a self,
+        input: &'a JudgeInput,
+        context: &'a KickContext,
+        media: Option<(&'static str, &'a [u8])>,
+    ) -> BoxFuture<'a, JudgeOutcome> {
+        assess_kick(&self.primary, input, context, media)
+    }
+
     fn assess_teaching<'a>(
         &'a self,
         input: &'a JudgeInput,

@@ -168,9 +168,19 @@ must also qualify for `LLM_BAN_CHAT_IDS` with Gemini, `assist` and `enforce`. A 
 only. A new submission can fill in a missing score. Otherwise a duplicate retains the first valid score.
 These commands do not fine-tune Gemini.
 
-**`/teachall`** makes the same request to Google as `/teach` and saves both entries in a single transaction.
-The blacklist can still trigger a ban if Gemini returns no score. The reply gives two IDs. To withdraw both entries,
-use `/blacklist remove` and `/teach remove` with their respective IDs. Removing one keeps the other active.
+**`/teachall`** saves both uses of the same material in one transaction. If the owner already taught that exact
+material in this pool and it has a valid score, both `/teach` and `/teachall` reuse it without asking Gemini again.
+Submitting an existing teaching example with `/teachall` adds the missing blacklist entry. Submitting a blacklist
+entry adds the teaching use and requests a score when enabled. A missing score does not disable the blacklist.
+
+Use `/teachall list` or `/teachall list 2` for eight materials per page. The combined ID is the larger of the
+current entry IDs. `/teachall remove 7` removes all current uses of material 7 and leaves variants intact.
+For just one use, pass its own ID to `/blacklist remove` or `/teach remove`. Refresh the list if an ID changed.
+The bot counts each automatic source once per group and account, even when it supports both uses. The repeat
+counter starts with this version and counts new manual submissions that duplicate all requested uses. Telegram
+redelivery, filling in a score and adding a missing use do not count.
+The list shows up to three related IDs. These are direct matches with the same format and destination set
+and at least 90% text fingerprint overlap. They keep separate entries and independent withdrawal controls.
 
 Similar wording or lightly modified media can prompt review only. Re-encoding or cropping may evade matching.
 Existing moderation modes, exemptions and independent rules still apply.
@@ -209,10 +219,39 @@ Permanently banning someone who has already left or is under a temporary ban doe
 Member votes, anonymous commands, channel bans, voluntary departures and automatic bans cannot initiate this process.
 
 The bot checks available posts by that person in **the source group** during the 48 hours preceding removal.
-Each eligible post gets its own Gemini assessment. A strong result for one post cannot validate another post.
-The bot requires a Gemini score of at least `max(0.98, LLM_DELETE_THRESHOLD)` to save a pair of blacklist and
-teaching entries. A refusal, timeout, missing score or exhausted budget cannot create a pair. The old shortcut
-that registered the last post or the reply target without this check is disabled for these removals.
+When a moderator replies with `/kick`, the bot prioritizes the selected version if it is still current and eligible.
+For both native removals and `/kick`, groups that enable bio assessment allow Gemini to consider fixed
+account signals and a redacted bio when available.
+Each post and the bio receive separate assessments. A strong result for one cannot validate the others.
+Neither a removal nor repeated posting alone establishes advertising. Every automatic teaching or blacklist
+entry requires a valid primary Gemini verdict and the local checks below. A refusal, timeout, missing score
+or exhausted budget adds nothing.
+
+| Gemini score | Additional requirement | Result |
+|---|---|---|
+| At least `max(0.98, LLM_DELETE_THRESHOLD)` | Existing strong-evidence checks | Blacklist and teaching entries |
+| At least `max(0.85, LLM_REVIEW_THRESHOLD)` and below 0.98 | A clear commercial offer and an actual contact or order destination, verified locally | Full example only, for review |
+| At least `max(0.60, LLM_REVIEW_THRESHOLD)` and below 0.98 | Commercial evidence and a close match to a trusted owner example in the same pool | Full example only, for review |
+| Otherwise | — | No automatic entry |
+
+The bot tries the rows in order. The 85% route works without an owner example. For the 60% route, the
+reference must be an owner blacklist entry or an owner teaching entry scored at least
+0.98. A standalone destination never qualifies. Text needs at least 15 distinct fingerprint fragments on
+each side. At least 90% of the larger set must occur in both, with the same complete set of destinations.
+Without a destination the text must also match exactly. Matching media requires identical content and caption.
+Below 98%, an attachment also needs a caption with a clear offer and a destination.
+
+Both review routes add only the full example to `/teach`. Neither can add a blacklist entry, authorize a
+ban on its own or serve as a trusted reference for another example. Removing the last qualifying owner
+reference withdraws only the evidence that depended on it. Independently qualifying offers, stronger
+sources and manually added examples retain their own effect.
+
+If the bot saw an original text post without promotional terms or destinations and the author edited it
+into an ad **1 to 60 seconds after posting**, the bot can mark that change on the accepted example.
+Seeing only the edited version is insufficient. For identical or closely matching material in the same
+pool, Gemini can use the earlier edit as context in later removal assessments.
+The marker alone cannot trigger a penalty. Withdrawing the source removes its marker. Another source
+can still support the same observation.
 
 For example, if a member posts a sales pitch followed by a greeting, removing that member can teach the pitch
 without teaching the greeting. A qualifying bio is assessed separately using redacted phrases. The bot can
@@ -220,11 +259,14 @@ compare a confirmed destination when someone else joins. [Emoji status evidence]
 own review threshold. The profile lookup observes the current bio and status, not earlier versions.
 
 The bot skips protected content, forwarded material, quotations and commands. A member with no available posts
-can still have a bio assessed. After a removal, Gemini may see selected phrases about products, groups,
-orders or recruitment and generic contact markers. A group invitation or product label alone cannot create
-a sample, even with a high score. A commercial bio with several contacts can contribute its own fingerprint
-without listing any individual contact. Only an unambiguous Telegram destination that also passes the
-stricter join-time offer checks can become a separate entry. The join-time checks are unchanged.
+can still have a bio assessed. The removal check recognizes terms such as `API`, `中轉` (relay) and `VIP`.
+Gemini receives selected phrases and placeholders for each eligible Telegram contact, invite and HTTP(S)
+link. A product label, invitation or link alone cannot create a sample. A bio with multiple contacts can
+qualify as a whole. A bio with an external link also needs a clear offer and an explicit referral to a
+destination. A strong verdict can add the full bio fingerprint to both lists. The external URL never
+becomes a standalone rule. Only a strong verdict and a single unambiguous Telegram destination
+that passes the existing join-time offer checks can produce a separate destination entry. The rules for
+ordinary posts and joins are unchanged.
 
 The `kick_teaching` log span identifies the job, removal type and available inputs. Within it, `kick_assessment`
 identifies the kind and sequence of a candidate. A started assessment can use a cached verdict. Look for
@@ -233,8 +275,9 @@ identifies the kind and sequence of a candidate. A started assessment can use a 
 message bodies, profile text and contact addresses.
 
 The removal must arrive within 60 seconds. At most four assessments of removed accounts run concurrently,
-each with a 120-second deadline from removal. The bot prioritizes likely ads. Capacity, shared daily budget,
-missing media or a restart may leave some items unprocessed. These limits never cause a default ad verdict.
+each with a 120-second deadline from removal. After the selected post and bio, likely ads take priority.
+Capacity, shared daily budget, missing media or a restart may leave some items unprocessed.
+These limits never cause a default ad verdict.
 
 Automatic entries appear in the existing `/blacklist list` and `/teach list` views. Unbanning the account
 in the source group withdraws its automatic contributions there, including pending assessments. Independent

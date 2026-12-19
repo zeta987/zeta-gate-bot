@@ -47,7 +47,8 @@ async fn dedicated_review_group_gets_one_markdown_reply_in_topic_and_deletes_it_
     assert_eq!(sent["reply_parameters"]["message_id"], command["message_id"]);
     let text = sent["text"].as_str().unwrap();
     for expected in [
-        "/teachall",
+        "/teachall list",
+        "/teachall remove",
         "/teachstatus emoji",
         "/blacklist list",
         "/teach remove",

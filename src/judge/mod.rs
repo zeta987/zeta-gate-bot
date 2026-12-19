@@ -20,6 +20,20 @@ pub struct JudgeInput {
     pub group_messages: u32,
 }
 
+/// Auxiliary evidence for a single post or redacted profile after a removal.
+/// The scope is opaque and local to the cache. Never put raw profile text,
+/// account identifiers, names, or the previous revision in these fields.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct KickContext {
+    pub scope: String,
+    pub is_bio: bool,
+    pub redacted_bio: Option<String>,
+    pub account_features: Vec<&'static str>,
+    pub reply_target: bool,
+    pub edited_within_60s: bool,
+    pub trusted_edit_pattern: bool,
+}
+
 /// Additional context for a single Gemini assessment. The opaque, chat-specific scope
 /// is local to the cache. The caller redacts profile text before building the input.
 #[derive(Clone, Copy)]
@@ -48,6 +62,19 @@ pub enum JudgeOutcome {
 /// A decision-AI provider or a combination of providers.
 pub trait Judge: Send + Sync + 'static {
     fn assess<'a>(&'a self, input: &'a JudgeInput) -> Pin<Box<dyn Future<Output = JudgeOutcome> + Send + 'a>>;
+
+    /// Score only the selected post or profile. A judge without this exact
+    /// context boundary must abstain instead of using the manual teaching path.
+    fn assess_kick<'a>(
+        &'a self,
+        _input: &'a JudgeInput,
+        _context: &'a KickContext,
+        _media: Option<(&'static str, &'a [u8])>,
+    ) -> provider::BoxFuture<'a, JudgeOutcome> {
+        Box::pin(std::future::ready(JudgeOutcome::NoOpinion {
+            reason: "kick assessment unsupported".into(),
+        }))
+    }
 
     /// One owner-selected sample after command removal. Only its current text, explicit
     /// destinations and optional attachment may be sent, and only to a Gemini primary.

@@ -18,6 +18,8 @@ use crate::tg::media::MediaRef;
 
 pub(crate) use text::destinations;
 
+pub(crate) const INDEPENDENT_FLOOR: f32 = 0.85;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Scope {
     pub admin: i64,
@@ -143,13 +145,73 @@ impl Signature {
         })
     }
 
-    pub(crate) fn identity(&self) -> String {
-        let key = (
-            &self.format,
+    fn identity_parts(&self) -> (Format, &str, Option<&str>) {
+        (
+            self.format,
             &self.exact,
-            self.content.as_ref().or(self.attachment.as_ref()),
-        );
-        hex::encode(Sha256::digest(serde_json::to_vec(&key).expect("typed sample key")))
+            self.content.as_deref().or(self.attachment.as_deref()),
+        )
+    }
+
+    pub(crate) fn identity(&self) -> String {
+        hex::encode(Sha256::digest(
+            serde_json::to_vec(&self.identity_parts()).expect("typed sample key"),
+        ))
+    }
+
+    pub(crate) fn same_material(&self, other: &Self) -> bool {
+        self.identity_parts() == other.identity_parts()
+    }
+
+    /// For display only. A shared destination alone is not a copy of the same post.
+    pub(crate) fn variant_of(&self, other: &Self) -> bool {
+        self.format != Format::Destination
+            && self.format == other.format
+            && !self.same_material(other)
+            && self.links == other.links
+            && self.overlaps(other, 9)
+    }
+
+    /// A reused pitch or attachment must not authorize a change of contact.
+    pub(crate) fn conflicting_route(&self, other: &Self) -> bool {
+        self.format == other.format
+            && self.format != Format::Destination
+            && self.links != other.links
+            && (self.overlaps(other, 9)
+                || self.content.is_some() && self.content == other.content
+                || self.attachment.is_some() && self.attachment == other.attachment)
+    }
+
+    /// A weaker assessment requires the same complete set of routes as a trusted example.
+    /// The caller also checks provenance and local commercial intent before admitting a sample.
+    pub(crate) fn corroborates(&self, other: &Self) -> bool {
+        if self.format != other.format || self.links != other.links {
+            return false;
+        }
+        match self.format {
+            Format::Destination => false,
+            Format::Text => {
+                if self.links.is_empty() && self.exact != other.exact {
+                    return false;
+                }
+                self.overlaps(other, 9)
+            }
+            Format::Image | Format::Video | Format::Audio => {
+                self.exact == other.exact && self.content.is_some() && self.content == other.content
+            }
+        }
+    }
+
+    fn overlaps(&self, other: &Self, tenths: usize) -> bool {
+        self.grams.len() >= 15
+            && other.grams.len() >= 15
+            && self
+                .grams
+                .iter()
+                .filter(|g| other.grams.binary_search(g).is_ok())
+                .count()
+                * 10
+                >= self.grams.len().max(other.grams.len()) * tenths
     }
 
     fn compare(&self, post: &Self) -> Option<Quality> {
@@ -166,16 +228,7 @@ impl Signature {
         let reused_media = self.attachment.is_some()
             && self.format == post.format
             && (same_file || media::similar(&self.chunks, &post.chunks));
-        let reused_copy = self.grams.len() >= 15
-            && post.grams.len() >= 15
-            && self
-                .grams
-                .iter()
-                .filter(|g| post.grams.binary_search(g).is_ok())
-                .count()
-                * 5
-                >= self.grams.len().max(post.grams.len()) * 4;
-        (reused_media || reused_copy).then_some(Quality::Similar)
+        (reused_media || self.overlaps(post, 8)).then_some(Quality::Similar)
     }
 
     #[cfg(test)]
@@ -193,18 +246,6 @@ impl Signature {
     }
 }
 
-pub(crate) async fn prepare_signature(
-    key: Vec<u8>,
-    authored: Authored,
-    file: Option<MediaRef>,
-    bytes: Option<Vec<u8>>,
-) -> Option<Signature> {
-    tokio::task::spawn_blocking(move || Signature::build(&key, &authored, file.as_ref(), bytes.as_deref()))
-        .await
-        .ok()
-        .flatten()
-}
-
 #[derive(Debug, Clone)]
 pub(crate) struct Sample {
     pub id: i64,
@@ -213,6 +254,7 @@ pub(crate) struct Sample {
     pub score: Option<f32>,
     pub created_at: i64,
     pub command_id: i64,
+    pub rapid_edit: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -228,6 +270,7 @@ pub(crate) struct Hit {
     pub mode: Mode,
     pub quality: Quality,
     pub score: Option<f32>,
+    pub supplemental: bool,
 }
 
 pub(crate) fn strong_score(settings: &Settings, score: Option<f32>) -> bool {
@@ -298,25 +341,49 @@ impl Matcher {
     }
 
     fn find(&self, post: &Signature) -> Option<Hit> {
-        self.samples
+        let mut weak_match = false;
+        let mut best = self
+            .samples
             .iter()
             .filter_map(|s| {
                 let quality = s.signature.compare(post)?;
+                let weak_kick =
+                    s.command_id == 0 && s.mode == Mode::Teach && !strong_at(crate::moderation::BAN_FLOOR, s.score);
+                // A short independent offer can recur verbatim without enough grams to
+                // corroborate a different example. Never relax media or route matching.
+                let exact_offer = quality == Quality::Exact
+                    && post.format == Format::Text
+                    && !post.links.is_empty()
+                    && s.signature.links == post.links
+                    && s.score
+                        .is_some_and(|p| (INDEPENDENT_FLOOR..crate::moderation::BAN_FLOOR).contains(&p));
+                if weak_kick && !exact_offer && !s.signature.corroborates(post) {
+                    return None;
+                }
+                weak_match |= weak_kick;
                 Some(Hit {
                     id: s.id,
                     mode: s.mode,
                     quality,
                     score: s.score,
+                    supplemental: weak_kick,
                 })
             })
             .max_by_key(|hit| {
                 (
+                    !hit.supplemental,
                     hit.can_ban_at(self.threshold),
                     hit.quality,
                     hit.mode == Mode::Blacklist,
                     hit.id,
                 )
-            })
+            })?;
+        // A corroborating owner sample will commonly match as Similar too. Keep its ID for
+        // review, but do not let that indirect match suppress independent moderation.
+        if weak_match && best.quality != Quality::Exact && !best.can_ban_at(self.threshold) {
+            best.supplemental = true;
+        }
+        Some(best)
     }
 }
 
@@ -385,4 +452,207 @@ pub(crate) async fn blacklisted_bio(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(body: &str) -> Signature {
+        Signature::build(
+            b"test",
+            &Authored {
+                text: body.into(),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn ordinary_similarity_starts_at_eighty_percent_and_direct_variants_at_ninety() {
+        let mut original = text("Example offer @example_seller");
+        let mut other = text("Example promotion @example_seller");
+        original.grams = (0..20).collect();
+        assert!(!original.variant_of(&original));
+        for (overlap, similar, trusted) in [
+            (15, false, false),
+            (16, true, false),
+            (17, true, false),
+            (18, true, true),
+        ] {
+            other.grams = (0..overlap).collect();
+            assert_eq!(
+                original.compare(&other) == Some(Quality::Similar),
+                similar,
+                "overlap {overlap}"
+            );
+            assert_eq!(original.variant_of(&other), trusted, "overlap {overlap}");
+            assert_eq!(other.variant_of(&original), trusted, "reverse overlap {overlap}");
+            assert_eq!(original.corroborates(&other), trusted, "overlap {overlap}");
+            assert_eq!(other.corroborates(&original), trusted, "reverse overlap {overlap}");
+            assert!(!original.conflicting_route(&other));
+            let mut redirected = other.clone();
+            redirected.links.clear();
+            assert_eq!(original.conflicting_route(&redirected), trusted);
+            assert_eq!(redirected.conflicting_route(&original), trusted);
+        }
+        original.grams = (0..15).collect();
+        other.grams = (0..14).collect();
+        assert!(!original.corroborates(&other));
+        assert!(!original.variant_of(&other));
+        other.grams.push(14);
+        assert!(original.corroborates(&other));
+        assert!(original.variant_of(&other));
+        other.format = Format::Video;
+        assert!(!original.corroborates(&other));
+        assert!(!original.variant_of(&other));
+    }
+
+    #[test]
+    fn corroboration_binds_every_route_and_requires_exact_unlinked_copy() {
+        let body = "陽光星球提供雲端服務和會員帳號，各種方案歡迎聯繫客服詢問";
+        let unlinked = text(body);
+        assert!(unlinked.corroborates(&unlinked));
+        assert!(unlinked.variant_of(&text(&format!("{body}！"))));
+        assert!(!unlinked.corroborates(&text(&format!("{body}！"))));
+        let linked = text(&format!("{body} @example_seller"));
+        assert!(linked.corroborates(&text(&format!("{body}！ @example_seller"))));
+        for route in ["@example_other", "@example_seller https://example.org", ""] {
+            let other = text(&format!("{body} {route}"));
+            assert!(!linked.variant_of(&other));
+            assert!(!other.variant_of(&linked));
+            assert!(!linked.corroborates(&other));
+            assert!(linked.conflicting_route(&other));
+        }
+        for short in ["@example_seller", "優惠 @example_seller", "https://example.org"] {
+            let short = text(short);
+            assert!(!short.corroborates(&short));
+            assert!(!linked.variant_of(&short));
+            assert!(!short.variant_of(&linked));
+            assert!(!linked.conflicting_route(&short));
+        }
+    }
+
+    #[test]
+    fn media_requires_content_and_caption_even_when_the_file_identifier_matches() {
+        let file = MediaRef::from_message(&serde_json::json!({
+            "photo":[{"file_id":"photo", "file_unique_id":"example"}]
+        }))
+        .unwrap();
+        let build = |caption: &str, bytes: Option<&[u8]>| {
+            Signature::build(
+                b"test",
+                &Authored {
+                    text: caption.into(),
+                    ..Default::default()
+                },
+                Some(&file),
+                bytes,
+            )
+            .unwrap()
+        };
+        let original = build("Offer @example_seller", Some(b"first"));
+        assert!(original.corroborates(&original));
+        let other = build("Offer @example_other", Some(b"first"));
+        assert!(!original.variant_of(&other));
+        assert!(!original.corroborates(&other));
+        assert!(original.conflicting_route(&other));
+        assert!(original.conflicting_route(&build("Offer @example_other", None)));
+        assert!(!original.conflicting_route(&build("New offer @example_seller", Some(b"first"))));
+        let mut reuploaded = other;
+        reuploaded.attachment = None;
+        assert!(original.conflicting_route(&reuploaded));
+        reuploaded.content = None;
+        assert!(!original.conflicting_route(&reuploaded));
+        assert!(!original.corroborates(&build("New offer @example_seller", Some(b"first"))));
+        assert!(!original.corroborates(&build("Offer @example_seller", Some(b"second"))));
+        assert!(!original.corroborates(&build("Offer @example_seller", None)));
+    }
+
+    #[test]
+    fn a_short_independent_offer_can_only_add_review_on_an_exact_repeat() {
+        let original = text("出售 API key，請私訊 @example_seller");
+        assert!(!original.corroborates(&original));
+        for score in [0.849, 0.85] {
+            let matcher = Matcher {
+                samples: Arc::new(vec![Sample {
+                    id: 1,
+                    mode: Mode::Teach,
+                    signature: original.clone(),
+                    score: Some(score),
+                    created_at: 1,
+                    command_id: 0,
+                    rapid_edit: false,
+                }]),
+                key: vec![],
+                threshold: 0.8,
+            };
+            let hit = matcher.find(&original);
+            assert_eq!(hit.is_some(), score == 0.85);
+            if let Some(hit) = hit {
+                assert!(hit.supplemental && !hit.can_ban_at(0.8));
+            }
+            assert!(matcher.find(&text("出售 API key，請私訊 @example_other")).is_none());
+            assert!(matcher.find(&text("出售會員，請私訊 @example_seller")).is_none());
+            assert!(matcher.find(&text("@example_seller")).is_none());
+        }
+    }
+
+    #[test]
+    fn weak_samples_defer_indirect_reviews_but_respect_exact_owner_and_enforceable_hits() {
+        let body = "陽光星球提供雲端服務和會員帳號，各種方案歡迎聯繫客服詢問";
+        let post = text(&format!("{body} @example_seller"));
+        let automatic = Sample {
+            id: 2,
+            mode: Mode::Teach,
+            signature: post.clone(),
+            score: Some(0.979),
+            created_at: 1,
+            command_id: 0,
+            rapid_edit: false,
+        };
+        let matcher = |samples| Matcher {
+            samples: Arc::new(samples),
+            key: vec![],
+            threshold: 0.8,
+        };
+        let weak = matcher(vec![automatic.clone()]);
+        assert!(weak.find(&post).unwrap().supplemental);
+        assert!(weak.find(&text(&format!("{body} @example_other"))).is_none());
+        let owner = Sample {
+            id: 1,
+            signature: text(&format!("{body} @example_other")),
+            command_id: 9,
+            score: Some(0.3),
+            ..automatic.clone()
+        };
+        assert!(!matcher(vec![owner.clone()]).find(&post).unwrap().supplemental);
+        let mixed = matcher(vec![automatic.clone(), owner.clone()]);
+        let selected = mixed.find(&post).unwrap();
+        assert_eq!(selected.id, 1);
+        assert!(selected.supplemental);
+        let exact_owner = Sample {
+            signature: post.clone(),
+            ..owner.clone()
+        };
+        let exact = matcher(vec![automatic.clone(), exact_owner]).find(&post).unwrap();
+        assert_eq!(exact.id, 1);
+        assert!(!exact.supplemental && !exact.can_ban_at(0.8));
+        let blocked = Sample {
+            mode: Mode::Blacklist,
+            signature: text("@example_seller"),
+            ..owner
+        };
+        let hit = matcher(vec![automatic.clone(), blocked]).find(&post).unwrap();
+        assert!(hit.can_ban_at(0.8) && !hit.supplemental);
+        let strong = matcher(vec![Sample {
+            score: Some(0.98),
+            ..automatic
+        }]);
+        let hit = strong.find(&post).unwrap();
+        assert!(!hit.supplemental && hit.can_ban_at(0.8));
+    }
 }

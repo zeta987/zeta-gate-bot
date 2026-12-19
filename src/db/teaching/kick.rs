@@ -5,8 +5,20 @@ use super::{
 };
 use crate::kick_history::Version;
 use crate::learner_features::hashed;
+use crate::moderation::BAN_FLOOR;
+use crate::teaching::INDEPENDENT_FLOOR;
 
 const JOB_SECONDS: i64 = 120;
+const MATCH_FLOOR: f32 = 0.60;
+
+// Persisted in kick_teaching_sources. Higher tiers take precedence over later weaker observations.
+#[derive(Clone, Copy, Eq, PartialEq)]
+#[repr(i64)]
+enum SourceTier {
+    Matched = 0,
+    Independent = 1,
+    Strong = 2,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct KickJob {
@@ -28,16 +40,60 @@ fn withdrawal_key(conn: &Connection, admin: i64, identity: &str, at: i64) -> rus
     Ok(hashed(&key, b"kick-teaching-withdrawal-v1", identity))
 }
 
+fn signature(row: &rusqlite::Row<'_>) -> rusqlite::Result<Signature> {
+    serde_json::from_str(&row.get::<_, String>(0)?)
+        .map_err(|error| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error)))
+}
+
+fn owner_anchors(conn: &Connection, scope: &str) -> rusqlite::Result<Vec<Signature>> {
+    conn.prepare_cached(
+        "SELECT signature FROM teaching_samples WHERE scope=? AND command_id>0
+         AND (mode='blacklist' OR (mode='teach' AND score BETWEEN ? AND 1))",
+    )?
+    .query_map(params![scope, BAN_FLOOR], signature)?
+    .collect()
+}
+
 pub(super) fn withdraw(conn: &Connection, scope: &str, admin: i64, identity: &str, at: i64) -> rusqlite::Result<()> {
     let last: Option<i64> = conn.query_row("SELECT max(id) FROM kick_teaching_jobs WHERE scope=?", [scope], |r| {
         r.get(0)
     })?;
-    if let Some(job) = last {
+    let fence = |identity: &str| -> rusqlite::Result<()> {
+        let Some(job) = last else { return Ok(()) };
         conn.execute(
             "INSERT INTO kick_teaching_withdrawals(scope,fingerprint,through_job) VALUES(?,?,?)
              ON CONFLICT(scope,fingerprint) DO UPDATE SET through_job=excluded.through_job",
             params![scope, withdrawal_key(conn, admin, identity, at)?, job],
         )?;
+        Ok(())
+    };
+    fence(identity)?;
+    // A dependent source can hide behind a stronger score on the same Teach row.
+    let dependent = conn
+        .prepare_cached(
+            "SELECT signature,id,identity FROM teaching_samples s
+         WHERE scope=? AND command_id=0 AND mode='teach' AND EXISTS(
+             SELECT 1 FROM kick_teaching_sources WHERE sample_id=s.id AND source_tier=?)",
+        )?
+        .query_map(params![scope, SourceTier::Matched as i64], |row| {
+            Ok((signature(row)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if dependent.is_empty() {
+        return Ok(());
+    }
+    let anchors = owner_anchors(conn, scope)?;
+    for (candidate, id, identity) in dependent {
+        if !anchors.iter().any(|anchor| anchor.corroborates(&candidate)) {
+            conn.execute(
+                "DELETE FROM kick_teaching_sources WHERE sample_id=? AND source_tier=?",
+                params![id, SourceTier::Matched as i64],
+            )?;
+            reconcile_sample(conn, id)?;
+            // A removed anchor must not revive its dependants via a delayed
+            // weak result. Independent high-confidence decisions still stand.
+            fence(&format!("matched:{identity}"))?;
+        }
     }
     Ok(())
 }
@@ -82,6 +138,20 @@ fn current(
 }
 
 impl Db {
+    // The caller holds the teaching reader through the Telegram action.
+    pub(crate) async fn teaching_ban_active(&self, settings: &crate::config::Settings, chat: i64, id: i64) -> bool {
+        let Some(scope) = Scope::source(settings, chat) else {
+            return false;
+        };
+        self.teaching_samples(&scope).await.is_ok_and(|samples| {
+            samples.iter().any(|row| {
+                row.id == id
+                    && (row.mode == Mode::Blacklist
+                        || settings.llm_ban_enabled_for(chat) && crate::teaching::strong_score(settings, row.score))
+            })
+        })
+    }
+
     pub(crate) async fn begin_kick_teaching(
         &self,
         scope: &Scope,
@@ -175,40 +245,132 @@ impl Db {
         now: i64,
         version: Option<Version>,
     ) -> Result<bool, DbError> {
-        if !(crate::moderation::BAN_FLOOR..=1.0).contains(&score) {
+        if !(BAN_FLOOR..=1.0).contains(&score) {
             return Ok(false);
         }
+        self.save_kick_sample(scope, job, signature, (SourceTier::Strong, score), now, version)
+            .await
+    }
+
+    pub(crate) async fn save_matched_teaching(
+        &self,
+        scope: &Scope,
+        job: KickJob,
+        signature: Signature,
+        score: f32,
+        now: i64,
+        version: Option<Version>,
+    ) -> Result<bool, DbError> {
+        if !(MATCH_FLOOR..BAN_FLOOR).contains(&score) {
+            return Ok(false);
+        }
+        self.save_kick_sample(scope, job, signature, (SourceTier::Matched, score), now, version)
+            .await
+    }
+
+    pub(crate) async fn save_independent_teaching(
+        &self,
+        scope: &Scope,
+        job: KickJob,
+        signature: Signature,
+        score: f32,
+        now: i64,
+        version: Option<Version>,
+    ) -> Result<bool, DbError> {
+        if !(INDEPENDENT_FLOOR..BAN_FLOOR).contains(&score) || signature.format == crate::teaching::Format::Destination
+        {
+            return Ok(false);
+        }
+        self.save_kick_sample(scope, job, signature, (SourceTier::Independent, score), now, version)
+            .await
+    }
+
+    async fn save_kick_sample(
+        &self,
+        scope: &Scope,
+        job: KickJob,
+        signature: Signature,
+        (tier, score): (SourceTier, f32),
+        now: i64,
+        version: Option<Version>,
+    ) -> Result<bool, DbError> {
         let admin = scope.admin;
-        self.teaching_change().await.change_teaching(scope, move |conn, pool| {
-            let Some(account) = current(conn, pool, job, now, version.as_ref().map(|v| v.message_id))? else {
-                return Ok(false);
-            };
-            if conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM kick_teaching_withdrawals WHERE scope=? AND fingerprint=? AND through_job>=?)",
-                params![pool, withdrawal_key(conn, admin, &signature.identity(), now)?, job.id],
-                |r| r.get::<_, bool>(0),
-            )? || version.is_some_and(|v| !v.current()) {
-                return Ok(false);
-            }
-            let mut added = false;
-            for mode in [Mode::Blacklist, Mode::Teach] {
-                let rating = (mode == Mode::Teach).then_some(score);
-                let (id, _) = upsert_sample(conn, pool, mode, 0, now, &signature, rating)?;
-                if conn.execute(
-                    "INSERT INTO kick_teaching_sources(sample_id,account,at,score)
-                     SELECT id,?,?,? FROM teaching_samples WHERE id=? AND command_id=0
-                     ON CONFLICT(sample_id,account) DO UPDATE SET at=excluded.at,score=excluded.score
-                     WHERE excluded.at>at",
-                    params![account, job.at, score, id],
-                )? != 0 {
-                    added = true;
-                    if mode == Mode::Teach {
-                        refresh_score(conn, id)?;
+        self.teaching_change()
+            .await
+            .change_teaching(scope, move |conn, pool| {
+                let Some(account) = current(conn, pool, job, now, version.as_ref().map(|v| v.message_id))? else {
+                    return Ok(false);
+                };
+                let modes: &[Mode] = if tier == SourceTier::Strong {
+                    &[Mode::Blacklist, Mode::Teach]
+                } else {
+                    let anchors = owner_anchors(conn, pool)?;
+                    let matched = anchors.iter().any(|anchor| anchor.corroborates(&signature));
+                    let conflict = tier == SourceTier::Independent
+                        && !matched
+                        && anchors.iter().any(|anchor| anchor.conflicting_route(&signature));
+                    tracing::info!(job_id = job.id, matched, conflict, "kick teaching owner match");
+                    if conflict || tier == SourceTier::Matched && !matched {
+                        return Ok(false);
+                    }
+                    &[Mode::Teach]
+                };
+                let identity = signature.identity();
+                let matched_key = (tier == SourceTier::Matched)
+                    .then(|| withdrawal_key(conn, admin, &format!("matched:{identity}"), now))
+                    .transpose()?;
+                if conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM kick_teaching_withdrawals
+                 WHERE scope=? AND fingerprint IN (?,?) AND through_job>=?)",
+                    params![pool, withdrawal_key(conn, admin, &identity, now)?, matched_key, job.id],
+                    |r| r.get::<_, bool>(0),
+                )? {
+                    return Ok(false);
+                }
+                // The duplicate can only supply context. It never substitutes for
+                // the primary message's own eligibility and live version checks.
+                let rapid_edit = if let Some(primary) = version {
+                    let rapid = if primary.rapid_edit {
+                        true
+                    } else if let Some(copy) = primary.rapid_duplicate.as_deref() {
+                        copy.rapid_edit
+                            && copy.rapid_duplicate.is_none()
+                            && copy.belongs_to(job.chat, job.user)
+                            && copy.message_id != primary.message_id
+                            && current(conn, pool, job, now, Some(copy.message_id))?.is_some()
+                            && copy.current()
+                    } else {
+                        false
+                    };
+                    if !primary.belongs_to(job.chat, job.user) || !primary.current() {
+                        return Ok(false);
+                    }
+                    rapid && signature.format != crate::teaching::Format::Destination
+                } else {
+                    false
+                };
+                let mut added = false;
+                for &mode in modes {
+                    let rating = (mode == Mode::Teach).then_some(score);
+                    let (id, _) = upsert_sample(conn, pool, mode, 0, now, &signature, rating)?;
+                    if conn.execute(
+                        "INSERT INTO kick_teaching_sources(sample_id,account,at,score,source_tier,rapid_edit)
+                         SELECT id,?,?,?,?,? FROM teaching_samples WHERE id=? AND command_id=0
+                         ON CONFLICT(sample_id,account) DO UPDATE SET
+                             at=excluded.at,score=excluded.score,source_tier=excluded.source_tier,rapid_edit=excluded.rapid_edit
+                         WHERE excluded.at>=at AND (excluded.source_tier,excluded.at)>(source_tier,at)",
+                        params![account, job.at, score, tier as i64, rapid_edit, id],
+                    )? != 0
+                    {
+                        added = true;
+                        if mode == Mode::Teach {
+                            refresh_score(conn, id)?;
+                        }
                     }
                 }
-            }
-            Ok(added)
-        }).await
+                Ok(added)
+            })
+            .await
     }
 }
 
@@ -218,6 +380,18 @@ fn refresh_score(conn: &Connection, id: i64) -> rusqlite::Result<()> {
          WHERE id=?1 AND command_id=0 AND mode='teach'",
         [id],
     )?;
+    Ok(())
+}
+
+fn reconcile_sample(conn: &Connection, id: i64) -> rusqlite::Result<()> {
+    if conn.execute(
+        "DELETE FROM teaching_samples WHERE id=?1 AND command_id=0
+         AND NOT EXISTS(SELECT 1 FROM kick_teaching_sources WHERE sample_id=?1)",
+        [id],
+    )? == 0
+    {
+        refresh_score(conn, id)?;
+    }
     Ok(())
 }
 
@@ -259,14 +433,7 @@ pub(in crate::db) fn revoke_kick(
         .query_map(params![account, at], |r| r.get::<_, i64>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for &id in &affected {
-        if conn.execute(
-            "DELETE FROM teaching_samples WHERE id=?1 AND command_id=0
-             AND NOT EXISTS(SELECT 1 FROM kick_teaching_sources WHERE sample_id=?1)",
-            [id],
-        )? == 0
-        {
-            refresh_score(conn, id)?;
-        }
+        reconcile_sample(conn, id)?;
     }
     Ok(!affected.is_empty())
 }
@@ -281,10 +448,9 @@ mod tests {
     const B: i64 = -100222;
 
     fn scope() -> Scope {
-        Scope {
-            admin: -100999,
-            chats: vec![A, B],
-        }
+        let mut chats = vec![A, B];
+        chats.sort_unstable();
+        Scope { admin: -100999, chats }
     }
 
     async fn begin(db: &Db, chat: i64, user: i64, at: i64) -> KickJob {
@@ -310,6 +476,381 @@ mod tests {
             .unwrap()
     }
 
+    fn offer(mark: &str) -> Signature {
+        Signature::build(
+            b"test",
+            &Authored {
+                text: format!("陽光星球提供雲端服務和會員帳號，各種方案歡迎聯繫客服詢問{mark} @example_seller"),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .unwrap()
+    }
+
+    async fn anchor(db: &Db, mode: Mode, command: i64, score: Option<f32>) -> i64 {
+        db.teaching_change()
+            .await
+            .save_teaching(&scope(), mode, command, 90, offer(""), score)
+            .await
+            .unwrap()
+            .unwrap()
+            .0
+    }
+
+    async fn matched(db: &Db, job: KickJob, score: f32) -> bool {
+        db.save_matched_teaching(&scope(), job, offer("！"), score, job.at + 1, None)
+            .await
+            .unwrap()
+    }
+
+    async fn independent(db: &Db, job: KickJob, score: f32) -> bool {
+        db.save_independent_teaching(&scope(), job, offer("！"), score, job.at + 1, None)
+            .await
+            .unwrap()
+    }
+
+    async fn automatic_teach(db: &Db) -> Option<(i64, f32)> {
+        db.teaching_samples(&scope())
+            .await
+            .unwrap()
+            .iter()
+            .find(|row| row.mode == Mode::Teach && row.command_id == 0)
+            .map(|row| (row.id, row.score.unwrap()))
+    }
+
+    #[tokio::test]
+    async fn independent_teaching_has_its_own_threshold_and_never_adds_a_destination_or_blacklist() {
+        let db = Db::open(":memory:").await.unwrap();
+        let job = begin(&db, A, 42, 100).await;
+        for score in [f32::NAN, f32::INFINITY, 0.849, 0.98, 1.0] {
+            assert!(!independent(&db, job, score).await);
+        }
+        let route = Signature::build(
+            b"test",
+            &Authored {
+                text: "@example_seller".into(),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            !db.save_independent_teaching(&scope(), job, route, 0.97, 101, None)
+                .await
+                .unwrap()
+        );
+        assert!(independent(&db, job, 0.85).await);
+        assert!(!independent(&db, job, 0.85).await);
+        let rows = db.teaching_samples(&scope()).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].mode, rows[0].score, rows[0].command_id),
+            (Mode::Teach, Some(0.85), 0)
+        );
+        assert_eq!(rows[0].signature.identity(), offer("！").identity());
+        release(&db, A, 42, 103).await;
+        assert!(db.teaching_samples(&scope()).await.unwrap().is_empty());
+        assert!(!independent(&db, job, 0.97).await);
+    }
+
+    #[tokio::test]
+    async fn conflicting_owner_route_blocks_an_independent_offer_unless_an_anchor_confirms_that_route() {
+        let db = Db::open(":memory:").await.unwrap();
+        let changed = Signature::build(
+            b"test",
+            &Authored {
+                text: "陽光星球提供雲端服務和會員帳號，各種方案歡迎聯繫客服詢問 @example_other".into(),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(changed.conflicting_route(&offer("！")));
+        db.teaching_change()
+            .await
+            .save_teaching(&scope(), Mode::Blacklist, 1, 90, changed, None)
+            .await
+            .unwrap();
+        let job = begin(&db, A, 42, 100).await;
+        assert!(!independent(&db, job, 0.97).await);
+        anchor(&db, Mode::Teach, 2, Some(0.98)).await;
+        assert!(independent(&db, job, 0.97).await);
+    }
+
+    #[tokio::test]
+    async fn source_tier_precedes_score_and_recency_for_one_account() {
+        let db = Db::open(":memory:").await.unwrap();
+        let owner = anchor(&db, Mode::Blacklist, 1, None).await;
+        let first = begin(&db, A, 42, 100).await;
+        assert!(matched(&db, first, 0.97).await);
+        assert!(independent(&db, first, 0.85).await);
+        let (id, score) = automatic_teach(&db).await.unwrap();
+        assert_eq!(score, 0.85);
+        assert!(!matched(&db, begin(&db, A, 42, 102).await, 0.96).await);
+        assert!(
+            db.teaching_change()
+                .await
+                .remove_teaching(&scope(), Mode::Blacklist, owner, 2)
+                .await
+                .unwrap()
+        );
+        assert_eq!(automatic_teach(&db).await, Some((id, 0.85)));
+        let strong = begin(&db, A, 42, 104).await;
+        assert!(
+            db.save_kick_teaching(&scope(), strong, offer("！"), 0.99, 105, None)
+                .await
+                .unwrap()
+        );
+        assert!(!independent(&db, begin(&db, A, 42, 106).await, 0.97).await);
+        assert_eq!(automatic_teach(&db).await, Some((id, 0.99)));
+        release(&db, A, 42, 108).await;
+        assert!(db.teaching_samples(&scope()).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn removing_an_anchor_only_retracts_dependent_sources_across_restarts() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("mixed.sqlite");
+        let db = Db::open(&path).await.unwrap();
+        let owner = anchor(&db, Mode::Blacklist, 1, None).await;
+        assert!(matched(&db, begin(&db, A, 42, 100).await, 0.97).await);
+        assert!(independent(&db, begin(&db, A, 43, 101).await, 0.90).await);
+        assert!(independent(&db, begin(&db, B, 43, 102).await, 0.85).await);
+        let (id, _) = automatic_teach(&db).await.unwrap();
+        db.close().await.unwrap();
+        let db = Db::open(&path).await.unwrap();
+        assert!(
+            db.teaching_change()
+                .await
+                .remove_teaching_pair(&scope(), owner, 2)
+                .await
+                .unwrap()
+        );
+        assert_eq!(automatic_teach(&db).await, Some((id, 0.90)));
+        release(&db, A, 43, 105).await;
+        assert_eq!(automatic_teach(&db).await, Some((id, 0.85)));
+        release(&db, B, 43, 106).await;
+        assert!(db.teaching_samples(&scope()).await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn legacy_source_upgrade_preserves_anchor_requirements_and_is_idempotent() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE kick_teaching_sources (
+                sample_id INTEGER NOT NULL, account TEXT NOT NULL, at INTEGER NOT NULL, score REAL NOT NULL,
+                PRIMARY KEY(sample_id,account)
+             ) WITHOUT ROWID;
+             INSERT INTO kick_teaching_sources VALUES (1,'a',100,0.60),(1,'b',101,0.97),(1,'c',102,0.98);",
+        )
+        .unwrap();
+        crate::db::migrate::apply(&mut conn).unwrap();
+        conn.execute("INSERT INTO kick_teaching_sources VALUES (1,'d',103,0.87,1,1)", [])
+            .unwrap();
+        crate::db::migrate::apply(&mut conn).unwrap();
+        let rows = conn
+            .prepare("SELECT at,source_tier,rapid_edit FROM kick_teaching_sources ORDER BY at")
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, bool>(2)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            [(100, 0, false), (101, 0, false), (102, 2, false), (103, 1, true)]
+        );
+    }
+
+    #[tokio::test]
+    async fn matched_teaching_requires_an_owner_anchor_and_never_writes_a_blacklist() {
+        let db = Db::open(":memory:").await.unwrap();
+        let job = begin(&db, A, 42, 100).await;
+        assert!(offer("").corroborates(&offer("！")));
+        assert_ne!(offer("").identity(), offer("！").identity());
+        assert!(!matched(&db, job, 0.8).await);
+        let other = Scope {
+            admin: -100888,
+            ..scope()
+        };
+        db.teaching_change()
+            .await
+            .save_teaching(&other, Mode::Blacklist, 1, 90, offer(""), None)
+            .await
+            .unwrap();
+        assert!(!matched(&db, job, 0.8).await);
+        anchor(&db, Mode::Teach, 2, Some(0.979)).await;
+        assert!(!matched(&db, job, 0.8).await);
+        anchor(&db, Mode::Blacklist, 3, None).await;
+        for score in [f32::NAN, f32::INFINITY, 0.599, 0.98, 1.0] {
+            assert!(!matched(&db, job, score).await);
+        }
+        assert!(matched(&db, job, 0.60).await);
+        assert!(!matched(&db, job, 0.60).await);
+        let rows = db.teaching_samples(&scope()).await.unwrap();
+        let automatic: Vec<_> = rows.iter().filter(|row| row.command_id == 0).collect();
+        assert_eq!(automatic.len(), 1);
+        assert_eq!((automatic[0].mode, automatic[0].score), (Mode::Teach, Some(0.60)));
+        assert_eq!(automatic[0].signature.identity(), offer("！").identity());
+        release(&db, A, 42, 105).await;
+        assert!(automatic_teach(&db).await.is_none());
+        assert!(!matched(&db, job, 0.90).await);
+    }
+
+    #[tokio::test]
+    async fn automatic_pairs_and_standalone_destinations_cannot_seed_matched_teaching() {
+        let db = Db::open(":memory:").await.unwrap();
+        let strong = begin(&db, A, 42, 100).await;
+        assert!(
+            db.save_kick_teaching(&scope(), strong, offer(""), 1.0, 101, None)
+                .await
+                .unwrap()
+        );
+        let job = begin(&db, B, 43, 102).await;
+        assert!(!matched(&db, job, 0.97).await);
+        for (command, text) in [(2, "@example_seller"), (3, "ordinary chat")] {
+            let sample = Signature::build(
+                b"test",
+                &Authored {
+                    text: text.to_owned(),
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+            .unwrap();
+            db.teaching_change()
+                .await
+                .save_teaching(&scope(), Mode::Blacklist, command, 90, sample.clone(), None)
+                .await
+                .unwrap();
+            assert!(
+                !db.save_matched_teaching(&scope(), job, sample, 0.95, 103, None)
+                    .await
+                    .unwrap()
+            );
+        }
+        assert!(!matched(&db, job, 0.97).await);
+    }
+
+    #[tokio::test]
+    async fn withdrawing_the_last_strong_source_downgrades_the_same_id_before_enforcement() {
+        let db = Db::open(":memory:").await.unwrap();
+        let settings = Settings::from_pairs([
+            ("BOT_TOKEN", "123456:replace-me"),
+            ("PUBLIC_BASE_URL", "https://example.com"),
+            ("CAP_ADMIN_KEY", "replace-me-with-a-long-random-key"),
+            ("ADMIN_CHAT_ID", "-100999"),
+            ("ALLOWED_CHAT_IDS", "-100111,-100222"),
+            ("SHARED_CONFIRMATION_GROUPS", "-100111,-100222"),
+            ("MODERATION_MODE", "enforce"),
+            ("LLM_MODE", "assist"),
+            ("LLM_PROVIDER", "gemini"),
+            ("LLM_BAN_CHAT_IDS", "-100111"),
+        ])
+        .unwrap();
+        assert_eq!(scope().key(), Scope::source(&settings, A).unwrap().key());
+        anchor(&db, Mode::Teach, 1, Some(0.98)).await;
+        assert!(matched(&db, begin(&db, B, 44, 100).await, 0.63).await);
+        assert!(matched(&db, begin(&db, B, 43, 101).await, 0.85).await);
+        let (id, score) = automatic_teach(&db).await.unwrap();
+        assert_eq!(score, 0.85);
+        let strong = begin(&db, A, 42, 102).await;
+        assert!(
+            db.save_kick_teaching(&scope(), strong, offer("！"), 0.99, 103, None)
+                .await
+                .unwrap()
+        );
+        assert!(!matched(&db, begin(&db, A, 42, 104).await, 0.95).await);
+        assert_eq!(automatic_teach(&db).await, Some((id, 0.99)));
+        {
+            let _guard = db.teaching_guard.read().await;
+            assert!(db.teaching_ban_active(&settings, A, id).await);
+            assert!(!db.teaching_ban_active(&settings, B, id).await);
+        }
+        release(&db, A, 42, 106).await;
+        assert_eq!(automatic_teach(&db).await, Some((id, 0.85)));
+        {
+            let _guard = db.teaching_guard.read().await;
+            assert!(!db.teaching_ban_active(&settings, A, id).await);
+        }
+        release(&db, B, 43, 107).await;
+        assert_eq!(automatic_teach(&db).await, Some((id, 0.63)));
+        release(&db, B, 44, 108).await;
+        assert_eq!(automatic_teach(&db).await, None);
+    }
+
+    #[tokio::test]
+    async fn delayed_unban_keeps_a_newer_same_tier_observation_even_with_a_lower_score() {
+        let db = Db::open(":memory:").await.unwrap();
+        let first = begin(&db, A, 42, 100).await;
+        assert!(save(&db, first, 0.99, 101).await);
+        let second = begin(&db, A, 42, 105).await;
+        assert!(save(&db, second, 0.98, 106).await);
+        release(&db, A, 42, 102).await;
+        assert_eq!(db.teaching_samples(&scope()).await.unwrap().len(), 2);
+        assert_eq!(automatic_teach(&db).await.unwrap().1, 0.98);
+        release(&db, A, 42, 107).await;
+        assert!(db.teaching_samples(&scope()).await.unwrap().is_empty());
+
+        anchor(&db, Mode::Blacklist, 1, None).await;
+        assert!(matched(&db, begin(&db, A, 42, 110).await, 0.87).await);
+        assert!(matched(&db, begin(&db, A, 42, 115).await, 0.76).await);
+        release(&db, A, 42, 112).await;
+        assert_eq!(automatic_teach(&db).await.unwrap().1, 0.76);
+    }
+
+    #[tokio::test]
+    async fn removing_the_last_anchor_retires_weak_sources_hidden_by_a_strong_score() {
+        let db = Db::open(":memory:").await.unwrap();
+        let blacklist = anchor(&db, Mode::Blacklist, 1, None).await;
+        let owner_teach = anchor(&db, Mode::Teach, 2, Some(0.98)).await;
+        let weak = begin(&db, A, 42, 100).await;
+        assert!(matched(&db, weak, 0.75).await);
+        let (id, _) = automatic_teach(&db).await.unwrap();
+        assert!(
+            db.teaching_change()
+                .await
+                .remove_teaching(&scope(), Mode::Blacklist, blacklist, 501)
+                .await
+                .unwrap()
+        );
+        assert_eq!(automatic_teach(&db).await, Some((id, 0.75)));
+        let strong = begin(&db, B, 43, 102).await;
+        assert!(
+            db.save_kick_teaching(&scope(), strong, offer("！"), 1.0, 103, None)
+                .await
+                .unwrap()
+        );
+        let pending = begin(&db, A, 44, 104).await;
+        let independent = begin(&db, B, 45, 104).await;
+        assert!(
+            db.teaching_change()
+                .await
+                .remove_teaching(&scope(), Mode::Teach, owner_teach, 502)
+                .await
+                .unwrap()
+        );
+        assert_eq!(automatic_teach(&db).await, Some((id, 1.0)));
+        release(&db, B, 43, 105).await;
+        assert!(db.teaching_samples(&scope()).await.unwrap().is_empty());
+        anchor(&db, Mode::Blacklist, 3, None).await;
+        assert!(!matched(&db, pending, 0.9).await);
+        assert!(
+            db.save_kick_teaching(&scope(), independent, offer("！"), 0.99, 106, None)
+                .await
+                .unwrap()
+        );
+        release(&db, B, 45, 107).await;
+        let later = begin(&db, A, 44, 107).await;
+        assert!(matched(&db, later, 0.9).await);
+    }
+
     fn original(history: &History) -> (Settings, Message, Version) {
         let settings = Settings::from_pairs([
             ("BOT_TOKEN", "123456:replace-me"),
@@ -330,6 +871,194 @@ mod tests {
         let item = history.reply(&settings, &message, 100).unwrap();
         let version = history.version(A, 42, &item);
         (settings, message, version)
+    }
+
+    #[tokio::test]
+    async fn only_a_current_rapid_duplicate_of_the_same_subject_can_supply_context() {
+        for scenario in [
+            "valid",
+            "other_chat",
+            "other_user",
+            "same_message",
+            "nested",
+            "plain",
+            "edited",
+            "legit",
+        ] {
+            let db = Db::open(":memory:").await.unwrap();
+            let history = History::default();
+            let (settings, message, mut primary) = original(&history);
+            assert!(primary.rapid_duplicate.is_none());
+            let chat = if scenario == "other_chat" { B } else { A };
+            let user = if scenario == "other_user" { 43 } else { 42 };
+            let mut raw = message.raw;
+            raw["message_id"] = json!(if scenario == "same_message" { 17 } else { 18 });
+            raw["chat"]["id"] = json!(chat);
+            raw["from"]["id"] = json!(user);
+            let item = history.reply(&settings, &Message::from_raw(raw.clone()), 100).unwrap();
+            let mut copy = history.version(chat, user, &item);
+            assert!(copy.current());
+            copy.rapid_edit = scenario != "plain";
+            if scenario == "nested" {
+                copy.rapid_duplicate = Some(Box::new(primary.clone()));
+            }
+            primary.rapid_duplicate = Some(Box::new(copy));
+            let job = begin(&db, A, 42, 100).await;
+            if scenario == "edited" {
+                raw["edit_date"] = json!(101);
+                history.invalidate_edit(&settings, &Message::from_raw(raw), 101);
+            } else if scenario == "legit" {
+                db.call(|conn| {
+                    conn.execute(
+                        "INSERT INTO cases(chat_id,user_id,message_id,revision,score,reasons,action,state,created_at)
+                         VALUES(?,42,18,1,0,'[]','review','legit',101)",
+                        [A],
+                    )?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            }
+            let material = Signature::fixture();
+            assert!(
+                db.save_kick_teaching(&scope(), job, material.clone(), 0.99, 102, Some(primary))
+                    .await
+                    .unwrap(),
+                "{scenario}: a rejected duplicate must not veto an eligible primary"
+            );
+            assert_eq!(
+                db.has_rapid_edit(&scope(), &material).await.unwrap(),
+                scenario == "valid",
+                "{scenario}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_current_rapid_duplicate_never_authorizes_an_invalid_primary() {
+        let db = Db::open(":memory:").await.unwrap();
+        let history = History::default();
+        let (settings, message, mut primary) = original(&history);
+        let mut raw = message.raw.clone();
+        raw["message_id"] = json!(18);
+        let item = history.reply(&settings, &Message::from_raw(raw), 100).unwrap();
+        let mut copy = history.version(A, 42, &item);
+        copy.rapid_edit = true;
+        primary.rapid_duplicate = Some(Box::new(copy.clone()));
+        let job = begin(&db, A, 42, 100).await;
+        let mut edit = message.raw;
+        edit["edit_date"] = json!(101);
+        history.invalidate_edit(&settings, &Message::from_raw(edit), 101);
+        assert!(copy.current());
+        assert!(!primary.current());
+        assert!(
+            !db.save_kick_teaching(&scope(), job, Signature::fixture(), 0.99, 102, Some(primary))
+                .await
+                .unwrap()
+        );
+        assert!(db.teaching_samples(&scope()).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn rapid_edit_context_follows_only_the_flagged_source_across_replay_restart_and_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rapid.sqlite");
+        let db = Db::open(&path).await.unwrap();
+        let scope = scope();
+        let history = History::default();
+        let (_, _, mut version) = original(&history);
+        version.rapid_edit = true;
+        let flagged = begin(&db, A, 42, 100).await;
+        let plain = begin(&db, B, 43, 101).await;
+        assert!(independent(&db, plain, 0.96).await);
+        assert!(!db.has_rapid_edit(&scope, &offer("！")).await.unwrap());
+        for expected in [true, false] {
+            assert_eq!(
+                db.save_independent_teaching(&scope, flagged, offer("！"), 0.88, 103, Some(version.clone()))
+                    .await
+                    .unwrap(),
+                expected
+            );
+        }
+        let before = automatic_teach(&db).await.unwrap();
+        assert_eq!(before.1, 0.96);
+        assert!(db.has_rapid_edit(&scope, &offer("！")).await.unwrap());
+        assert!(db.has_rapid_edit(&scope, &offer("")).await.unwrap());
+        assert!(!db.has_rapid_edit(&scope, &Signature::fixture()).await.unwrap());
+        assert!(
+            !db.has_rapid_edit(
+                &Scope {
+                    admin: -100888,
+                    ..scope.clone()
+                },
+                &offer("")
+            )
+            .await
+            .unwrap()
+        );
+        db.call(|conn| {
+            let counts: (i64, i64) = conn.query_row(
+                "SELECT count(*),sum(rapid_edit) FROM kick_teaching_sources",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(counts, (2, 1));
+            Ok(())
+        })
+        .await
+        .unwrap();
+        db.close().await.unwrap();
+        let db = Db::open(&path).await.unwrap();
+        assert!(db.has_rapid_edit(&scope, &offer("")).await.unwrap());
+        release(&db, A, 42, 105).await;
+        assert_eq!(automatic_teach(&db).await, Some(before));
+        assert!(!db.has_rapid_edit(&scope, &offer("！")).await.unwrap());
+        assert!(!db.has_rapid_edit(&scope, &offer("")).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn rapid_edit_metadata_never_attaches_to_a_standalone_route() {
+        let db = Db::open(":memory:").await.unwrap();
+        let scope = scope();
+        let history = History::default();
+        let (_, _, mut version) = original(&history);
+        version.rapid_edit = true;
+        let job = begin(&db, A, 42, 100).await;
+        let route = Signature::build(
+            b"test",
+            &Authored {
+                text: "@example_seller".into(),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .unwrap();
+        for signature in [offer(""), route.clone()] {
+            assert!(
+                db.save_kick_teaching(&scope, job, signature, 0.99, 101, Some(version.clone()))
+                    .await
+                    .unwrap()
+            );
+        }
+        assert!(db.has_rapid_edit(&scope, &offer("")).await.unwrap());
+        assert!(!db.has_rapid_edit(&scope, &route).await.unwrap());
+        let samples = db.teaching_samples(&scope).await.unwrap();
+        assert_eq!(samples.len(), 4);
+        assert!(
+            samples
+                .iter()
+                .all(|s| s.rapid_edit != s.signature.same_material(&route))
+        );
+        let id = samples.iter().filter(|s| s.rapid_edit).map(|s| s.id).max().unwrap();
+        assert!(
+            db.teaching_change()
+                .await
+                .remove_teaching_pair(&scope, id, 600)
+                .await
+                .unwrap()
+        );
+        assert!(!db.has_rapid_edit(&scope, &offer("")).await.unwrap());
     }
 
     #[tokio::test]
@@ -564,7 +1293,7 @@ mod tests {
         assert!(
             db.teaching_change()
                 .await
-                .remove_teaching(&scope, Mode::Teach, id)
+                .remove_teaching(&scope, Mode::Teach, id, 501)
                 .await
                 .unwrap()
         );

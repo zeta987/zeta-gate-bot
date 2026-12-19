@@ -140,8 +140,31 @@ pub(crate) fn candidate(prepared: &Prepared, registry: &RegistrySnapshot) -> Opt
 pub(crate) struct KickCandidate {
     pub(crate) text: String,
     pub(crate) can_learn: bool,
+    /// Independent seller evidence for the kick-only, review-only threshold.
+    pub(crate) independent_offer: bool,
     // Only the original, stricter single-address candidate may supply an independent target.
     pub(crate) target: Option<String>,
+}
+
+// Validate the literal, visible link before masking it. Registry keys may
+// discard credentials, query strings or fragments, so do not validate those.
+fn external_link(raw: &str) -> bool {
+    let Some((_, rest)) = raw.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let Ok(url) = url::Url::parse(raw) else { return false };
+    let Some(url::Host::Domain(host)) = url.host() else {
+        return false;
+    };
+    let host = host.trim_end_matches('.');
+    matches!(url.scheme(), "http" | "https")
+        && !authority.is_empty()
+        && !authority.contains('@')
+        && host.contains('.')
+        && !["t.me", "telegram.me", "telegram.dog"]
+            .iter()
+            .any(|&domain| host == domain || host.strip_suffix(domain).is_some_and(|prefix| prefix.ends_with('.')))
 }
 
 /// Check the intact wording before redaction can turn a buyer's update into a sales pitch.
@@ -161,9 +184,15 @@ pub(crate) fn buyer_update(prepared: &Prepared) -> bool {
 pub(crate) fn kick_candidate(prepared: &Prepared, registry: &RegistrySnapshot) -> Option<KickCandidate> {
     static KICK_TERMS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(&format!(
-            r"{}|(?P<order>购买|下单购买|立即订购|购买请找)|(?P<recruit>招募代理|招代理|招商加盟|招收代理)|(?P<route>频道|群聊|主页|点此|点击|进频道|联系我)|(?P<goods>商品|产品|服务商|游戏币|点卡|充值卡|礼品卡|独享号|成品号|机场订阅|代理服务)",
+            concat!(
+                r"{}|(?P<order>购买|下单购买|立即订购|购买请找)|(?P<recruit>招募代理|招代理|招商加盟|招收代理)",
+                r"|(?P<route>频道|群聊|主页|点此|点击|进频道|联系我)",
+                r"|(?P<goods>商品|产品|服务商|游戏币|点卡|充值卡|礼品卡|独享号|成品号|机场订阅|代理服务)",
+                r"|(?P<service>中转|(?-u:\b(?:api|vip)\b))",
+            ),
             TERMS.as_str()
-        )).unwrap()
+        ))
+        .unwrap()
     });
     static SENSITIVE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)密码|验证码|口令|助记词|私钥|银行卡|身份证|护照|(?:password|secret|token|otp)\b|\bsk-|(?:api[ _-]?key)\s*[:=]|\b(?:tel|sms|mailto|tg):").unwrap()
@@ -171,7 +200,9 @@ pub(crate) fn kick_candidate(prepared: &Prepared, registry: &RegistrySnapshot) -
     if buyer_update(prepared)
         || super::excluded_offer(prepared)
         || SENSITIVE.is_match(&prepared.norm)
-        || prepared.destinations.iter().any(|d| registry.exempts(d))
+        || prepared.destinations.iter().any(|d| {
+            registry.exempts(d) || destinations::url_host_key(d).is_some_and(|host| registry.allowlist.contains(&host))
+        })
     {
         return None;
     }
@@ -189,22 +220,24 @@ pub(crate) fn kick_candidate(prepared: &Prepared, registry: &RegistrySnapshot) -
     }
     let mut start = 0;
     let mut parts = Vec::new();
+    let mut telegram = false;
     for (span, dest) in visible {
-        if !ADDRESS.is_match(raw.get(span.clone())?) {
-            return None;
-        }
+        let literal = raw.get(span.clone())?;
         let marker = match dest.kind {
-            DestKind::Handle => "[Telegram contact]",
+            DestKind::Url if external_link(literal) => "[external link]",
+            DestKind::Handle if ADDRESS.is_match(literal) => "[Telegram contact]",
             DestKind::Tme
-                if dest
-                    .value
-                    .strip_prefix("t.me/+")?
-                    .contains(|c: char| c.is_ascii_alphabetic()) =>
+                if ADDRESS.is_match(literal)
+                    && dest
+                        .value
+                        .strip_prefix("t.me/+")?
+                        .contains(|c: char| c.is_ascii_alphabetic()) =>
             {
                 "[private Telegram invite]"
             }
             _ => return None,
         };
+        telegram |= matches!(dest.kind, DestKind::Handle | DestKind::Tme);
         parts.push((normalization::normalize(raw.get(start..span.start)?), Some(marker)));
         start = span.end;
     }
@@ -221,9 +254,12 @@ pub(crate) fn kick_candidate(prepared: &Prepared, registry: &RegistrySnapshot) -
     let (mut sale, mut product, mut order, mut contact) = (false, false, false, false);
     let (mut recruit, mut trade, mut group) = (false, false, false);
     let (mut receipt, mut commercial) = (false, false);
+    let (mut service, mut agency) = (false, false);
     for (part, marker) in &parts {
         for term in KICK_TERMS.captures_iter(part) {
             sale |= term.name("sale").is_some();
+            agency |= matches!(&term[0], "代开" | "代充");
+            service |= term.name("service").is_some();
             product |= term.name("product").is_some() || term.name("goods").is_some();
             let ordering = term.name("order").is_some() || matches!(&term[0], "下单" | "订购" | "下单请找");
             order |= ordering;
@@ -240,8 +276,12 @@ pub(crate) fn kick_candidate(prepared: &Prepared, registry: &RegistrySnapshot) -
         }
         words.extend(*marker);
     }
-    let routed = !prepared.destinations.is_empty();
-    let can_learn = sale && (product || contact || routed)
+    let selling = sale && super::seller_context(&prose);
+    let independent_offer = selling
+        && (product || service || agency)
+        && (telegram || !prepared.destinations.is_empty() && contact)
+        && !receipt;
+    let can_learn = selling && (product || service || contact || telegram)
         || order && contact
         || recruit
         || trade && (contact || group)
@@ -258,14 +298,16 @@ pub(crate) fn kick_candidate(prepared: &Prepared, registry: &RegistrySnapshot) -
             _ => return None,
         };
         return Some(KickCandidate {
-            text: offer.text,
+            text: words.join(" "),
             can_learn: true,
+            independent_offer,
             target: Some(target),
         });
     }
-    (sale || product || order || contact || recruit || trade || group || receipt).then(|| KickCandidate {
+    (sale || product || service || order || contact || recruit || trade || group || receipt).then(|| KickCandidate {
         text: words.join(" "),
         can_learn,
+        independent_offer,
         target: None,
     })
 }
@@ -314,6 +356,60 @@ mod tests {
     }
 
     #[test]
+    fn kick_masks_mixed_external_links_and_contacts_before_extracting_product_terms() {
+        let registry = RegistrySnapshot::default();
+        let input = bio(
+            "Alice 代開 VIP 會員 API 中轉，請聯絡 @example_shop 或 @example_store https://example.org/private?item=34#channel",
+        );
+        let found = kick_candidate(&input, &registry).unwrap();
+        assert_eq!(
+            found.text,
+            "代开 vip 会员 api 中转 联络 [Telegram contact] [Telegram contact] [external link]"
+        );
+        assert!(found.can_learn && found.independent_offer && found.target.is_none());
+        assert!(candidate(&input, &registry).is_none());
+        let input = bio("出售 API key，請私訊 http://example.org/shop?ref=abc#checkout");
+        let found = kick_candidate(&input, &registry).unwrap();
+        assert_eq!(found.text, "出售 api key 私讯 [external link]");
+        assert!(found.can_learn && found.independent_offer && found.target.is_none());
+        let input = bio("代開 VIP 會員，請聯絡 @example_shop");
+        let found = kick_candidate(&input, &registry).unwrap();
+        assert_eq!(found.text, "代开 vip 会员 联络 [Telegram contact]");
+        assert!(found.independent_offer);
+        assert_eq!(found.target.as_deref(), Some("@example_shop"));
+    }
+
+    #[test]
+    fn a_perfect_verdict_still_needs_local_commercial_evidence() {
+        let registry = RegistrySnapshot::default();
+        for text in [
+            "API 中轉 VIP 客服 @example_shop https://example.org/news",
+            "群聊 群聊 群聊 @example_group",
+            "看到代開 VIP 請聯絡 @example_shop",
+            "VIP 會員 @example_shop @example_store",
+            "API https://example.org/出售?item=代开#联系",
+            "交流 API 文件 https://example.org/wiki",
+            "帳號通知，請聯絡客服 @example_shop",
+        ] {
+            let found = kick_candidate(&bio(text), &registry).unwrap_or_else(|| panic!("{text}"));
+            assert!(
+                !found.can_learn && !found.independent_offer && found.target.is_none(),
+                "{text}"
+            );
+            assert!(!found.text.contains("example"), "{text}");
+        }
+        let masked = kick_candidate(&bio("API https://example.org/出售?item=代开#联系"), &registry).unwrap();
+        assert_eq!(masked.text, "api [external link]");
+        for text in [
+            "rapid viper @example_shop",
+            "https://example.org/出售?item=代开#联系",
+            "你好你好你好",
+        ] {
+            assert!(kick_candidate(&bio(text), &registry).is_none(), "{text}");
+        }
+    }
+
+    #[test]
     fn kick_sourcing_needs_corroboration_even_when_the_join_candidate_has_an_address() {
         let registry = RegistrySnapshot::default();
         let receipt = bio("等待收貨 @example_shop");
@@ -346,7 +442,10 @@ mod tests {
             "Alice @example_shop https://t.me/example_store",
             "購買聯絡客服 @example_shop @Alice",
             "代開 @example_shop https://t.me/example_bot",
-            "代開 @example_shop https://example.org/shop",
+            "代開 @example_shop https://user@example.org/shop",
+            "代開 @example_shop ftp://example.org/shop",
+            "代開 @example_shop https://t.me/share/url?url=x",
+            "代開 @example_shop https://example.org/shop?token=fixture",
             "代開 @example_shop https://t.me/example_shop?start=anything",
             "代開 https://t.me/+886900000000",
             "代開 @example_shop user@example.com",

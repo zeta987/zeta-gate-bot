@@ -570,7 +570,7 @@ impl Moderation {
         let rules = decide_with(&analysis, tenure, recent, body_edit);
         // Keep independent human-confirmed bans. For a sample-led decision the
         // stored assessment is authoritative, including a refusal or missing answer.
-        let manual = if let Some(matcher) = matcher
+        let matched = if let Some(matcher) = matcher
             && !member.approved
             && rules != Action::Ban
         {
@@ -578,6 +578,8 @@ impl Moderation {
         } else {
             None
         };
+        // A low-scoring automatic example must not suppress independent text, media or profile checks.
+        let mut manual = matched.filter(|hit| !hit.supplemental);
         let mut action = if let Some(hit) = manual {
             if own_post && !analysis.warning_context && (!authored.has_media || attachment.is_some()) {
                 teaching::action(hit, &self.settings, message, authored, &prepared, &registry)
@@ -752,6 +754,14 @@ impl Moderation {
                 }),
                 clean_before_pointer,
             });
+        }
+        // Only attribute the case to the sample when it actually added a review. Independent
+        // enforcement must not depend on that sample still being active when the bot acts.
+        if action == Action::None
+            && let Some(hit) = matched.filter(|hit| hit.supplemental)
+        {
+            action = Action::Review;
+            manual = Some(hit);
         }
         // Put guard reasons first so they fit within the card's reason limit.
         if guard_applied && active_member {

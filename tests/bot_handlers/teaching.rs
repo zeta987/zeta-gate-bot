@@ -14,6 +14,8 @@ type Assessment = (JudgeInput, Option<(&'static str, Vec<u8>)>);
 struct Recorder {
     calls: Mutex<Vec<Assessment>>,
     slow_started: tokio::sync::Notify,
+    hold_next: std::sync::atomic::AtomicBool,
+    resume: tokio::sync::Notify,
 }
 
 impl Judge for Recorder {
@@ -39,6 +41,14 @@ impl Judge for Recorder {
             .unwrap()
             .push((input.clone(), media.map(|(mime, bytes)| (mime, bytes.to_vec()))));
         Box::pin(async move {
+            if self.hold_next.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                self.slow_started.notify_one();
+                self.resume.notified().await;
+                return JudgeOutcome::Verdict {
+                    provider: "gemini".into(),
+                    p_spam: 1.0,
+                };
+            }
             if input.text == "timeout" {
                 self.slow_started.notify_one();
                 tokio::time::sleep(Duration::from_secs(5)).await;
@@ -50,7 +60,7 @@ impl Judge for Recorder {
             } else {
                 JudgeOutcome::Verdict {
                     provider: "gemini".into(),
-                    p_spam: 1.0,
+                    p_spam: if input.text == "zero" { 0.0 } else { 1.0 },
                 }
             }
         })
@@ -366,12 +376,37 @@ async fn teachall_selects_and_scores_the_attachment_once_and_lists_both_withdraw
     assert_eq!(judge.calls.lock().unwrap()[0].0.text, "selected caption");
     let reply = h.texts();
     assert!(
-        reply.contains("/blacklist remove 1") && reply.contains("/teach remove 2"),
+        reply.contains("/blacklist remove 1")
+            && reply.contains("/teach remove 2")
+            && reply.contains("/teachall remove 2"),
         "{reply}"
     );
     assert!(reply.contains("已處理過"), "{reply}");
+    let repeat = photo(&mut h);
+    owners(&h, &[OWNER, OWNER]);
+    h.update("message", repeat.clone()).await;
+    assert!(h.texts().contains("沿用 Gemini 分數"));
+    assert_eq!(h.calls("getFile").len(), 2);
+    assert_eq!(judge.calls.lock().unwrap().len(), 1);
+    // Matching Telegram metadata is insufficient when the downloaded content differs.
+    let mut changed = repeat;
+    changed["message_id"] = json!(h.id + 1);
+    h.api.transport.push_result(
+        "getFile",
+        Ok(json!({"file_unique_id":"selected","file_path":"photos/fixture.jpg"})),
+    );
+    h.api.transport.push_download(Some(b"\xff\xd8\xffchanged".to_vec()));
+    owners(&h, &[OWNER, OWNER, OWNER]);
+    h.update("message", changed).await;
+    assert_eq!(h.calls("getFile").len(), 3);
+    assert_eq!(judge.calls.lock().unwrap().len(), 2);
     assert!(h.calls("banChatMember").is_empty());
-    assert_saved(h, &dir, &[("blacklist", None), ("teach", Some(1.0))]).await;
+    assert_saved(
+        h,
+        &dir,
+        &[("blacklist", None), ("teach", Some(1.0)), ("teach", Some(1.0))],
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -384,9 +419,9 @@ async fn teachall_reuses_existing_entries_and_preserves_local_matching_on_refusa
     owners(&h, &[OWNER, OWNER]);
     h.update("message", reply).await;
     let response = submit(&mut h, OWNER, "/teachall refusal", &[OWNER, OWNER]).await;
-    assert_eq!(response.matches("已在清單中").count(), 2);
+    assert_eq!(response.matches("已在清單中").count(), 1);
     assert!(
-        response.contains("只用於送審") && response.contains("永久封鎖"),
+        response.contains("未提供有效分數") && response.contains("永久封鎖") && !response.contains("只用於送審"),
         "{response}"
     );
     assert_eq!(judge.calls.lock().unwrap().len(), 2);
@@ -396,17 +431,123 @@ async fn teachall_reuses_existing_entries_and_preserves_local_matching_on_refusa
 #[tokio::test]
 async fn teachall_cannot_write_after_transfer_or_treat_management_as_an_example() {
     let (mut h, judge, dir) = setup("gemini", POOL).await;
-    for command in ["/teachall list", "/teachall remove 1"] {
-        assert!(
-            submit(&mut h, OWNER, command, &[OWNER])
-                .await
-                .contains("/blacklist list")
-        );
-    }
+    assert!(
+        submit(&mut h, OWNER, "/teachall list", &[OWNER])
+            .await
+            .contains("沒有素材")
+    );
+    assert!(
+        submit(&mut h, OWNER, "/teachall remove 1", &[OWNER, OWNER])
+            .await
+            .contains("找不到")
+    );
+    assert!(
+        submit(&mut h, OWNER, "/teachall remove 1 extra", &[OWNER])
+            .await
+            .contains("/teachall list")
+    );
     let reply = submit(&mut h, OWNER, "/teachall selected", &[OWNER, NEXT]).await;
     assert!(reply.contains("現任群主"), "{reply}");
     assert_eq!(judge.calls.lock().unwrap().len(), 1);
     assert_saved(h, &dir, &[]).await;
+}
+
+#[tokio::test]
+async fn manual_zero_is_reused_when_adding_missing_blacklist_and_duplicates_count_once_per_command() {
+    let (mut h, judge, dir) = setup("gemini", POOL).await;
+    let original = submit(&mut h, OWNER, "/teach zero", &[OWNER, OWNER]).await;
+    assert!(
+        original.contains("0.0000") && original.contains("只用於送審"),
+        "{original}"
+    );
+    let paired = submit(&mut h, OWNER, "/teachall zero", &[OWNER, OWNER]).await;
+    assert!(
+        paired.contains("補上黑名單") && paired.contains("沿用 Gemini 分數 0.0000"),
+        "{paired}"
+    );
+    assert!(
+        paired.contains("黑名單 #2") && paired.contains("教學樣本 #1"),
+        "{paired}"
+    );
+    let duplicate = post(&mut h, OWNER, "/teachall zero");
+    owners(&h, &[OWNER, OWNER, OWNER]);
+    h.update("message", duplicate.clone()).await;
+    h.update("message", duplicate).await;
+    let list = submit(&mut h, OWNER, "/teachall list", &[OWNER]).await;
+    assert!(
+        list.contains("1 筆") && list.contains("手動重複 1 次") && list.contains("自動來源 0"),
+        "{list}"
+    );
+    assert!(
+        list.contains("黑名單 #2") && list.contains("教學 #1") && !list.contains("zero"),
+        "{list}"
+    );
+    assert_eq!(judge.calls.lock().unwrap().len(), 1);
+    assert_saved(h, &dir, &[("teach", Some(0.0)), ("blacklist", None)]).await;
+}
+
+#[tokio::test]
+async fn combined_list_paginates_by_material_without_revealing_the_selected_text() {
+    let (mut h, judge, _dir) = setup("gemini", POOL).await;
+    for i in 1..=9 {
+        let actor = if i <= 5 { OWNER } else { NEXT };
+        let response = submit(&mut h, actor, &format!("/teachall fixture-{i}"), &[actor, actor]).await;
+        assert!(response.contains("合併編號"), "{response}");
+    }
+    let first = submit(&mut h, 53, "/teachall list", &[53]).await;
+    assert!(first.contains("9 筆") && first.contains("/teachall list 2"), "{first}");
+    assert_eq!(first.matches("自動來源 0").count(), 8);
+    assert!(!first.contains("fixture-") && !first.contains("教學 #2 "));
+    let last = submit(&mut h, 53, "/teachall list 2", &[53]).await;
+    assert_eq!(last.matches("自動來源 0").count(), 1);
+    assert!(last.contains("教學 #2 ") && !last.contains("下一頁"), "{last}");
+    let outside = submit(&mut h, 53, "/teachall list 3", &[53]).await;
+    assert!(outside.contains("共有 2 頁"), "{outside}");
+    assert_eq!(judge.calls.lock().unwrap().len(), 9);
+}
+
+#[tokio::test]
+async fn combined_withdrawal_checks_current_owner_and_only_accepts_current_combined_id() {
+    let (mut h, judge, dir) = setup("gemini", POOL).await;
+    submit(&mut h, OWNER, "/blacklist selected", &[OWNER, OWNER]).await;
+    let both = submit(&mut h, OWNER, "/teachall selected", &[OWNER, OWNER]).await;
+    assert!(
+        both.contains("補上教學樣本") && both.contains("/teachall remove 2"),
+        "{both}"
+    );
+    for command in ["/teachall list", "/teachall remove 2"] {
+        let denied = submit(&mut h, OWNER, command, &[NEXT]).await;
+        assert!(denied.contains("現任群主") && !denied.contains("#2"), "{denied}");
+    }
+    let denied = submit(&mut h, OWNER, "/teachall remove 2", &[OWNER, NEXT]).await;
+    assert!(denied.contains("現任群主"), "{denied}");
+    let wrong = submit(&mut h, OWNER, "/teachall remove 1", &[OWNER, OWNER]).await;
+    assert!(wrong.contains("找不到"), "{wrong}");
+    let removed = submit(&mut h, OWNER, "/teachall remove 2", &[OWNER, OWNER]).await;
+    assert!(removed.contains("已撤回") && removed.contains("另行解除"), "{removed}");
+    assert_eq!(judge.calls.lock().unwrap().len(), 1);
+    assert_saved(h, &dir, &[]).await;
+}
+
+#[tokio::test]
+async fn removing_one_use_does_not_destroy_the_other_or_reuse_a_withdrawn_score() {
+    let (mut h, judge, dir) = setup("gemini", POOL).await;
+    submit(&mut h, OWNER, "/teachall sample", &[OWNER, OWNER]).await;
+    submit(&mut h, OWNER, "/blacklist remove 1", &[OWNER, OWNER]).await;
+    let repaired = submit(&mut h, OWNER, "/teachall sample", &[OWNER, OWNER]).await;
+    assert!(
+        repaired.contains("補上黑名單") && repaired.contains("沿用 Gemini"),
+        "{repaired}"
+    );
+    assert_eq!(judge.calls.lock().unwrap().len(), 1);
+    submit(&mut h, OWNER, "/teach remove 2", &[OWNER, OWNER]).await;
+    let repaired = submit(&mut h, OWNER, "/teachall sample", &[OWNER, OWNER]).await;
+    assert!(
+        repaired.contains("補上教學樣本") && !repaired.contains("沿用 Gemini"),
+        "{repaired}"
+    );
+    assert_eq!(judge.calls.lock().unwrap().len(), 2);
+    assert_saved(h, &dir, &[("blacklist", None), ("teach", Some(1.0))]).await;
 }
 
 fn preview_sticker(id: &str, emoji: &str) -> Value {
@@ -781,6 +922,94 @@ async fn exhausted_teaching_quota_still_allows_withdrawal() {
     assert!(independent.contains("找不到"), "{independent}");
     assert_eq!(judge.calls.lock().unwrap().len(), 1);
     assert_saved(h, &dir, &[]).await;
+}
+
+#[tokio::test]
+async fn withdrawing_a_photo_during_get_file_blocks_the_pending_add_and_its_replay() {
+    let (mut h, judge, dir) = setup("gemini", POOL).await;
+    let mut original = photo(&mut h);
+    original["caption"] = json!("/teachall@gate_bot selected caption");
+    original["caption_entities"][0]["length"] = json!("/teachall@gate_bot".len());
+    owners(&h, &[OWNER, OWNER, OWNER]);
+    h.update("message", original.clone()).await;
+    assert!(h.texts().contains("/teachall remove 2"));
+
+    let mut pending = photo(&mut h);
+    pending["caption"] = original["caption"].take();
+    pending["caption_entities"] = original["caption_entities"].take();
+    pending["photo"][0]["file_id"] = json!("paused_fixture");
+    owners(&h, &[OWNER]);
+    let dispatcher = h.dispatcher.clone();
+    let add = dispatcher.dispatch(Update::from_raw(json!({"update_id":h.id,"message":pending.clone()})));
+    tokio::pin!(add);
+    tokio::select! {
+        _ = h.api.file_requested.notified() => {},
+        _ = &mut add => panic!("the second photo download did not start"),
+    }
+    let removed = tokio::time::timeout(
+        Duration::from_secs(2),
+        submit(&mut h, OWNER, "/teachall remove 2", &[OWNER, OWNER]),
+    )
+    .await
+    .expect("withdrawal must not wait for getFile");
+    assert!(removed.contains("已撤回"), "{removed}");
+    owners(&h, &[OWNER, OWNER]);
+    h.api.release_file.notify_one();
+    add.await;
+    assert!(h.texts().contains("本次未寫入"));
+    tokio::time::timeout(Duration::from_secs(2), h.update("message", pending))
+        .await
+        .expect("replay must not request another download");
+    assert!(h.texts().contains("已處理過"));
+    assert_eq!(h.calls("getFile").len(), 2);
+    assert_eq!(judge.calls.lock().unwrap().len(), 1);
+    assert_saved(h, &dir, &[]).await;
+}
+
+#[tokio::test]
+async fn withdrawal_during_assessment_consumes_the_pending_command_even_without_a_prior_score() {
+    for mode in ["blacklist", "teach"] {
+        let (mut h, judge, dir) = setup("gemini", POOL).await;
+        let original = submit(&mut h, OWNER, &format!("/{mode} refusal"), &[OWNER, OWNER]).await;
+        assert!(original.contains("#1"), "{original}");
+        let command = post(&mut h, OWNER, "/teachall refusal");
+        judge.hold_next.store(true, std::sync::atomic::Ordering::Relaxed);
+        let dispatcher = h.dispatcher.clone();
+        owners(&h, &[OWNER]);
+        let add = dispatcher.dispatch(Update::from_raw(json!({"update_id":h.id,"message":command.clone()})));
+        tokio::pin!(add);
+        tokio::select! {
+            _ = judge.slow_started.notified() => {},
+            _ = &mut add => panic!("the assessment did not start"),
+        }
+        let removed = submit(&mut h, OWNER, &format!("/{mode} remove 1"), &[OWNER, OWNER]).await;
+        assert!(removed.contains("移除 #1"), "{removed}");
+        owners(&h, &[OWNER, OWNER]);
+        judge.resume.notify_one();
+        add.await;
+        assert!(h.texts().contains("本次未寫入"));
+        let calls = judge.calls.lock().unwrap().len();
+        h.update("message", command).await;
+        assert!(h.texts().contains("已處理過"));
+        assert_eq!(judge.calls.lock().unwrap().len(), calls);
+        assert_saved(h, &dir, &[]).await;
+    }
+}
+
+#[tokio::test]
+async fn replaying_a_stale_combined_remove_cannot_delete_the_remaining_use() {
+    let (mut h, _, dir) = setup("gemini", POOL).await;
+    submit(&mut h, OWNER, "/teachall selected", &[OWNER, OWNER]).await;
+    let stale = post(&mut h, OWNER, "/teachall remove 1");
+    owners(&h, &[OWNER, OWNER]);
+    h.update("message", stale.clone()).await;
+    assert!(h.texts().contains("找不到合併編號 #1"));
+    let removed = submit(&mut h, OWNER, "/teach remove 2", &[OWNER, OWNER]).await;
+    assert!(removed.contains("移除 #2"), "{removed}");
+    owners(&h, &[OWNER]);
+    h.update("message", stale).await;
+    assert!(h.texts().contains("已處理過"));
+    assert_saved(h, &dir, &[("blacklist", None)]).await;
 }
 
 #[tokio::test]

@@ -27,12 +27,30 @@ Without a verdict, the teaching entry can only prompt review. The blacklist entr
 still trigger a ban independently. Later matches use local fingerprints and the stored score.
 `/blacklist` and `/teachstatus` skip model assessment.
 
-**[Automatic teaching after a removal](moderation.md#automatic-teaching-after-a-removal)** uses the same
-Gemini assessment for each selected post, with the same cache, daily limit and timeout. It can send posts
-that received a low score during ordinary moderation. Original attachments require `LLM_MEDIA_CHAT_IDS`.
-Profile assessment requires `ACCOUNT_SCAN` and `LLM_BIO_CHAT_IDS` and sends only selected phrases with a
-placeholder for the destination. These checks have no fallback provider. An automatic blacklist entry
-always requires a strong ad verdict on the corresponding material.
+Once an owner teaching entry has a valid score, submitting the same material again in that pool reuses the
+score, including a score of zero. An entry without a score can be assessed again. Simultaneous requests for
+identical teaching or supplemental input share one in-flight assessment under the exact cache key. A refused
+or failed assessment does not prevent a later retry. Each removal keeps its own authorization and withdrawal checks.
+
+**[Automatic teaching after a removal](moderation.md#automatic-teaching-after-a-removal)** uses a dedicated
+Gemini assessment for both native moderator removals and `/kick`. Gemini scores each eligible post and bio
+separately. It can reassess posts that scored low during ordinary moderation. A reply with `/kick` gives the
+selected version priority if it is still current and eligible. Original attachments require `LLM_MEDIA_CHAT_IDS`.
+
+Only groups with `ACCOUNT_SCAN` enabled and listed in `LLM_BIO_CHAT_IDS` can include
+[account signals](privacy.md#removal-history), such as whether a display name or username suggests a
+business. In those groups a post assessment can also include selected bio phrases and
+[masked contacts and links](privacy.md#profile-and-media-checks).
+Gemini can see whether the moderator selected the post, whether it changed rapidly and whether a similar
+ad previously appeared through a rapid edit. These hints cannot authorize enforcement. The exact cache key
+includes the assessment context. The shared daily limit and timeout apply, with no fallback provider.
+Flooding alone cannot add an example.
+
+Automatic blacklisting requires strong local evidence and a Gemini score of at least
+`max(0.98, LLM_DELETE_THRESHOLD)`. Below 0.98, only the full example can be saved for review. It must meet
+the configured review threshold and either score at least 0.85 with a clear commercial offer and a real
+destination, or score at least 0.60 with [owner corroboration](moderation.md#automatic-teaching-after-a-removal).
+These thresholds apply only to teaching after a removal.
 
 **Modes.**
 

@@ -37,6 +37,7 @@ Everything is stored in the SQLite file at `DB_PATH`. Pruning runs at most every
 | Chat ids and titles | **Not pruned** |
 | [Manual examples](moderation.md#manual-examples) (`teaching_samples`): sample ID, scope digest, mode, format, keyed fingerprints, optional score, command message ID and creation time. No original text, URLs or attachments. | Survive restarts until removed from that scope. |
 | Replay protection (`teaching_commands`) stores review group ID, command message ID and an optional sample reference. | Removal clears the reference. The two IDs remain so replaying an old command cannot restore the sample. |
+| Manual duplicate counts (`teaching_duplicates`) store a scope, an existing material fingerprint and the count. | Removing the final use of a material clears its count. No historical message content is needed. |
 | [Emoji statuses](moderation.md#emoji-statuses) store keyed hashes for matching, rule numbers, source flags and event times. `status_rules.display_emoji_id` also keeps the selected Telegram design ID for owner previews. Account identifiers and other designs in the same set remain hashed in the status tables. | The preview ID follows the rule. Explicit rules and their set snapshots last until removal. Evidence and withdrawal markers expire after 30 days. Periodic cleanup removes unused automatic rules. |
 
 Unflagged revisions in SQLite keep only a digest, destinations, the score and a category list. capd keeps its own analytics for 30 days and anonymises them after 7 days (set by the bot). The decision AI receives message text only when it is enabled.
@@ -51,19 +52,34 @@ periodically. The limits are 512 entries per account per group, 4,096 per group,
 accounted payload. Capacity eviction and restarts can shorten coverage. The bot cannot fetch missing history
 from Telegram. When a moderator replies to a post with `/kick`, the command can supply that specific post.
 
-After a qualifying removal, eligible posts may be sent individually to Google, including ordinary conversation
-that Gemini must distinguish from advertising. The bot omits the surrounding conversation and sender metadata.
-The text and attachments themselves can identify people. Unbanning withdraws the account's contributions
-in the source group. It cannot recall data already sent to Google.
+After a qualifying removal, the bot may send individual posts to Google, including ordinary conversation.
+The post text, links and attachments can identify people. Only groups that enable bio assessment can
+add a redacted bio and fixed account signals. These cover commercial wording in the display name or
+username, the presence of a username,
+Premium membership, an emoji status and a personal channel. The bot does not attach the actual name,
+username, account ID, surrounding conversation or previous revision as context.
+
+Other flags indicate a post selected by a moderator's reply, a rapid edit and an earlier matching example
+with that editing pattern. For an accepted example, SQLite keeps a yes/no flag per source for a change
+from an observed ordinary post to an ad within 1 to 60 seconds. The flag stores no earlier text.
+Unbanning withdraws the account's contributions and associated flags in the source group. It cannot recall
+data already sent to Google.
 
 SQLite records the source account as a keyed hash scoped to the group, together with event times, job
-identifiers, sample references and scores. Automatic samples use the same keyed fingerprints as manual
-examples. Support persists across restarts until withdrawn. The latest event time prevents replay. Temporary
+identifiers, sample references, scores and whether the evidence depended on an owner example.
+Automatic samples use the same keyed fingerprints as manual examples. Support persists across restarts
+until withdrawn. The latest event time prevents replay. Temporary
 keyed withdrawal markers prevent pending jobs from restoring a sample removed by the owner.
 
 ### Profile and media checks
 
-The shared profile denylist compares hashes locally. An optional Gemini bio check sends only selected phrases and a placeholder for the contact. The bot can store a chat-keyed HMAC of the destination with its existing membership episode.
+The shared profile denylist compares hashes locally. An optional Gemini bio check sends selected phrases and
+contact placeholders. The bot can store a chat-keyed HMAC of the destination with its existing membership episode.
+
+After a removal, the bio check can recognize several Telegram contacts or invites and external HTTP(S) links
+in the same bio. It replaces each with `[Telegram contact]`, `[private Telegram invite]` or `[external link]`
+before sending the selected phrases to Google. Full bio destinations stay local. This masking applies to
+the bio check only. A post or caption sent separately for assessment may include its original links.
 
 Opting into media assessment sends the actual attachment bytes and caption to Google, even in shadow mode. A file may contain faces, voices, text or metadata that identifies someone. The bot does not store the bytes, download link or Telegram file ID in moderation records. It stores a chat-keyed HMAC of the media identity with the revision. An archived case can retain that snapshot for 30 days. A matching verdict cache entry contains a digest and a score.
 

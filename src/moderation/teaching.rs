@@ -217,6 +217,7 @@ mod tests {
             mode: Mode::Blacklist,
             quality: Quality::Destination,
             score: None,
+            supplemental: false,
         };
         let registry = RegistrySnapshot::default();
         let decide = |text| {
@@ -286,6 +287,137 @@ mod tests {
                 .unwrap()
         );
         assert!(db.recent_actionable(CHAT, 42, 4, 56).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn weak_automatic_teaching_adds_review_without_suppressing_an_independent_offer_ban() {
+        struct Seller;
+        impl Judge for Seller {
+            fn assess<'a>(&'a self, _: &'a JudgeInput) -> BoxFuture<'a, JudgeOutcome> {
+                Box::pin(std::future::ready(JudgeOutcome::NoOpinion { reason: "test".into() }))
+            }
+
+            fn assess_offer<'a>(&'a self, _: &'a JudgeInput, _: &'a str) -> BoxFuture<'a, JudgeOutcome> {
+                Box::pin(std::future::ready(JudgeOutcome::Verdict {
+                    provider: crate::judge::gemini::NAME.into(),
+                    p_spam: 0.99,
+                }))
+            }
+        }
+
+        for (body, expected) in [
+            ("今天沿著河岸散步，河畔樹木長出新芽，涼風輕拂著水面。", Action::Review),
+            (
+                "🧰 雲端模型 API k\u{e01ab}ey 現貨供應\n@example_seller ← 業務詳情，本帳號不回覆",
+                Action::Ban,
+            ),
+        ] {
+            let config = Arc::new(settings());
+            let scope = Scope::configured(&config).unwrap();
+            let db = Db::open(":memory:").await.unwrap();
+            db.record_join(CHAT, 42, 35, "join", None, "alice").await.unwrap();
+            let post = message(body);
+            let key = db.teaching_key(&scope, 40).await.unwrap();
+            let sample = Signature::build(&key, &extract::authored(&post.raw), None, None).unwrap();
+            assert!(sample.corroborates(&sample));
+            if expected == Action::Ban {
+                let owner_post = message(&format!("{body}！"));
+                let anchor = Signature::build(&key, &extract::authored(&owner_post.raw), None, None).unwrap();
+                assert!(anchor.variant_of(&sample) && anchor.corroborates(&sample));
+                db.teaching_change()
+                    .await
+                    .save_teaching(&scope, Mode::Blacklist, 9, 39, anchor, None)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+            db.teaching_change()
+                .await
+                .save_teaching(&scope, Mode::Teach, 0, 40, sample, Some(0.9))
+                .await
+                .unwrap()
+                .unwrap();
+            let observer = Moderation::new(db.clone(), config).with_judge(Arc::new(Seller));
+            let observed = observer.observe(&post, "gate_bot", 50).await.unwrap().unwrap();
+            assert_eq!(observed.action, expected);
+            if expected == Action::Ban {
+                assert!(observed.enforced);
+                assert_eq!(observed.case.reasons[0].code, "decision_ban");
+                assert!(!observed.case.reasons.iter().any(|r| r.code.starts_with("manual_")));
+            } else {
+                assert!(!observed.enforced);
+                assert!(observed.case.is_manual_sample());
+                assert_eq!(db.member_meta(CHAT, 42).await.unwrap().clean_msgs, 0);
+                assert!(!db.recent_actionable(CHAT, 42, 4, 51).await.unwrap());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn weak_media_does_not_claim_an_independent_media_or_profile_review() {
+        const JPEG: &[u8] = b"\xff\xd8\xff\xe0";
+        struct MediaJudge;
+        impl Judge for MediaJudge {
+            fn assess<'a>(&'a self, _: &'a JudgeInput) -> BoxFuture<'a, JudgeOutcome> {
+                Box::pin(std::future::ready(JudgeOutcome::NoOpinion { reason: "test".into() }))
+            }
+            fn assess_supplement<'a>(
+                &'a self,
+                _: &'a JudgeInput,
+                extra: crate::judge::Supplement<'a>,
+            ) -> BoxFuture<'a, JudgeOutcome> {
+                assert!(matches!(extra, crate::judge::Supplement::Media { bytes, .. } if bytes == JPEG));
+                Box::pin(std::future::ready(JudgeOutcome::Verdict {
+                    provider: crate::judge::gemini::NAME.into(),
+                    p_spam: 0.99,
+                }))
+            }
+        }
+
+        for (caption, reason) in [("", "media_only"), ("⬅️⬅️看這", "profile_pointer_review_only")] {
+            let mut config = settings();
+            if caption.is_empty() {
+                config.llm_media_chats.insert(CHAT);
+            }
+            let db = Db::open(":memory:").await.unwrap();
+            let scope = Scope::configured(&config).unwrap();
+            let mut raw = message("").raw;
+            raw.as_object_mut().unwrap().remove("text");
+            raw["photo"] = json!([{"file_id":"photo","file_unique_id":"selected"}]);
+            raw["caption"] = json!(caption);
+            let file = MediaRef::from_message(&raw).unwrap();
+            let key = db.teaching_key(&scope, 40).await.unwrap();
+            let sample = Signature::build(&key, &extract::authored(&raw), Some(&file), Some(JPEG)).unwrap();
+            db.teaching_change()
+                .await
+                .save_teaching(&scope, Mode::Teach, 0, 40, sample, Some(0.9))
+                .await
+                .unwrap()
+                .unwrap();
+            let api = Arc::new(crate::tg::testing::FakeTelegram::default());
+            api.push_result(
+                "getFile",
+                Ok(json!({"file_unique_id":"selected","file_path":"photos/test.jpg"})),
+            );
+            api.push_download(Some(JPEG.to_vec()));
+            api.push_result(
+                "getChatMember",
+                Ok(json!({"user":{"id":42,"is_bot":false},"status":"member"})),
+            );
+            api.push_result("getChat", Ok(json!({"id":42,"type":"private","bio":"@example_seller"})));
+            let observer = Moderation::new(db, Arc::new(config))
+                .with_judge(Arc::new(MediaJudge))
+                .with_profile_lookup(crate::tg::Bot::new(api.clone(), 5, "gate_bot"));
+            let observed = observer
+                .observe(&Message::from_raw(raw), "gate_bot", 50)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(observed.action, Action::Review);
+            assert_eq!(observed.case.reasons[0].code, reason);
+            assert!(!observed.case.is_manual_sample());
+            assert_eq!(api.calls().iter().filter(|(name, _)| name == "getFile").count(), 1);
+        }
     }
 
     #[tokio::test]

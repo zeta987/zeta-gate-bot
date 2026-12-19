@@ -11,6 +11,7 @@ use tokio::time::Instant;
 use crate::config::{LlmMode, LlmProvider, ModerationMode, Settings};
 use crate::model::Authored;
 use crate::moderation::is_teaching_command;
+use crate::spam;
 use crate::teaching::Scope;
 use crate::tg::extract::{head_authored, utf16_slice};
 use crate::tg::media::MediaRef;
@@ -39,11 +40,32 @@ pub(crate) struct Item {
     pub(crate) file: Option<MediaRef>,
     pub(crate) message_id: i64,
     pub(crate) at: i64,
+    pub(crate) explicit_reply: bool,
     // Telegram's edit_date has only second precision. Outstanding clones keep their version alive.
     version: Arc<()>,
 }
 
 impl Item {
+    /// Classify only the initial post and its first timely edit. Never retain an extra copy of the text.
+    fn has_promotion_or_route(&self) -> Option<bool> {
+        let body = &self.authored;
+        if body.has_media
+            || !body.button_urls.is_empty()
+            || body.text.trim_start().starts_with('/')
+            || body
+                .entities
+                .iter()
+                .any(|e| matches!(e.kind.as_str(), "code" | "pre" | "email" | "phone_number"))
+        {
+            return None;
+        }
+        let prepared = spam::prepare(body);
+        if prepared.dense_len == 0 || spam::excluded_offer(&prepared) {
+            return None;
+        }
+        Some(!prepared.destinations.is_empty() || spam::profile_ad_lexicon(&prepared.norm))
+    }
+
     fn bytes(&self) -> usize {
         self.authored.text.len()
             + self
@@ -169,6 +191,7 @@ pub(crate) fn item(message: &Message) -> Option<Item> {
         file,
         message_id: message.message_id,
         at: message.edit_date.unwrap_or(message.date),
+        explicit_reply: false,
         version: Arc::new(()),
     };
     (item.bytes() <= 16 * 1024).then_some(item)
@@ -176,12 +199,37 @@ pub(crate) fn item(message: &Message) -> Option<Item> {
 
 type Key = (i64, i64, i64); // chat, user, message
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Edit {
+    // Only an original delivered through moderation can establish a transition.
+    Original,
+    PendingFromPlain,
+    Rapid,
+    Other,
+}
+
 struct Entry {
     date: i64,
     edit: Option<i64>,
     ambiguous: bool,
+    transition: Edit,
     // A rejected edit must also supersede the previous version, including in an explicit reply.
     item: Option<Item>,
+}
+
+impl Entry {
+    fn follows_plain_post(&self, message: &Message, now: i64) -> bool {
+        let Some(at) = message.edit_date else { return false };
+        self.date == message.date
+            && (1..=60).contains(&at.saturating_sub(self.date))
+            && at <= now
+            && !self.ambiguous
+            && match self.transition {
+                Edit::Original => self.item.as_ref().and_then(Item::has_promotion_or_route) == Some(false),
+                Edit::PendingFromPlain => self.edit == Some(at),
+                Edit::Rapid | Edit::Other => false,
+            }
+    }
 }
 
 #[derive(Default)]
@@ -245,10 +293,16 @@ pub(crate) struct Version {
     chat: i64,
     user: i64,
     pub(crate) message_id: i64,
+    pub(crate) rapid_edit: bool,
+    pub(crate) rapid_duplicate: Option<Box<Version>>,
     token: Arc<()>,
 }
 
 impl Version {
+    pub(crate) fn belongs_to(&self, chat: i64, user: i64) -> bool {
+        self.chat == chat && self.user == user
+    }
+
     pub(crate) fn current(&self) -> bool {
         self.history.upgrade().is_some_and(|store| {
             store
@@ -290,6 +344,11 @@ impl History {
             || prior.is_some_and(|(_, entry)| entry.edit == message.edit_date);
         let date = prior.map_or(message.date, |(_, entry)| entry.date);
         let edit = Some(message.edit_date.unwrap_or(now));
+        let transition = if !ambiguous && prior.is_some_and(|(_, entry)| entry.follows_plain_post(message, now)) {
+            Edit::PendingFromPlain
+        } else {
+            Edit::Other
+        };
         self.record(
             &mut store,
             key,
@@ -297,6 +356,7 @@ impl History {
                 date,
                 edit,
                 ambiguous,
+                transition,
                 item: None,
             },
             now,
@@ -314,6 +374,18 @@ impl History {
             item(message).filter(|sample| sample.file.is_none() || settings.llm_media_enabled_for(message.chat.id));
         let mut store = self.0.lock().expect("kick history poisoned");
         let key = (message.chat.id, sender.id, message.message_id);
+        let transition = if message.edit_date.is_none() {
+            Edit::Original
+        } else if store
+            .entries
+            .get(&key)
+            .is_some_and(|prior| prior.follows_plain_post(message, now))
+            && candidate.as_ref().and_then(Item::has_promotion_or_route) == Some(true)
+        {
+            Edit::Rapid
+        } else {
+            Edit::Other
+        };
         self.record(
             &mut store,
             key,
@@ -321,6 +393,7 @@ impl History {
                 date: message.date,
                 edit: message.edit_date,
                 ambiguous: false,
+                transition,
                 item: candidate,
             },
             now,
@@ -369,11 +442,26 @@ impl History {
     }
 
     pub(crate) fn version(&self, chat: i64, user: i64, item: &Item) -> Version {
+        let rapid_edit = self
+            .0
+            .lock()
+            .expect("kick history poisoned")
+            .entries
+            .get(&(chat, user, item.message_id))
+            .is_some_and(|entry| {
+                entry.transition == Edit::Rapid
+                    && entry
+                        .item
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(&current.version, &item.version))
+            });
         Version {
             history: Arc::downgrade(&self.0),
             chat,
             user,
             message_id: item.message_id,
+            rapid_edit,
+            rapid_duplicate: None,
             token: Arc::clone(&item.version),
         }
     }
@@ -389,9 +477,17 @@ impl History {
         }
         let key = (message.chat.id, message.from.as_ref()?.id, message.message_id);
         let mut store = self.0.lock().expect("kick history poisoned");
-        match store.entries.get(&key) {
+        let mut selected = match store.entries.get(&key) {
+            Some(entry) if entry.date != message.date => None,
             Some(entry) if entry.edit > message.edit_date => None,
-            Some(entry) if entry.edit == message.edit_date => entry.item.clone(),
+            Some(entry) if entry.edit == message.edit_date => entry
+                .item
+                .as_ref()
+                .filter(|cached| {
+                    cached.authored == sample.authored
+                        && cached.file.as_ref().map(MediaRef::identity) == sample.file.as_ref().map(MediaRef::identity)
+                })
+                .cloned(),
             _ => {
                 self.record(
                     &mut store,
@@ -400,13 +496,17 @@ impl History {
                         date: message.date,
                         edit: message.edit_date,
                         ambiguous: false,
+                        transition: Edit::Other,
                         item: Some(sample),
                     },
                     at,
                 );
                 store.entries.get(&key)?.item.clone()
             }
-        }
+        }?;
+        // The explicit selection belongs only to this removal, never to future jobs.
+        selected.explicit_reply = true;
+        Some(selected)
     }
 }
 
@@ -605,6 +705,77 @@ mod tests {
         assert!(live.current());
         drop(history);
         assert!(!live.current());
+    }
+
+    #[tokio::test]
+    async fn rapid_edits_need_a_real_plain_original_and_a_timely_change() {
+        let config = settings();
+        let pitch = "出售 API key，請聯絡 @example_seller";
+        for (first, change, delay, expected) in [
+            ("大家好", pitch, 1, true),
+            ("大家好", pitch, 60, true),
+            ("大家好", pitch, 61, false),
+            ("大家好", pitch, 0, false),
+            ("大家好", "大家早安", 1, false),
+            ("@example_shop", pitch, 1, false),
+            ("出售手機", pitch, 1, false),
+            ("/help", pitch, 1, false),
+        ] {
+            let history = History::default();
+            let original = message(json!({"date":NOW, "text":first}));
+            let edit = message(json!({"date":NOW, "edit_date":NOW + delay, "text":change}));
+            history.observe(&config, &original, NOW);
+            history.invalidate_edit(&config, &edit, NOW + delay);
+            assert!(history.recent(CHAT, USER, NOW + delay).is_empty());
+            history.observe(&config, &edit, NOW + delay);
+            let sample = history.recent(CHAT, USER, NOW + delay).pop().unwrap();
+            let version = history.version(CHAT, USER, &sample);
+            assert!(version.current());
+            assert_eq!(version.rapid_edit, expected, "{first} -> {change} at {delay}");
+            let selected = history.reply(&config, &edit, NOW + delay).unwrap();
+            assert!(selected.explicit_reply && !sample.explicit_reply);
+            assert_eq!(history.version(CHAT, USER, &selected).rapid_edit, expected);
+            assert!(!history.recent(CHAT, USER, NOW + delay)[0].explicit_reply);
+            assert!(history.reply(&config, &original, NOW + delay).is_none());
+            let newer = message(json!({"date":NOW, "edit_date":NOW + delay + 1, "text":"版本已更新"}));
+            history.invalidate_edit(&config, &newer, NOW + delay + 1);
+            assert!(!version.current());
+            assert!(!history.version(CHAT, USER, &sample).rapid_edit);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reply_alone_or_out_of_order_updates_cannot_establish_a_rapid_edit() {
+        let config = settings();
+        let history = History::default();
+        let first = message(json!({}));
+        let sale = message(json!({"edit_date":NOW, "text":"出售會員 @example_shop"}));
+        let selected = history.reply(&config, &first, NOW).unwrap();
+        assert!(selected.explicit_reply);
+        let conflicting = message(json!({"text":"a different post"}));
+        assert!(history.reply(&config, &conflicting, NOW).is_none());
+        history.invalidate_edit(&config, &sale, NOW);
+        history.observe(&config, &sale, NOW);
+        history.observe(&config, &first, NOW);
+        let latest = history.recent(CHAT, USER, NOW).pop().unwrap();
+        assert_eq!(latest.authored.text, sale.text.unwrap());
+        assert!(!history.version(CHAT, USER, &latest).rapid_edit);
+
+        let history = History::default();
+        let older = message(json!({"edit_date":NOW - 1, "text":"出售會員 @example_store"}));
+        let newer = message(json!({"edit_date":NOW, "text":"出售會員 @example_shop"}));
+        history.observe(&config, &first, NOW - 10);
+        history.invalidate_edit(&config, &older, NOW);
+        history.invalidate_edit(&config, &newer, NOW);
+        history.observe(&config, &newer, NOW);
+        history.observe(&config, &older, NOW);
+        let latest = history.recent(CHAT, USER, NOW).pop().unwrap();
+        assert_eq!(latest.at, NOW);
+        assert!(!history.version(CHAT, USER, &latest).rapid_edit);
+        history.invalidate_edit(&config, &newer, NOW);
+        history.observe(&config, &newer, NOW);
+        assert!(history.recent(CHAT, USER, NOW).is_empty());
+        assert!(history.reply(&config, &newer, NOW).is_none());
     }
 
     #[tokio::test]

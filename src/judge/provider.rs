@@ -84,6 +84,15 @@ pub trait Provider: Send + Sync + 'static {
     /// One HTTP call without timeout, cache, budget or breaker (the guard adds those).
     fn call<'a>(&'a self, evidence: &'a Evidence) -> BoxFuture<'a, Result<Answer, Failure>>;
 
+    /// One selected subject plus bounded context, without the local cache scope.
+    fn call_kick<'a>(
+        &'a self,
+        _sample: &'a str,
+        _media: Option<(&'static str, &'a [u8])>,
+    ) -> Option<BoxFuture<'a, Result<Answer, Failure>>> {
+        None
+    }
+
     /// The guard has already isolated the selected sample from sender and revision data.
     fn call_teaching<'a>(
         &'a self,

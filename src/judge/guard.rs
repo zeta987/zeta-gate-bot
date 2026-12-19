@@ -1,14 +1,16 @@
 //! Per-provider protection around every call: cache, breaker, daily budget and timeout.
 
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
+use tokio::sync::OnceCell;
 use xxhash_rust::xxh3::xxh3_128;
 
 use super::prompt::{Evidence, cache_texts};
 use super::provider::{Answer, BoxFuture, Failure, Provider};
-use super::{Cuts, JudgeInput, Supplement, gemini};
+use super::{Cuts, JudgeInput, KickContext, Supplement, gemini};
 use crate::clock::Clock;
 use crate::db::Db;
 use crate::db::judge::CachedVerdict;
@@ -67,6 +69,8 @@ impl Prepared {
     }
 }
 
+type Assessment = OnceCell<Result<Answer, Failure>>;
+
 /// One provider with its cuts, breaker, cache and budget.
 pub struct Guard {
     provider: Arc<dyn Provider>,
@@ -75,6 +79,7 @@ pub struct Guard {
     clock: Arc<dyn Clock>,
     limits: Limits,
     breaker: Breaker,
+    in_flight: Mutex<HashMap<String, Weak<Assessment>>>,
 }
 
 impl Guard {
@@ -86,6 +91,7 @@ impl Guard {
             clock,
             limits,
             breaker: Breaker::default(),
+            in_flight: Mutex::default(),
         }
     }
 
@@ -117,6 +123,77 @@ impl Guard {
             .await
     }
 
+    pub(super) async fn assess_kick(
+        &self,
+        input: &JudgeInput,
+        context: &KickContext,
+        media: Option<(&'static str, &[u8])>,
+    ) -> Option<Result<Answer, Failure>> {
+        const FEATURES: [&str; 6] = [
+            "display_name_commercial",
+            "username_commercial",
+            "has_username",
+            "premium",
+            "emoji_status",
+            "personal_channel",
+        ];
+        // The upstream extractor supplies vocabulary and typed link markers.
+        // Reject obvious raw contacts rather than repairing or truncating a profile.
+        let invalid_bio = |bio: &str| {
+            bio.trim().is_empty()
+                || bio.chars().count() > 4096
+                || bio.contains(['@', '/', ':', '.'])
+                || bio.chars().any(char::is_numeric)
+        };
+        if self.name() != gemini::NAME
+            || context.scope.trim().is_empty()
+            || context.account_features.len() > FEATURES.len()
+            || context
+                .account_features
+                .iter()
+                .any(|feature| !FEATURES.contains(feature))
+            || context.redacted_bio.as_deref().is_some_and(invalid_bio)
+            || media.is_none() && input.text.trim().is_empty()
+            || input.text.chars().count() > 4096
+            || context.is_bio
+                && (media.is_some()
+                    || !input.destinations.is_empty()
+                    || context.redacted_bio.is_some()
+                    || invalid_bio(&input.text))
+        {
+            return None;
+        }
+        let sample = serde_json::json!({
+            "subject": if context.is_bio { "profile" } else { "post" },
+            "message": input.text,
+            "destinations": input.destinations,
+            "context": {
+                "redacted_bio": context.redacted_bio,
+                "account_features": context.account_features,
+                "reply_target": context.reply_target,
+                "edited_within_60s": context.edited_within_60s,
+                "trusted_edit_pattern": context.trusted_edit_pattern,
+            },
+        })
+        .to_string();
+        if sample.len() > 64 * 1024 {
+            return None;
+        }
+        let call = self.provider.call_kick(&sample, media)?;
+        let key = serde_json::to_vec(&(
+            gemini::KICK_VERSION,
+            self.name(),
+            self.provider.model(),
+            self.provider.prompt_version(),
+            gemini::SUPPLEMENT_VERSION,
+            &context.scope,
+            &sample,
+            media.map(|(mime, bytes)| (mime, hex::encode(Sha256::digest(bytes)))),
+        ))
+        .expect("serialising kick cache material cannot fail");
+        Some(self.assess_exact(key, call).await)
+    }
+
     pub(super) async fn assess_teaching(
         &self,
         input: &JudgeInput,
@@ -145,7 +222,7 @@ impl Guard {
             media.map(|(mime, bytes)| (mime, hex::encode(Sha256::digest(bytes)))),
         ))
         .expect("serialising teaching cache material cannot fail");
-        Some(self.guarded(hex::encode(Sha256::digest(key)), None, || call).await)
+        Some(self.assess_exact(key, call).await)
     }
 
     pub(super) async fn assess_supplement(
@@ -181,7 +258,39 @@ impl Guard {
             media.map(|(mime, bytes)| (mime, hex::encode(Sha256::digest(bytes)))),
         ))
         .expect("serialising judge cache material cannot fail");
-        Some(self.guarded(hex::encode(Sha256::digest(key)), None, || call).await)
+        Some(self.assess_exact(key, call).await)
+    }
+
+    // Share only identical provider inputs. Each caller still applies its own
+    // authorization, evidence and withdrawal checks after receiving the verdict.
+    async fn assess_exact(
+        &self,
+        material: Vec<u8>,
+        call: BoxFuture<'_, Result<Answer, Failure>>,
+    ) -> Result<Answer, Failure> {
+        let key = hex::encode(Sha256::digest(material));
+        let flight = {
+            let mut active = self.in_flight.lock().expect("assessment map poisoned");
+            active.retain(|_, cell| cell.strong_count() != 0);
+            active.get(&key).and_then(Weak::upgrade).unwrap_or_else(|| {
+                let cell = Arc::new(OnceCell::new());
+                active.insert(key.clone(), Arc::downgrade(&cell));
+                cell
+            })
+        };
+        // Cancellation leaves the cell uninitialized. A remaining caller can
+        // take over with its own request. No refusal or error outlives the flight.
+        let mut joined = true;
+        let answer = *flight
+            .get_or_init(|| {
+                joined = false;
+                self.guarded(key, None, || call)
+            })
+            .await;
+        if joined {
+            tracing::info!(provider = self.name(), "decision judge shared in-flight assessment");
+        }
+        answer
     }
 
     async fn guarded<'a>(

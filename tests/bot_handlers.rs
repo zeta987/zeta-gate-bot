@@ -39,6 +39,8 @@ const NOW: i64 = 1_700_000_000;
 #[derive(Default)]
 struct TestTelegram {
     transport: FakeTelegram,
+    file_requested: tokio::sync::Notify,
+    release_file: tokio::sync::Notify,
     statuses: Mutex<HashMap<i64, &'static str>>,
     banned_until: Mutex<HashMap<i64, Option<i64>>>,
     chats: Mutex<HashMap<i64, Value>>,
@@ -55,6 +57,10 @@ impl TelegramApi for TestTelegram {
         body: Value,
     ) -> Pin<Box<dyn Future<Output = Result<Value, TgError>> + Send + 'a>> {
         Box::pin(async move {
+            if method == "getFile" && body["file_id"] == "paused_fixture" {
+                self.file_requested.notify_one();
+                self.release_file.notified().await;
+            }
             let user_id = body["user_id"].as_i64();
             let chat_id = body["chat_id"].as_i64();
             let result = self.transport.call_raw(method, body).await?;

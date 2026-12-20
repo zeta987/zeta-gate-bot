@@ -46,6 +46,9 @@ pub enum Supplement<'a> {
     /// Only after matching an active, manually blocked template with a changed
     /// destination. The input must contain only the complete current bio.
     RotatedProfile { scope: &'a str },
+    /// The account currently has an owner-selected emoji status and a visible
+    /// contact route in its bio. Supply only the complete current bio.
+    StatusProfile { scope: &'a str },
     Media {
         scope: &'a str,
         mime_type: &'static str,

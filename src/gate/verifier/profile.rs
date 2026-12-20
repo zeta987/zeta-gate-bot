@@ -28,8 +28,16 @@ enum Decision {
     Verify,
     Changed,
     Review(texts::ProfileSignal, ReviewContext),
-    Ban { sample: Option<i64> },
-    Denylist { sample: Option<i64> },
+    Ban {
+        sample: Option<i64>,
+    },
+    StatusBan {
+        guard: tokio::sync::OwnedRwLockReadGuard<()>,
+        expires: Option<i64>,
+    },
+    Denylist {
+        sample: Option<i64>,
+    },
 }
 
 enum ReviewContext {
@@ -80,25 +88,24 @@ impl Verifier {
         at: i64,
         judge: Option<&dyn Judge>,
     ) -> Result<Decision, DbError> {
-        // Reserve a second for live rights and sample checks after a rotated-copy verdict.
+        // Reserve a second for live profile, rights and teaching checks.
         let deadline = Instant::now() + (CHECK_TIMEOUT - Duration::from_secs(1)).min(JUDGE_TIMEOUT);
         let (group, id) = (chat.id, user.id);
         if self.db.join_rule_exempt(group, id, at).await? {
             return Ok(Decision::Verify);
         }
-        let Ok(profile) = self.bot.profile_chat(id).await else {
+        let Ok(mut profile) = self.bot.profile_chat(id).await else {
             return Ok(Decision::Verify);
         };
         if profile.id != id || profile.kind != "private" {
             return Ok(Decision::Verify);
         }
-        // A status match never upgrades a bio verdict. Independent destination
-        // bans keep their own eligibility, allowlist and live rights checks.
+        // Independent destination and full-copy rules take precedence.
         let copy = self.profile_copy_match(chat, user, &profile).await?;
-        let manual = copy
-            .filter(|hit| hit.kind != BioCopyKind::Review)
-            .map(|hit| (hit, deadline));
-        let mut bio = self.assess_join_bio(chat, user, at, judge, &profile, manual).await?;
+        let manual = copy.filter(|hit| hit.kind != BioCopyKind::Review);
+        let mut bio = self
+            .assess_join_bio(chat, user, at, (judge, deadline), &mut profile, manual)
+            .await?;
         if !matches!(bio, Decision::Verify | Decision::Review(..)) {
             return Ok(bio);
         }
@@ -246,9 +253,9 @@ impl Verifier {
         chat: &Chat,
         user: &User,
         at: i64,
-        judge: Option<&dyn Judge>,
-        profile: &Chat,
-        manual: Option<(BioCopy, Instant)>,
+        (judge, deadline): (Option<&dyn Judge>, Instant),
+        profile: &mut Chat,
+        manual: Option<BioCopy>,
     ) -> Result<Decision, DbError> {
         let (group, id) = (chat.id, user.id);
         let Some(bio) = profile.bio.as_ref().filter(|s| !s.trim().is_empty()) else {
@@ -266,23 +273,29 @@ impl Verifier {
                     && self.settings.denied_bio_destination(group, &d.value)
             })
             .collect();
-        let judge_candidate = self.settings.llm_bio_enabled_for(group) && prepared.destinations.len() == 1;
-        if denied.is_empty() && !judge_candidate && !teaching::has_bio_rules(&self.db, &self.settings, group).await {
+        let enabled = self.settings.llm_bio_enabled_for(group);
+        let judge_candidate = enabled && prepared.destinations.len() == 1;
+        let now = self.clock.unix_seconds();
+        let emoji = status::emoji(profile, id, now).filter(|_| {
+            chat.kind == "supergroup"
+                && enabled
+                && self.settings.llm_ban_enabled_for(group)
+                && !prepared.destinations.is_empty()
+        });
+        if denied.is_empty()
+            && !judge_candidate
+            && emoji.is_none()
+            && !teaching::has_bio_rules(&self.db, &self.settings, group).await
+        {
             return Ok(Decision::Verify);
         }
         let allowed = self.profile_allowlist(chat, user, profile);
         let peers = self.settings.shared_confirmation_peers(group);
-        let snapshot = || {
-            self.db.pooled_registry_snapshot(
-                group,
-                &prepared,
-                allowed.clone(),
-                self.clock.unix_seconds(),
-                None,
-                &peers,
-            )
+        let snapshot = |allowlist| {
+            self.db
+                .pooled_registry_snapshot(group, &prepared, allowlist, self.clock.unix_seconds(), None, &peers)
         };
-        let registry = snapshot().await?;
+        let registry = snapshot(allowed.clone()).await?;
         let listed = denied.iter().any(|dest| !registry.exempts(dest));
         // Match the original text before the single-destination model gate. The
         // registry's URL keys may discard the path or query of a specific page.
@@ -300,11 +313,20 @@ impl Verifier {
             .await
         };
         let scope = &digest(&format!("join-profile:{group}"));
-        // Only manual full-copy matches bypass the ordinary offer assessment.
+        let floor = self
+            .settings
+            .llm_delete_threshold
+            .max(LlmProvider::Gemini.default_cuts().0);
+        let high = |verdict| {
+            matches!(verdict,
+                Some(JudgeOutcome::Verdict { provider, p_spam })
+                    if provider == crate::judge::gemini::NAME && (floor..=1.0).contains(&p_spam)
+            )
+        };
         // Never ask Gemini twice or treat a rotated route as blacklisted.
         if !listed
             && sample.is_none()
-            && let Some((copy, deadline)) = manual
+            && let Some(copy) = manual
         {
             if moderation::manual_caution(bio) {
                 return Ok(Decision::Verify);
@@ -313,15 +335,7 @@ impl Verifier {
                 if !self.settings.llm_bio_enabled_for(group) || !self.settings.llm_ban_enabled_for(group) {
                     return Ok(Decision::Verify);
                 }
-                let floor = self
-                    .settings
-                    .llm_delete_threshold
-                    .max(LlmProvider::Gemini.default_cuts().0);
-                if !matches!(
-                    Self::judge_profile(judge, Supplement::RotatedProfile { scope }, &prepared, deadline).await,
-                    Some(JudgeOutcome::Verdict { provider, p_spam })
-                        if provider == crate::judge::gemini::NAME && (floor..=1.0).contains(&p_spam)
-                ) {
+                if !high(Self::judge_profile(judge, Supplement::RotatedProfile { scope }, &prepared, deadline).await) {
                     return Ok(Decision::Verify);
                 }
             }
@@ -339,18 +353,88 @@ impl Verifier {
             });
         }
         let learning = learner_features::enabled(&self.settings, group);
+        let candidate = if !listed && sample.is_none() && judge_candidate {
+            spam::profile_offer::candidate(&prepared, &registry)
+        } else {
+            None
+        };
+        if learning && let Some(candidate) = &candidate {
+            self.db
+                .remember_join_destination(group, id, at, &candidate.destination)
+                .await?;
+        }
+        // A trade discussion alone still needs the ordinary independent evidence,
+        // including live human confirmations or the historical removal quorum.
+        let supported = async |current: &spam::RegistrySnapshot| -> Result<bool, DbError> {
+            let Some(candidate) = &candidate else {
+                return Ok(false);
+            };
+            let destination = &candidate.destination;
+            Ok(candidate.explicit_sale
+                || current.confirmed_destinations.contains(destination)
+                    && self
+                        .db
+                        .confirmed_profile_destination(group, id, self.clock.unix_seconds(), destination, &peers)
+                        .await?
+                || learning
+                    && self
+                        .db
+                        .known_join_destination(group, id, at, destination, &peers)
+                        .await?)
+        };
         let offer = if !listed && sample.is_none() {
-            if !judge_candidate {
+            // Only an exact owner rule opens the wider route assessment. Weak
+            // evidence falls through to the ordinary status card, never a second call.
+            if let Some(emoji) = emoji
+                && let Some(rule) = status::explicit_rule(&self.db, &self.settings, group, id, emoji, now).await?
+            {
+                if moderation::manual_caution(bio)
+                    || spam::excluded_offer(&prepared)
+                    || spam::profile_offer::has_exempt_route(&prepared, &registry)
+                {
+                    return Ok(Decision::Verify);
+                }
+                let verdict =
+                    Self::judge_profile(judge, Supplement::StatusProfile { scope }, &prepared, deadline).await;
+                let strong = verdict
+                    .as_ref()
+                    .is_some_and(|outcome| moderation::strong_decision(&self.settings, outcome));
+                let commercial = spam::profile_offer::kick_candidate(&prepared, &registry)
+                    .is_some_and(|offer| offer.paid_image_request || offer.independent_offer || offer.solicitation);
+                if !high(verdict) || !commercial && (!strong || !supported(&registry).await?) {
+                    return Ok(Decision::Verify);
+                }
+                let Ok(Ok(live)) = timeout_at(deadline, self.bot.profile_chat(id)).await else {
+                    return Ok(Decision::Verify);
+                };
+                // A changed profile may still qualify for review on its own.
+                let unchanged =
+                    live.bio == profile.bio && status::emoji(&live, id, self.clock.unix_seconds()) == Some(emoji);
+                *profile = live;
+                if !unchanged {
+                    return Ok(Decision::Verify);
+                }
+                if let Some(skip) = self.check_profile_member(group, id, at).await? {
+                    return Ok(skip);
+                }
+                let current = snapshot(self.profile_allowlist(chat, user, profile)).await?;
+                let guard = self.db.teaching_guard.clone().read_owned().await;
+                let now = self.clock.unix_seconds();
+                if !spam::profile_offer::has_exempt_route(&prepared, &current)
+                    && (commercial || supported(&current).await?)
+                    && let Some(emoji) = status::emoji(profile, id, now)
+                    && status::explicit_rule(&self.db, &self.settings, group, id, emoji, now).await? == Some(rule)
+                {
+                    return Ok(Decision::StatusBan {
+                        guard,
+                        expires: profile.raw["emoji_status_expiration_date"].as_i64(),
+                    });
+                }
                 return Ok(Decision::Verify);
             }
-            let Some(candidate) = spam::profile_offer::candidate(&prepared, &registry) else {
+            let Some(candidate) = &candidate else {
                 return Ok(Decision::Verify);
             };
-            if learning {
-                self.db
-                    .remember_join_destination(group, id, at, &candidate.destination)
-                    .await?;
-            }
             let verdict = Self::judge_profile(
                 judge,
                 Supplement::Profile { scope },
@@ -375,31 +459,19 @@ impl Verifier {
                 }
                 _ => return Ok(Decision::Verify),
             };
-            Some((candidate.destination, candidate.explicit_sale, strong))
+            Some((candidate.explicit_sale, strong))
         } else {
             None
         };
         if let Some(skip) = self.check_profile_member(group, id, at).await? {
             return Ok(skip);
         }
-        let current = snapshot().await?;
-        if let Some((destination, explicit_sale, strong)) = offer {
+        let current = snapshot(allowed).await?;
+        if let Some((explicit_sale, strong)) = offer {
             if current.exempts(&prepared.destinations[0]) {
                 return Ok(Decision::Verify);
             }
-            if strong
-                && (explicit_sale
-                    || current.confirmed_destinations.contains(&destination)
-                        && self
-                            .db
-                            .confirmed_profile_destination(group, id, self.clock.unix_seconds(), &destination, &peers)
-                            .await?
-                    || learning
-                        && self
-                            .db
-                            .known_join_destination(group, id, at, &destination, &peers)
-                            .await?)
-            {
+            if strong && supported(&current).await? {
                 return Ok(Decision::Ban { sample: None });
             }
             return Ok(Decision::Review(
@@ -529,16 +601,17 @@ impl Verifier {
         }
         // Withdrawal and enforcement serialize here. A withdrawn match leaves
         // the ordinary gate untouched, including a service-first prompt.
-        let guard =
-            if let Decision::Denylist { sample: Some(sample) } | Decision::Ban { sample: Some(sample) } = decision {
+        let (guard, status_expiry) = match decision {
+            Decision::StatusBan { guard, expires } => (Some(guard), expires),
+            Decision::Denylist { sample: Some(sample) } | Decision::Ban { sample: Some(sample) } => {
                 let guard = self.db.teaching_guard.clone().read_owned().await;
                 if !teaching::still_active(&self.db, &self.settings, group, sample).await {
                     return Ok(false);
                 }
-                Some(guard)
-            } else {
-                None
-            };
+                (Some(guard), None)
+            }
+            _ => (None, None),
+        };
         {
             let state = self.raid_chat(group);
             let _joins = state.joins.lock().await;
@@ -558,7 +631,13 @@ impl Verifier {
                 return Ok(false);
             }
         }
-        let result = self.bot.ban_and_revoke(group, id).await;
+        // Persisting the intent can outlast a temporary emoji. A skipped call
+        // has the same safe recovery path as a definitive Telegram refusal.
+        let result = if status_expiry.is_some_and(|expiry| expiry <= self.clock.unix_seconds()) {
+            Ok(false)
+        } else {
+            self.bot.ban_and_revoke(group, id).await
+        };
         drop(guard);
         match result {
             Ok(true) => {}

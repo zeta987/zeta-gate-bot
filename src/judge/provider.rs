@@ -108,6 +108,11 @@ pub trait Provider: Send + Sync + 'static {
         None
     }
 
+    /// Only the complete current bio. The selected emoji status and cache scope stay local.
+    fn call_status_profile<'a>(&'a self, _bio: &'a str) -> Option<BoxFuture<'a, Result<Answer, Failure>>> {
+        None
+    }
+
     /// Prepare a lazy call for a complete profile bio (None) or inline media. No cache scope
     /// crosses this boundary. Unsupported inputs must be rejected before reserving a call.
     fn call_supplement<'a>(

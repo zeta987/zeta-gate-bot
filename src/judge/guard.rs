@@ -282,7 +282,7 @@ impl Guard {
         }
         let (scope, media) = match supplement {
             Supplement::Profile { scope } => (scope, None),
-            Supplement::RotatedProfile { scope } => {
+            Supplement::RotatedProfile { scope } | Supplement::StatusProfile { scope } => {
                 if scope.trim().is_empty()
                     || input.text.trim().is_empty()
                     || input.previous_text.is_some()
@@ -292,10 +292,20 @@ impl Guard {
                 {
                     return None;
                 }
-                // A rotated profile has its own instructions and a bio-only request.
-                let call = self.provider.call_rotated_profile(&input.text)?;
+                // The same bio needs a separate verdict for each trusted context.
+                let (version, call) = if matches!(supplement, Supplement::StatusProfile { .. }) {
+                    (
+                        gemini::STATUS_PROFILE_VERSION,
+                        self.provider.call_status_profile(&input.text)?,
+                    )
+                } else {
+                    (
+                        gemini::ROTATED_PROFILE_VERSION,
+                        self.provider.call_rotated_profile(&input.text)?,
+                    )
+                };
                 let key = serde_json::to_vec(&(
-                    gemini::ROTATED_PROFILE_VERSION,
+                    version,
                     self.name(),
                     self.provider.model(),
                     self.provider.prompt_version(),
@@ -303,7 +313,7 @@ impl Guard {
                     scope,
                     &input.text,
                 ))
-                .expect("serialising rotated profile cache material cannot fail");
+                .expect("serialising profile cache material cannot fail");
                 return Some(self.assess_exact(key, call).await);
             }
             Supplement::Media {

@@ -1007,7 +1007,7 @@ pub(super) const MOD_UNDO: &str = "🔓 誤判解封";
 pub(crate) const COMMAND_BLACKLIST: &str = "新增共用黑名單，精確命中時直接處分";
 pub(crate) const COMMAND_TEACH: &str = "交給 Gemini 分析一則樣本，供各群比對";
 pub(crate) const COMMAND_TEACHALL: &str = "同時加入共用黑名單與教學樣本";
-pub(crate) const COMMAND_TEACHSTATUS: &str = "管理共用表情符號狀態規則，入群命中時送審";
+pub(crate) const COMMAND_TEACHSTATUS: &str = "管理共用表情符號狀態規則，單靠表情命中只會送審";
 pub(super) const TEACHING_DENIED: &str = "限私密審核群的現任群主以本人帳號操作。無法核對身分時不會加入樣本。";
 pub(super) const TEACHING_SCOPE: &str = "尚未指定唯一的共用群組清單，無法管理樣本。";
 pub(super) const TEACHING_INVALID: &str =
@@ -1034,7 +1034,9 @@ pub(super) const TEACH_STATUS_HELP: &str = "<b>共用表情符號狀態規則</b
     • 直接指定狀態 <code>/teachstatus emoji 自訂表情符號ID</code>\n\
     • 查看清單 <code>/teachstatus list</code>\n\
     • 移除規則 <code>/teachstatus remove 編號</code>\n\
-    請用純文字傳送指令，ID 和編號都要填數字。入群時狀態 ID 完全相同只會送審，封鎖仍依既有規則判斷。\n\
+    請用純文字傳送指令，ID 和編號都要填數字。單靠表情命中只會送審。\n\
+    入群時若精確命中群主指定的表情，且簡介有可見、未獲豁免的網址或 Telegram 聯絡方式，已授權的群組可將簡介全文交給 Gemini 判讀。\n\
+    本機確認有明確招攬（含付費徵圖）且 Gemini 分數達門檻，才可依這項規則永久封鎖。分數不足或判讀失敗仍送審。\n\
     群主指定的表情立即生效。管理員手動移除成員時也會自動學習，近 30 天內至少 3 個其他帳號使用同一顆才送審。\n\
     同一表情包中的其他表情，只會在原本就要送審的簡介卡上加註。";
 pub(super) const TEACH_STATUS_UNAVAILABLE: &str =

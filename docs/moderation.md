@@ -276,6 +276,17 @@ monitor later status changes. An emoji alone cannot trigger an automatic ban. In
 When the owner teaches an emoji, the bot also asks Telegram for its set. If available, a snapshot of other
 designs in that set lets the bot add a note to an existing bio review. This note cannot trigger a review or ban.
 
+**Owner-selected status and a bio contact.** The bot checks denylisted destinations, exact manual blacklist
+matches and changed destinations on manual blacklist templates first. If the status exactly matches an
+active `/teachstatus` rule and the bio shows a non-exempt URL or Telegram contact, the bot can request a
+[separate Gemini assessment](decision-ai.md). The member's name plays no part. Automatically learned
+statuses and other designs from the same set do not qualify.
+
+A permanent ban under this rule requires both clear commercial solicitation detected locally
+(including offers to pay for pictures) and a Gemini score of at least `max(0.7942142, LLM_DELETE_THRESHOLD)`.
+The bot rechecks the profile and rule before banning. A contact alone, a lower score or a failed assessment
+leaves the status match for review.
+
 ### Automatic teaching after a removal
 
 With one [shared pool](#manual-examples), Gemini as the primary provider, `LLM_MODE=assist` and a source group

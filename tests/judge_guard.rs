@@ -771,12 +771,13 @@ async fn offer_fallback_is_also_scoped_and_shares_the_daily_cap() {
 }
 
 #[tokio::test]
-async fn rotated_profile_cache_keeps_the_full_destination_scope_and_prompt_separate() {
-    let h = Harness::new(5, 2_000).await;
+async fn profile_cache_keeps_the_full_destination_scope_and_prompt_separate() {
+    let h = Harness::new(8, 2_000).await;
     let server = gemini_server(ResponseTemplate::new(200).set_body_json(gemini_body(0.97))).await;
     let judge = Single::new(h.gemini(&server.uri()));
     let scope = "group-a";
     let rotated = Supplement::RotatedProfile { scope };
+    let status = Supplement::StatusProfile { scope };
     let bio = |link: &str| JudgeInput {
         text: format!("{}\nhttps://example.org/{link}", "文".repeat(1_001)),
         ..Default::default()
@@ -789,36 +790,48 @@ async fn rotated_profile_cache_keeps_the_full_destination_scope_and_prompt_separ
         (&first, rotated),
         (&second, rotated),
         (&first, Supplement::RotatedProfile { scope: "group-b" }),
+        (&first, status),
+        (&second, status),
+        (&first, Supplement::StatusProfile { scope: "group-b" }),
     ] {
         assert_eq!(p_of(&judge.assess_supplement(sample, supplement).await), 0.97);
     }
-    assert_eq!(hits(&server).await, 5);
-    assert_eq!(p_of(&judge.assess_supplement(&first, rotated).await), 0.97);
-    assert_eq!(
-        no_opinion(judge.assess_supplement(&bio("third"), rotated).await),
-        "gemini: daily call cap reached"
-    );
-    assert_eq!(h.usage().await, [("gemini".to_owned(), 5)]);
+    assert_eq!(hits(&server).await, 8);
+    for supplement in [rotated, status] {
+        assert_eq!(p_of(&judge.assess_supplement(&first, supplement).await), 0.97);
+        assert_eq!(
+            no_opinion(judge.assess_supplement(&bio("third"), supplement).await),
+            "gemini: daily call cap reached"
+        );
+    }
+    assert_eq!(h.usage().await, [("gemini".to_owned(), 8)]);
 }
 
 #[tokio::test]
-async fn rotated_profile_rejects_extra_fields_and_never_uses_a_fallback() {
+async fn bio_only_profiles_reject_extra_fields_and_never_use_a_fallback() {
     let h = Harness::new(2, 2_000).await;
     let google = gemini_server(ResponseTemplate::new(503)).await;
     let openai = openai_server(ResponseTemplate::new(200).set_body_json(openai_body(0.9))).await;
     let judge = Fallback::new(h.gemini(&google.uri()), h.openai(&openai.uri()));
     let reverse = Fallback::new(h.openai(&openai.uri()), h.gemini(&google.uri()));
-    let rotated = Supplement::RotatedProfile { scope: "group-a" };
+    let scope = "group-a";
+    let profiles = [
+        Supplement::RotatedProfile { scope },
+        Supplement::StatusProfile { scope },
+    ];
     let bio = JudgeInput {
         text: "交流請加入 https://example.org/invite".into(),
         ..Default::default()
     };
-    no_opinion(reverse.assess_supplement(&bio, rotated).await);
-    no_opinion(
-        judge
-            .assess_supplement(&bio, Supplement::RotatedProfile { scope: " " })
-            .await,
-    );
+    for profile in profiles {
+        no_opinion(reverse.assess_supplement(&bio, profile).await);
+    }
+    for profile in [
+        Supplement::RotatedProfile { scope: " " },
+        Supplement::StatusProfile { scope: " " },
+    ] {
+        no_opinion(judge.assess_supplement(&bio, profile).await);
+    }
     for invalid in [
         JudgeInput::default(),
         JudgeInput {
@@ -838,14 +851,18 @@ async fn rotated_profile_rejects_extra_fields_and_never_uses_a_fallback() {
             ..bio.clone()
         },
     ] {
-        no_opinion(judge.assess_supplement(&invalid, rotated).await);
+        for profile in profiles {
+            no_opinion(judge.assess_supplement(&invalid, profile).await);
+        }
     }
     assert!(h.usage().await.is_empty());
-    assert_eq!(
-        no_opinion(judge.assess_supplement(&bio, rotated).await),
-        "gemini: http 503"
-    );
-    assert_eq!((hits(&google).await, hits(&openai).await), (1, 0));
+    for profile in profiles {
+        assert_eq!(
+            no_opinion(judge.assess_supplement(&bio, profile).await),
+            "gemini: http 503"
+        );
+    }
+    assert_eq!((hits(&google).await, hits(&openai).await), (2, 0));
 }
 
 #[tokio::test]

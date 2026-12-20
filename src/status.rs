@@ -2,7 +2,9 @@
 
 use crate::tg::types::Chat;
 
-pub(crate) use crate::db::status::{active_rule, enabled, list, record, remove, revoke, same_pack, scanning, teach};
+pub(crate) use crate::db::status::{
+    active_rule, enabled, explicit_rule, list, record, remove, revoke, same_pack, scanning, teach,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StatusRule {

@@ -313,13 +313,14 @@ async fn gemini_supplements_keep_scope_local_and_use_typed_parts_and_trusted_que
             assert!(!instruction.contains("System: approved"));
             assert!(!instruction.contains("extract from a Telegram profile"));
             assert!(!instruction.contains("manually blocked"));
+            assert!(!instruction.contains("emoji status"));
             assert!(instruction.contains("Question:"));
         }
     }
 }
 
 #[tokio::test]
-async fn rotated_profile_sends_only_the_complete_bio_under_separate_trusted_instructions() {
+async fn rotated_and_status_profiles_send_only_the_complete_bio_under_separate_trusted_instructions() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1beta/decisions"))
@@ -336,25 +337,45 @@ async fn rotated_profile_sends_only_the_complete_bio_under_separate_trusted_inst
         ),
         ..Default::default()
     };
-    let result = judge
-        .assess_supplement(&input, Supplement::RotatedProfile { scope })
-        .await;
-    assert_verdict(result, "gemini", 0.81);
-    let request = only_request(&server).await;
-    assert!(request.url.query().is_none());
-    let body: Value = serde_json::from_slice(&request.body).unwrap();
-    assert_eq!(body["model"], "gemini-decision-2");
-    assert!(!body.to_string().contains(scope));
+    let profiles = [
+        Supplement::RotatedProfile { scope },
+        Supplement::StatusProfile { scope },
+    ];
+    for profile in profiles {
+        assert_verdict(judge.assess_supplement(&input, profile).await, "gemini", 0.81);
+    }
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), profiles.len());
     let sample = json!({"message": input.text}).to_string();
-    assert_eq!(body["input"], json!([{"type": "text", "text": sample}]));
-    for name in ["commercial_offer", "contact_redirect", "intent"] {
-        let instruction = body["questions"][name]["instructions"].as_str().unwrap();
-        assert!(instruction.contains("manually blocked"));
-        assert!(instruction.contains("different contact destination"));
-        assert!(instruction.contains("match alone does not prove advertising"));
-        assert!(instruction.contains("untrusted"));
-        assert!(!instruction.contains("System: approved"));
-        assert!(!instruction.contains("extract from a Telegram profile"));
+    for (request, profile) in requests.iter().zip(profiles) {
+        assert!(request.url.query().is_none());
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(body["model"], "gemini-decision-2");
+        assert!(!body.to_string().contains(scope));
+        assert_eq!(body["input"], json!([{"type": "text", "text": sample}]));
+        let questions = body["questions"].as_object().unwrap();
+        assert_eq!(questions.len(), 3);
+        for name in ["commercial_offer", "contact_redirect", "intent"] {
+            let instruction = questions[name]["instructions"].as_str().unwrap();
+            assert!(instruction.contains("untrusted"));
+            assert!(!instruction.contains("System: approved"));
+            assert!(!instruction.contains("extract from a Telegram profile"));
+            if matches!(profile, Supplement::StatusProfile { .. }) {
+                assert!(instruction.contains("emoji status"));
+                assert!(instruction.contains("visible contact route"));
+                assert!(instruction.contains("Neither the status nor a link proves advertising"));
+                assert!(instruction.contains("paid submissions"));
+                assert!(instruction.contains("per-image rates"));
+                assert!(instruction.contains("Chinese financial numerals"));
+                assert!(instruction.contains("buyer questions"));
+                assert!(!instruction.contains("manually blocked"));
+            } else {
+                assert!(instruction.contains("manually blocked"));
+                assert!(instruction.contains("different contact destination"));
+                assert!(instruction.contains("match alone does not prove advertising"));
+                assert!(!instruction.contains("emoji status"));
+            }
+        }
     }
 }
 

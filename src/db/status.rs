@@ -329,10 +329,23 @@ pub(crate) async fn active_rule(
     emoji: &str,
     now: i64,
 ) -> Result<Option<i64>, DbError> {
-    if user <= 0 || !valid_id(emoji) {
-        return Ok(None);
-    }
-    matching(db, settings, chat, Some((user, emoji)), now).await
+    Ok(matching(db, settings, chat, Some((user, emoji)), now)
+        .await?
+        .map(|(id, _)| id))
+}
+
+/// The owner must have taught this exact status, even if it was also learned.
+pub(crate) async fn explicit_rule(
+    db: &Db,
+    settings: &Settings,
+    chat: i64,
+    user: i64,
+    emoji: &str,
+    now: i64,
+) -> Result<Option<i64>, DbError> {
+    Ok(matching(db, settings, chat, Some((user, emoji)), now)
+        .await?
+        .and_then(|(id, explicit)| explicit.then_some(id)))
 }
 
 async fn matching(
@@ -341,12 +354,15 @@ async fn matching(
     chat: i64,
     target: Option<(i64, &str)>,
     now: i64,
-) -> Result<Option<i64>, DbError> {
+) -> Result<Option<(i64, bool)>, DbError> {
     let Some(scope) = scanning(settings, chat) else {
         return Ok(None);
     };
     let pool = scope.key();
     let (emoji, account) = if let Some((user, id)) = target {
+        if user <= 0 || !valid_id(id) {
+            return Ok(None);
+        }
         let key = db.teaching_key(&scope, now).await?;
         (Some(emoji_hash(&key, &pool, id)), Some(account_hash(&key, &pool, user)))
     } else {
@@ -354,14 +370,14 @@ async fn matching(
     };
     db.call(move |conn| {
         conn.prepare_cached(
-            "SELECT r.id FROM status_rules r WHERE r.scope=?1 AND (?2 IS NULL OR r.emoji=?2)
+            "SELECT r.id,r.explicit FROM status_rules r WHERE r.scope=?1 AND (?2 IS NULL OR r.emoji=?2)
              AND (r.explicit OR (SELECT count(*) FROM status_evidence
                  WHERE rule_id=r.id AND at>?3 AND at<=?4 AND account IS NOT ?5)>=?6)
              LIMIT 1",
         )?
         .query_row(
             params![pool, emoji, now.saturating_sub(WINDOW), now, account, MIN_OTHERS],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()
     })

@@ -97,8 +97,10 @@ The bot can store a chat-keyed HMAC of the destination with its existing members
 
 **Google receives the entire original bio, including links, contact details and any sensitive information
 in the text**, whenever Gemini assesses a bio. At join time, the bot checks eligibility locally and
-blocks transmission if it detects suspected credentials. The changed-destination check for a manual
-blacklist template also requires both `LLM_BIO_CHAT_IDS` and `LLM_BAN_CHAT_IDS` with Assist and Enforce.
+blocks transmission if it detects suspected credentials. Two checks require both `LLM_BIO_CHAT_IDS` and
+`LLM_BAN_CHAT_IDS` with Assist and Enforce. One tells Gemini that a manual blacklist template has a changed
+destination. The other tells Gemini that the status matches an owner-selected emoji when the bio shows
+a non-exempt URL or Telegram contact.
 See [Decision AI](decision-ai.md).
 
 After a qualifying removal in an opted-in group, the bot sends each available nonblank bio for a

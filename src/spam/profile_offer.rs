@@ -133,6 +133,8 @@ pub(crate) struct KickCandidate {
     pub(crate) paid_image_request: bool,
     /// Independent seller evidence for the kick-only, review-only threshold.
     pub(crate) independent_offer: bool,
+    /// A direct sourcing request or order instruction, not a trade discussion group.
+    pub(crate) solicitation: bool,
     // Only the original, stricter single-address candidate may supply an independent target.
     pub(crate) target: Option<String>,
 }
@@ -317,15 +319,21 @@ pub(crate) fn redact_kick_bio(prepared: &Prepared) -> String {
     if text.is_empty() { UNKNOWN.into() } else { text }
 }
 
-/// A human removal allows a wider assessment than a join. Keep the additional
-/// vocabulary out of the join gate.
+/// URL keys may be more specific than the allowlisted host. A mixed bio must
+/// not expose exempt destinations alongside a non-exempt route.
+pub(crate) fn has_exempt_route(prepared: &Prepared, registry: &RegistrySnapshot) -> bool {
+    prepared.destinations.iter().any(|d| {
+        registry.exempts(d) || destinations::url_host_key(d).is_some_and(|host| registry.allowlist.contains(&host))
+    })
+}
+
+/// Wider evidence for human removals and explicitly taught status matches.
+/// Ordinary joins still require the stricter single-address candidate.
 pub(crate) fn kick_candidate(prepared: &Prepared, registry: &RegistrySnapshot) -> Option<KickCandidate> {
     if buyer_update(prepared)
         || super::excluded_offer(prepared)
         || SENSITIVE.is_match(&prepared.norm)
-        || prepared.destinations.iter().any(|d| {
-            registry.exempts(d) || destinations::url_host_key(d).is_some_and(|host| registry.allowlist.contains(&host))
-        })
+        || has_exempt_route(prepared, registry)
     {
         return None;
     }
@@ -374,6 +382,7 @@ pub(crate) fn kick_candidate(prepared: &Prepared, registry: &RegistrySnapshot) -
         && (product || service || agency)
         && (telegram || !prepared.destinations.is_empty() && contact)
         && !receipt;
+    let solicitation = (recruit || order && contact) && super::seller_context(&prose);
     let can_learn = selling && (product || service || contact || telegram)
         || order && contact
         || recruit
@@ -394,6 +403,7 @@ pub(crate) fn kick_candidate(prepared: &Prepared, registry: &RegistrySnapshot) -
             can_learn: true,
             paid_image_request,
             independent_offer,
+            solicitation,
             target: Some(target),
         });
     }
@@ -402,6 +412,7 @@ pub(crate) fn kick_candidate(prepared: &Prepared, registry: &RegistrySnapshot) -
             can_learn,
             paid_image_request,
             independent_offer,
+            solicitation,
             target: None,
         })
 }
@@ -651,6 +662,22 @@ mod tests {
             "你好你好你好",
         ] {
             assert!(kick_candidate(&bio(text), &registry).is_none(), "{text}");
+        }
+    }
+
+    #[test]
+    fn sourcing_requires_a_request_from_the_author_for_status_enforcement() {
+        let registry = RegistrySnapshot::default();
+        for (raw, expected) in [
+            ("採購部門，請聯絡 @example_office", false),
+            ("有人招募代理嗎 @example_office", false),
+            ("拿貨討論組，同業經驗分享 @example_office", false),
+            ("招募代理，請聯絡 @example_office", true),
+            ("徵集貨源 @example_office", true),
+        ] {
+            let offer = kick_candidate(&bio(raw), &registry).unwrap();
+            assert_eq!(offer.solicitation, expected, "{raw}");
+            assert!(!offer.independent_offer && !offer.paid_image_request, "{raw}");
         }
     }
 

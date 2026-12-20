@@ -443,6 +443,10 @@ fn split_scheme(raw: &str) -> Option<(&str, &str)> {
         .filter(|(scheme, _)| !scheme.contains(['/', '?', '#']))
 }
 
+pub(crate) fn is_button_destination(raw: &str) -> bool {
+    link(raw, true).is_some_and(|items| !items.is_empty())
+}
+
 fn link(raw: &str, allow_unlisted_bare_host: bool) -> Option<Vec<Identity>> {
     if raw.contains(|c: char| c.is_control() || c.is_whitespace() || c == '\\') {
         return None;

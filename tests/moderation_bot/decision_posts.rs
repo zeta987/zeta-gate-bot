@@ -19,11 +19,27 @@ const MANAGED: &[(&str, &str)] = &[
 struct PostJudge {
     verdict: JudgeOutcome,
     media: Mutex<Vec<(&'static str, Vec<u8>)>>,
+    captions: Mutex<Vec<JudgeInput>>,
+    offers: Mutex<Vec<JudgeInput>>,
     text_calls: AtomicI64,
     expected_chat: AtomicI64,
 }
 
 impl Judge for PostJudge {
+    fn assess_revision<'a>(
+        &'a self,
+        input: &'a JudgeInput,
+        original: &'a JudgeInput,
+        offer_scope: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = JudgeOutcome> + Send + 'a>> {
+        if let Some(scope) = offer_scope {
+            self.offers.lock().unwrap().push(original.clone());
+            self.assess_offer(input, scope)
+        } else {
+            self.assess(input)
+        }
+    }
+
     fn assess_offer<'a>(
         &'a self,
         input: &'a JudgeInput,
@@ -41,13 +57,14 @@ impl Judge for PostJudge {
 
     fn assess_supplement<'a>(
         &'a self,
-        _: &'a JudgeInput,
+        input: &'a JudgeInput,
         supplement: Supplement<'a>,
     ) -> Pin<Box<dyn Future<Output = JudgeOutcome> + Send + 'a>> {
         let Supplement::Media { mime_type, bytes, .. } = supplement else {
             panic!("profile assessment was not enabled");
         };
         self.media.lock().unwrap().push((mime_type, bytes.to_vec()));
+        self.captions.lock().unwrap().push(input.clone());
         Box::pin(ready(self.verdict.clone()))
     }
 }
@@ -90,6 +107,8 @@ async fn setup_with_outcome(
     let judge = Arc::new(PostJudge {
         verdict,
         media: Mutex::default(),
+        captions: Mutex::default(),
+        offers: Mutex::default(),
         text_calls: AtomicI64::default(),
         expected_chat: AtomicI64::new(CHAT),
     });
@@ -116,6 +135,7 @@ async fn decisive_seller_posts_in_each_managed_group_are_revoked_and_audited() {
         let mut post = message(102, sender, text);
         post["chat"] = group(chat);
         f.dispatch("message", post).await;
+        assert_eq!(judge.offers.lock().unwrap().last().unwrap().text, text);
         let ban = json!({"chat_id":chat,"user_id":sender,"revoke_messages":true});
         assert!(f.calls("banChatMember").contains(&ban), "{chat} {text}");
         assert!(
@@ -715,9 +735,12 @@ async fn media_fetch_skips_disabled_protected_invalid_admin_and_pending_posts() 
 #[tokio::test]
 async fn media_edit_with_unchanged_caption_is_reassessed_once_per_attachment() {
     let (f, judge) = setup("enforce", "assist", &[MEDIA], "gemini", 0.01).await;
+    let caption = format!("相簿 ＡＢＣ\u{200b} {}\nEnd ", "圖".repeat(1001));
+    let target = "https://Example.org/Album?Page=One#Photo";
     for (kind, id) in [("message", "b"), ("edited_message", "c")] {
         let mut photo = attachment("photo", "image/jpeg", id);
-        photo["caption"] = json!("相簿");
+        photo["caption"] = json!(caption);
+        photo["caption_entities"] = json!([{"type":"text_link","offset":0,"length":2,"url":target}]);
         if kind == "edited_message" {
             photo["edit_date"] = json!(NOW + 1);
         }
@@ -727,6 +750,43 @@ async fn media_edit_with_unchanged_caption_is_reassessed_once_per_attachment() {
     }
     assert_eq!(f.calls("getFile").len(), 2);
     assert_eq!(judge.media.lock().unwrap().len(), 2);
+    for input in judge.captions.lock().unwrap().iter() {
+        assert_eq!(input.text, caption);
+        assert_eq!(input.destinations, [target]);
+    }
+}
+
+#[tokio::test]
+async fn hidden_target_edits_rejudge_the_same_attachment_once_per_change() {
+    for button in [false, true] {
+        let (f, judge) = setup("enforce", "assist", &[MEDIA], "gemini", 0.01).await;
+        let mut photo = attachment("photo", "image/jpeg", "same");
+        photo["caption"] = json!("相簿");
+        let targets = [
+            "https://Example.org/Album?Page=One#Photo",
+            "https://Example.org/Album?Page=Two#Photo",
+            "https://Example.org/Album?Page=Two#Preview",
+        ];
+        for (i, target) in targets.iter().enumerate() {
+            let kind = if i == 0 { "message" } else { "edited_message" };
+            if i != 0 {
+                photo["edit_date"] = json!(NOW + i as i64);
+            }
+            if button {
+                photo["via_bot"] = json!({"username":"example_bot"});
+                photo["reply_markup"] = json!({"inline_keyboard":[[{"text":"Open","url":target}]]});
+            } else {
+                photo["caption_entities"] = json!([{"type":"text_link","offset":0,"length":2,"url":target}]);
+            }
+            queue_file(&f, "same", JPEG);
+            f.dispatch(kind, photo.clone()).await;
+            f.dispatch(kind, photo.clone()).await;
+            assert_eq!(f.calls("getFile").len(), i + 1);
+            let seen = judge.captions.lock().unwrap();
+            assert_eq!(seen.len(), i + 1);
+            assert_eq!(seen[i].destinations, [*target]);
+        }
+    }
 }
 
 #[tokio::test]

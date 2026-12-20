@@ -7,27 +7,28 @@ use std::pin::Pin;
 
 use serde::{Deserialize, Serialize};
 
-/// What the judge may see: untrusted message data only, never ids, names or chat titles.
+/// Untrusted assessment data. No separate account identifiers, names or chat titles.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct JudgeInput {
-    /// Authored text as sent. Ordinary assessments use up to 1,000 characters.
+    /// Authored text as sent. Only the OpenAI adapter limits it to 1,000 characters.
     pub text: String,
     /// Previous revision for edits.
     pub previous_text: Option<String>,
-    /// Canonical destination values found in the text.
+    /// Literal targets for Gemini or canonical destination values for the limited input.
     pub destinations: Vec<String>,
     pub hours_since_join: Option<f32>,
     pub group_messages: u32,
 }
 
-/// Auxiliary evidence for a single post or redacted profile after a removal.
-/// The scope is opaque and local to the cache. Never put raw profile text,
-/// account identifiers, names, or the previous revision in these fields.
+/// Auxiliary evidence for a single post or profile after a removal.
+/// The scope is opaque and local to the cache. Account identifiers, names
+/// and previous revisions are excluded from the context.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct KickContext {
     pub scope: String,
     pub is_bio: bool,
-    pub redacted_bio: Option<String>,
+    /// Complete current bio of the post's author. Absent for a profile subject.
+    pub bio: Option<String>,
     pub account_features: Vec<&'static str>,
     pub reply_target: bool,
     pub edited_within_60s: bool,
@@ -37,12 +38,14 @@ pub struct KickContext {
 }
 
 /// Additional context for a single Gemini assessment. The opaque, chat-specific scope
-/// is local to the cache. The caller redacts profile text before building the input.
+/// is local to the cache.
 #[derive(Clone, Copy)]
 pub enum Supplement<'a> {
-    Profile {
-        scope: &'a str,
-    },
+    /// The caller supplies the complete current bio.
+    Profile { scope: &'a str },
+    /// Only after matching an active, manually blocked template with a changed
+    /// destination. The input must contain only the complete current bio.
+    RotatedProfile { scope: &'a str },
     Media {
         scope: &'a str,
         mime_type: &'static str,
@@ -64,6 +67,19 @@ pub enum JudgeOutcome {
 /// A decision-AI provider or a combination of providers.
 pub trait Judge: Send + Sync + 'static {
     fn assess<'a>(&'a self, input: &'a JudgeInput) -> Pin<Box<dyn Future<Output = JudgeOutcome> + Send + 'a>>;
+
+    /// Use the original revision only for Gemini. Other judges retain their usual input and scope.
+    fn assess_revision<'a>(
+        &'a self,
+        input: &'a JudgeInput,
+        _original: &'a JudgeInput,
+        offer_scope: Option<&'a str>,
+    ) -> provider::BoxFuture<'a, JudgeOutcome> {
+        match offer_scope {
+            Some(scope) => self.assess_offer(input, scope),
+            None => self.assess(input),
+        }
+    }
 
     /// Score only the selected post or profile. A judge without this exact
     /// context boundary must abstain instead of using the manual teaching path.

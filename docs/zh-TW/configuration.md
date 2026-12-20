@@ -128,9 +128,9 @@ Telegram 的 `/help` 回覆和私訊 `/start` 顯示的說明都採用 Rich Mark
 
 | 名稱 | 預設值 | 說明 |
 |---|---|---|
-| `LLM_MODE` | `off` | `off`、`shadow` 或 `assist`；詳見 [決策 AI](decision-ai.md)。 |
+| `LLM_MODE` | `off` | `off`、`shadow` 或 `assist`。即使使用 `shadow`，Gemini 也會收到符合判讀條件的完整原文與連結，包含隱藏網址和文中的敏感資料。詳見[決策 AI](decision-ai.md)。 |
 | `LLM_PROVIDER` | `gemini` | 主要供應商可選 `gemini` 或 `openai`。若只指定備援，另一家會成為主要供應商。 |
-| `LLM_BIO_CHAT_IDS` | 空白 | 允許 Gemini 在發出直接入群驗證提示前，以及管理員移除成員後，判讀經遮蔽的簡介詞句。須啟用 `ACCOUNT_SCAN=true`。 |
+| `LLM_BIO_CHAT_IDS` | 空白 | 允許 Gemini 在發出直接入群驗證提示前及管理員移除成員後，接收完整簡介原文，包含連結與個資。移除成員後判讀發言時也可附上完整簡介。須啟用 `ACCOUNT_SCAN=true`。詳見[隱私說明](privacy.md#個人檔案與媒體判讀)。 |
 | `LLM_MEDIA_CHAT_IDS` | 空白 | 允許將原始媒體內容和說明文字送給 Gemini。影子模式也會傳送資料，詳見[隱私說明](privacy.md)。 |
 | `LLM_BAN_CHAT_IDS` | 空白 | 允許 Gemini 高分且有獨立佐證時永久封鎖。須同時使用 `LLM_MODE=assist` 和實際生效的 `enforce` 審核模式。 |
 | `LLM_FALLBACK_PROVIDER` | 兩欄皆未設定時為 `openai` | 必須與主要供應商不同。明確設為空字串或只指定主要供應商時，停用備援。 |

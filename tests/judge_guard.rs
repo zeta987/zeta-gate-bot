@@ -190,11 +190,11 @@ async fn kick_request_has_one_subject_separate_auxiliary_evidence_and_no_raw_his
         hours_since_join: Some(999.0),
         group_messages: 8732,
     };
-    let bio = "代开 vip [Telegram contact] [external link]";
+    let bio = "  代開 VIP 會員 39.99\r\n@example_seller https://example.org/原文?ref=2  ";
     let context = KickContext {
         scope: "local-only-scope".into(),
         is_bio: false,
-        redacted_bio: Some(bio.into()),
+        bio: Some(bio.into()),
         account_features: vec![
             "display_name_commercial",
             "username_commercial",
@@ -245,17 +245,15 @@ async fn kick_request_has_one_subject_separate_auxiliary_evidence_and_no_raw_his
                 "60 seconds",
                 "trusted_edit_pattern",
                 "owner_copy_match",
-                "[per-image price]",
-                "[quoted amount]",
-                "[high-resolution image request]",
-                "[no recognized content]",
-                "[sensitive content omitted]",
+                "complete current Telegram bio",
+                "Never transfer a bio's offer",
                 "Respect negation",
             ] {
                 assert!(instructions.contains(phrase), "{phrase}");
             }
             assert!(!instructions.contains(injected));
             assert!(!instructions.contains(bio));
+            assert!(!instructions.contains("redacted"));
         }
         if index == 0 {
             assert_eq!(parts.len(), 2);
@@ -267,7 +265,7 @@ async fn kick_request_has_one_subject_separate_auxiliary_evidence_and_no_raw_his
                 evidence,
                 json!({
                     "subject":"post", "message":post.text, "destinations":post.destinations,
-                    "context": {"redacted_bio":bio, "account_features":context.account_features, "reply_target":true,
+                    "context": {"bio":bio, "account_features":context.account_features, "reply_target":true,
                         "edited_within_60s":true, "trusted_edit_pattern":true, "owner_copy_match":false}
                 })
             );
@@ -276,7 +274,7 @@ async fn kick_request_has_one_subject_separate_auxiliary_evidence_and_no_raw_his
             assert_eq!(evidence["subject"], "profile");
             assert_eq!(evidence["context"]["owner_copy_match"], true);
             assert_eq!(evidence["message"], bio);
-            assert!(evidence["context"]["redacted_bio"].is_null());
+            assert!(evidence["context"]["bio"].is_null());
             assert_eq!(evidence["destinations"], json!([]));
         }
     }
@@ -291,7 +289,7 @@ async fn kick_cache_and_in_flight_sharing_require_the_complete_subject_context_a
         scope: "scope-a".into(),
         ..Default::default()
     };
-    let mut sample = input("出售 vip [Telegram contact]");
+    let mut sample = input("出售 vip @example_seller");
     let (first, second) = tokio::join!(
         judge.assess_kick(&sample, &context, None),
         judge.assess_kick(&sample, &context, None)
@@ -322,7 +320,7 @@ async fn kick_cache_and_in_flight_sharing_require_the_complete_subject_context_a
             ..context.clone()
         },
         KickContext {
-            redacted_bio: Some("会员".into()),
+            bio: Some("会员 @example_seller".into()),
             ..context.clone()
         },
         KickContext {
@@ -396,17 +394,27 @@ async fn kick_abstains_before_reserving_bad_inputs_and_never_calls_a_secondary()
             ..context.clone()
         },
         KickContext {
-            redacted_bio: Some("https://example.org".into()),
+            bio: Some(" ".into()),
             ..context.clone()
         },
         KickContext {
-            redacted_bio: Some("会员".into()),
+            bio: Some("文".repeat(4_097)),
+            ..context.clone()
+        },
+        KickContext {
+            bio: Some("会员".into()),
             ..profile.clone()
         },
     ] {
         no_opinion(judge.assess_kick(&post, &invalid, None).await);
     }
-    no_opinion(judge.assess_kick(&input("@example_seller"), &profile, None).await);
+    no_opinion(judge.assess_kick(&input(" "), &profile, None).await);
+    no_opinion(judge.assess_kick(&input(&"文".repeat(4_097)), &profile, None).await);
+    let with_destination = JudgeInput {
+        destinations: vec!["@example_seller".into()],
+        ..post.clone()
+    };
+    no_opinion(judge.assess_kick(&with_destination, &profile, None).await);
     no_opinion(judge.assess_kick(&post, &profile, Some(("image/png", b"photo"))).await);
     no_opinion(
         judge
@@ -763,11 +771,90 @@ async fn offer_fallback_is_also_scoped_and_shares_the_daily_cap() {
 }
 
 #[tokio::test]
+async fn rotated_profile_cache_keeps_the_full_destination_scope_and_prompt_separate() {
+    let h = Harness::new(5, 2_000).await;
+    let server = gemini_server(ResponseTemplate::new(200).set_body_json(gemini_body(0.97))).await;
+    let judge = Single::new(h.gemini(&server.uri()));
+    let scope = "group-a";
+    let rotated = Supplement::RotatedProfile { scope };
+    let bio = |link: &str| JudgeInput {
+        text: format!("{}\nhttps://example.org/{link}", "文".repeat(1_001)),
+        ..Default::default()
+    };
+    let first = bio("first");
+    let second = bio("second");
+    for (sample, supplement) in [
+        (&first, Supplement::Profile { scope }),
+        (&second, Supplement::Profile { scope }),
+        (&first, rotated),
+        (&second, rotated),
+        (&first, Supplement::RotatedProfile { scope: "group-b" }),
+    ] {
+        assert_eq!(p_of(&judge.assess_supplement(sample, supplement).await), 0.97);
+    }
+    assert_eq!(hits(&server).await, 5);
+    assert_eq!(p_of(&judge.assess_supplement(&first, rotated).await), 0.97);
+    assert_eq!(
+        no_opinion(judge.assess_supplement(&bio("third"), rotated).await),
+        "gemini: daily call cap reached"
+    );
+    assert_eq!(h.usage().await, [("gemini".to_owned(), 5)]);
+}
+
+#[tokio::test]
+async fn rotated_profile_rejects_extra_fields_and_never_uses_a_fallback() {
+    let h = Harness::new(2, 2_000).await;
+    let google = gemini_server(ResponseTemplate::new(503)).await;
+    let openai = openai_server(ResponseTemplate::new(200).set_body_json(openai_body(0.9))).await;
+    let judge = Fallback::new(h.gemini(&google.uri()), h.openai(&openai.uri()));
+    let reverse = Fallback::new(h.openai(&openai.uri()), h.gemini(&google.uri()));
+    let rotated = Supplement::RotatedProfile { scope: "group-a" };
+    let bio = JudgeInput {
+        text: "交流請加入 https://example.org/invite".into(),
+        ..Default::default()
+    };
+    no_opinion(reverse.assess_supplement(&bio, rotated).await);
+    no_opinion(
+        judge
+            .assess_supplement(&bio, Supplement::RotatedProfile { scope: " " })
+            .await,
+    );
+    for invalid in [
+        JudgeInput::default(),
+        JudgeInput {
+            previous_text: Some("previous".into()),
+            ..bio.clone()
+        },
+        JudgeInput {
+            destinations: vec!["@example_seller".into()],
+            ..bio.clone()
+        },
+        JudgeInput {
+            hours_since_join: Some(0.0),
+            ..bio.clone()
+        },
+        JudgeInput {
+            group_messages: 1,
+            ..bio.clone()
+        },
+    ] {
+        no_opinion(judge.assess_supplement(&invalid, rotated).await);
+    }
+    assert!(h.usage().await.is_empty());
+    assert_eq!(
+        no_opinion(judge.assess_supplement(&bio, rotated).await),
+        "gemini: http 503"
+    );
+    assert_eq!((hits(&google).await, hits(&openai).await), (1, 0));
+}
+
+#[tokio::test]
 async fn supplements_cache_only_exact_scoped_evidence_and_share_the_text_budget() {
     let h = Harness::new(10, 2_000).await;
     let server = gemini_server(ResponseTemplate::new(200).set_body_json(gemini_body(0.97))).await;
     let judge = Single::new(h.gemini(&server.uri()));
-    let message = input(&format!("{BODY}\n私聊"));
+    let body = BODY.repeat(50);
+    let message = input(&format!("{body}\n私聊"));
     let profile = Supplement::Profile { scope: "group-a" };
     let media = |scope, mime_type, bytes| Supplement::Media {
         scope,
@@ -792,7 +879,7 @@ async fn supplements_cache_only_exact_scoped_evidence_and_share_the_text_budget(
     assert_eq!(p_of(&judge.assess_supplement(&changed, profile).await), 0.97);
     changed.previous_text = Some("previous".into());
     assert_eq!(p_of(&judge.assess_supplement(&changed, profile).await), 0.97);
-    let last_line = input(&format!("{BODY}\n私訊"));
+    let last_line = input(&format!("{body}\n私訊"));
     assert_eq!(p_of(&judge.assess_supplement(&last_line, photo).await), 0.97);
     assert_eq!(hits(&server).await, 10);
     for supplement in [profile, photo] {
@@ -828,8 +915,10 @@ async fn supplements_reject_unsupported_inputs_without_spending_budget_or_using_
         no_opinion(single.assess_supplement(&message, supplement).await);
         no_opinion(reverse.assess_supplement(&message, supplement).await);
     }
+    no_opinion(judge.assess_supplement(&input(" "), profile).await);
     for supplement in [
         Supplement::Profile { scope: "" },
+        Supplement::Profile { scope: " " },
         Supplement::Media {
             scope,
             mime_type: "image/jpeg",
@@ -874,7 +963,7 @@ async fn supplements_use_the_guard_timeout() {
 }
 
 #[tokio::test]
-async fn three_question_gemini_skips_the_old_cache_but_openai_reuses_it() {
+async fn gemini_skips_legacy_normalised_cache_keys_but_openai_reuses_its_own() {
     use xxhash_rust::xxh3::xxh3_128;
     use zeta_gate::db::judge::CachedVerdict;
     use zeta_gate::judge::prompt::{Evidence, cache_texts};
@@ -882,8 +971,12 @@ async fn three_question_gemini_skips_the_old_cache_but_openai_reuses_it() {
     let h = Harness::new(100, 2_000).await;
     let message = input("hello");
     let (full, _) = cache_texts(&Evidence::from_input(&message));
-    for (provider, model) in [("gemini", "gemini-decision-2"), ("openai", "gpt-6-luna")] {
-        let old = format!("{provider}|{model}|v2-2026-12-04|full|{full}");
+    for (provider, model, version) in [
+        ("gemini", "gemini-decision-2", "v2-2026-12-04"),
+        ("gemini", "gemini-decision-2", "v2-2026-12-04-no-spam-level"),
+        ("openai", "gpt-6-luna", "v2-2026-12-04"),
+    ] {
+        let old = format!("{provider}|{model}|{version}|full|{full}");
         let key = format!("{:032x}", xxh3_128(old.as_bytes()));
         h.db.judge_cache_put(
             vec![key],
@@ -902,6 +995,69 @@ async fn three_question_gemini_skips_the_old_cache_but_openai_reuses_it() {
     assert_eq!(p_of(&judge.assess(&message).await), 0.97);
     assert_eq!(p_of(&Single::new(h.openai(&openai.uri())).assess(&message).await), 0.1);
     assert_eq!((hits(&google).await, hits(&openai).await), (1, 0));
+}
+
+#[tokio::test]
+async fn fallback_rebuilds_the_revision_for_each_provider_in_both_orders() {
+    let limited = input("normalized");
+    let original = JudgeInput {
+        text: format!("  原文\u{200b}\r\n{} @Example_Seller  ", "字".repeat(1_001)),
+        previous_text: Some(format!("{}編輯前", "字".repeat(1_001))),
+        destinations: vec!["@Example_Seller".into(), "https://Example.org/Offer?Ref=A#B".into()],
+        ..Default::default()
+    };
+    for (gemini_first, scope) in [(true, None), (false, Some("local-offer"))] {
+        let h = Harness::new(2, 2_000).await;
+        let google = gemini_server(if gemini_first {
+            ResponseTemplate::new(503)
+        } else {
+            ResponseTemplate::new(200).set_body_json(gemini_body(0.93))
+        })
+        .await;
+        let openai = openai_server(if gemini_first {
+            ResponseTemplate::new(200).set_body_json(openai_body(0.93))
+        } else {
+            ResponseTemplate::new(503)
+        })
+        .await;
+        let judge = if gemini_first {
+            Fallback::new(h.gemini(&google.uri()), h.openai(&openai.uri()))
+        } else {
+            Fallback::new(h.openai(&openai.uri()), h.gemini(&google.uri()))
+        };
+        assert_eq!(p_of(&judge.assess_revision(&limited, &original, scope).await), 0.93);
+        let body: Value = serde_json::from_slice(&google.received_requests().await.unwrap()[0].body).unwrap();
+        let evidence: Value = serde_json::from_str(body["input"].as_str().unwrap()).unwrap();
+        assert_eq!(evidence["message"], original.text);
+        assert_eq!(evidence["previous_text"], json!(original.previous_text));
+        assert_eq!(evidence["mentions"], json!(["@Example_Seller"]));
+        assert_eq!(evidence["links"], json!(["https://Example.org/Offer?Ref=A#B"]));
+        let body: Value = serde_json::from_slice(&openai.received_requests().await.unwrap()[0].body).unwrap();
+        let data = &body["input"][1]["content"][0]["data"];
+        assert_eq!(data["message"], limited.text);
+        assert!(data["previous_text"].is_null());
+        assert_eq!(data["links"], json!([]));
+        assert_eq!(data["mentions"], json!([]));
+    }
+}
+
+#[tokio::test]
+async fn gemini_cache_requires_exact_text_and_sender_even_for_spam() {
+    let h = Harness::new(4, 2_000).await;
+    let server = gemini_server(ResponseTemplate::new(200).set_body_json(gemini_body(0.97))).await;
+    let judge = Single::new(h.gemini(&server.uri()));
+    let first = input(&format!("{}\n@example_seller", BODY.repeat(50)));
+    let mut variant = first.clone();
+    variant.text.push(' ');
+    let another = input(&format!("{}\n@example_shop", BODY.repeat(50)));
+    let sender = JudgeInput {
+        group_messages: 2,
+        ..first.clone()
+    };
+    for message in [&first, &variant, &another, &sender, &first] {
+        assert_eq!(p_of(&judge.assess(message).await), 0.97);
+    }
+    assert_eq!(hits(&server).await, 4);
 }
 
 #[tokio::test]

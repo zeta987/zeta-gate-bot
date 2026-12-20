@@ -87,6 +87,31 @@ fn evidence_keeps_only_minimised_message_data() {
 }
 
 #[test]
+fn gemini_preserves_both_revisions_and_all_literal_targets() {
+    let links: Vec<_> = (0..23)
+        .map(|i| format!("https://Example.org/{i}/{}?q=Case#Anchor", "字".repeat(210)))
+        .collect();
+    let mut input = JudgeInput {
+        text: format!("  ＡＰＩ\u{200b}\n{}\tend  ", "字".repeat(1200)),
+        previous_text: Some(format!("{}\r\nBefore", "舊".repeat(1300))),
+        destinations: links.clone(),
+        ..Default::default()
+    };
+    input
+        .destinations
+        .extend(["@Example_Shop".into(), "@Example_Shop".into()]);
+    let evidence = Evidence::from_gemini_input(&input);
+    assert_eq!(evidence.message, input.text);
+    assert_eq!(evidence.previous_text, input.previous_text);
+    assert_eq!(evidence.mentions, ["@Example_Shop", "@Example_Shop"]);
+    assert_eq!(evidence.links, links);
+    let limited = Evidence::from_input(&input);
+    assert_eq!(limited.links.len(), 20);
+    assert!(limited.links.iter().all(|link| link.chars().count() == 200));
+    assert!(limited.mentions.is_empty());
+}
+
+#[test]
 fn evidence_text_matches_python_json_dumps() {
     let evidence = Evidence::from_input(&JudgeInput {
         text: "出售官key \"便宜\"\n私聊 @example_seller\t👉".into(),

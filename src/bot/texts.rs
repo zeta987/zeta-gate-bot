@@ -1648,7 +1648,7 @@ pub(crate) fn profile_decision_result(identity: &CardIdentity, result: &str) -> 
 
 pub(crate) fn profile_decision_notice(identity: &CardIdentity, confirmed: bool, denied: bool) -> String {
     let source = if denied {
-        "新成員的簡介含有共用黑名單中的連結或帳號。"
+        "新成員的簡介全文、連結或帳號命中共用黑名單。"
     } else {
         "新成員的簡介同時命中廣告條件和 Gemini 判斷門檻。"
     };

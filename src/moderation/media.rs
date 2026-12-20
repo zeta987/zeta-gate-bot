@@ -94,7 +94,7 @@ impl Moderation {
         message: &Message,
         now: i64,
         analysis: &mut Analysis,
-        can_ban: bool,
+        can_ban_media_only: bool,
     ) -> Option<Action> {
         let chat = message.chat.id;
         if !self.settings.llm_media_enabled_for(chat) {
@@ -166,8 +166,7 @@ impl Moderation {
         if self.settings.llm_mode != LlmMode::Assist || p_spam < self.settings.llm_review_threshold {
             return None;
         }
-        if can_ban
-            && input.text.is_empty()
+        if can_ban_media_only
             && strong_decision(&self.settings, verdict)
             && self
                 .db

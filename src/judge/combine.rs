@@ -72,20 +72,28 @@ fn assess_text<'a>(
     primary: &'a Guard,
     secondary: Option<&'a Guard>,
     input: &'a JudgeInput,
+    original: &'a JudgeInput,
     offer_scope: Option<&'a str>,
 ) -> BoxFuture<'a, JudgeOutcome> {
     Box::pin(async move {
-        let evidence = Evidence::from_input(input);
-        let prepared = match offer_scope {
-            None => Prepared::new(evidence),
-            Some(scope) => {
-                let Some(offer) = Prepared::offer(evidence, scope) else {
-                    return JudgeOutcome::NoOpinion {
-                        reason: "missing offer scope".into(),
-                    };
-                };
-                offer
+        // A fallback must build its own evidence and cache key, even for the same revision.
+        let prepare = |guard: &Guard| {
+            let gemini = guard.name() == super::gemini::NAME;
+            let evidence = if gemini {
+                Evidence::from_gemini_input(original)
+            } else {
+                Evidence::from_input(input)
+            };
+            match offer_scope {
+                Some(scope) => Prepared::offer(evidence, scope),
+                None if gemini => Some(Prepared::gemini(evidence)),
+                None => Some(Prepared::new(evidence)),
             }
+        };
+        let Some(prepared) = prepare(primary) else {
+            return JudgeOutcome::NoOpinion {
+                reason: "missing offer scope".into(),
+            };
         };
         match (primary.assess(&prepared).await, secondary) {
             (Err(first), Some(secondary)) if first.fallback_eligible() => {
@@ -95,6 +103,7 @@ fn assess_text<'a>(
                     %first,
                     "decision judge falling back"
                 );
+                let prepared = prepare(secondary).expect("the primary validated the same offer scope");
                 match secondary.assess(&prepared).await {
                     Err(second) => JudgeOutcome::NoOpinion {
                         reason: format!("{}: {first}; {}: {second}", primary.name(), secondary.name()),
@@ -145,11 +154,20 @@ impl Judge for Single {
     }
 
     fn assess<'a>(&'a self, input: &'a JudgeInput) -> BoxFuture<'a, JudgeOutcome> {
-        assess_text(&self.guard, None, input, None)
+        self.assess_revision(input, input, None)
     }
 
     fn assess_offer<'a>(&'a self, input: &'a JudgeInput, scope: &'a str) -> BoxFuture<'a, JudgeOutcome> {
-        assess_text(&self.guard, None, input, Some(scope))
+        self.assess_revision(input, input, Some(scope))
+    }
+
+    fn assess_revision<'a>(
+        &'a self,
+        input: &'a JudgeInput,
+        original: &'a JudgeInput,
+        offer_scope: Option<&'a str>,
+    ) -> BoxFuture<'a, JudgeOutcome> {
+        assess_text(&self.guard, None, input, original, offer_scope)
     }
 }
 
@@ -194,10 +212,19 @@ impl Judge for Fallback {
     }
 
     fn assess<'a>(&'a self, input: &'a JudgeInput) -> BoxFuture<'a, JudgeOutcome> {
-        assess_text(&self.primary, Some(&self.secondary), input, None)
+        self.assess_revision(input, input, None)
     }
 
     fn assess_offer<'a>(&'a self, input: &'a JudgeInput, scope: &'a str) -> BoxFuture<'a, JudgeOutcome> {
-        assess_text(&self.primary, Some(&self.secondary), input, Some(scope))
+        self.assess_revision(input, input, Some(scope))
+    }
+
+    fn assess_revision<'a>(
+        &'a self,
+        input: &'a JudgeInput,
+        original: &'a JudgeInput,
+        offer_scope: Option<&'a str>,
+    ) -> BoxFuture<'a, JudgeOutcome> {
+        assess_text(&self.primary, Some(&self.secondary), input, original, offer_scope)
     }
 }

@@ -1,5 +1,5 @@
 //! Manual examples have stricter URL identity than the campaign registry.
-//! Keep raw targets local except for the explicit teaching assessment.
+//! Decision inputs retain literal targets. Local matching uses canonical identities.
 
 use std::ops::Range;
 use std::sync::LazyLock;
@@ -113,7 +113,7 @@ fn independent(text: &str, span: &Range<usize>) -> bool {
         && !ATTACHED.is_match(&text[span.end..])
 }
 
-fn parse(authored: &Authored) -> Parsed {
+fn parse(authored: &Authored, resolve: fn(&str) -> Option<String>) -> Parsed {
     let text = &authored.text;
     let mut hidden = Vec::new();
     let mut links = Vec::new();
@@ -145,7 +145,7 @@ fn parse(authored: &Authored) -> Parsed {
             }
             _ => continue,
         };
-        if let Some(value) = target(raw) {
+        if let Some(value) = resolve(raw) {
             links.push((span, value));
         }
     }
@@ -158,7 +158,7 @@ fn parse(authored: &Authored) -> Parsed {
             continue;
         }
         if independent(text, &span)
-            && let Some(value) = target(token.as_str())
+            && let Some(value) = resolve(token.as_str())
         {
             links.push((span, value));
         }
@@ -168,9 +168,18 @@ fn parse(authored: &Authored) -> Parsed {
     Parsed { links, hidden }
 }
 
+/// Preserve the order and spelling of visible links and hidden text-link targets.
+pub(crate) fn decision_destinations(authored: &Authored) -> Vec<String> {
+    parse(authored, |raw| (!raw.trim().is_empty()).then(|| raw.to_owned()))
+        .links
+        .into_iter()
+        .map(|(_, value)| value)
+        .collect()
+}
+
 pub(crate) fn destinations(authored: &Authored) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
-    parse(authored)
+    parse(authored, target)
         .links
         .into_iter()
         .map(|(_, value)| value)
@@ -276,7 +285,7 @@ fn template(key: &[u8], authored: &Authored, parsed: &Parsed) -> Option<String> 
 }
 
 pub(super) fn features(key: &[u8], authored: &Authored) -> TextFeatures {
-    let parsed = parse(authored);
+    let parsed = parse(authored, target);
     let template = template(key, authored, &parsed);
     let text = normalize(authored.text.trim());
     let single = match parsed.links.as_slice() {
@@ -351,6 +360,27 @@ mod tests {
 
     fn sample(text: &str) -> TextFeatures {
         features(KEY, &message(text))
+    }
+
+    #[test]
+    fn decisions_preserve_literal_links_without_changing_matching_keys() {
+        let mut post = message("🦀 Link @Example_Shop @EXAMPLE_SHOP");
+        let url = "https://EXAMPLE.org/A?A=%2F&b=1#Section";
+        post.entities.push(crate::model::TextEntity {
+            kind: "text_link".into(),
+            offset: 3,
+            length: 4,
+            url: Some(url.into()),
+            ..Default::default()
+        });
+        assert_eq!(decision_destinations(&post), [url, "@Example_Shop", "@EXAMPLE_SHOP"]);
+        assert_eq!(
+            destinations(&post),
+            ["https://example.org/A?A=%2F&b=1#Section", "@example_shop"]
+        );
+        post.entities[0].url = Some("example-app://Shop/Item?Case=A".into());
+        assert_eq!(decision_destinations(&post)[0], "example-app://Shop/Item?Case=A");
+        assert_eq!(destinations(&post), ["@example_shop"]);
     }
 
     #[test]

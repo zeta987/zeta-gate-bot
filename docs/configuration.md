@@ -135,9 +135,9 @@ The verification Mini App chooses its initial language from the signed `initData
 
 | Name | Default | Meaning |
 |---|---|---|
-| `LLM_MODE` | `off` | `off`, `shadow` or `assist`; see [Decision AI](decision-ai.md). |
+| `LLM_MODE` | `off` | `off`, `shadow` or `assist`. Even in `shadow`, Gemini receives full eligible text and links, including hidden URLs and any sensitive data. See [Decision AI](decision-ai.md). |
 | `LLM_PROVIDER` | `gemini` | Primary provider, either `gemini` or `openai`. If you specify only a fallback, the other provider becomes primary. |
-| `LLM_BIO_CHAT_IDS` | empty | Groups where Gemini may assess selected, redacted profile phrases before the direct join prompt and after a moderator removal. Requires `ACCOUNT_SCAN=true`. |
+| `LLM_BIO_CHAT_IDS` | empty | Groups where Gemini may receive full bios, including links and personal information, before the direct join prompt and after a moderator removal. Post assessments after removal may also include the bio. Requires `ACCOUNT_SCAN=true`. See [privacy](privacy.md#profile-and-media-checks). |
 | `LLM_MEDIA_CHAT_IDS` | empty | Groups where Gemini may receive the original attachment bytes with a caption. Shadow mode also sends data. See [privacy](privacy.md). |
 | `LLM_BAN_CHAT_IDS` | empty | Groups that permit permanent removal with both strong Gemini evidence and independent corroboration. Requires `LLM_MODE=assist` and effective `enforce` moderation. |
 | `LLM_FALLBACK_PROVIDER` | `openai` when both settings are omitted | Must differ from the primary. An empty value or specifying only the primary disables fallback. |

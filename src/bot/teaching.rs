@@ -284,7 +284,7 @@ impl Dispatcher {
                 return Ok(texts::TEACHING_DENIED.to_owned());
             }
             let input = JudgeInput {
-                destinations: teaching::destinations(&authored),
+                destinations: teaching::decision_destinations(&authored),
                 text: authored.text,
                 ..JudgeInput::default()
             };

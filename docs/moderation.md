@@ -205,8 +205,10 @@ a different collection. Restoring the old settings reactivates its samples.
   earlier bans and `GATE_BIO_DENYLIST` unchanged.
 
 **`/blacklist`** stores a local fingerprint without sending the sample to Google. An exact repeat can trigger a
-permanent ban. If you submitted a link or handle alone, the bot can also match that destination in a bio with
-`ACCOUNT_SCAN` enabled in `confirmed` or `enforce`. Warnings and quoted references in a bio go to review.
+permanent ban. With `ACCOUNT_SCAN` in `confirmed` or `enforce`, the bot permanently bans an eligible new member
+without AI when the full bio and its nonempty set of destination fingerprints match a manual owner blacklist entry.
+The bot trims outer whitespace and normalizes line endings and Unicode (NFC). A separately listed link or
+handle can still match independently. Warnings and quoted references go to review.
 A promotional post with other wording can match a single listed destination, including a link behind text.
 The URL path, query and fragment matter. Listing a page does not block the whole domain.
 
@@ -241,9 +243,11 @@ position and type of every destination must match. A handle, private invite and 
 types. Generic wording and warnings can carry an `inactive-v1` fingerprint that cannot trigger template
 matching. Older examples without a template still support exact matching.
 
-For posts and eligible join bios, a template match against an owner blacklist example or an owner
-`/teach` example scored at least 0.98 can prompt review only. It cannot blacklist a new address or
-authorize a ban. Existing independent rules still apply. Before a moderator bans from a profile review
+A manual owner blacklist template or a manual `/teach` template scored at least 0.98 can prompt review.
+A template alone never adds a new address to the blacklist or authorizes a ban. Only an eligible join bio
+with a changed destination and a manual blacklist template can also qualify for a
+[Gemini-backed ban](decision-ai.md). Posts and teaching-only matches do not qualify for this exception.
+Independent rules still apply. Before a moderator bans from a profile review
 card, the bot rechecks the bound sample and any bound status rule against the current profile. If the
 review expires (`REVIEW_TIMEOUT`, 30 minutes by default), ordinary verification resumes.
 
@@ -286,9 +290,9 @@ Member votes, anonymous commands, channel bans, voluntary departures and automat
 The bot checks available posts by that person in **the source group** during the 48 hours preceding removal.
 When a moderator replies to a source post with `/kick`, the bot prioritizes the selected version if it is still current and eligible.
 For all qualifying removals, groups that enable [bio assessment](decision-ai.md)
-include every available nonblank bio, even when no posts are available. The bot prepares a de-identified
-summary for a separate Gemini assessment. The summary and fixed account signals may also inform a post
-assessment. A strong result for one item cannot validate another.
+include every available nonblank bio, even when no posts are available. Gemini assesses the full
+original bio separately. Post assessments may also include the complete bio and fixed account signals.
+A strong result for one item cannot validate another.
 Neither a removal nor repeated posting alone establishes advertising. Every automatic teaching or blacklist
 entry requires a valid primary Gemini verdict and the local checks below. A refusal, timeout, missing score
 or exhausted budget adds nothing.
@@ -331,9 +335,8 @@ without teaching the greeting. The bot can compare a confirmed destination when 
 [Emoji status evidence](#emoji-statuses) keeps its own review threshold. The profile lookup observes
 the current bio and status, not earlier versions.
 
-For posts, the bot skips protected content, forwarded material, quotations and commands. For bios,
-the [summary](privacy.md#profile-and-media-checks) uses a fixed vocabulary and destination types.
-Sensitive content or a lack of usable information yields a neutral marker. Before storing any example,
+For posts, the bot skips protected content, forwarded material, quotations and commands. Gemini receives
+the [full bio](privacy.md#profile-and-media-checks), including links. Before storing any example,
 the bot still checks the original bio locally for commercial evidence and exclusions. A product label,
 invitation or link alone cannot create a sample, even with a high score. A bio with multiple contacts can
 qualify as a whole. Outside the first two rows, a bio with an external link also needs a clear offer

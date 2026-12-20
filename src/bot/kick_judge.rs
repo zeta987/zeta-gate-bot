@@ -46,13 +46,16 @@ fn profile_sample(
     authored: &Authored,
     prepared: &Prepared,
     registry: &RegistrySnapshot,
-    redacted: &str,
 ) -> Option<(Option<Authored>, Evidence)> {
     if !authored.entities.is_empty()
         || !authored.button_urls.is_empty()
         || authored.has_media
         || authored.has_rich_message
-        || matches!(redacted, "[no recognized content]" | "[sensitive content omitted]")
+        // The local learning filter stays independent of the original text sent for assessment.
+        || matches!(
+            spam::profile_offer::redact_kick_bio(prepared).as_str(),
+            "[no recognized content]" | "[sensitive content omitted]"
+        )
         || authored.text.trim_start().starts_with('/')
         || moderation::manual_caution(&authored.text)
         || exempt(prepared, registry)
@@ -100,8 +103,7 @@ pub(crate) async fn rotated_bio_sample(
         ..Default::default()
     };
     let prepared = spam::prepare(&authored);
-    let redacted = spam::profile_offer::redact_kick_bio(&prepared);
-    let (_, evidence) = profile_sample(&authored, &prepared, registry, &redacted)?;
+    let (_, evidence) = profile_sample(&authored, &prepared, registry)?;
     if !evidence.supports_rotation() {
         return None;
     }
@@ -199,10 +201,6 @@ impl Dispatcher {
                 text: text.clone(),
                 ..Default::default()
             });
-        // The same extract is the sole profile text permitted as a subject or as context.
-        let redacted_bio = profile
-            .as_ref()
-            .map(|bio| spam::profile_offer::redact_kick_bio(&spam::prepare(bio)));
         let media_enabled = self.settings.llm_media_enabled_for(chat.id);
         if profile.is_none() {
             tracing::info!(kind = "bio", reason = "no_eligible_bio", "kick sample skipped");
@@ -314,7 +312,7 @@ impl Dispatcher {
                 };
                 let input = JudgeInput {
                     text: authored.text.clone(),
-                    destinations: teaching::destinations(authored),
+                    destinations: teaching::decision_destinations(authored),
                     ..Default::default()
                 };
                 (
@@ -323,10 +321,9 @@ impl Dispatcher {
                     bytes,
                 )
             } else {
-                let Some(text) = &redacted_bio else { continue };
                 (
                     JudgeInput {
-                        text: text.clone(),
+                        text: authored.text.clone(),
                         ..Default::default()
                     },
                     None,
@@ -335,7 +332,7 @@ impl Dispatcher {
             };
             let latest = || version.as_ref().is_none_or(|v| v.current());
             // Both owner IDs must describe the same snapshot. A failed lookup
-            // permits redacted assessment, but cannot establish a safe write.
+            // permits assessment, but cannot establish a safe write.
             let bio_signature = if is_bio {
                 key.as_ref()
                     .ok()
@@ -360,7 +357,7 @@ impl Dispatcher {
                 owner_copy_match: is_bio
                     && !prepared.destinations.is_empty()
                     && prior_copy.is_some_and(|(owner, _)| owner.is_some()),
-                redacted_bio: if is_bio { None } else { redacted_bio.clone() },
+                bio: item.and(profile.as_ref()).map(|bio| bio.text.clone()),
                 account_features: author.account_features.clone(),
                 reply_target: item.is_some_and(|i| i.explicit_reply),
                 edited_within_60s: version.as_ref().is_some_and(|v| v.rapid_edit),
@@ -421,7 +418,7 @@ impl Dispatcher {
                     skip("registry_unavailable");
                     continue;
                 };
-                let Some((target, evidence)) = profile_sample(authored, &prepared, &registry, &input.text) else {
+                let Some((target, evidence)) = profile_sample(authored, &prepared, &registry) else {
                     skip("no_eligible_bio");
                     continue;
                 };
@@ -612,7 +609,7 @@ mod tests {
             assert_eq!(context.scope, digest(&format!("kick-assessment-v1:{CHAT}")));
             self.contexts.lock().unwrap().push(context.clone());
             if context.is_bio {
-                assert!(media.is_none() && input.destinations.is_empty() && context.redacted_bio.is_none());
+                assert!(media.is_none() && input.destinations.is_empty() && context.bio.is_none());
                 self.profiles.lock().unwrap().push(input.clone());
                 let verdict = self
                     .profile_outcome
@@ -762,7 +759,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn selected_post_precedes_the_redacted_profile_and_duplicates_are_not_reassessed() {
+    async fn selected_post_precedes_the_profile_and_duplicates_are_not_reassessed() {
         let f = Fixture::new().await;
         let history = &f.d.moderation.kick_history;
         let selected = post("今天的天氣很好，明天一起去看花。");
@@ -781,7 +778,7 @@ mod tests {
         };
         f.d.judge_kick_samples(&f.scope, f.job, &chat, &author, items).await;
 
-        let bio = "代开 会员 联络 [Telegram contact]";
+        let bio = author.bio.as_deref().unwrap();
         let contexts = f.judge.contexts.lock().unwrap().clone();
         assert_eq!(contexts.len(), 3);
         assert!(contexts[0].reply_target && !contexts[0].is_bio);
@@ -789,7 +786,7 @@ mod tests {
         assert!(!contexts[2].reply_target && !contexts[2].is_bio);
         for context in contexts {
             assert_eq!(context.account_features, author.account_features);
-            assert_eq!(context.redacted_bio.as_deref(), (!context.is_bio).then_some(bio));
+            assert_eq!(context.bio.as_deref(), (!context.is_bio).then_some(bio));
             assert!(!context.edited_within_60s && !context.trusted_edit_pattern);
         }
         assert_eq!(f.judge.profiles.lock().unwrap()[0].text, bio);
@@ -924,31 +921,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn opt_in_bios_are_redacted_for_each_subject_before_local_admission() {
-        for (raw, expected) in [
-            ("Example Person 🪴", "[no recognized content]"),
-            (
-                "出售會員 密碼 example，請聯絡 @example_shop",
-                "[sensitive content omitted]",
-            ),
-            ("@example_shop", "[Telegram contact]"),
-            ("我不出售 API key，只交流", "不 出售 api key 只交流"),
-            ("已下單，等待收貨 @example_store", "已下单 等待收货 [Telegram contact]"),
-            (
-                "Example Person 提供服務，接單 @example_shop",
-                "提供服务 接单 [Telegram contact]",
-            ),
-            (
-                "/start 出售會員 請聯絡 @example_shop",
-                "出售 会员 联络 [Telegram contact]",
-            ),
+    async fn opt_in_bios_reach_each_subject_verbatim_before_local_admission() {
+        for raw in [
+            "Example Person 🪴",
+            "出售會員 密碼 example，請聯絡 @example_shop",
+            "@example_shop",
+            "我不出售 API key，只交流",
+            "已下單，等待收貨 @example_store",
+            "Example Person 提供服務，接單 @example_shop",
+            "/start 出售會員 請聯絡 @example_shop",
         ] {
             let f = Fixture::new().await;
             f.run(Some(raw), vec![post("今天的天氣很好，一起去散步。")]).await;
             assert_eq!(
                 *f.judge.profiles.lock().unwrap(),
                 [JudgeInput {
-                    text: expected.into(),
+                    text: raw.into(),
                     ..Default::default()
                 }],
                 "{raw}"
@@ -956,7 +944,7 @@ mod tests {
             let contexts = f.judge.contexts.lock().unwrap().clone();
             assert_eq!(contexts.len(), 2);
             assert!(contexts[0].is_bio && !contexts[1].is_bio);
-            assert_eq!(contexts[1].redacted_bio.as_deref(), Some(expected));
+            assert_eq!(contexts[1].bio.as_deref(), Some(raw));
             assert!(f.d.db.teaching_samples(&f.scope).await.unwrap().is_empty(), "{raw}");
         }
     }
@@ -967,7 +955,7 @@ mod tests {
         f.run(Some("  "), vec![]).await;
         Arc::make_mut(&mut f.d.settings).llm_bio_chats.clear();
         f.run(Some(SALE), vec![post("今天天氣很好")]).await;
-        assert!(f.judge.contexts.lock().unwrap()[0].redacted_bio.is_none());
+        assert!(f.judge.contexts.lock().unwrap()[0].bio.is_none());
         Arc::make_mut(&mut f.d.settings).llm_bio_chats.insert(CHAT);
         f.d.db.begin_kick_teaching(&f.scope, CHAT, 43, 101).await.unwrap();
         f.run(Some(SALE), vec![]).await;
@@ -1000,10 +988,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn author_aliases_are_redacted_before_review_and_exempt_from_teaching() {
+    async fn author_aliases_are_visible_in_profile_review_and_exempt_from_teaching() {
         let f = Fixture::new().await;
+        let bio = "出售 API key，請私訊 @example_alias";
         f.run(
-            Some("出售 API key，請私訊 @example_alias"),
+            Some(bio),
             vec![
                 post("出售官key，請聯絡 @example_primary"),
                 post("出售官key，請聯絡 https://t.me/EXAMPLE_ALIAS"),
@@ -1011,12 +1000,8 @@ mod tests {
             ],
         )
         .await;
-        let redacted = "出售 api key 私讯 [Telegram contact]";
-        assert_eq!(f.judge.profiles.lock().unwrap()[0].text, redacted);
-        assert_eq!(
-            f.judge.contexts.lock().unwrap()[1].redacted_bio.as_deref(),
-            Some(redacted)
-        );
+        assert_eq!(f.judge.profiles.lock().unwrap()[0].text, bio);
+        assert_eq!(f.judge.contexts.lock().unwrap()[1].bio.as_deref(), Some(bio));
         assert_eq!(
             *f.judge.posts.lock().unwrap(),
             [JudgeInput {
@@ -1134,15 +1119,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn redacted_profile_teaches_its_exact_telegram_target_and_copy() {
+    async fn profile_teaches_its_exact_telegram_target_and_copy() {
         let f = Fixture::new().await;
         let bio = "Example Person 出售 API key，請私訊 @Example_Seller";
         f.run(Some(bio), vec![post(bio)]).await;
         assert_eq!(f.judge.posts.lock().unwrap().len(), 1);
+        assert_eq!(f.judge.posts.lock().unwrap()[0].destinations, ["@Example_Seller"]);
         assert_eq!(
             *f.judge.profiles.lock().unwrap(),
             [JudgeInput {
-                text: "出售 api key 私讯 [Telegram contact]".into(),
+                text: bio.into(),
                 ..Default::default()
             }]
         );
@@ -1164,11 +1150,12 @@ mod tests {
     #[tokio::test]
     async fn kick_without_posts_can_teach_promotional_bios_but_never_their_individual_contacts() {
         let f = Fixture::new().await;
-        for bio in [
+        let bios = [
             "代开会员 请联系 @example_shop 或 @example_store",
             "代开 @example_shop @example_store",
             "購買聯繫客服",
-        ] {
+        ];
+        for bio in bios {
             f.run(Some(bio), vec![]).await;
         }
         let samples = f.d.db.teaching_samples(&f.scope).await.unwrap();
@@ -1176,9 +1163,9 @@ mod tests {
         assert!(samples.iter().all(|s| s.signature.format == Format::Text));
         assert!(!teaching::has_bio_rules(&f.d.db, &f.d.settings, CHAT).await);
         let profiles = f.judge.profiles.lock().unwrap();
-        assert_eq!(profiles.len(), 3);
-        for input in profiles.iter() {
-            assert!(!input.text.contains("example"));
+        assert_eq!(profiles.len(), bios.len());
+        for (input, bio) in profiles.iter().zip(bios) {
+            assert_eq!(input.text, bio);
             assert!(input.destinations.is_empty());
         }
     }
@@ -1253,8 +1240,7 @@ mod tests {
             let item = post(text);
             let authored = crate::tg::extract::head_authored(&item.raw);
             let prepared = spam::prepare(&authored);
-            let redacted = spam::profile_offer::redact_kick_bio(&prepared);
-            assert!(profile_sample(&authored, &prepared, &RegistrySnapshot::default(), &redacted).is_none());
+            assert!(profile_sample(&authored, &prepared, &RegistrySnapshot::default()).is_none());
         }
     }
 
@@ -1288,7 +1274,7 @@ mod tests {
             assert_eq!(
                 *f.judge.profiles.lock().unwrap(),
                 [JudgeInput {
-                    text: "[high-resolution image request] [per-image price] [quoted amount] [external link]".into(),
+                    text: TEMPLATE.replace("album", "gallery"),
                     ..Default::default()
                 }]
             );
@@ -1356,7 +1342,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn silent_members_mixed_routes_are_redacted_and_only_the_whole_offer_is_taught() {
+    async fn silent_members_mixed_routes_are_visible_and_only_the_whole_offer_is_taught() {
         let f = Fixture::new().await;
         let bio = concat!(
             "Example Person 代開 VIP 會員，請聯絡 @example_shop @example_store https://t.me/example_dealer ",
@@ -1368,10 +1354,13 @@ mod tests {
         });
         f.run(Some(bio), vec![]).await;
         assert!(f.judge.posts.lock().unwrap().is_empty());
-        assert_eq!(*f.judge.profiles.lock().unwrap(), [JudgeInput {
-            text: "代开 vip 会员 联络 [Telegram contact] [Telegram contact] [Telegram contact] [external link] [external link]".into(),
-            ..Default::default()
-        }]);
+        assert_eq!(
+            *f.judge.profiles.lock().unwrap(),
+            [JudgeInput {
+                text: bio.into(),
+                ..Default::default()
+            }]
+        );
         let samples = f.d.db.teaching_samples(&f.scope).await.unwrap();
         assert_eq!(samples.len(), 1);
         let sample = &samples[0];
@@ -1397,7 +1386,7 @@ mod tests {
         assert!(
             profiles
                 .iter()
-                .all(|p| p.destinations.is_empty() && p.text.ends_with("[external link]"))
+                .all(|p| p.destinations.is_empty() && p.text.ends_with("https://example.org/shop"))
         );
     }
 

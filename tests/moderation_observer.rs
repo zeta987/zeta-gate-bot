@@ -183,6 +183,63 @@ async fn judge_assist_can_raise_review_to_mute_but_mode_still_limits_actions() {
 }
 
 #[tokio::test]
+async fn edited_messages_keep_original_and_normalized_evidence_separate() {
+    #[derive(Default)]
+    struct RevisionJudge(Mutex<Vec<(JudgeInput, JudgeInput)>>);
+
+    impl Judge for RevisionJudge {
+        fn assess<'a>(&'a self, _: &'a JudgeInput) -> Pin<Box<dyn Future<Output = JudgeOutcome> + Send + 'a>> {
+            panic!("expected both provider inputs")
+        }
+
+        fn assess_revision<'a>(
+            &'a self,
+            input: &'a JudgeInput,
+            original: &'a JudgeInput,
+            offer_scope: Option<&'a str>,
+        ) -> Pin<Box<dyn Future<Output = JudgeOutcome> + Send + 'a>> {
+            assert!(offer_scope.is_none());
+            self.0.lock().unwrap().push((input.clone(), original.clone()));
+            Box::pin(ready(JudgeOutcome::NoOpinion { reason: "test".into() }))
+        }
+    }
+
+    for (prior, retained) in [
+        (
+            format!("出售官KEY @Example_Seller_bot {}\n尾端", "原".repeat(1100)),
+            true,
+        ),
+        ("/teach@Example_Bot 出售官KEY @Example_Seller_bot".into(), false),
+        ("Ordinary chat".into(), false),
+    ] {
+        let db = Db::open(":memory:").await.unwrap();
+        let observer = Moderation::new(db, settings("shadow", "assist"));
+        observer
+            .observe(&message(1, &prior, None), "test_bot", NOW)
+            .await
+            .unwrap();
+        let judge = Arc::new(RevisionJudge::default());
+        let observer = observer.with_judge(judge.clone());
+        let text = "出售官KEY @Example_Seller_bot\n  ";
+        let edit = message(1, text, Some(NOW + 1));
+        observer.observe(&edit, "test_bot", NOW + 1).await.unwrap();
+        let calls = judge.0.lock().unwrap();
+        let [(limited, original)] = calls.as_slice() else {
+            panic!("expected one ordinary assessment")
+        };
+        assert_eq!(original.text, text);
+        assert_eq!(original.destinations, ["@Example_Seller_bot"]);
+        assert_eq!(original.previous_text.as_deref(), retained.then_some(prior.as_str()));
+        assert_eq!(limited.destinations, ["example_seller_bot"]);
+        assert_ne!(limited.text, text);
+        assert_eq!(
+            limited.previous_text.as_ref().map(|s| s.chars().count()),
+            retained.then_some(1000)
+        );
+    }
+}
+
+#[tokio::test]
 async fn assist_judge_cannot_raise_unconfirmed_contact_card_above_review() {
     let db = Db::open(":memory:").await.unwrap();
     let judge = TestJudge::verdict("openai", 0.99);

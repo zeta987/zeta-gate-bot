@@ -1,4 +1,4 @@
-//! Independent commercial evidence from a profile bio. Only the redacted text may leave the bot.
+//! Profile offer evidence and privacy checks for join assessments.
 
 use std::sync::LazyLock;
 
@@ -7,7 +7,6 @@ use regex::Regex;
 use super::{DestKind, Prepared, RegistrySnapshot, destinations, normalization, quotes};
 
 pub(crate) struct Candidate {
-    pub(crate) text: String,
     /// Local registry key. In particular, invite hashes are case-sensitive.
     pub(crate) destination: String,
     pub(crate) explicit_sale: bool,
@@ -55,8 +54,7 @@ static NON_OFFER: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
-// Keep the model input extractive. Every branch matches only a finite vocabulary,
-// never arbitrary surrounding names, introductions, identifiers or contact strings.
+// Local evidence only. The kick extract also uses this finite vocabulary.
 static TERMS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?:严禁|禁止|禁|不准|不许|请勿|谢绝|不允许|杜绝)(?:发布|发|打|张贴)?广告",
@@ -79,18 +77,15 @@ pub(crate) fn candidate(prepared: &Prepared, registry: &RegistrySnapshot) -> Opt
     if prepared.carrier.is_some() || registry.exempts(dest) {
         return None;
     }
-    let marker = match dest.kind {
-        DestKind::Handle => "[Telegram contact]",
+    match dest.kind {
+        DestKind::Handle => {}
         DestKind::Tme
             if dest
                 .value
                 .strip_prefix("t.me/+")?
-                .contains(|c: char| c.is_ascii_alphabetic()) =>
-        {
-            "[private Telegram invite]"
-        }
+                .contains(|c: char| c.is_ascii_alphabetic()) => {}
         _ => return None,
-    };
+    }
     let raw = &prepared.original;
     let visible = destinations::visible_occurrences(raw, &prepared.destinations);
     let [(span, _)] = visible.as_slice() else {
@@ -111,13 +106,9 @@ pub(crate) fn candidate(prepared: &Prepared, registry: &RegistrySnapshot) -> Opt
     {
         return None;
     }
-    let mut text = Vec::new();
     let (mut sale, mut product, mut contact) = (false, false, false);
     let (mut source, mut trade, mut group) = (false, false, false);
-    for (index, side) in [&before, &after].into_iter().enumerate() {
-        if index == 1 {
-            text.push(marker);
-        }
+    for side in [&before, &after] {
         for term in TERMS.captures_iter(side) {
             sale |= term.name("sale").is_some();
             product |= term.name("product").is_some();
@@ -125,13 +116,11 @@ pub(crate) fn candidate(prepared: &Prepared, registry: &RegistrySnapshot) -> Opt
             source |= term.name("source").is_some();
             trade |= term.name("trade").is_some();
             group |= term.name("group").is_some();
-            text.push(term.get(0)?.as_str());
         }
     }
     let explicit_sale = sale && product && contact;
     let recruitment = source || (trade && (group || contact));
     (explicit_sale || recruitment).then(|| Candidate {
-        text: text.join(" "),
         destination: dest.value.clone(),
         explicit_sale,
         recruitment,
@@ -197,8 +186,7 @@ static SENSITIVE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)密码|验证码|口令|助记词|私钥|银行卡|身份证|护照|(?:password|secret|token|otp)\b|\bsk-|(?:api[ _-]?key)\s*[:=]|\b(?:tel|sms|mailto|tg):").unwrap()
 });
 
-// A bounded price and a request for images are separate signals. Unlike the
-// fixed vocabulary, their literal matches must never enter the model input.
+// A bounded price and a request for images are separate local signals.
 static IMAGE_RATE: LazyLock<Regex> = LazyLock::new(|| {
     let formal = r"[壹贰貳叁参參肆伍陆陸柒捌玖拾][零壹贰貳叁参參肆伍陆陸柒捌玖拾佰仟万]{0,8}";
     let amount = format!(r"(?:[1-9][0-9]{{0,3}}|[一二三四五六七八九十][零一二三四五六七八九十百千万]{{0,8}}|{formal})");
@@ -222,8 +210,7 @@ static IMAGE_REQUEST: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 fn kick_parts(prepared: &Prepared) -> Option<Vec<(String, Option<&'static str>)>> {
-    // Match every visible route, preserving its position, without ever including
-    // the handle, invite, or an arbitrary URL in the assessment.
+    // Keep every visible route's position, excluding link contents from local term matching.
     let raw = &prepared.original;
     let mut visible = destinations::visible_occurrences(raw, &prepared.destinations);
     visible.sort_by_key(|(span, _)| span.start);
@@ -259,11 +246,7 @@ fn kick_parts(prepared: &Prepared) -> Option<Vec<(String, Option<&'static str>)>
     Some(parts)
 }
 
-/// Produce context only. No term in this wider display vocabulary grants
-/// eligibility to store an example or block a destination.
-pub(crate) fn redact_kick_bio(prepared: &Prepared) -> String {
-    const OMITTED: &str = "[sensitive content omitted]";
-    const UNKNOWN: &str = "[no recognized content]";
+fn checked_bio_parts(prepared: &Prepared) -> Option<Vec<(String, Option<&'static str>)>> {
     static PRIVATE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r"@|://|[a-z0-9]\.[a-z]|(?:\p{N}[\s().+-]*){5}|微信|电话|邮箱|手机号|信用卡|地址[:：]",
@@ -271,6 +254,30 @@ pub(crate) fn redact_kick_bio(prepared: &Prepared) -> String {
         ))
         .unwrap()
     });
+    if prepared.carrier.is_some() || SENSITIVE.is_match(&prepared.norm) {
+        return None;
+    }
+    let parts = kick_parts(prepared)?;
+    (!parts.iter().any(|(part, _)| PRIVATE.is_match(part))).then_some(parts)
+}
+
+/// Check the entire eligible bio, including URL parameters absent from local evidence.
+pub(crate) fn can_send_join_bio(prepared: &Prepared) -> bool {
+    static PRIVATE_RAW: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?-u:\b(?:bearer|credentials?|passcode)\b)|(?:auth|key|pwd|passwd|session|sig|signature)\s*[:=]",
+            r"|aiza[a-z0-9_-]{35}|[0-9]{8,10}:[a-z0-9_-]{35}|-----begin [a-z ]*private key",
+            r"|[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}",
+        ))
+        .unwrap()
+    });
+    !prepared.destinations.is_empty() && !PRIVATE_RAW.is_match(&prepared.norm) && checked_bio_parts(prepared).is_some()
+}
+
+/// Local extract for kick eligibility. Its terms alone cannot authorize learning or a block.
+pub(crate) fn redact_kick_bio(prepared: &Prepared) -> String {
+    const OMITTED: &str = "[sensitive content omitted]";
+    const UNKNOWN: &str = "[no recognized content]";
     static DISPLAY: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(&format!(concat!(
             r"(?P<image_rate>{})|(?P<image_request>{})|{}|禁止|请勿|不会|不是卖家|不是|没有|不卖|不提供|非广告|已下单|已购买|等待收货|等候收货|取货通知",
@@ -279,15 +286,9 @@ pub(crate) fn redact_kick_bio(prepared: &Prepared) -> String {
             r"|(?-u:\b(?:hi|hello|chat|discussion|sharing|how|what|where|buy|sell|selling|services?|contact|dm|no|not|warning|scam)\b)|\?",
         ), IMAGE_RATE.as_str(), IMAGE_REQUEST.as_str(), KICK_TERMS.as_str(), NON_OFFER.as_str())).unwrap()
     });
-    if prepared.carrier.is_some() || SENSITIVE.is_match(&prepared.norm) {
-        return OMITTED.into();
-    }
-    let Some(parts) = kick_parts(prepared) else {
+    let Some(parts) = checked_bio_parts(prepared) else {
         return OMITTED.into();
     };
-    if parts.iter().any(|(part, _)| PRIVATE.is_match(part)) {
-        return OMITTED.into();
-    }
     let mut text = String::new();
     let mut remaining = 4096;
     for (part, marker) in &parts {
@@ -317,7 +318,7 @@ pub(crate) fn redact_kick_bio(prepared: &Prepared) -> String {
 }
 
 /// A human removal allows a wider assessment than a join. Keep the additional
-/// vocabulary out of the join gate and never pass through unmatched prose.
+/// vocabulary out of the join gate.
 pub(crate) fn kick_candidate(prepared: &Prepared, registry: &RegistrySnapshot) -> Option<KickCandidate> {
     if buyer_update(prepared)
         || super::excluded_offer(prepared)
@@ -491,6 +492,36 @@ mod tests {
                 !kick_candidate(&bio(raw), &registry).is_some_and(|c| c.paid_image_request),
                 "{raw}"
             );
+        }
+    }
+
+    #[test]
+    fn rotated_copy_rejects_private_data_and_unverified_routes() {
+        for raw in [
+            "出售會員",
+            "出售會員 密碼 example @example_shop",
+            "出售會員 API key=example @example_shop",
+            "出售會員 +886900000000 @example_shop",
+            "出售會員 user@example.com @example_shop",
+            "出售會員 https://example.org/shop?token=example",
+            "出售會員 https://example.org/shop?signature=example",
+            "出售會員 https://example.org/shop?recipient=user@example.org",
+            "出售會員 https://user@example.org/shop",
+            "出售會員 https://example.org/news @",
+        ] {
+            assert!(!can_send_join_bio(&bio(raw)), "{raw}");
+        }
+    }
+
+    #[test]
+    fn rotated_copy_privacy_check_does_not_depend_on_the_kick_extract() {
+        for raw in [
+            "招募兼職每天三百元 @example_other",
+            "收高清照片，每張123元 https://t.me/+Fake_invite-12345",
+            "出售會員 https://example.org/news?item=34 @example_shop",
+            &format!("{} 長期出售會員 @example_x", "每張1元".repeat(300)),
+        ] {
+            assert!(can_send_join_bio(&bio(raw)), "{raw}");
         }
     }
 
@@ -677,7 +708,7 @@ mod tests {
     }
 
     #[test]
-    fn sourcing_groups_keep_their_disclaimer_but_not_the_invite_or_introduction() {
+    fn sourcing_groups_with_disclaimers_keep_the_case_sensitive_invite_key() {
         let registry = RegistrySnapshot::default();
         for (topic, policy) in [
             ("拿\u{e01ab}貨討論組，同業經驗分享", "禁發廣告"),
@@ -691,11 +722,6 @@ mod tests {
             let found = candidate(&input, &registry).unwrap();
             assert_eq!(found.destination, "t.me/+AbC_fIx-42");
             assert!(found.recruitment && !found.explicit_sale);
-            assert!(found.text.contains(&normalization::normalize(policy)));
-            assert!(found.text.ends_with("[private Telegram invite]"));
-            for private in ["alice", "测试员", "小镇", "xy", "zx", "t.me", "abc", "42"] {
-                assert!(!found.text.to_lowercase().contains(private));
-            }
         }
     }
 
@@ -706,11 +732,9 @@ mod tests {
         let found = candidate(&input, &registry).unwrap();
         assert!(found.explicit_sale && !found.recruitment);
         assert_eq!(found.destination, "example_seller");
-        assert_eq!(found.text, "出售 api key 私讯 [Telegram contact]");
 
         let group = candidate(&bio("徵貨源 https://t.me/Fixture_Group"), &registry).unwrap();
         assert_eq!(group.destination, "fixture_group");
-        assert_eq!(group.text, "征货源 [Telegram contact]");
         assert!(group.recruitment && !group.explicit_sale);
     }
 
@@ -753,7 +777,6 @@ mod tests {
         }
         let found = candidate(&bio("嚴禁發廣告，供貨交流討論組 https://t.me/+AbC_fIx-42"), &registry).unwrap();
         assert!(found.recruitment && !found.explicit_sale);
-        assert!(found.text.contains("严禁发广告"));
     }
 
     #[test]

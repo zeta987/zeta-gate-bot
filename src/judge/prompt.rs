@@ -15,7 +15,7 @@ use super::JudgeInput;
 pub const PROMPT_VERSION: &str = "v2-2026-12-04";
 pub const PROMPT_SHA: &str = "53edc1557209836e";
 
-/// Longest `message` / `previous_text` sent, in characters.
+/// Longest `message` / `previous_text` sent to OpenAI, in characters.
 pub const MAX_TEXT_CHARS: usize = 1_000;
 const MAX_DESTINATIONS: usize = 20;
 const MAX_DESTINATION_CHARS: usize = 200;
@@ -98,9 +98,36 @@ pub struct Sender {
     pub group_messages: u32,
 }
 
+impl Sender {
+    fn from_input(input: &JudgeInput) -> Self {
+        Self {
+            hours_since_join: input
+                .hours_since_join
+                .filter(|hours| hours.is_finite())
+                .map(|hours| hours.clamp(0.0, u32::MAX as f32).floor() as u32),
+            group_messages: input.group_messages,
+        }
+    }
+}
+
 impl Evidence {
-    /// Build the minimal evidence: truncated texts, destinations split into mentions and links,
-    /// whole hours since join. Nothing else from the input reaches a provider.
+    /// Preserve both revisions and every destination exactly as supplied to Gemini.
+    pub fn from_gemini_input(input: &JudgeInput) -> Self {
+        let (mentions, links) = input
+            .destinations
+            .iter()
+            .cloned()
+            .partition(|value| is_username(value.strip_prefix('@').unwrap_or(value)));
+        Self {
+            message: input.text.clone(),
+            previous_text: input.previous_text.clone(),
+            mentions,
+            links,
+            sender: Sender::from_input(input),
+        }
+    }
+
+    /// OpenAI receives truncated texts, bounded destinations and whole hours since join.
     pub fn from_input(input: &JudgeInput) -> Self {
         let mut mentions = Vec::new();
         let mut links = Vec::new();
@@ -126,13 +153,7 @@ impl Evidence {
                 .map(|text| truncate(text, MAX_TEXT_CHARS)),
             mentions,
             links,
-            sender: Sender {
-                hours_since_join: input
-                    .hours_since_join
-                    .filter(|hours| hours.is_finite())
-                    .map(|hours| hours.clamp(0.0, u32::MAX as f32).floor() as u32),
-                group_messages: input.group_messages,
-            },
+            sender: Sender::from_input(input),
         }
     }
 

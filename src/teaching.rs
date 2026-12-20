@@ -16,7 +16,7 @@ use crate::model::Authored;
 use crate::spam::{self, RegistrySnapshot};
 use crate::tg::media::MediaRef;
 
-pub(crate) use text::destinations;
+pub(crate) use text::{decision_destinations, destinations};
 
 pub(crate) const MATCH_FLOOR: f32 = 0.60;
 pub(crate) const INDEPENDENT_FLOOR: f32 = 0.85;
@@ -293,6 +293,15 @@ impl Sample {
             && (self.signature.template.is_none() || self.signature.has_active_template())
             && (self.mode == Mode::Blacklist || strong_at(crate::moderation::BAN_FLOOR, self.score))
     }
+
+    fn bio_copy_source(&self) -> bool {
+        !self.signature.links.is_empty()
+            && match self.mode {
+                // A manually blocked full text can match exactly even without a commercial template.
+                Mode::Blacklist => self.command_id > 0 && self.signature.format == Format::Text,
+                Mode::Teach => self.owner_copy(),
+            }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -457,10 +466,9 @@ pub(crate) async fn has_bio_rules(db: &Db, settings: &Settings, chat: i64) -> bo
         return false;
     };
     db.teaching_samples(&scope).await.is_ok_and(|samples| {
-        samples.iter().any(|s| {
-            s.mode == Mode::Blacklist && s.signature.destination.is_some()
-                || s.owner_copy() && !s.signature.links.is_empty()
-        })
+        samples
+            .iter()
+            .any(|s| s.mode == Mode::Blacklist && s.signature.destination.is_some() || s.bio_copy_source())
     })
 }
 
@@ -498,8 +506,20 @@ pub(crate) async fn rotated_owner(db: &Db, scope: &Scope, candidate: &Signature)
     owner_copy_context(db, scope, candidate).await.ok()?.1
 }
 
-/// Return an owner example for review only. A text match does not make its
-/// destination a blacklist entry, even when the example itself was blacklisted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BioCopyKind {
+    Exact,
+    Rotated,
+    Review,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BioCopy {
+    pub id: i64,
+    pub kind: BioCopyKind,
+}
+
+/// A full-text match never makes its embedded destinations separate blacklist entries.
 pub(crate) async fn bio_copy_match(
     db: &Db,
     settings: &Settings,
@@ -507,10 +527,10 @@ pub(crate) async fn bio_copy_match(
     bio: &str,
     registry: &RegistrySnapshot,
     now: i64,
-) -> Option<i64> {
+) -> Option<BioCopy> {
     let scope = bio_scope(settings, chat)?;
     let samples = db.teaching_samples(&scope).await.ok()?;
-    if !samples.iter().any(Sample::owner_copy) {
+    if !samples.iter().any(Sample::bio_copy_source) {
         return None;
     }
     let authored = Authored {
@@ -527,7 +547,36 @@ pub(crate) async fn bio_copy_match(
     }
     let key = db.teaching_key(&scope, now).await.ok()?;
     let candidate = Signature::build(&key, &authored, None, None)?;
-    owner_matches(&samples, &candidate).0
+    let blocked = samples
+        .iter()
+        .filter(|s| s.mode == Mode::Blacklist && s.bio_copy_source());
+    if let Some(sample) = blocked
+        .clone()
+        .find(|s| s.signature.same_material(&candidate) && s.signature.links == candidate.links)
+    {
+        return Some(BioCopy {
+            id: sample.id,
+            kind: BioCopyKind::Exact,
+        });
+    }
+    // A formatting change on a known route is not a rotation from another blocked example.
+    if let Some(sample) = blocked
+        .filter(|s| s.signature.same_template(&candidate))
+        .max_by_key(|s| (s.signature.links == candidate.links, s.id))
+    {
+        return Some(BioCopy {
+            id: sample.id,
+            kind: if sample.signature.rotated_copy(&candidate) {
+                BioCopyKind::Rotated
+            } else {
+                BioCopyKind::Review
+            },
+        });
+    }
+    owner_matches(&samples, &candidate).0.map(|id| BioCopy {
+        id,
+        kind: BioCopyKind::Review,
+    })
 }
 
 pub(crate) async fn blacklisted_bio(
@@ -787,28 +836,28 @@ mod tests {
         let key = db.teaching_key(&scope, 90).await.unwrap();
         let original = "招募兼職每天三百元 @example_seller";
         let changed = "招募兼職每天三百元 @example_other";
-        let signature = Signature::build(
-            &key,
-            &Authored {
-                text: original.into(),
-                ..Default::default()
-            },
-            None,
-            None,
-        )
-        .unwrap();
         let chat = -100111;
         let registry = RegistrySnapshot::default();
-        let save = async |mode, command, score| {
+        let save = async |body: &str, mode, command, score| {
+            let signature = Signature::build(
+                &key,
+                &Authored {
+                    text: body.into(),
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+            .unwrap();
             db.teaching_change()
                 .await
-                .save_teaching(&scope, mode, command, 100, signature.clone(), score)
+                .save_teaching(&scope, mode, command, 100, signature, score)
                 .await
                 .unwrap()
                 .unwrap()
                 .0
         };
-        let weak = save(Mode::Teach, 1, Some(0.97)).await;
+        let weak = save(original, Mode::Teach, 1, Some(0.97)).await;
         assert!(!has_bio_rules(&db, &settings, chat).await);
         assert_eq!(
             bio_copy_match(&db, &settings, chat, original, &registry, 101).await,
@@ -821,33 +870,62 @@ mod tests {
                 .await
                 .unwrap()
         );
-        let blacklist = save(Mode::Blacklist, 3, None).await;
-        let strong = save(Mode::Teach, 4, Some(0.98)).await;
+        let greeting = "大家好 https://example.org/info";
+        let inactive = save(greeting, Mode::Blacklist, 3, None).await;
         assert!(has_bio_rules(&db, &settings, chat).await);
-        for bio in [original, changed] {
+        assert_eq!(
+            bio_copy_match(&db, &settings, chat, greeting, &registry, 101).await,
+            Some(BioCopy {
+                id: inactive,
+                kind: BioCopyKind::Exact,
+            })
+        );
+        let mut exempt = RegistrySnapshot::default();
+        exempt.allowlist.insert("host:example.org".into());
+        assert_eq!(bio_copy_match(&db, &settings, chat, greeting, &exempt, 101).await, None);
+        for bio in ["大家好 https://example.com/info", "https://example.org/info"] {
+            assert_eq!(bio_copy_match(&db, &settings, chat, bio, &registry, 101).await, None);
+        }
+        let blacklist = save(original, Mode::Blacklist, 4, None).await;
+        let strong = save(original, Mode::Teach, 5, Some(0.98)).await;
+        for (bio, kind) in [(original, BioCopyKind::Exact), (changed, BioCopyKind::Rotated)] {
             assert_eq!(
                 bio_copy_match(&db, &settings, chat, bio, &registry, 101).await,
-                Some(blacklist)
+                Some(BioCopy { id: blacklist, kind })
             );
         }
         assert_eq!(
             bio_copy_match(&db, &settings, -100333, changed, &registry, 101).await,
             None
         );
-        let mut exempt = RegistrySnapshot::default();
         exempt.member_handles.insert("example_other".into());
         assert_eq!(bio_copy_match(&db, &settings, chat, changed, &exempt, 101).await, None);
-        assert!(
-            db.teaching_change()
-                .await
-                .remove_teaching(&scope, Mode::Blacklist, blacklist, 5)
-                .await
-                .unwrap()
-        );
-        assert_eq!(
-            bio_copy_match(&db, &settings, chat, changed, &registry, 101).await,
-            Some(strong)
-        );
+        let second = save(changed, Mode::Blacklist, 6, None).await;
+        let reformatted = "招募兼職每天三百元 @EXAMPLE_SELLER";
+        for (bio, kind) in [(original, BioCopyKind::Exact), (reformatted, BioCopyKind::Review)] {
+            assert_eq!(
+                bio_copy_match(&db, &settings, chat, bio, &registry, 101).await,
+                Some(BioCopy { id: blacklist, kind })
+            );
+        }
+        for (id, command) in [(blacklist, 7), (second, 8)] {
+            assert!(
+                db.teaching_change()
+                    .await
+                    .remove_teaching(&scope, Mode::Blacklist, id, command)
+                    .await
+                    .unwrap()
+            );
+        }
+        for bio in [original, changed] {
+            assert_eq!(
+                bio_copy_match(&db, &settings, chat, bio, &registry, 101).await,
+                Some(BioCopy {
+                    id: strong,
+                    kind: BioCopyKind::Review,
+                })
+            );
+        }
         settings.account_scan = false;
         assert_eq!(
             bio_copy_match(&db, &settings, chat, changed, &registry, 101).await,

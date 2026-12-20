@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{LlmMode, ModerationMode, Settings};
+use crate::config::{LlmMode, LlmProvider, ModerationMode, Settings};
 use crate::db::learner::{HitStamp, ReviewDraft};
 use crate::db::moderation::{Case, MemberMeta, REVISION_RETENTION, Revision};
 use crate::db::registry::RegistrySignal;
@@ -328,7 +328,10 @@ impl Moderation {
         // Everywhere else these messages still pass through local moderation.
         let carrier = authored.carrier.as_deref();
         let local_only = carrier.is_none() && is_teaching_command(&authored.text);
-        let head = carrier.map(|_| spam::prepare_with_origin(&extract::head_authored(&message.raw), username));
+        let head_authored = carrier.map(|_| extract::head_authored(&message.raw));
+        let head = head_authored
+            .as_ref()
+            .map(|body| spam::prepare_with_origin(body, username));
         let head_view = head.as_ref().unwrap_or(&prepared);
         let profile_sender = self
             .profile_lookup
@@ -350,7 +353,7 @@ impl Moderation {
         let head_identity = (&head_view.original, &head_view.destinations);
         // The registry folds URL paths and omits fragments. Retain the distinction
         // in the digest for edits to hidden links or quotation boundaries.
-        let head_digest = if matcher.is_some()
+        let mut head_digest = if matcher.is_some()
             && authored.entities.iter().any(|e| {
                 matches!(
                     e.kind.as_str(),
@@ -363,6 +366,39 @@ impl Moderation {
         } else {
             digest(&serde_json::to_string(&head_identity)?)
         };
+        let body = head_authored.as_ref().unwrap_or(authored);
+        let button_urls = || {
+            body.button_urls
+                .iter()
+                .filter(|url| body.via_bot.is_some() && spam::is_button_destination(url))
+        };
+        // Literal targets can change without changing the registry keys. Preserve the
+        // existing digest for destination-free posts, including clean-message credit.
+        if !head_view.destinations.is_empty()
+            && !local_only
+            && self.judge.is_some()
+            && self.settings.llm_mode != LlmMode::Off
+            && (self.settings.llm_provider == LlmProvider::Gemini
+                || self.settings.llm_fallback_provider == Some(LlmProvider::Gemini)
+                    && self.settings.gemini_api_key.is_some())
+        {
+            // The matcher already includes all entities in the digest above.
+            let hidden: Vec<_> = body
+                .entities
+                .iter()
+                .filter(|e| {
+                    matcher.is_none()
+                        && e.kind == "text_link"
+                        && e.length > 0
+                        && extract::utf16_slice(&body.text, e.offset, e.length).is_some()
+                })
+                .filter_map(|e| e.url.as_deref().filter(|url| !url.trim().is_empty()))
+                .collect();
+            let buttons: Vec<_> = button_urls().collect();
+            if !hidden.is_empty() || !buttons.is_empty() {
+                head_digest = digest(&serde_json::to_string(&(&head_digest, hidden, buttons))?);
+            }
+        }
         let mut attachment = if carrier.is_none() && authored.has_media {
             self.attachment(message, now, matcher.is_some()).await
         } else {
@@ -518,6 +554,7 @@ impl Moderation {
         } else {
             false
         };
+        let hours_since_join = joined_at.map(|date| now.saturating_sub(date).max(0) as f32 / 3600.0);
         let judge_input = |view: &Prepared, previous_text: Option<&str>| JudgeInput {
             text: view.norm.chars().take(1000).collect(),
             previous_text: previous_text
@@ -529,13 +566,41 @@ impl Moderation {
                 .filter(|d| d.kind != DestKind::Contact)
                 .map(|destination| destination.value.clone())
                 .collect(),
-            hours_since_join: joined_at.map(|date| now.saturating_sub(date).max(0) as f32 / 3600.0),
+            hours_since_join,
             group_messages: member.clean_msgs,
         };
         let previous_head_text = previous_snapshot.as_ref().and_then(StoredSnapshot::head_judge_text);
         let previous_full_text = match &previous_snapshot {
             Some(StoredSnapshot::Flagged(snapshot)) if carrier.is_some() => Some(snapshot.norm.as_str()),
             _ => previous_head_text,
+        };
+        let original_input = || {
+            let mut destinations = crate::teaching::decision_destinations(body);
+            destinations.extend(button_urls().cloned());
+            if body.forwarded
+                && let Some(origin) = username
+                && head_view
+                    .destinations
+                    .iter()
+                    .any(|d| d.kind == DestKind::Handle && d.value.eq_ignore_ascii_case(origin))
+            {
+                destinations.push(origin.to_owned());
+            }
+            // Carrier snapshots retain the entire fallback subject. Never reuse it as authored text.
+            let previous_text = match &previous_snapshot {
+                Some(StoredSnapshot::Flagged(snapshot)) if snapshot.carrier_context.is_none() => {
+                    let text = snapshot.original.as_deref().unwrap_or(&snapshot.norm);
+                    (!is_teaching_command(&snapshot.norm) && !is_teaching_command(text)).then(|| text.to_owned())
+                }
+                _ => None,
+            };
+            JudgeInput {
+                text: body.text.clone(),
+                previous_text,
+                destinations,
+                hours_since_join,
+                group_messages: member.clean_msgs,
+            }
         };
         let own_post = message.sender_chat.is_none()
             && message.from.as_ref().is_some_and(|user| !user.is_bot)
@@ -593,9 +658,14 @@ impl Moderation {
                 rules
             }
         } else {
-            self.judge_revision(rules, &mut analysis, tenure, view, || {
-                judge_input(&prepared, previous_full_text)
-            })
+            self.judge_revision(
+                rules,
+                &mut analysis,
+                tenure,
+                view,
+                || judge_input(&prepared, previous_full_text),
+                original_input,
+            )
             .await
         };
         if !own_post && analysis.reasons.iter().any(|reason| reason.code == "cloud_offer") {
@@ -611,11 +681,11 @@ impl Moderation {
             && let Some(proposed) = self
                 .judge_media(
                     file,
-                    &judge_input(&prepared, previous_full_text),
+                    &original_input(),
                     message,
                     now,
                     &mut analysis,
-                    can_ban,
+                    can_ban && prepared.norm.is_empty(),
                 )
                 .await
         {
@@ -629,9 +699,14 @@ impl Moderation {
         let mut uses_floor = false;
         if let (Some(kind), Some(floor)) = (carrier, &mut floor_analysis) {
             let floor = self
-                .judge_revision(decide(floor, tenure, recent), floor, tenure, text_view, || {
-                    judge_input(head_view, previous_head_text)
-                })
+                .judge_revision(
+                    decide(floor, tenure, recent),
+                    floor,
+                    tenure,
+                    text_view,
+                    || judge_input(head_view, previous_head_text),
+                    original_input,
+                )
                 .await;
             action = floor.max(action.min(Action::Review));
             uses_floor = floor != Action::None;
@@ -1174,6 +1249,7 @@ impl Moderation {
         tenure: Tenure,
         view: JudgeView,
         input: impl FnOnce() -> JudgeInput,
+        original: impl FnOnce() -> JudgeInput,
     ) -> Action {
         let seller = matches!(view, JudgeView::Seller(_));
         let central = seller || matches!(view, JudgeView::CentralReview);
@@ -1189,14 +1265,18 @@ impl Moderation {
             return fallback;
         };
         let input = input();
+        let original_input;
         let scope;
         let assessment = match view {
             JudgeView::Carrier => judge.assess_carrier(&input),
-            JudgeView::Seller(chat) => {
-                scope = digest(&format!("cloud-offer:{chat}"));
-                judge.assess_offer(&input, &scope)
+            _ => {
+                original_input = original();
+                scope = match view {
+                    JudgeView::Seller(chat) => Some(digest(&format!("cloud-offer:{chat}"))),
+                    _ => None,
+                };
+                judge.assess_revision(&input, &original_input, scope.as_deref())
             }
-            _ => judge.assess(&input),
         };
         let Ok(outcome) = tokio::time::timeout(crate::judge::assess_deadline(&self.settings), assessment).await else {
             return fallback;

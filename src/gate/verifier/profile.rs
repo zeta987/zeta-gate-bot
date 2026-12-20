@@ -3,19 +3,22 @@
 
 use std::time::Duration;
 
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout, timeout_at};
 
 use super::{
     Chat, ChatMember, ChatMemberUpdated, DbError, NewSession, Session, TgError, Transition, User, Verifier,
     VerifierError, digest, is_verification_mute, random_token, safe, texts, user_name,
 };
+use crate::config::LlmProvider;
 use crate::db::{ReviewClaim, ReviewRequest};
 use crate::judge::{Judge, JudgeInput, JudgeOutcome, Supplement};
 use crate::model::Authored;
+use crate::teaching::{BioCopy, BioCopyKind};
 use crate::tg::types::CallbackQuery;
 use crate::{learner_features, moderation, spam, status, teaching};
 
 pub(super) const PENDING: &str = "profile_ban_pending";
+const JUDGE_TIMEOUT: Duration = Duration::from_secs(3);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(4);
 const RECHECK_SECS: i64 = 30;
 const DENIED: &str = "profile_denylist";
@@ -25,7 +28,7 @@ enum Decision {
     Verify,
     Changed,
     Review(texts::ProfileSignal, ReviewContext),
-    Ban,
+    Ban { sample: Option<i64> },
     Denylist { sample: Option<i64> },
 }
 
@@ -77,6 +80,8 @@ impl Verifier {
         at: i64,
         judge: Option<&dyn Judge>,
     ) -> Result<Decision, DbError> {
+        // Reserve a second for live rights and sample checks after a rotated-copy verdict.
+        let deadline = Instant::now() + (CHECK_TIMEOUT - Duration::from_secs(1)).min(JUDGE_TIMEOUT);
         let (group, id) = (chat.id, user.id);
         if self.db.join_rule_exempt(group, id, at).await? {
             return Ok(Decision::Verify);
@@ -89,20 +94,24 @@ impl Verifier {
         }
         // A status match never upgrades a bio verdict. Independent destination
         // bans keep their own eligibility, allowlist and live rights checks.
-        let mut bio = self.assess_join_bio(chat, user, at, judge, &profile).await?;
+        let copy = self.profile_copy_match(chat, user, &profile).await?;
+        let manual = copy
+            .filter(|hit| hit.kind != BioCopyKind::Review)
+            .map(|hit| (hit, deadline));
+        let mut bio = self.assess_join_bio(chat, user, at, judge, &profile, manual).await?;
         if !matches!(bio, Decision::Verify | Decision::Review(..)) {
             return Ok(bio);
         }
-        // A copy match may suggest review, never elevate a decision to a ban.
-        // Existing destination and independent offer decisions take precedence.
-        if let Some(sample) = self.profile_copy_match(chat, user, &profile).await? {
+        // A weak or unavailable decision still leaves the owner sample for review.
+        if copy.is_some() {
             if matches!(bio, Decision::Verify)
                 && let Some(skip) = self.check_profile_member(group, id, at).await?
             {
                 return Ok(skip);
             }
             let guard = self.db.teaching_guard.clone().read_owned().await;
-            if self.profile_copy_match(chat, user, &profile).await? == Some(sample) {
+            // A newer matching example can own a review, never the earlier example's verdict.
+            if let Some(sample) = self.profile_copy_match(chat, user, &profile).await? {
                 let status = self.profile_status_rule(group, id, &profile).await.ok().flatten();
                 let now = self.clock.unix_seconds();
                 let same_pack = if status.is_none()
@@ -115,7 +124,7 @@ impl Verifier {
                     false
                 };
                 return Ok(Decision::Review(
-                    texts::ProfileSignal::Sample { id: sample, status },
+                    texts::ProfileSignal::Sample { id: sample.id, status },
                     ReviewContext::Rule {
                         _guard: guard,
                         same_pack,
@@ -185,7 +194,7 @@ impl Verifier {
         allowed
     }
 
-    async fn profile_copy_match(&self, chat: &Chat, user: &User, profile: &Chat) -> Result<Option<i64>, DbError> {
+    async fn profile_copy_match(&self, chat: &Chat, user: &User, profile: &Chat) -> Result<Option<BioCopy>, DbError> {
         let Some(bio) = profile.bio.as_deref().filter(|bio| !bio.trim().is_empty()) else {
             return Ok(None);
         };
@@ -214,6 +223,24 @@ impl Verifier {
         Ok(teaching::bio_copy_match(&self.db, &self.settings, chat.id, bio, &registry, now).await)
     }
 
+    async fn judge_profile(
+        judge: Option<&dyn Judge>,
+        supplement: Supplement<'_>,
+        prepared: &spam::Prepared,
+        deadline: Instant,
+    ) -> Option<JudgeOutcome> {
+        if Instant::now() >= deadline || !spam::profile_offer::can_send_join_bio(prepared) {
+            return None;
+        }
+        let input = JudgeInput {
+            text: prepared.original.clone(),
+            ..Default::default()
+        };
+        timeout_at(deadline, judge?.assess_supplement(&input, supplement))
+            .await
+            .ok()
+    }
+
     async fn assess_join_bio(
         &self,
         chat: &Chat,
@@ -221,6 +248,7 @@ impl Verifier {
         at: i64,
         judge: Option<&dyn Judge>,
         profile: &Chat,
+        manual: Option<(BioCopy, Instant)>,
     ) -> Result<Decision, DbError> {
         let (group, id) = (chat.id, user.id);
         let Some(bio) = profile.bio.as_ref().filter(|s| !s.trim().is_empty()) else {
@@ -271,6 +299,45 @@ impl Verifier {
             )
             .await
         };
+        let scope = &digest(&format!("join-profile:{group}"));
+        // Only manual full-copy matches bypass the ordinary offer assessment.
+        // Never ask Gemini twice or treat a rotated route as blacklisted.
+        if !listed
+            && sample.is_none()
+            && let Some((copy, deadline)) = manual
+        {
+            if moderation::manual_caution(bio) {
+                return Ok(Decision::Verify);
+            }
+            if copy.kind == BioCopyKind::Rotated {
+                if !self.settings.llm_bio_enabled_for(group) || !self.settings.llm_ban_enabled_for(group) {
+                    return Ok(Decision::Verify);
+                }
+                let floor = self
+                    .settings
+                    .llm_delete_threshold
+                    .max(LlmProvider::Gemini.default_cuts().0);
+                if !matches!(
+                    Self::judge_profile(judge, Supplement::RotatedProfile { scope }, &prepared, deadline).await,
+                    Some(JudgeOutcome::Verdict { provider, p_spam })
+                        if provider == crate::judge::gemini::NAME && (floor..=1.0).contains(&p_spam)
+                ) {
+                    return Ok(Decision::Verify);
+                }
+            }
+            if let Some(skip) = self.check_profile_member(group, id, at).await? {
+                return Ok(skip);
+            }
+            if self.profile_copy_match(chat, user, profile).await? != Some(copy) {
+                return Ok(Decision::Verify);
+            }
+            let sample = Some(copy.id);
+            return Ok(if copy.kind == BioCopyKind::Exact {
+                Decision::Denylist { sample }
+            } else {
+                Decision::Ban { sample }
+            });
+        }
         let learning = learner_features::enabled(&self.settings, group);
         let offer = if !listed && sample.is_none() {
             if !judge_candidate {
@@ -284,21 +351,13 @@ impl Verifier {
                     .remember_join_destination(group, id, at, &candidate.destination)
                     .await?;
             }
-            let input = JudgeInput {
-                text: candidate.text,
-                ..Default::default()
-            };
-            let scope = digest(&format!("join-profile:{group}"));
-            // Reserve part of the gate deadline for the live membership and rights checks.
-            let verdict = match judge {
-                Some(judge) => timeout(
-                    Duration::from_secs(3),
-                    judge.assess_supplement(&input, Supplement::Profile { scope: &scope }),
-                )
-                .await
-                .ok(),
-                None => None,
-            };
+            let verdict = Self::judge_profile(
+                judge,
+                Supplement::Profile { scope },
+                &prepared,
+                Instant::now() + JUDGE_TIMEOUT,
+            )
+            .await;
             if !self.settings.llm_ban_enabled_for(group) || !candidate.explicit_sale && !candidate.recruitment {
                 return Ok(Decision::Verify);
             }
@@ -341,7 +400,7 @@ impl Verifier {
                             .known_join_destination(group, id, at, &destination, &peers)
                             .await?)
             {
-                return Ok(Decision::Ban);
+                return Ok(Decision::Ban { sample: None });
             }
             return Ok(Decision::Review(
                 if explicit_sale {
@@ -470,15 +529,16 @@ impl Verifier {
         }
         // Withdrawal and enforcement serialize here. A withdrawn match leaves
         // the ordinary gate untouched, including a service-first prompt.
-        let guard = if let Decision::Denylist { sample: Some(sample) } = decision {
-            let guard = self.db.teaching_guard.clone().read_owned().await;
-            if !teaching::still_active(&self.db, &self.settings, group, sample).await {
-                return Ok(false);
-            }
-            Some(guard)
-        } else {
-            None
-        };
+        let guard =
+            if let Decision::Denylist { sample: Some(sample) } | Decision::Ban { sample: Some(sample) } = decision {
+                let guard = self.db.teaching_guard.clone().read_owned().await;
+                if !teaching::still_active(&self.db, &self.settings, group, sample).await {
+                    return Ok(false);
+                }
+                Some(guard)
+            } else {
+                None
+            };
         {
             let state = self.raid_chat(group);
             let _joins = state.joins.lock().await;
@@ -746,7 +806,11 @@ impl Verifier {
         let guard = if let Some(profile) = bound_profile {
             let guard = self.db.teaching_guard.clone().read_owned().await;
             if let Some(source) = &source
-                && self.profile_copy_match(source, &live.user, &profile).await? != sample
+                && self
+                    .profile_copy_match(source, &live.user, &profile)
+                    .await?
+                    .map(|hit| hit.id)
+                    != sample
             {
                 return Ok(texts::SESSION_GONE);
             }

@@ -33,7 +33,7 @@ pub struct Limits {
     pub daily_calls: i64,
 }
 
-/// A message prepared once for every provider of a judge.
+/// A message prepared for one provider and its cache policy.
 #[derive(Debug, Clone)]
 pub struct Prepared {
     pub evidence: Evidence,
@@ -53,6 +53,16 @@ impl Prepared {
         }
     }
 
+    pub(super) fn gemini(evidence: Evidence) -> Self {
+        let material = serde_json::to_vec(&evidence).expect("serialising judge cache material cannot fail");
+        Self {
+            evidence,
+            namespace: "gemini-full-v1",
+            cache_full: exact_key(&material),
+            cache_body: None,
+        }
+    }
+
     pub(super) fn offer(evidence: Evidence, scope: &str) -> Option<Self> {
         if scope.is_empty() {
             return None;
@@ -63,20 +73,20 @@ impl Prepared {
         Some(Self {
             evidence,
             namespace: "offer-v1",
-            cache_full: hex::encode(Sha256::digest(material)),
+            cache_full: exact_key(&material),
             cache_body: None,
         })
     }
 }
 
 /// Reproduce a Gemini profile key without creating a provider or reserving a
-/// call. Only the same redacted subject as the live assessment reaches the key.
+/// call. The complete original bio must match the live assessment.
 pub(crate) fn cached_profile_key(prepared: &crate::spam::Prepared, context: &KickContext) -> Option<String> {
     if !context.is_bio || prepared.carrier.is_some() || prepared.original.trim().is_empty() {
         return None;
     }
     let input = JudgeInput {
-        text: crate::spam::profile_offer::redact_kick_bio(prepared),
+        text: prepared.original.clone(),
         ..Default::default()
     };
     let (_, material) = Guard::kick_request(
@@ -182,14 +192,6 @@ impl Guard {
             "emoji_status",
             "personal_channel",
         ];
-        // The upstream extractor supplies vocabulary and typed link markers.
-        // Reject obvious raw contacts rather than repairing or truncating a profile.
-        let invalid_bio = |bio: &str| {
-            bio.trim().is_empty()
-                || bio.chars().count() > 4096
-                || bio.contains(['@', '/', ':', '.'])
-                || bio.chars().any(char::is_numeric)
-        };
         if provider != gemini::NAME
             || context.scope.trim().is_empty()
             || context.account_features.len() > FEATURES.len()
@@ -197,15 +199,14 @@ impl Guard {
                 .account_features
                 .iter()
                 .any(|feature| !FEATURES.contains(feature))
-            || context.redacted_bio.as_deref().is_some_and(invalid_bio)
+            || context
+                .bio
+                .as_deref()
+                .is_some_and(|bio| bio.trim().is_empty() || bio.chars().count() > 4096)
             || context.owner_copy_match && !context.is_bio
             || media.is_none() && input.text.trim().is_empty()
             || input.text.chars().count() > 4096
-            || context.is_bio
-                && (media.is_some()
-                    || !input.destinations.is_empty()
-                    || context.redacted_bio.is_some()
-                    || invalid_bio(&input.text))
+            || context.is_bio && (media.is_some() || !input.destinations.is_empty() || context.bio.is_some())
         {
             return None;
         }
@@ -214,7 +215,7 @@ impl Guard {
             "message": input.text,
             "destinations": input.destinations,
             "context": {
-                "redacted_bio": context.redacted_bio,
+                "bio": context.bio,
                 "account_features": context.account_features,
                 "reply_target": context.reply_target,
                 "edited_within_60s": context.edited_within_60s,
@@ -281,20 +282,45 @@ impl Guard {
         }
         let (scope, media) = match supplement {
             Supplement::Profile { scope } => (scope, None),
+            Supplement::RotatedProfile { scope } => {
+                if scope.trim().is_empty()
+                    || input.text.trim().is_empty()
+                    || input.previous_text.is_some()
+                    || !input.destinations.is_empty()
+                    || input.hours_since_join.is_some()
+                    || input.group_messages != 0
+                {
+                    return None;
+                }
+                // A rotated profile has its own instructions and a bio-only request.
+                let call = self.provider.call_rotated_profile(&input.text)?;
+                let key = serde_json::to_vec(&(
+                    gemini::ROTATED_PROFILE_VERSION,
+                    self.name(),
+                    self.provider.model(),
+                    self.provider.prompt_version(),
+                    gemini::SUPPLEMENT_VERSION,
+                    scope,
+                    &input.text,
+                ))
+                .expect("serialising rotated profile cache material cannot fail");
+                return Some(self.assess_exact(key, call).await);
+            }
             Supplement::Media {
                 scope,
                 mime_type,
                 bytes,
             } => (scope, Some((mime_type, bytes))),
         };
-        if scope.is_empty() {
+        if scope.trim().is_empty() || media.is_none() && input.text.trim().is_empty() {
             return None;
         }
-        let evidence = Evidence::from_input(input);
+        let evidence = Evidence::from_gemini_input(input);
         let call = self.provider.call_supplement(&evidence, media)?;
         // A typed tuple separates profile (null) from media and preserves exact evidence,
         // including sender context. Only the digest is persisted and there is no body key.
         let key = serde_json::to_vec(&(
+            gemini::PROFILE_MEDIA_VERSION,
             self.name(),
             self.provider.model(),
             self.provider.prompt_version(),
@@ -543,15 +569,15 @@ mod tests {
         let prepared = profile("Alice 代開 VIP 會員 @example_shop");
         let key = cached_profile_key(&prepared, &context).unwrap();
         assert_eq!(key.len(), 64);
-        assert_eq!(
+        assert_ne!(
             Some(key.clone()),
-            cached_profile_key(&profile("Bob 代開 VIP 會員 @example_store"), &context)
+            cached_profile_key(&profile("Alice 代開 VIP 會員 @example_store"), &context)
         );
         db.judge_cache_put(vec![key], gemini::NAME, CachedVerdict { spam: true, p: 0.93 }, 0, 60)
             .await
             .unwrap();
         let input = JudgeInput {
-            text: "代开 vip 会员 [Telegram contact]".into(),
+            text: prepared.original.clone(),
             ..Default::default()
         };
         assert_eq!(
@@ -604,7 +630,7 @@ mod tests {
                 ..profile_only.clone()
             },
             KickContext {
-                redacted_bio: Some("@example_shop".into()),
+                bio: Some("@example_shop".into()),
                 ..profile_only.clone()
             },
         ] {

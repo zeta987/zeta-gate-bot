@@ -33,7 +33,7 @@ impl Judge for Teacher {
     ) -> BoxFuture<'a, JudgeOutcome> {
         self.kicks.lock().unwrap().push((input.clone(), context.clone()));
         let answer = if context.is_bio {
-            assert!(media.is_none() && input.destinations.is_empty() && context.redacted_bio.is_none());
+            assert!(media.is_none() && input.destinations.is_empty() && context.bio.is_none());
             self.assess_supplement(input, Supplement::Profile { scope: &context.scope })
         } else {
             self.assess_teaching(input, media)
@@ -221,10 +221,7 @@ async fn confirmed_profile_card_teaches_the_rotated_copy_once_and_unban_retracts
         assert_eq!(calls.len(), 1);
         let (input, context) = &calls[0];
         assert!(context.is_bio && context.owner_copy_match);
-        assert_eq!(
-            input.text,
-            "[high-resolution image request] [per-image price] [quoted amount] [private Telegram invite]"
-        );
+        assert_eq!(input.text, ROTATED_PHOTO_AD);
         assert!(input.destinations.is_empty());
     }
     let rows = samples(&dir);
@@ -389,9 +386,9 @@ async fn rotating_a_greeting_invite_does_not_teach_a_profile_even_after_a_human_
 }
 
 #[tokio::test]
-async fn removal_context_masks_the_profile_and_never_transfers_its_offer_to_chatter_or_replies() {
+async fn removal_context_includes_the_profile_and_never_transfers_its_offer_to_chatter_or_replies() {
     const REPLY: &str = "我們約幾點在哪個車站集合？";
-    const REDACTED: &str = "出售 api key 私讯 [Telegram contact]";
+    const BIO: &str = "Example Person 出售 API key，請私訊 @example_profile";
     for native in [false, true] {
         let (f, judge, dir) = setup("confirmed", &[]).await;
         // A perfect score on every post cannot turn a separate profile offer into post evidence.
@@ -413,7 +410,7 @@ async fn removal_context_masks_the_profile_and_never_transfers_its_offer_to_chat
                 "id":SENDER,"type":"private","first_name":"Example 客服","username":"example_store",
                 "personal_chat":{"id":CHANNEL,"type":"channel","title":"Example Channel"},
                 "emoji_status_custom_emoji_id":"12345",
-                "bio":"Example Person 出售 API key，請私訊 @example_profile"
+                "bio":BIO
             })),
         );
         if native {
@@ -450,10 +447,10 @@ async fn removal_context_masks_the_profile_and_never_transfers_its_offer_to_chat
             features.sort_unstable();
             assert_eq!(features, expected);
             if context.is_bio {
-                assert_eq!(input.text, REDACTED);
+                assert_eq!(input.text, BIO);
                 assert!(!context.reply_target);
             } else {
-                assert_eq!(context.redacted_bio.as_deref(), Some(REDACTED));
+                assert_eq!(context.bio.as_deref(), Some(BIO));
                 assert_eq!(context.reply_target, !native && input.text == REPLY);
                 posts.push(input.text.as_str());
             }
@@ -481,7 +478,7 @@ async fn status_lookup_without_bio_opt_in_never_enriches_the_kick_assessment() {
     assert_eq!(kicks.len(), 1);
     let (input, context) = &kicks[0];
     assert_eq!(input.text, COPY);
-    assert!(!context.is_bio && context.redacted_bio.is_none() && context.account_features.is_empty());
+    assert!(!context.is_bio && context.bio.is_none() && context.account_features.is_empty());
     assert_evidence(&dir, 1, 1);
 }
 
@@ -794,7 +791,7 @@ async fn weak_manual_teach_at_the_new_route_never_masks_a_rotated_owner_offer() 
 }
 
 #[tokio::test]
-async fn an_unreadable_owner_snapshot_allows_redacted_assessment_but_never_a_strong_write() {
+async fn an_unreadable_owner_snapshot_allows_assessment_but_never_a_strong_write() {
     let (f, judge, dir) = setup("confirmed", &[]).await;
     f.enable_review_owner(CENTER_ADMIN);
     f.dispatch(
@@ -836,7 +833,7 @@ async fn an_unreadable_owner_snapshot_allows_redacted_assessment_but_never_a_str
     let calls = judge.kicks.lock().unwrap();
     assert_eq!(calls.len(), 1);
     assert!(calls[0].1.is_bio && !calls[0].1.owner_copy_match);
-    assert_eq!(calls[0].0.text, "出售 api key 私讯 [Telegram contact]");
+    assert_eq!(calls[0].0.text, COPY);
     assert_eq!(samples(&dir), [("blacklist".into(), None, 10)]);
 }
 
@@ -1026,11 +1023,8 @@ async fn even_a_perfect_gemini_score_cannot_train_repeated_chatter_or_customer_u
 }
 
 #[tokio::test]
-async fn a_silent_members_mixed_profile_is_masked_and_only_the_complete_offer_is_taught() {
-    for (pitch, expected, can_learn) in [
-        ("代開 VIP 會員 API 中轉，請聯絡", "代开 vip 会员 api 中转 联络", true),
-        ("API 中轉 VIP 客服", "api 中转 vip 客服", false),
-    ] {
+async fn a_silent_members_mixed_profile_is_judged_verbatim_and_only_the_complete_offer_is_taught() {
+    for (pitch, can_learn) in [("代開 VIP 會員 API 中轉，請聯絡", true), ("API 中轉 VIP 客服", false)] {
         let (f, judge, dir) = setup("confirmed", &[]).await;
         *judge.profile_verdict.lock().unwrap() = Some(JudgeOutcome::Verdict {
             provider: "gemini".into(),
@@ -1047,7 +1041,7 @@ async fn a_silent_members_mixed_profile_is_masked_and_only_the_complete_offer_is
         assert_eq!(
             *judge.profiles.lock().unwrap(),
             [JudgeInput {
-                text: format!("{expected} [Telegram contact] [Telegram contact] [external link]"),
+                text: bio,
                 ..Default::default()
             }]
         );
@@ -1136,26 +1130,17 @@ async fn named_removals_recheck_only_the_senders_recent_history_and_enforce_it_i
 }
 
 #[tokio::test]
-async fn silent_members_get_redacted_profile_review_without_promoting_ambiguous_contacts() {
+async fn silent_members_get_full_profile_review_without_promoting_ambiguous_contacts() {
     for native in [true, false] {
-        for (bio, redacted, pairs) in [
-            ("🪐🌸", "[no recognized content]", 0),
-            (
-                "歡迎加入交流群 https://t.me/+AbC_fIx-42",
-                "欢迎 加入 交流群 [private Telegram invite]",
-                0,
-            ),
-            (
-                "代开会员 请联系 @example_shop 或 @example_store",
-                "代开 会员 联系 [Telegram contact] [Telegram contact]",
-                1,
-            ),
+        for (bio, pairs) in [
+            ("🪐🌸", 0),
+            ("歡迎加入交流群 https://t.me/+AbC_fIx-42", 0),
+            ("代开会员 请联系 @example_shop 或 @example_store", 1),
             (
                 "代開 VIP 會員 API 中轉，請聯絡 @example_shop 或 @example_store https://example.org/shop?item=3#info",
-                "代开 vip 会员 api 中转 联络 [Telegram contact] [Telegram contact] [external link]",
                 1,
             ),
-            ("會員 @example_shop", "会员 [Telegram contact]", 0),
+            ("會員 @example_shop", 0),
         ] {
             let (f, judge, dir) = setup("confirmed", &[]).await;
             f.api.wire.push_result(
@@ -1175,7 +1160,7 @@ async fn silent_members_get_redacted_profile_review_without_promoting_ambiguous_
             assert_eq!(
                 *judge.profiles.lock().unwrap(),
                 [JudgeInput {
-                    text: redacted.into(),
+                    text: format!("Example Person {bio}"),
                     ..Default::default()
                 }],
                 "native = {native}, {bio}"
@@ -1198,30 +1183,23 @@ async fn silent_members_get_redacted_profile_review_without_promoting_ambiguous_
 }
 
 #[tokio::test]
-async fn every_nonempty_bio_is_masked_for_the_selected_reply_and_judged_without_granting_eligibility() {
-    const UNKNOWN: &str = "[no recognized content]";
-    const SENSITIVE: &str = "[sensitive content omitted]";
-    for (bio, expected) in [
-        ("Alice，喜歡看書與散步。", Some(UNKNOWN)),
-        ("你好，我是 Alice，平時喜歡技術交流", Some("你好 技术交流")),
-        ("https://example.org/hidden?item=3", Some("[external link]")),
-        ("@example_contact", Some("[Telegram contact]")),
-        (
-            "出售 API key，請私訊 @example_owner",
-            Some("出售 api key 私讯 [Telegram contact]"),
-        ),
-        ("請聯絡本人", None),
-        ("我已經購買 VIP 會員，正在等候收貨 @example_shop", None),
-        (
-            "已下單，等待收貨 @example_store",
-            Some("已下单 等待收货 [Telegram contact]"),
-        ),
-        ("我不出售 API key，只交流", Some("不 出售 api key 只交流")),
-        ("小心詐騙，請勿聯絡 @example_shop", None),
-        ("🪐🌸", Some(UNKNOWN)),
-        ("ZqxvFjord", Some(UNKNOWN)),
-        ("驗證碼 382641", Some(SENSITIVE)),
-        ("密碼 fixture-only，出售 API key，請私訊 @example_shop", Some(SENSITIVE)),
+async fn every_nonempty_bio_is_preserved_for_reply_and_profile_without_granting_eligibility() {
+    for bio in [
+        "Alice，喜歡看書與散步。",
+        "你好，我是 Alice，平時喜歡技術交流",
+        "https://example.org/hidden?item=3",
+        "  Alice 🪐\n@Example_Contact +886900000000\tuser@example.com https://example.org/A?item=3#Info  ",
+        "@example_contact",
+        "出售 API key，請私訊 @example_owner",
+        "請聯絡本人",
+        "我已經購買 VIP 會員，正在等候收貨 @example_shop",
+        "已下單，等待收貨 @example_store",
+        "我不出售 API key，只交流",
+        "小心詐騙，請勿聯絡 @example_shop",
+        "🪐🌸",
+        "ZqxvFjord",
+        "驗證碼 382641",
+        "密碼 fixture-only，出售 API key，請私訊 @example_shop",
     ] {
         let (f, judge, dir) = setup("confirmed", &[]).await;
         *judge.teaching_verdict.lock().unwrap() = Some(JudgeOutcome::Verdict {
@@ -1251,34 +1229,14 @@ async fn every_nonempty_bio_is_masked_for_the_selected_reply_and_judged_without_
             }
         );
         assert!(subject.is_bio && !subject.reply_target);
-        let masked = profile.text.as_str();
-        assert!(!masked.trim().is_empty());
-        assert_eq!(selected.redacted_bio.as_deref(), Some(masked));
+        assert_eq!(selected.bio.as_deref(), Some(bio));
         assert_eq!(
             profile,
             &JudgeInput {
-                text: masked.into(),
+                text: bio.into(),
                 ..Default::default()
             }
         );
-        if let Some(expected) = expected {
-            assert_eq!(masked, expected, "{bio}");
-        }
-        let observed = format!("{calls:?}").to_lowercase();
-        for private in [
-            bio,
-            "example_",
-            "example.org",
-            "hidden",
-            "Alice",
-            "fixture-only",
-            "382641",
-        ] {
-            assert!(
-                !observed.contains(&private.to_lowercase()),
-                "leaked {private} in {observed}"
-            );
-        }
         assert_evidence(&dir, 0, 0);
     }
 }
@@ -1320,7 +1278,7 @@ async fn a_silent_members_eligible_offer_requires_an_affirmative_profile_verdict
         let calls = judge.kicks.lock().unwrap();
         assert_eq!(calls.len(), 1);
         assert!(calls[0].1.is_bio);
-        assert_eq!(calls[0].0.text, "出售 api key 私讯 [Telegram contact]");
+        assert_eq!(calls[0].0.text, COPY);
         assert!(judge.messages.lock().unwrap().is_empty());
         assert_evidence(&dir, if refused { 0 } else { 2 }, 0);
     }
@@ -1346,7 +1304,7 @@ async fn replaying_a_successful_kick_later_does_not_resubmit_the_profile() {
 }
 
 #[tokio::test]
-async fn native_kick_checks_one_redacted_profile_and_unban_retracts_destination_and_status() {
+async fn native_kick_checks_one_full_profile_and_unban_retracts_destination_and_status() {
     let (f, judge, dir) = setup("enforce", &[]).await;
     f.api.wire.push_result(
         "getChat",
@@ -1368,7 +1326,7 @@ async fn native_kick_checks_one_redacted_profile_and_unban_retracts_destination_
     assert_eq!(
         *judge.profiles.lock().unwrap(),
         [JudgeInput {
-            text: "出售 api key 私讯 [Telegram contact]".into(),
+            text: "Example Person 出售 API key，請私訊 @Example_Seller".into(),
             ..Default::default()
         }]
     );

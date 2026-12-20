@@ -46,6 +46,14 @@ Everything is stored in the SQLite file at `DB_PATH`. Pruning runs at most every
 
 Unflagged revisions in SQLite keep only a digest, destinations, the score and a category list. capd keeps its own analytics for 30 days and anonymises them after 7 days (set by the bot). The decision AI receives message text only when it is enabled.
 
+When Gemini assesses a message, sale, attachment caption or teaching example, Google receives the full
+eligible text and available link targets, including URLs hidden behind text. Ordinary message checks
+can also send eligible inline-bot button URLs with their query parameters, which can contain signed
+access links. Manual teaching keeps these buttons local. Ordinary edit checks can
+include the available previous text. The bot does not reconstruct missing history or save additional
+raw text for these requests. The content itself may reveal personal information or credentials, even in
+shadow mode. See [Decision AI](decision-ai.md) for OpenAI's separate input limits.
+
 ### Removal history
 
 Groups using [automatic teaching](moderation.md#automatic-teaching-after-a-removal) also keep a **memory-only**
@@ -59,7 +67,7 @@ Replies to review cards identify members through saved bindings. The card text i
 
 After a qualifying removal, the bot may send individual posts to Google, including ordinary conversation.
 The post text, links and attachments can identify people. Only groups that enable bio assessment can
-add a redacted bio and fixed account signals. These cover commercial wording in the display name or
+add the full original bio and fixed account signals. These cover commercial wording in the display name or
 username, the presence of a username,
 Premium membership, an emoji status and a personal channel. The bot does not attach the actual name,
 username, account ID, surrounding conversation or previous revision as context.
@@ -84,20 +92,22 @@ review-only contribution capped at 0.979. Withdrawing that source removes these 
 
 ### Profile and media checks
 
-The shared profile denylist compares hashes locally. An optional Gemini join-time bio check sends selected phrases and
-contact placeholders. The bot can store a chat-keyed HMAC of the destination with its existing membership episode.
+The shared profile denylist compares hashes locally. An exact blacklist match requires no Gemini call.
+The bot can store a chat-keyed HMAC of the destination with its existing membership episode.
 
-After a qualifying removal in an opted-in group, the bot summarizes every nonblank bio it retrieves.
-The summary contains only terms from a fixed vocabulary, such as `API`, `中轉` (relay) and `VIP`, and
-destination types such as Telegram contacts, private invites and external links. The bot uses
-`[sensitive content omitted]` when it detects sensitive content and `[no recognized content]` when it
-finds no usable information. The original bio and its full destinations stay
-local. This applies both to the bio's own assessment and to the summary attached to a post assessment.
-A separately assessed post or caption may include its own original links.
+**Google receives the entire original bio, including links, contact details and any sensitive information
+in the text**, whenever Gemini assesses a bio. At join time, the bot checks eligibility locally and
+blocks transmission if it detects suspected credentials. The changed-destination check for a manual
+blacklist template also requires both `LLM_BIO_CHAT_IDS` and `LLM_BAN_CHAT_IDS` with Assist and Enforce.
+See [Decision AI](decision-ai.md).
+
+After a qualifying removal in an opted-in group, the bot sends each available nonblank bio for a
+separate assessment and may include it in full with each eligible post. Local filters can prevent
+the bot from learning a bio after assessment. They do not redact the request.
 
 Host [maintenance](moderation.md#host-maintenance-and-manual-nominations) takes sensitive inputs through
 standard input. Keep them out of command arguments and logs. A profile recheck requires the supplied
-bio to match the stored HMAC from the confirmed removal and sends only the de-identified assessment
+bio to match the stored HMAC from the confirmed removal and sends the complete supplied bio
 to Gemini. The separate `profile_teach` operation verifies the current ban with Telegram and uses only an
 unexpired cached verdict. It sends no new request to Gemini. Sweep cards send member names, numeric IDs
 and profile links to the private review group.

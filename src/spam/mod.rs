@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::Authored;
 
-pub(crate) use destinations::{contact_link, contact_text};
+pub(crate) use destinations::{contact_link, contact_text, is_button_destination};
 pub(crate) use lexicon::seller_context;
 pub(crate) use scoring::{body_edit_text_allowed, excluded_offer, explicit_offer};
 

@@ -122,10 +122,12 @@ pub async fn maintain() -> Result<(), Error> {
             let registry = db
                 .registry_snapshot(chat, &prepared, moderation::allowlist(None, ""), now, None)
                 .await?;
-            let sample = teaching::bio_copy_match(&db, &settings, chat, &prepared.original, &registry, now).await;
+            let sample = teaching::bio_copy_match(&db, &settings, chat, &prepared.original, &registry, now)
+                .await
+                .map(|hit| hit.id);
             let context = review.context(sample.is_some());
             let input = JudgeInput {
-                text: spam::profile_offer::redact_kick_bio(&prepared),
+                text: prepared.original,
                 ..Default::default()
             };
             let http = http_builder()

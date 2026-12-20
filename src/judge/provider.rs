@@ -102,7 +102,13 @@ pub trait Provider: Send + Sync + 'static {
         None
     }
 
-    /// Prepare a lazy call for a redacted profile (None) or inline media. No cache scope
+    /// Only the current full bio may be sent for a manually blocked template
+    /// with a changed destination. Never reuse the ordinary profile prompt.
+    fn call_rotated_profile<'a>(&'a self, _bio: &'a str) -> Option<BoxFuture<'a, Result<Answer, Failure>>> {
+        None
+    }
+
+    /// Prepare a lazy call for a complete profile bio (None) or inline media. No cache scope
     /// crosses this boundary. Unsupported inputs must be rejected before reserving a call.
     fn call_supplement<'a>(
         &'a self,

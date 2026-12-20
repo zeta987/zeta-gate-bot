@@ -37,7 +37,7 @@ English · [正體中文](zh-TW/overview.md) · [README](../README.md)
 
 **Optional decision AI**
 
-- OpenAI or Gemini can review borderline newcomer posts. Gemini can also assess profile phrases and attachments in groups you enable. A model verdict alone cannot ban a member. See [Decision AI](decision-ai.md) for controls and evidence requirements.
+- OpenAI or Gemini can review borderline newcomer posts. Gemini can also assess full bios and attachments in groups you enable. A model verdict alone cannot ban a member. See [Decision AI](decision-ai.md) for controls and evidence requirements.
 
 **Attack lab**
 

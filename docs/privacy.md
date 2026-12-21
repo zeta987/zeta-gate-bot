@@ -37,7 +37,8 @@ Everything is stored in the SQLite file at `DB_PATH`. Pruning runs at most every
 | Members: observed join time, username, display name, first seen, clean-message count, approved flag | **Not pruned** (needed for tenure and `@username` lookup) |
 | Bans made through the bot (name, username, time, actor, rule ID for join-rule bans and an optional random `unban_stamp` identifying this ban). A replacement ban gets a new stamp. Migration leaves older records unstamped. | Until unbanned |
 | Chat ids and titles | **Not pruned** |
-| [Manual examples](moderation.md#manual-examples) (`teaching_samples`): sample ID, scope digest, mode, format, keyed fingerprints, optional score, command message ID and creation time. No original text, URLs or attachments. | Survive restarts until removed from that scope. |
+| [Manual examples](moderation.md#manual-examples) (`teaching_samples`): sample ID, scope digest, mode, format, keyed fingerprints, optional score, command message ID and creation time. | Survive restarts until removed from that scope. |
+| [Teaching originals](#teaching-originals) in the same SQLite database include readable text, bios, captions and URLs. | Manual copies follow their sample. Automatic copies follow each individual source. Neither has a fixed expiry. |
 | Replay protection (`teaching_commands`) stores review group ID, command message ID and an optional sample reference. | Removal clears the reference. The two IDs remain so replaying an old command cannot restore the sample. |
 | Manual duplicate counts (`teaching_duplicates`) store a scope, an existing material fingerprint and the count. | Removing the final use of a material clears its count. No historical message content is needed. |
 | [Member sweeps](pattern-learner.md#member-sweep) and A/B nominations store source and review chats, operator, card binding, member IDs and names, membership history references, evidence or nomination labels, selections, attempts and outcomes. Each entry’s optional `action` records a temporary removal (`kick`) or permanent ban (`ban`). Older results may lack this field. | Newly bound pending cards have no fixed expiry. Closed batches are eligible for cleanup 30 days after closure. Unbound batches expire after 15 minutes. Older bound cards retain their original expiry. |
@@ -50,9 +51,31 @@ When Gemini assesses a message, sale, attachment caption or teaching example, Go
 eligible text and available link targets, including URLs hidden behind text. Ordinary message checks
 can also send eligible inline-bot button URLs with their query parameters, which can contain signed
 access links. Manual teaching keeps these buttons local. Ordinary edit checks can
-include the available previous text. The bot does not reconstruct missing history or save additional
-raw text for these requests. The content itself may reveal personal information or credentials, even in
+include the available previous text. The bot cannot reconstruct missing history.
+The content itself may reveal personal information or credentials, even in
 shadow mode. See [Decision AI](decision-ai.md) for OpenAI's separate input limits.
+
+### Teaching originals
+
+**Successful manual submissions and accepted automatic examples save readable originals by default.**
+These can include the selected text, bio, media caption, handles and URLs, including hidden links and
+sensitive query parameters. The bot does not retain attachment files with the example. Clearing a
+Telegram message does not delete its saved copy. Protect the database and its backups. Older backups
+may still contain withdrawn material.
+
+- Removing a manual sample deletes its copy in `teaching_manual_originals(sample_id)`.
+- Each automatic source has its own copy in `teaching_auto_originals(sample_id, account)`. When a source
+  becomes invalid or an unban withdraws its evidence, its copy is deleted independently of other sources.
+
+`/teachall list [page] [keyword]` searches locally without calling a model or changing how fingerprints
+match for moderation. It accepts text fragments, URLs and handles. The list omits the body. A view link
+opens a private chat where the bot checks the current review group owner and the same sharing pool again
+before sending the saved original. The search command itself is visible in the review group.
+
+Older examples with fingerprints alone can still match a complete text or destination, but partial
+searches may miss them. There is no automatic backfill. A valid resubmission can fill a missing original.
+The [host maintenance tool](moderation.md#host-maintenance-and-manual-nominations) offers a read-only
+`originals` inventory and requires explicit application to backfill available material.
 
 ### Removal history
 
@@ -85,7 +108,7 @@ until withdrawn. The latest event time prevents replay. Temporary
 keyed withdrawal markers prevent pending jobs from restoring a sample removed by the owner.
 
 Short text templates use keyed fingerprints of normalized wording and the positions and types of visible
-destinations. Historical backfill verifies the supplied original locally. It stores only the fingerprint,
+destinations. The separate `templates` backfill verifies supplied text locally. It stores only the template fingerprint,
 including an inactive marker for ineligible wording. For template-dependent sources, `copy_anchor` identifies
 the supporting owner example, `copy_score` keeps the original Gemini verdict, and `score` holds the
 review-only contribution capped at 0.979. Withdrawing that source removes these values.

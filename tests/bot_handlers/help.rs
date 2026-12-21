@@ -46,11 +46,12 @@ async fn dedicated_review_group_gets_one_rich_reply_in_topic_and_deletes_it_afte
     assert_eq!(sent["message_thread_id"], 90);
     assert_eq!(sent["reply_parameters"]["message_id"], command["message_id"]);
     for expected in [
-        "/teachall list",
-        "/teachall remove",
+        "/teachall 素材",
+        "/teachall list [頁碼] [關鍵字]",
+        "私訊查看",
+        "附件只存指紋",
+        "/teachall remove 編號",
         "/teachstatus emoji",
-        "/blacklist list",
-        "/teach remove",
         "/raid status",
         "/unban",
         "/sweepstatus",
@@ -58,7 +59,24 @@ async fn dedicated_review_group_gets_one_rich_reply_in_topic_and_deletes_it_afte
     ] {
         assert!(text.contains(expected), "{expected}");
     }
-    for hidden in ["/digest", "/learned", "踢人後自動學習", "-100111", "-100222", "-100999"] {
+    for legacy in ["/teach", "/blacklist", "/black"] {
+        assert!(
+            !text
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '/'))
+                .any(|word| word == legacy),
+            "{legacy}"
+        );
+    }
+    for hidden in [
+        "/teachall remove blacklist",
+        "/teachall remove teach",
+        "/digest",
+        "/learned",
+        "踢人後自動學習",
+        "-100111",
+        "-100222",
+        "-100999",
+    ] {
         assert!(!text.contains(hidden), "{hidden}");
     }
     tokio::task::yield_now().await;

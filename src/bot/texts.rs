@@ -6,7 +6,7 @@ use crate::db::moderation::Case;
 use crate::locale::Locale;
 use crate::model::Authored;
 use crate::spam::Tenure;
-use crate::teaching::{Format, Mode, Sample, Scope};
+use crate::teaching::{Format, Original, Signature};
 
 pub(crate) use super::card_identity::CardIdentity;
 use super::card_identity::{clean_name, group_url};
@@ -222,7 +222,7 @@ pub(super) const RAID_OFF: &str = "✅ 已關閉突襲模式。";
 pub(super) const RAID_ALREADY_OFF: &str = "突襲模式本來就沒有開啟。";
 pub(super) const RAID_INACTIVE: &str = "突襲模式未開啟。";
 pub(super) const RAID_NONE: &str = "目前沒有群組在突襲模式。";
-pub(super) const RAID_USAGE: &str = "用法：/raid on、/raid off 或 /raid status（管理員聊天室需加上群組 ID）。";
+pub(super) const RAID_USAGE: &str = "請用本人帳號輸入 /raid status 查詢。在來源群用 /raid on 或 /raid off，從審核群操作時請在 on 或 off 後加上群組 ID。";
 
 pub(super) fn raid_status(raid: &crate::db::Raid, now: i64, admin_chat: bool) -> String {
     let mode = if raid.manual { "手動" } else { "自動" };
@@ -777,7 +777,7 @@ pub(super) fn admin_help(review_group: bool, teaching: bool, learner: bool, auto
     let mut text = String::from("**管理指令**\n\n| 指令 | 用途 |\n| --- | --- |");
     if review_group && teaching {
         text.push_str(
-            "\n| `/teachall` | 群主回覆廣告，教學＋加黑 |\n\
+            "\n| `/teachall` | 群主回覆素材，自動辨識並加入黑名單與教學清單 |\n\
              | `/teachall list` | 群主查合併清單 |",
         );
     }
@@ -812,16 +812,12 @@ pub(super) fn admin_help(review_group: bool, teaching: bool, learner: bool, auto
         text.push_str(
             "\n\n<details><summary>共用清單 · 限審核群群主</summary>\n\n\
              | 指令 | 用途 |\n| --- | --- |\n\
-             | `/teachall 文案或網址` | 同時加入兩份清單 |\n\
-             | `/teachall list 頁碼` | 每頁 8 筆，同素材合併 |\n\
-             | `/teachall remove 合併編號` | 撤回兩種用途 |\n\
-             | `/blacklist` | 回覆素材，只在本機比對 |\n\
-             | `/blacklist list` | 查看黑名單 |\n\
-             | `/blacklist remove 編號` | 撤回黑名單項目 |\n\
-             | `/teach` | 回覆素材，加入教學清單 |\n\
-             | `/teach list` | 查看樣本與分數 |\n\
-             | `/teach remove 編號` | 撤回教學樣本 |\n\n\
-             指令可放在媒體說明開頭。啟用 Gemini 時，素材送交 Google，已有手動評分則沿用。黑名單無分數也生效，撤回後仍須另行解封。\n\n\
+             | `/teachall 素材` | 自動辨識網址、帳號、簡介或廣告文案 |\n\
+             | `/teachall list [頁碼] [關鍵字]` | 搜尋共用素材，每頁 8 筆，點「私訊查看」讀取原文 |\n\
+             | `/teachall remove 編號` | 撤回整份素材 |\n\n\
+             也可回覆素材或把指令放在媒體說明開頭。整段文案會比對全文，內含網址不會單獨加入黑名單。要單獨封鎖網址或帳號，請分開提交。\n\n\
+             手動與自動收錄的文字、網址、簡介和媒體說明會保留到撤回。附件只存指紋，不保存檔案。僅限現任審核群群主私訊查看原文。\n\n\
+             不用決策 API 也能在本機比對。啟用 Gemini 時，素材送交 Google，已有手動評分則沿用。撤回後仍須另行解封。\n\n\
              </details>\n\n\
              <details><summary>表情狀態 · 限審核群群主</summary>\n\n\
              | 指令 | 用途 |\n| --- | --- |\n\
@@ -836,7 +832,7 @@ pub(super) fn admin_help(review_group: bool, teaching: bool, learner: bool, auto
         text.push_str(
             "\n\n<details><summary>審核群管理員指令</summary>\n\n\
              | 指令 | 用途 |\n| --- | --- |\n\
-             | `/raid status` | 查看突襲模式 |\n\
+             | `/raid status` | 用本人帳號查看所有突襲中的群組 |\n\
              | `/raid on 群組ID` | 開啟，須手動關閉 |\n\
              | `/raid off 群組ID` | 關閉突襲 |\n\
              | `/unban 群組ID 使用者ID` | 跨群解封，限審核群群主 |\n\
@@ -859,7 +855,7 @@ pub(super) fn admin_help(review_group: bool, teaching: bool, learner: bool, auto
             "\n\n<details><summary>踢人後自動學習 · 僅限已啟用的群組</summary>\n\n\
              具名管理員用 Telegram 或 `/kick` 踢人後，Gemini 優先判讀回覆目標，再看近 48 小時可取得的發言。啟用簡介判讀時，會參考帳號特徵，簡介遮蔽後另評。\n\n\
              | 條件 | 收錄方式 |\n| --- | --- |\n\
-             | 達 98% 及刪文門檻 | 本機證據充分才列入兩份清單 |\n\
+             | 達 98% 及刪文門檻 | 本機證據充分才加入黑名單與教學清單 |\n\
              | 達 85% | 明確推銷並導流 |\n\
              | 達 60% | 相似度達 90% 且導流相同 |\n\
              | 達 60% 且換網址 | 群主文案模板完全相同、有商業證據，只進教學清單 |\n\n\
@@ -956,7 +952,7 @@ fn admin_help_fits_one_message_and_lists_only_available_features() {
         let auto_teaching = flags & 8 != 0;
         let text = admin_help(review_group, teaching, learner, auto_teaching);
         assert_help_markdown(&text);
-        for command in ["/teachall", "/teachstatus", "/blacklist", "Google"] {
+        for command in ["/teachall", "/teachstatus", "Google"] {
             assert_eq!(
                 text.contains(command),
                 review_group && teaching,
@@ -984,9 +980,7 @@ fn admin_help_fits_one_message_and_lists_only_available_features() {
     }
     for command in [
         "/teachall list",
-        "/teachall remove",
-        "/blacklist remove",
-        "/teach list",
+        "/teachall remove 編號",
         "/teachstatus emoji",
         "/teachstatus remove",
         "/digest",
@@ -999,6 +993,12 @@ fn admin_help_fits_one_message_and_lists_only_available_features() {
         "/help",
     ] {
         assert!(all.contains(command), "{command}");
+    }
+    for help in [all.as_str(), TEACH_ALL_HELP] {
+        for word in help.split(|c: char| !(c == '/' || c.is_ascii_alphanumeric())) {
+            assert!(!matches!(word, "/teach" | "/blacklist" | "/black"), "{word}");
+        }
+        assert!(!help.contains("remove blacklist") && !help.contains("remove teach"));
     }
     let basic = admin_help(true, false, false, false);
     assert!(!basic.contains("/teach") && !basic.contains("/digest") && !basic.contains("Gemini"));
@@ -1058,10 +1058,10 @@ pub(super) const MOD_DELETE: &str = "🗑 只刪除";
 pub(super) const MOD_MUTE: &str = "🔇 禁言 1 天";
 pub(super) const MOD_UNDO: &str = "🔓 誤判解封";
 
-pub(crate) const COMMAND_BLACKLIST: &str = "新增共用黑名單，精確命中時直接處分";
-pub(crate) const COMMAND_TEACH: &str = "交給 Gemini 分析一則樣本，供各群比對";
-pub(crate) const COMMAND_TEACHALL: &str = "同時加入共用黑名單與教學樣本";
+pub(crate) const COMMAND_SWEEP: &str = "選擇群組，巡查已記錄的成員並查看審核卡";
+pub(crate) const COMMAND_TEACHALL: &str = "自動辨識網址、帳號、簡介或文案，加入共用黑名單與教學清單";
 pub(crate) const COMMAND_TEACHSTATUS: &str = "管理共用表情符號狀態規則，單靠表情命中只會送審";
+pub(super) const TEACHING_MIGRATED: &str = "已整合到 <code>/teachall</code>。新指令會同時加入黑名單與教學清單，啟用 Gemini 評分時會把素材送交 Google。本次未處理，請確認後重新送出。";
 pub(super) const TEACHING_DENIED: &str = "限私密審核群的現任群主以本人帳號操作。無法核對身分時不會加入樣本。";
 pub(super) const TEACHING_SCOPE: &str = "尚未指定唯一的共用群組清單，無法管理樣本。";
 pub(super) const TEACHING_INVALID: &str =
@@ -1073,16 +1073,21 @@ pub(super) const TEACHING_CHANGED: &str = "原本的黑名單或教學樣本已�
 pub(super) const TEACHING_QUOTE: &str =
     "這則回覆只引用了部分內容，沒有加入樣本。請把要提交的段落直接貼在指令後面，或回覆整則訊息。";
 pub(super) const TEACHING_FAILED: &str = "無法確認樣本狀態，請稍後查看清單。";
+pub(super) const TEACHING_ORIGINAL_UNAVAILABLE: &str = "無法查看原文。素材可能已撤回、編號已變更，或僅保留指紋。";
 pub(super) const TEACHING_BUSY: &str = "指令過於頻繁，請稍後再試。";
 pub(super) const TEACHING_WITHDRAWN: &str = "無法確認這筆共用樣本仍有效，本次沒有自動處分。";
 pub(super) const TEACH_ALL_HELP: &str = "<b>同時加入共用黑名單與教學樣本</b>\n\
-    傳送 <code>/teachall 廣告文案或網址</code>，或用 <code>/teachall</code> 回覆整則素材、放在媒體說明開頭。\n\
-    啟用 Gemini 評分時，會把選定的素材送交 Google。即使沒有評分，黑名單仍可封鎖精確命中的廣告。只想在本機比對請用 <code>/blacklist</code>。\n\
-    每次一則。附件上限 8 MiB，影音最長 120 秒。提交時不處分任何人。\n\
-    同一素材已有手動評分時會沿用，缺少的用途會補上。\n\n\
-    <code>/teachall list</code> 查看合併清單，每頁 8 筆，可在後面加頁碼。\n\
-    <code>/teachall remove 合併編號</code> 一次撤回這份素材的兩種用途，已封鎖的帳號仍需另行解封。\n\
-    也能用 <code>/blacklist list</code> 和 <code>/teach list</code> 分開查詢，依各自編號單獨移除。";
+    傳送 <code>/teachall 素材</code>，自動辨識網址、帳號、簡介或廣告文案。也可用 <code>/teachall</code> 回覆整則素材，或放在媒體說明開頭。\n\
+    每次一則。附件上限 8 MiB，影音最長 120 秒。提交時不處分任何人。\n\n\
+    不需要決策 API 也能保存特徵並在本機比對。黑名單精確命中的廣告貼文可刪文並永久封鎖。\n\
+    • 單獨提交網址或帳號，可比對貼文和入群簡介裡的該網址或帳號。\n\
+    • 整段文案含聯絡方式時，可比對貼文與入群簡介全文，不會把其中的網址或帳號單獨加入黑名單。\n\
+    • 無連結的文字用於比對貼文。若辨識為廣告文案，入群簡介全文精確相符時只送管理員審核。\n\n\
+    啟用 Gemini 評分時，會把選定的素材送交 Google。已有手動評分時會沿用，缺少的用途會補上。\n\n\
+    <code>/teachall list [頁碼] [關鍵字]</code> 搜尋共用清單，每頁 8 筆。只輸入關鍵字會從第 1 頁開始。搜尋純數字時請先填頁碼，例如 <code>/teachall list 1 123</code>。\n\
+    點「私訊查看」可由現任審核群群主讀取原文。手動與自動收錄的文字、網址、簡介和媒體說明會保留到撤回。附件只存指紋，不保存檔案。舊素材可能僅有指紋，原指令連結也可能失效。\n\
+    <code>/teachall remove 編號</code> 撤回整份素材。\n\
+    已封鎖的帳號仍需另行解封。";
 pub(super) const TEACH_STATUS_HELP: &str = "<b>共用表情符號狀態規則</b>\n\
     • 查詢帳號目前的狀態並加入規則 <code>/teachstatus 使用者ID</code>\n\
     • 直接指定狀態 <code>/teachstatus emoji 自訂表情符號ID</code>\n\
@@ -1151,56 +1156,69 @@ pub(super) fn status_list(
 
 fn sample_type(format: Format) -> &'static str {
     match format {
-        Format::Text => "文案",
-        Format::Destination => "連結或帳號",
+        Format::Text => "文字",
+        Format::Destination => "單一網址／帳號",
         Format::Image => "圖片",
         Format::Video => "影片",
         Format::Audio => "語音或音訊",
     }
 }
 
-fn teaching_label(mode: Mode) -> &'static str {
-    match mode {
-        Mode::Blacklist => "共用黑名單",
-        Mode::Teach => "共用教學樣本",
-    }
+pub(super) struct TeachingMaterial {
+    label: &'static str,
+    blacklist_note: &'static str,
 }
 
-pub(super) fn teaching_help(mode: Mode) -> String {
-    let cmd = mode.as_str();
-    let policy = match mode {
-        Mode::Blacklist => {
-            "只在本機比對。精確命中的廣告會刪文並永久封鎖。若要攔截簡介裡的網址或帳號，請單獨提交該目的地。"
-        }
-        Mode::Teach => "只把選定的這則素材送 Google 分析。完整重複且 Gemini 判定為明確廣告才可能自動封鎖。",
+pub(super) fn teaching_material(signature: &Signature) -> TeachingMaterial {
+    let (label, blacklist_note) = match signature.format {
+        Format::Destination => (
+            sample_type(Format::Destination),
+            "貼文和入群簡介都會比對這個網址或帳號。",
+        ),
+        Format::Text if signature.has_links() => (
+            "完整文案（含聯絡方式/目的地）",
+            "貼文和入群簡介會比對全文，不會把文案裡的網址或帳號單獨加入黑名單。",
+        ),
+        Format::Text if signature.plain_bio_review() => (
+            "無連結廣告文案",
+            "無連結的簡介全文精確相符時，送管理員審核，不會因此自動封鎖。",
+        ),
+        Format::Text => (sample_type(Format::Text), "這段文字只比對貼文。"),
+        media => (sample_type(media), ""),
     };
-    format!(
-        "<b>{}</b>\n{policy}\n相似樣本送審。提交時不處分任何人。\n\n\
-         • 傳送 <code>/{cmd} 廣告文案或網址</code>\n\
-         • 在圖片、影片或語音的說明開頭加 <code>/{cmd}</code>，或回覆該則素材並傳送 <code>/{cmd}</code>\n\
-         • 查看清單 <code>/{cmd} list</code>\n\
-         • 依編號移除 <code>/{cmd} remove 12</code>\n\n\
-         每次一則。附件上限 8 MiB，影音最長 120 秒。\n\
-         同時加入兩份清單請看 <code>/teachall help</code>。管理表情符號狀態請看 <code>/teachstatus help</code>。",
-        teaching_label(mode)
-    )
+    TeachingMaterial { label, blacklist_note }
 }
 
-fn teaching_assessment(score: Option<f32>, reused: bool) -> String {
-    match score {
-        Some(value) if reused => format!("沿用 Gemini 分數 {value:.4}，未重新送評。"),
-        Some(value) => format!("Gemini 樣本分數 {value:.4}。"),
-        None => "Gemini 未提供有效分數，已保留本機特徵。".to_owned(),
+fn teaching_assessment(score: Option<f32>, requested: bool) -> String {
+    match (score, requested) {
+        (Some(value), false) => format!("沿用 Gemini 分數 {value:.4}，未重新送評。"),
+        (Some(value), true) => format!("Gemini 樣本分數 {value:.4}。"),
+        (None, false) => "未啟用 Gemini 評分，已保留本機特徵。".to_owned(),
+        (None, true) => "Gemini 未提供有效分數，已保留本機特徵。".to_owned(),
     }
+}
+
+#[test]
+fn teaching_assessment_distinguishes_local_saves_from_unscored_requests() {
+    assert_eq!(teaching_assessment(None, false), "未啟用 Gemini 評分，已保留本機特徵。");
+    assert_eq!(
+        teaching_assessment(None, true),
+        "Gemini 未提供有效分數，已保留本機特徵。"
+    );
+    assert_eq!(
+        teaching_assessment(Some(0.0), false),
+        "沿用 Gemini 分數 0.0000，未重新送評。"
+    );
+    assert_eq!(teaching_assessment(Some(0.5), true), "Gemini 樣本分數 0.5000。");
 }
 
 pub(super) fn teaching_pair_saved(
     (blacklist_id, blacklist_added): (i64, bool),
     (teach_id, teach_added): (i64, bool),
-    format: Format,
+    material: TeachingMaterial,
     score: Option<f32>,
     groups: usize,
-    reused: bool,
+    requested: bool,
 ) -> String {
     let id = blacklist_id.max(teach_id);
     let state = match (blacklist_added, teach_added) {
@@ -1210,31 +1228,30 @@ pub(super) fn teaching_pair_saved(
         (false, false) => "兩種用途都已在清單中，未重複新增",
     };
     let mut text = format!(
-        "<b>合併編號 #{id}</b> · {} · {groups} 群共用\n{state}。\n\
-         黑名單 #{blacklist_id}　教學樣本 #{teach_id}\n{}\n\
-         黑名單獨立生效，精確命中的廣告可刪文並永久封鎖，相似內容送審。",
-        sample_type(format),
-        teaching_assessment(score, reused)
+        "<b>合併編號 #{id}</b> · {} · {groups} 群共用\n{state}。\n{}\n\
+         黑名單獨立生效，精確命中的廣告貼文可刪文並永久封鎖，相似內容送審。",
+        material.label,
+        teaching_assessment(score, requested)
     );
-    if format == Format::Destination {
-        text.push_str("入群簡介也會比對。");
-    }
-    let _ = write!(
-        text,
-        "\n\n一併撤回 <code>/teachall remove {id}</code>\n\
-        單獨移除 <code>/blacklist remove {blacklist_id}</code> 或 <code>/teach remove {teach_id}</code>"
-    );
+    text.push_str(material.blacklist_note);
+    let _ = write!(text, "\n\n撤回整份素材 <code>/teachall remove {id}</code>");
     text
 }
 
 pub(super) fn teaching_pair_list(
     admin: i64,
+    bot_username: &str,
     total: usize,
     items: &[crate::db::TeachingListItem],
     page: usize,
+    searching: bool,
 ) -> String {
     if total == 0 {
-        return "共用清單目前沒有素材。".to_owned();
+        return if searching {
+            "查無符合的原文。僅有指紋的素材可能無法用關鍵字找到，請用 <code>/teachall list</code> 查看清單。".to_owned()
+        } else {
+            "共用清單目前沒有素材。".to_owned()
+        };
     }
     let pages = total.div_ceil(8);
     if page == 0 || page > pages {
@@ -1242,7 +1259,7 @@ pub(super) fn teaching_pair_list(
     }
     let mut text = format!("<b>共用素材合併清單</b> · {total} 筆 · 第 {page}/{pages} 頁");
     let source = |command: Option<i64>| match command {
-        None => "自動".to_owned(),
+        None => "踢出後自動收錄".to_owned(),
         Some(id) => match group_url(admin, None, Some(id)) {
             Some(url) if url.starts_with("https://t.me/c/") => format!("<a href=\"{url}\">手動原指令</a>"),
             _ => "手動".to_owned(),
@@ -1250,11 +1267,20 @@ pub(super) fn teaching_pair_list(
     };
     for item in items {
         let _ = write!(text, "\n\n<b>#{}　{}</b>", item.id, sample_type(item.format));
-        if let Some(id) = item.blacklist_id {
-            let _ = write!(text, "\n黑名單 #{id} · {}", source(item.blacklist_command));
+        if !item.has_original {
+            text.push_str(" · 僅指紋");
+        } else if super::targets::valid_public_handle(bot_username) {
+            let _ = write!(
+                text,
+                " · <a href=\"https://t.me/{bot_username}?start=material_{}\">私訊查看</a>",
+                item.id
+            );
         }
-        if let Some(id) = item.teach_id {
-            let _ = write!(text, "\n教學 #{id} · {}", source(item.teach_command));
+        if item.blacklist_id.is_some() {
+            let _ = write!(text, "\n黑名單 · {}", source(item.blacklist_command));
+        }
+        if item.teach_id.is_some() {
+            let _ = write!(text, "\n教學 · {}", source(item.teach_command));
             if let Some(score) = item.score {
                 let _ = write!(text, " · Gemini {score:.4}");
             } else {
@@ -1280,10 +1306,59 @@ pub(super) fn teaching_pair_list(
     }
     text.push_str("\n\n自動來源依群組與帳號分開計算。手動重複次數從新版開始統計。");
     if page < pages {
-        let _ = write!(text, "\n下一頁 <code>/teachall list {}</code>", page + 1);
+        let suffix = if searching { " 關鍵字" } else { "" };
+        let _ = write!(text, "\n下一頁 <code>/teachall list {}{suffix}</code>", page + 1);
     }
-    text.push_str("\n一併撤回 <code>/teachall remove 合併編號</code>，先前的封鎖需另行解除。");
+    text.push_str("\n撤回整份素材 <code>/teachall remove 編號</code>，先前的封鎖需另行解除。");
     text
+}
+
+// Telegram plain text, with link previews disabled by send_plain_message.
+pub(super) fn teaching_original_parts(id: i64, original: &Original) -> Vec<String> {
+    let label = match original.kind.as_str() {
+        "destination" => "網址／帳號",
+        "bio" => "簡介",
+        "caption" => "媒體說明",
+        _ => "文字",
+    };
+    let mut part = format!("共用素材 #{id} · {label}\n\n");
+    let mut units = part.encode_utf16().count();
+    let mut parts = Vec::new();
+    let urls = if original.urls.is_empty() {
+        String::new()
+    } else {
+        format!("\n\n相關網址或帳號\n{}", original.urls.join("\n"))
+    };
+    for ch in original.body.chars().chain(urls.chars()) {
+        if units + ch.len_utf16() > 4096 {
+            parts.push(part);
+            part = format!("共用素材 #{id} · {label}（續）\n\n");
+            units = part.encode_utf16().count();
+        }
+        part.push(ch);
+        units += ch.len_utf16();
+    }
+    parts.push(part);
+    parts
+}
+
+#[test]
+fn private_material_splits_on_utf16_boundaries_without_interpreting_markup() {
+    let original = Original {
+        kind: "bio".into(),
+        body: format!("<b>Example</b> {}", "🌿".repeat(4096)),
+        urls: vec!["https://example.org/?a=1&b=2".into()],
+    };
+    let pages = teaching_original_parts(42, &original);
+    assert!(pages.len() > 1 && pages.iter().all(|s| s.encode_utf16().count() <= 4096));
+    let content = pages
+        .iter()
+        .map(|s| s.split_once("\n\n").unwrap().1)
+        .collect::<String>();
+    assert_eq!(
+        content,
+        format!("{}\n\n相關網址或帳號\n{}", original.body, original.urls[0])
+    );
 }
 
 #[test]
@@ -1301,10 +1376,19 @@ fn combined_teaching_page_has_bounded_original_links_and_direct_variants() {
             variants: usize::MAX,
             variant_ids: vec![i64::MAX - 2, i64::MAX - 3, i64::MAX - 4],
             duplicates: usize::MAX,
+            has_original: true,
         })
         .collect();
-    let page = teaching_pair_list(-1001234567890, usize::MAX, &items, 1);
+    let bot = "a".repeat(32);
+    let page = teaching_pair_list(-1001234567890, &bot, usize::MAX, &items, 1, true);
     assert!(page.encode_utf16().count() <= 4096);
+    assert!(!page.contains("黑名單 #") && !page.contains("教學 #"));
+    assert_eq!(page.matches("/teachall remove ").count(), 1);
+    assert_eq!(page.matches("私訊查看").count(), 8);
+    assert!(page.contains(&format!("https://t.me/{bot}?start=material_{}", i64::MAX)));
+    assert!(page.contains("/teachall list 2 關鍵字"));
+    let no_link = teaching_pair_list(-1001234567890, "", usize::MAX, &items, 1, false);
+    assert!(!no_link.contains("?start=material_") && no_link.contains("手動原指令"));
     assert!(page.contains(&format!(
         "<a href=\"https://t.me/c/1234567890/{}\">手動原指令</a>",
         i64::MAX
@@ -1323,91 +1407,6 @@ pub(super) fn teaching_pair_removed(id: i64, removed: bool) -> String {
         format!("已撤回合併編號 #{id}。各群不再用這份素材比對黑名單或教學樣本。先前的封鎖需另行解除。")
     } else {
         format!("找不到合併編號 #{id}，請用 <code>/teachall list</code> 查看目前的編號。")
-    }
-}
-
-pub(super) fn teaching_saved(
-    mode: Mode,
-    (id, inserted): (i64, bool),
-    format: Format,
-    score: Option<f32>,
-    groups: usize,
-    strong: bool,
-    reused: bool,
-) -> String {
-    let state = if inserted { "已加入" } else { "已在清單中" };
-    let mut text = format!(
-        "<b>{} #{id}</b>　{state}\n{} · {groups} 群共用\n",
-        teaching_label(mode),
-        sample_type(format)
-    );
-    match mode {
-        Mode::Blacklist => {
-            text.push_str("精確命中的廣告會刪文並永久封鎖。");
-            if format == Format::Destination {
-                text.push_str("入群簡介也會比對。");
-            }
-        }
-        Mode::Teach => {
-            text.push_str(&teaching_assessment(score, reused));
-            text.push_str(if strong {
-                "完整重複的廣告會刪文並永久封鎖。"
-            } else {
-                "這筆樣本只用於送審。"
-            });
-        }
-    }
-    let _ = write!(text, "相似內容送審。\n移除 <code>/{} remove {id}</code>", mode.as_str());
-    text
-}
-
-pub(super) fn teaching_list(mode: Mode, scope: &Scope, samples: &[Sample], page: usize, now: i64) -> String {
-    const PAGE: usize = 8;
-    let filtered = || samples.iter().filter(|s| s.mode == mode);
-    let count = filtered().count();
-    let label = teaching_label(mode);
-    if count == 0 {
-        return format!("{label}目前沒有樣本。");
-    }
-    let pages = count.div_ceil(PAGE);
-    if page == 0 || page > pages {
-        return format!("{label}共有 {pages} 頁，請輸入有效頁碼。");
-    }
-    let mut text = format!("<b>{label}</b> · {count} 筆 · 第 {page}/{pages} 頁");
-    for sample in filtered().skip((page - 1) * PAGE).take(PAGE) {
-        let _ = write!(text, "\n#{}　{}", sample.id, sample_type(sample.signature.format));
-        match now.saturating_sub(sample.created_at).max(0) / 86_400 {
-            0 => text.push_str(" · 24 小時內"),
-            days => {
-                let _ = write!(text, " · {days} 天前");
-            }
-        }
-        if mode == Mode::Teach {
-            if let Some(p) = sample.score {
-                let _ = write!(text, " · Gemini {p:.4}");
-            } else {
-                text.push_str(" · 未評分");
-            }
-        }
-        if sample.command_id == 0 {
-            text.push_str(" · 踢出後自動收錄");
-        } else if let Some(url) = group_url(scope.admin, None, Some(sample.command_id)) {
-            let _ = write!(text, " · <a href=\"{url}\">原指令</a>");
-        }
-    }
-    if page < pages {
-        let _ = write!(text, "\n\n下一頁 <code>/{} list {}</code>", mode.as_str(), page + 1);
-    }
-    let _ = write!(text, "\n移除 <code>/{} remove 編號</code>", mode.as_str());
-    text
-}
-
-pub(super) fn teaching_removed(mode: Mode, id: i64, removed: bool) -> String {
-    let label = teaching_label(mode);
-    if removed {
-        format!("已從{label}移除 #{id}，各群停止使用這筆樣本。先前的封鎖需另行解除。")
-    } else {
-        format!("{label}中找不到 #{id}，未變更其他樣本。")
     }
 }
 
@@ -1651,8 +1650,15 @@ pub(crate) enum ProfileSignal {
     Sale,
     Recruitment,
     ListedReference,
-    Sample { id: i64, status: Option<i64> },
-    Status { rule: i64, warning: bool },
+    Sample {
+        id: i64,
+        material: i64,
+        status: Option<i64>,
+    },
+    Status {
+        rule: i64,
+        warning: bool,
+    },
 }
 
 pub(crate) fn profile_review_card(
@@ -1666,10 +1672,10 @@ pub(crate) fn profile_review_card(
         ProfileSignal::Sale => "簡介疑似含有商品推銷與聯絡方式。",
         ProfileSignal::Recruitment => "簡介疑似含有招攬交易或加入社群。",
         ProfileSignal::ListedReference => "簡介提及黑名單中的連結或帳號，但可能只是引用或防詐提醒。",
-        ProfileSignal::Sample { id, status } => {
+        ProfileSignal::Sample { material, status, .. } => {
             let extra = status.map_or_else(String::new, |rule| format!("\n表情符號狀態符合共用規則 #{rule}。"));
             return format!(
-                "<b>入群簡介待審核</b>\n{}\n簡介文案符合共用樣本 #{id}。{extra}\n連結可能不同，請核對簡介後再決定。永久封鎖會一併撤回訊息。\n成員目前已禁言，{wait}後若無人處理將改用一般驗證。",
+                "<b>入群簡介待審核</b>\n{}\n簡介文案符合共用樣本 #{material}。{extra}\n請核對簡介和聯絡方式後再決定。永久封鎖會一併撤回訊息。\n成員目前已禁言，{wait}後若無人處理將改用一般驗證。",
                 identity.html()
             );
         }
@@ -2478,22 +2484,24 @@ mod tests {
 
     #[test]
     fn automatic_samples_identify_the_source_without_a_fake_command_link() {
-        let scope = Scope {
-            admin: -1001234567890,
-            chats: vec![-100111, -100222],
-        };
-        let sample = Sample {
+        let sample = crate::db::TeachingListItem {
             id: 7,
-            mode: Mode::Teach,
-            signature: crate::teaching::Signature::fixture(),
+            blacklist_id: None,
+            teach_id: Some(7),
+            blacklist_command: None,
+            teach_command: None,
+            format: Format::Text,
             score: Some(0.99),
-            created_at: 100,
-            command_id: 0,
-            rapid_edit: false,
-            copy_source: false,
+            sources: 1,
+            variants: 0,
+            variant_ids: Vec::new(),
+            duplicates: 0,
+            has_original: false,
         };
-        let text = teaching_list(Mode::Teach, &scope, &[sample], 1, 101);
-        assert!(text.contains("踢出後自動收錄"));
+        let text = teaching_pair_list(-1001234567890, "gate_bot", 1, &[sample], 1, false);
+        assert!(text.contains("教學 · 踢出後自動收錄"));
+        assert!(text.contains("僅指紋"));
+        assert_eq!(text.matches("#7").count(), 1);
         assert!(!text.contains("原指令") && !text.contains("href="));
     }
 

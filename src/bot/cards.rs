@@ -512,6 +512,17 @@ impl Dispatcher {
         let mut rich =
             !attribution_test && destination != case.chat_id && self.settings.admin_chat_id == Some(destination);
         let mut edit = case.card_message_id.filter(|_| case.card_chat_id == Some(destination));
+        // Keep the original evidence ID for enforcement and show the same number as /teachall list.
+        let mut display = std::borrow::Cow::Borrowed(case);
+        if case.is_manual_sample()
+            && let Ok(sample) = case.reasons[0].evidence.parse::<i64>()
+        {
+            display.to_mut().reasons[0].evidence = match self.db.teaching_material_id(sample).await {
+                Ok(Some(id)) => id.to_string(),
+                Ok(None) => "已撤回".to_owned(),
+                Err(_) => "暫時無法查詢".to_owned(),
+            };
+        }
         // Each retry retires one option permanently: rich formatting or an
         // existing card Telegram has confirmed can no longer be edited.
         loop {
@@ -521,7 +532,7 @@ impl Dispatcher {
                 texts::moderation_card
             };
             let mut body = render(
-                case,
+                &display,
                 &identity,
                 authored,
                 observed.tenure,

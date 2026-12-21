@@ -6,7 +6,7 @@ use super::{
 use crate::kick_history::Version;
 use crate::learner_features::hashed;
 use crate::moderation::BAN_FLOOR;
-use crate::teaching::{Format, INDEPENDENT_FLOOR, MATCH_FLOOR};
+use crate::teaching::{Format, INDEPENDENT_FLOOR, MATCH_FLOOR, Original, Submission};
 
 const JOB_SECONDS: i64 = 120;
 const COPY_REVIEW_CEILING: f32 = BAN_FLOOR - 0.001;
@@ -303,18 +303,19 @@ impl Db {
         &self,
         scope: &Scope,
         job: KickJob,
-        signature: Signature,
+        submission: impl Into<Submission>,
         score: f32,
         now: i64,
         version: Option<Version>,
     ) -> Result<bool, DbError> {
-        if !(BAN_FLOOR..=1.0).contains(&score) || signature.format == Format::Destination {
+        let submission = submission.into();
+        if !(BAN_FLOOR..=1.0).contains(&score) || submission.signature.format == Format::Destination {
             return Ok(false);
         }
         self.save_kick_sample(
             scope,
             job,
-            (signature, None),
+            (submission, None),
             (SourceTier::Strong, score, None),
             now,
             version,
@@ -326,18 +327,19 @@ impl Db {
         &self,
         scope: &Scope,
         job: KickJob,
-        signature: Signature,
-        destination: Signature,
+        submission: impl Into<Submission>,
+        destination: impl Into<Submission>,
         score: f32,
         now: i64,
     ) -> Result<bool, DbError> {
-        if !(BAN_FLOOR..=1.0).contains(&score) || !signature.contains_destination(&destination) {
+        let (submission, destination) = (submission.into(), destination.into());
+        if !(BAN_FLOOR..=1.0).contains(&score) || !submission.signature.contains_destination(&destination.signature) {
             return Ok(false);
         }
         self.save_kick_sample(
             scope,
             job,
-            (signature, Some(destination)),
+            (submission, Some(destination)),
             (SourceTier::Strong, score, None),
             now,
             None,
@@ -349,18 +351,19 @@ impl Db {
         &self,
         scope: &Scope,
         job: KickJob,
-        signature: Signature,
+        submission: impl Into<Submission>,
         score: f32,
         now: i64,
         version: Option<Version>,
     ) -> Result<bool, DbError> {
+        let submission = submission.into();
         if !(MATCH_FLOOR..BAN_FLOOR).contains(&score) {
             return Ok(false);
         }
         self.save_kick_sample(
             scope,
             job,
-            (signature, None),
+            (submission, None),
             (SourceTier::Matched, score, None),
             now,
             version,
@@ -372,18 +375,19 @@ impl Db {
         &self,
         scope: &Scope,
         job: KickJob,
-        signature: Signature,
+        submission: impl Into<Submission>,
         score: f32,
         now: i64,
         version: Option<Version>,
     ) -> Result<bool, DbError> {
-        if !(INDEPENDENT_FLOOR..BAN_FLOOR).contains(&score) || signature.format == Format::Destination {
+        let submission = submission.into();
+        if !(INDEPENDENT_FLOOR..BAN_FLOOR).contains(&score) || submission.signature.format == Format::Destination {
             return Ok(false);
         }
         self.save_kick_sample(
             scope,
             job,
-            (signature, None),
+            (submission, None),
             (SourceTier::Independent, score, None),
             now,
             version,
@@ -397,7 +401,7 @@ impl Db {
         &self,
         scope: &Scope,
         job: KickJob,
-        signature: Signature,
+        submission: impl Into<Submission>,
         (score, owner_sample_id): (f32, i64),
         now: i64,
         version: Option<Version>,
@@ -405,7 +409,7 @@ impl Db {
         self.save_kick_sample(
             scope,
             job,
-            (signature, None),
+            (submission.into(), None),
             (SourceTier::Matched, score, Some(owner_sample_id)),
             now,
             version,
@@ -417,11 +421,12 @@ impl Db {
         &self,
         scope: &Scope,
         job: KickJob,
-        (signature, destination): (Signature, Option<Signature>),
+        (submission, destination): (Submission, Option<Submission>),
         (tier, score, copy_anchor): (SourceTier, f32, Option<i64>),
         now: i64,
         version: Option<Version>,
     ) -> Result<bool, DbError> {
+        let Submission { signature, original } = submission;
         let admin = scope.admin;
         self.teaching_change()
             .await
@@ -455,7 +460,7 @@ impl Db {
                     return Ok(false);
                 }
                 if let Some(target) = &destination
-                    && withdrawn(conn, pool, admin, target, tier, now, job.id)?
+                    && withdrawn(conn, pool, admin, &target.signature, tier, now, job.id)?
                 {
                     return Ok(false);
                 }
@@ -489,9 +494,9 @@ impl Db {
                     copy_anchor,
                     rapid_edit,
                 };
-                let mut added = source.store(conn, pool, &signature, now)?;
+                let mut added = source.store(conn, pool, &signature, original.as_ref(), now)?;
                 if let Some(target) = destination {
-                    added |= source.store(conn, pool, &target, now)?;
+                    added |= source.store(conn, pool, &target.signature, target.original.as_ref(), now)?;
                 }
                 Ok(added)
             })
@@ -509,7 +514,14 @@ struct Source {
 }
 
 impl Source {
-    fn store(&self, conn: &Connection, pool: &str, signature: &Signature, now: i64) -> rusqlite::Result<bool> {
+    fn store(
+        &self,
+        conn: &Connection,
+        pool: &str,
+        signature: &Signature,
+        original: Option<&Original>,
+        now: i64,
+    ) -> rusqlite::Result<bool> {
         let modes: &[Mode] = if self.tier == SourceTier::Strong {
             &[Mode::Blacklist, Mode::Teach]
         } else {
@@ -535,6 +547,7 @@ impl Source {
                  WHERE excluded.at>=at AND (excluded.source_tier,excluded.at)>(source_tier,at)",
                 params![self.account, self.at, score, self.tier as i64, self.rapid_edit, self.copy_anchor, copy_score, id],
             )? != 0 {
+                super::originals::automatic(conn, id, &self.account, original)?;
                 added = true;
                 if mode == Mode::Teach {
                     refresh_score(conn, id)?;
@@ -553,6 +566,7 @@ pub(in crate::db) fn import_copy_teaching(
     scope: &Scope,
     (chat, user, at): (i64, i64, i64),
     candidate: &Signature,
+    original: Option<&Original>,
     (score, owner): (f32, i64),
     now: i64,
 ) -> rusqlite::Result<bool> {
@@ -602,7 +616,7 @@ pub(in crate::db) fn import_copy_teaching(
         copy_anchor: Some(owner),
         rapid_edit: false,
     };
-    if !source.store(conn, &pool, candidate, now)? {
+    if !source.store(conn, &pool, candidate, original, now)? {
         return Ok(false);
     }
     // Keep the source time even after deleting the last sample, just like an expired live job.
@@ -960,7 +974,7 @@ mod tests {
         db.teaching_change()
             .await
             .change_teaching(&scope(), move |conn, _| {
-                import_copy_teaching(conn, &scope(), (A, user, 100), &candidate, (score, owner), 500)
+                import_copy_teaching(conn, &scope(), (A, user, 100), &candidate, None, (score, owner), 500)
             })
             .await
             .unwrap()

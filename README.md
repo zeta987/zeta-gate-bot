@@ -7,7 +7,7 @@
 zeta-gate protects Telegram supergroups from ad accounts in two layers. New members stay muted until they pass a self-hosted [Cap](https://github.com/tiagozip/cap) check inside a Telegram Mini App. After that, a rule engine scores every message and edit, learns each group's spam campaigns from admin decisions, and can ban, delete and mute, or ask admins to review.
 
 > [!NOTE]
-> Bot messages and pages are in Traditional Chinese (zh-TW). The optional decision AI prompt is tuned for a Chinese-language community about AI tools and APIs.
+> Group notices and verification pages support Traditional and Simplified Chinese, English, Japanese and Russian. Admin controls use Traditional Chinese. The optional decision AI prompt is tuned for a Chinese-language community about AI tools and APIs.
 
 ## Why
 
@@ -31,7 +31,7 @@ A CAPTCHA alone stops only the cheapest bots. zeta-gate adds:
 - **Spam analysis**: ad lexicon, promoted handles and links, a per-group campaign registry, message fingerprints, edit tracking and sender tenure. Text is normalised first to defeat look-alike and invisible-character tricks.
 - **Moderation modes**: `off`, `shadow`, `confirmed` (default) and `enforce`, with review cards and one-tap undo in a private admin chat.
 - **Community tools** include `/kick` for admins and long-standing members, `/unban` with a picker, and `/sweep` member checks for moderators. The [review group owner](docs/moderation.md#permanent-bans-from-the-review-group) can use `/kick 42` for a permanent ban when all group checks succeed and exactly one source group qualifies.
-- **Optional AI**: a decision AI (OpenAI or Gemini Decisions) for borderline newcomer messages, and a pattern learner that proposes rules from confirmed ads. Both are off by default, and neither bans anyone by itself.
+- **Optional AI**: the decision AI (OpenAI or Gemini Decisions) assists with borderline newcomer messages and cannot ban on its own. The pattern learner proposes message review rules. Active [learned join rules](docs/moderation.md#learned-join-rules) can automatically ban eligible direct joiners in `confirmed` or `enforce` mode.
 - **Attack lab**: `zeta-gate-lab` runs the real gate against a fake Telegram for local security testing.
 - **Small footprint**: a prototype measured about 7 MiB resident idle and about 20 MiB under load.
 
@@ -74,12 +74,84 @@ curl http://127.0.0.1:8080/healthz
 This starts the bot, capd and Valkey. The bot listens on `127.0.0.1:8080`; point the proxy or tunnel for `PUBLIC_BASE_URL` at it. Then:
 
 1. Add the bot to a **supergroup** as an admin that can ban users, delete messages and add members.
-2. Set `ALLOWED_CHAT_IDS` to your group id. An empty list serves every group the bot joins.
-3. Set `ADMIN_CHAT_ID` to a private admin group for review cards. The default `MODERATION_MODE=confirmed` applies only the [ban tier](docs/moderation.md#tiers); use `shadow` to start without automatic actions.
+2. List your source group IDs in `ALLOWED_CHAT_IDS`. An empty list serves every group the bot joins.
+3. Set `ADMIN_CHAT_ID` to a private admin group for review cards and include its ID in `ALLOWED_CHAT_IDS`. The default `MODERATION_MODE=confirmed` applies only the [ban tier](docs/moderation.md#tiers); use `shadow` to start without automatic actions.
 
 The binary reads only process environment variables and does not load `.env` itself. Every setting is listed in [`.env.example`](.env.example).
 
+## Commands
+
+Set `ADMIN_CHAT_ID` to a private review group. If `ALLOWED_CHAT_IDS` is nonempty, include the review group
+alongside authorized source groups. The bot leaves unlisted groups on membership updates. Listed review
+groups also receive ordinary verification and moderation. Keep the review group out of the shared pool.
+
+After a successful `/kick` ban, the bot tries to delete up to 200 indexed messages from the target in
+the source group over the last 48 hours, plus the original post if you replied to it. The sweep card's
+**Kick** button only removes a member for 60 seconds.
+
+Type the command if it is missing from Telegram's menu. Square brackets mark optional arguments.
+
+### Private review group
+
+“Owner” means the current review group owner. Send [cross-group bans](docs/moderation.md#permanent-bans-from-the-review-group) from your own account as new messages. Both you and the bot need ban rights in the source group.
+
+| Task | Command | Who | Effect and limits |
+|---|---|---|---|
+| Ban by user ID | `/kick 42` | Owner | **Immediate permanent ban** if exactly one group qualifies. Groups where you or the bot lack ban rights are excluded. Unresolved checks or multiple matches stop the ban. |
+| Specify a source | `/kick -100111 42` | Owner | Permanently bans only in the named group. Keep the minus sign on the group ID. |
+| Reply to a single-member ad card | `/kick` | Owner | Permanently bans the member on the original pending or muted case card. |
+| Reply to a sweep or nomination | `/kick 1 2` or `/kick A1 A3` | Owner who started the batch | Permanently bans only the listed rows on the original card, regardless of checkmarks. |
+| Lift a ban | `/unban -100111 42` | Owner | Unbans one user in a managed group where the bot has ban rights, even if the owner is not a source admin. |
+| [Review members](docs/pattern-learner.md#member-sweep) | `/sweep` or `/sweep <group>` | Source admin with ban rights | Pick a group or filter by name. An ID, public handle or supported link starts a full scan of observed members. No automatic action. |
+| Check a card | `/sweepstatus <number>` | Initiator with current access | Shows saved results. On the original card, Kick removes for 60 seconds and Ban is permanent. |
+| List active raids | `/raid status` | Named review admin | Lists active raids in managed groups. |
+| Control a raid | `/raid on -100111`, `/raid off -100111` | Named review admin | Requires an allowed supergroup where the bot is an admin. Manual mode stays on until stopped. |
+| **Teach and blacklist** | Reply with `/teachall` or send `/teachall <text or URL>` | Owner | Adds a teaching example and a local blacklist entry together. |
+| Manage samples | `/teachall list [page] [keyword]`, `/teachall remove <combined-id>` | Owner | Search without adding or scoring. Open **私訊查看** in your private chat. Removal deletes the whole sample and its saved original. |
+| Teach an emoji status | `/teachstatus 42`, `/teachstatus emoji <id>` | Owner | Uses the user's current status or a specific emoji. Manage with `/teachstatus list [page]` and `/teachstatus remove <id>`. |
+| Run the learner | `/digest` | Review admin | Generates a digest and proposals when the learner is enabled. |
+| Manage rules | `/learned` | Review admin | Lists learned rules and controls when the learner is enabled. |
+| Show help | `/help` | Group members | Shows the management guide for the current configuration. |
+
+Use `/teachall https://example.org/offer` to blacklist that URL. You can also submit a single handle or
+invite link. Paste a whole ad to match the full text and keep its links tied to that example.
+If a newly submitted or resubmitted ad contains a clear offer but no links or handles, an exact match
+on a member's entire bio triggers **review only**.
+
+Try `/teachall list example.org`. Successfully added manual and automatic samples can contain sensitive
+text, URLs, bios or captions. The bot keeps these locally after the command disappears, without the
+attachment itself. Only the current review owner can open the original in private. Older fingerprints
+may require the full text, URL or handle.
+
+[Shared teaching](docs/moderation.md#manual-examples) requires exactly one explicit `SHARED_CONFIRMATION_GROUPS` pool of at least two allowed source groups, excluding the review group. Local blacklist matching works without a decision API. With Gemini assessment enabled, the bot sends selected teaching material to Google.
+
+Example without a decision API. The first ID is the review group and the other two are source groups.
+
+```dotenv
+ADMIN_CHAT_ID=-1001234567890
+ALLOWED_CHAT_IDS=-1001234567890,-1001234567891,-1002345678901
+SHARED_CONFIRMATION_GROUPS=-1001234567891,-1002345678901
+LLM_MODE=off
+```
+
+### Groups managed by the bot
+
+| Task | Command | Who | Effect and limits |
+|---|---|---|---|
+| Ban a member | Reply to the member’s message with `/kick`, or use `/kick 42`, `/kick @example_seller` or `/kick t.me/example_seller` | Admin with ban rights | Permanently bans a verified target. Replies work on the member's own messages from before the bot joined. Known usernames are rechecked. |
+| [Identify an unknown account](docs/moderation.md#identifying-a-member-with-kick-in-the-source-group) | `/kick @example_seller` | Named admin with ban rights | Open the private picker within five minutes. The bot checks membership and username. Confirm the group and account to ban permanently. |
+| Ban a posting channel | Reply to a channel post with `/kick` or use `/kick <negative-channel-id>` | Admin with ban rights | Blocks the channel from posting in this group. |
+| Community moderation | Reply to the member’s message with `/kick` or `/kick 42` | Established members | Confirm to ban permanently, subject to cooldown. Default tenure limits are 30 days or more for the caller and under 30 days for the target. Both are configurable. |
+| Unban a member | `/unban` or `/unban <ID, @username or name>` | Local admin with ban rights or the review owner using their own account | No argument opens the recent-ban picker. A unique name or username match can unban immediately. The bot needs ban rights. |
+| Unban a channel | `/unban <negative-channel-id>` | Local admin with ban rights only | Allows the channel to post again. |
+| Check or control a raid | `/raid status`, `/raid on`, `/raid off` | Named admin with ban rights | Applies to this supergroup only. Manual mode requires an explicit stop. |
+| Show help | `/help` | Group members | Shows instructions in the group's language. |
+
+Use `/start` only in a private chat with the bot for help or to follow a verification or picker link.
+
 ## Documentation
+
+[Changelog](CHANGELOG.md) · [正體中文更新紀錄](CHANGELOG.zh-TW.md)
 
 | Topic | English | 正體中文 |
 |---|---|---|

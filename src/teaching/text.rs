@@ -189,7 +189,7 @@ pub(crate) fn destinations(authored: &Authored) -> Vec<String> {
 
 // Generic invitations and labels are too common to identify an advertisement
 // after the destination has been removed. Keep the full prose in the digest.
-fn distinctive(prose: &str) -> bool {
+fn distinctive(prose: &str, has_links: bool) -> bool {
     static GENERIC: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r"大家好|你们好|你好|您好|各位|大家|朋友们?|欢迎|加入|一起|交流|聊天|讨论|群组?|频道|社群",
@@ -209,9 +209,25 @@ fn distinctive(prose: &str) -> bool {
     }
     let substantive = GENERIC.replace_all(&dense, "");
     let distinct = HAN.find_iter(&substantive).take(6).count() >= 6 || substantive.chars().count() >= 16;
-    (distinct || OFFER.is_match(&dense) || spam::profile_ad_lexicon(prose))
+    // Without a route, length alone supplies no evidence of an offer.
+    (has_links && distinct || OFFER.is_match(&dense) || spam::profile_ad_lexicon(prose))
         && spam::seller_context(prose)
         && !crate::moderation::manual_caution(prose)
+}
+
+// The caller also requires the existing template eligibility checks, including
+// visible text only, no buttons, no quoted entities and no malformed links.
+pub(super) fn plain_bio_offer(authored: &Authored) -> bool {
+    if authored.quote_text.is_some()
+        || authored
+            .entities
+            .iter()
+            .any(|entity| matches!(entity.kind.as_str(), "url" | "mention" | "phone_number" | "spoiler"))
+    {
+        return false;
+    }
+    let prepared = spam::prepare(authored);
+    prepared.destinations.is_empty() && distinctive(&prepared.norm, false)
 }
 
 fn template(key: &[u8], authored: &Authored, parsed: &Parsed) -> Option<String> {
@@ -275,7 +291,7 @@ fn template(key: &[u8], authored: &Authored, parsed: &Parsed) -> Option<String> 
     // Typed fields prevent literal marker text, adjacent links or rearranged
     // fragments from impersonating a different sequence of visible spans.
     let encoded = serde_json::to_string(&parts).ok()?;
-    if !parsed.links.is_empty() && distinctive(&prose) {
+    if !parsed.links.is_empty() && distinctive(&prose, true) {
         Some(hashed(key, b"manual-template-v1", &encoded))
     } else {
         // Retain a separately keyed record without granting matching authority.

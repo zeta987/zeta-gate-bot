@@ -1,5 +1,5 @@
 //! Explicit examples selected by the owner of one private review group.
-//! The registry keeps keyed evidence, never the original text, URLs or media.
+//! Matching uses keyed evidence. Accepted source text lives separately from the matcher.
 
 mod media;
 mod text;
@@ -102,12 +102,68 @@ pub(crate) struct Signature {
     exact: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) template: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    plain_bio_review: bool,
     destination: Option<String>,
     links: Vec<String>,
     grams: Vec<u64>,
     attachment: Option<String>,
     content: Option<String>,
     chunks: Vec<u64>,
+}
+
+/// Only selected, admitted content. Never put originals into signatures, logs or matcher caches.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Original {
+    pub kind: String,
+    pub body: String,
+    pub urls: Vec<String>,
+}
+
+impl Original {
+    pub(crate) fn new(authored: &Authored, format: Format, is_bio: bool) -> Option<Self> {
+        let mut urls = decision_destinations(authored);
+        for url in &authored.button_urls {
+            if !url.is_empty() && !urls.contains(url) {
+                urls.push(url.clone());
+            }
+        }
+        if authored.text.trim().is_empty() && urls.is_empty() {
+            return None;
+        }
+        let kind = match format {
+            Format::Destination => "destination",
+            Format::Text if is_bio => "bio",
+            Format::Text => "text",
+            Format::Image | Format::Video | Format::Audio => "caption",
+        };
+        Some(Self {
+            kind: kind.to_owned(),
+            body: authored.text.clone(),
+            urls,
+        })
+    }
+}
+
+pub(crate) struct Submission {
+    pub signature: Signature,
+    pub original: Option<Original>,
+}
+
+impl Submission {
+    pub(crate) fn new(signature: Signature, authored: &Authored, is_bio: bool) -> Self {
+        let original = Original::new(authored, signature.format, is_bio);
+        Self { signature, original }
+    }
+}
+
+impl From<Signature> for Submission {
+    fn from(signature: Signature) -> Self {
+        Self {
+            signature,
+            original: None,
+        }
+    }
 }
 
 impl Signature {
@@ -140,6 +196,7 @@ impl Signature {
             format,
             exact: text.exact,
             template: text.template.filter(|_| format == Format::Text),
+            plain_bio_review: false,
             destination,
             links: text.links,
             grams: text.grams,
@@ -165,6 +222,29 @@ impl Signature {
 
     pub(crate) fn same_material(&self, other: &Self) -> bool {
         self.identity_parts() == other.identity_parts()
+    }
+
+    pub(crate) fn has_links(&self) -> bool {
+        !self.links.is_empty()
+    }
+
+    /// An old sample can prove an exact match or contain a complete shared destination.
+    /// This is for search only. A hit never changes the rules for moderation.
+    pub(crate) fn matches_query(&self, query: &Signature) -> bool {
+        self.same_material(query) || query.destination.as_ref().is_some_and(|link| self.links.contains(link))
+    }
+
+    /// Only the owner's explicit /teachall submission can opt the selected text in.
+    /// Unlinked text has an inactive template only if its presentation is trusted.
+    pub(crate) fn enable_plain_bio_review(&mut self, authored: &Authored) {
+        self.plain_bio_review = self.format == Format::Text
+            && !self.has_links()
+            && self.template.is_some()
+            && text::plain_bio_offer(authored);
+    }
+
+    pub(crate) fn plain_bio_review(&self) -> bool {
+        self.plain_bio_review && self.format == Format::Text && !self.has_links()
     }
 
     pub(crate) fn has_active_template(&self) -> bool {
@@ -280,6 +360,7 @@ pub(crate) struct Sample {
     pub mode: Mode,
     pub signature: Signature,
     pub score: Option<f32>,
+    #[cfg(test)]
     pub created_at: i64,
     pub command_id: i64,
     pub rapid_edit: bool,
@@ -295,12 +376,14 @@ impl Sample {
     }
 
     fn bio_copy_source(&self) -> bool {
-        !self.signature.links.is_empty()
-            && match self.mode {
-                // A manually blocked full text can match exactly even without a commercial template.
-                Mode::Blacklist => self.command_id > 0 && self.signature.format == Format::Text,
-                Mode::Teach => self.owner_copy(),
+        match self.mode {
+            Mode::Blacklist => {
+                self.command_id > 0
+                    && self.signature.format == Format::Text
+                    && (self.signature.has_links() || self.signature.plain_bio_review())
             }
+            Mode::Teach => self.signature.has_links() && self.owner_copy(),
+        }
     }
 }
 
@@ -530,15 +613,15 @@ pub(crate) async fn bio_copy_match(
 ) -> Option<BioCopy> {
     let scope = bio_scope(settings, chat)?;
     let samples = db.teaching_samples(&scope).await.ok()?;
-    if !samples.iter().any(Sample::bio_copy_source) {
-        return None;
-    }
     let authored = Authored {
         text: bio.to_owned(),
         ..Default::default()
     };
     let prepared = spam::prepare(&authored);
-    if prepared.destinations.is_empty()
+    let linked = !prepared.destinations.is_empty();
+    if !samples
+        .iter()
+        .any(|s| s.bio_copy_source() && s.signature.has_links() == linked)
         || prepared.destinations.iter().any(|d| {
             registry.exempts(d) || spam::url_host_key(d).is_some_and(|host| registry.allowlist.contains(&host))
         })
@@ -547,9 +630,18 @@ pub(crate) async fn bio_copy_match(
     }
     let key = db.teaching_key(&scope, now).await.ok()?;
     let candidate = Signature::build(&key, &authored, None, None)?;
-    let blocked = samples
+    let mut blocked = samples
         .iter()
-        .filter(|s| s.mode == Mode::Blacklist && s.bio_copy_source());
+        .filter(|s| s.mode == Mode::Blacklist && s.bio_copy_source() && s.signature.has_links() == linked);
+    // Plain offers never enter the exact-ban, rotation or template paths.
+    if !linked {
+        return blocked
+            .find(|s| !candidate.has_links() && s.signature.same_material(&candidate))
+            .map(|s| BioCopy {
+                id: s.id,
+                kind: BioCopyKind::Review,
+            });
+    }
     if let Some(sample) = blocked
         .clone()
         .find(|s| s.signature.same_material(&candidate) && s.signature.links == candidate.links)
@@ -819,10 +911,8 @@ mod tests {
         assert!(!ordinary.supplemental && !ordinary.template_only && !ordinary.can_ban_at(0.8));
     }
 
-    #[tokio::test]
-    async fn bio_copy_matches_only_trusted_owner_text_in_the_active_pool() {
-        let db = Db::open(":memory:").await.unwrap();
-        let mut settings = Settings::from_pairs([
+    fn bio_settings() -> Settings {
+        Settings::from_pairs([
             ("BOT_TOKEN", "123456:replace-me"),
             ("CAP_ADMIN_KEY", "replace-me-with-a-long-random-key"),
             ("PUBLIC_BASE_URL", "https://example.com"),
@@ -831,7 +921,126 @@ mod tests {
             ("SHARED_CONFIRMATION_GROUPS", "-100111,-100222"),
             ("MODERATION_MODE", "confirmed"),
         ])
-        .unwrap();
+        .unwrap()
+    }
+
+    #[test]
+    fn plain_bio_opt_in_requires_an_unquoted_full_offer_and_preserves_identity() {
+        let offer = "招募兼職每天三百元";
+        let mut signature = text(offer);
+        let old = serde_json::to_value(&signature).unwrap();
+        assert!(old.get("plain_bio_review").is_none());
+        let legacy: Signature = serde_json::from_value(old.clone()).unwrap();
+        assert!(!legacy.plain_bio_review());
+        let authored = Authored {
+            text: offer.into(),
+            ..Default::default()
+        };
+        signature.enable_plain_bio_review(&authored);
+        assert!(signature.plain_bio_review());
+        assert_eq!(signature.identity(), legacy.identity());
+        assert!(signature.same_material(&legacy));
+        assert_eq!(signature.compare(&legacy), Some(Quality::Exact));
+        assert!(!signature.has_active_template());
+        let mut marked = serde_json::to_value(&signature).unwrap();
+        assert_eq!(
+            marked.as_object_mut().unwrap().remove("plain_bio_review"),
+            Some(true.into())
+        );
+        assert_eq!(marked, old);
+
+        for body in [
+            "大家好謝謝大家支持",
+            "明天去公園散步欣賞沿途的風景",
+            "小心詐騙，招募兼職每天三百元",
+            "「招募兼職每天三百元」",
+            "招募兼職每天三百元 @example_seller",
+            "招募兼職每天三百元 ftp://example.org",
+        ] {
+            let mut candidate = text(body);
+            candidate.enable_plain_bio_review(&Authored {
+                text: body.into(),
+                ..Default::default()
+            });
+            assert!(!candidate.plain_bio_review(), "{body}");
+        }
+        for kind in ["text_link", "text_mention", "blockquote", "code", "spoiler"] {
+            let mut post = authored.clone();
+            post.entities.push(crate::model::TextEntity {
+                kind: kind.into(),
+                offset: 0,
+                length: 2,
+                url: None,
+                user_id: None,
+            });
+            let mut candidate = Signature::build(b"test", &post, None, None).unwrap();
+            candidate.enable_plain_bio_review(&post);
+            assert!(!candidate.plain_bio_review(), "{kind}");
+        }
+    }
+
+    #[tokio::test]
+    async fn plain_bio_only_reviews_an_exact_match_while_the_manual_blacklist_is_active() {
+        let db = Db::open(":memory:").await.unwrap();
+        let mut settings = bio_settings();
+        let scope = Scope::configured(&settings).unwrap();
+        let key = db.teaching_key(&scope, 90).await.unwrap();
+        let offer = "招募兼職每天三百元，彈性工作時間，自由接單，每週結算薪資";
+        let authored = Authored {
+            text: offer.into(),
+            ..Default::default()
+        };
+        let mut signature = Signature::build(&key, &authored, None, None).unwrap();
+        signature.enable_plain_bio_review(&authored);
+        let [(blocked, _), _] = db
+            .teaching_change()
+            .await
+            .save_teaching_pair(&scope, 1, 100, signature, Some(1.0))
+            .await
+            .unwrap()
+            .unwrap();
+        let registry = RegistrySnapshot::default();
+        let chat = -100111;
+        assert!(has_bio_rules(&db, &settings, chat).await);
+        assert_eq!(
+            bio_copy_match(&db, &settings, chat, offer, &registry, 101).await,
+            Some(BioCopy {
+                id: blocked,
+                kind: BioCopyKind::Review
+            })
+        );
+        for body in [
+            format!("{offer}！"),
+            offer.replace("三百", "五百"),
+            format!("{offer} @example_seller"),
+        ] {
+            assert_eq!(bio_copy_match(&db, &settings, chat, &body, &registry, 101).await, None);
+        }
+        assert_eq!(
+            bio_copy_match(&db, &settings, -100333, offer, &registry, 101).await,
+            None
+        );
+        settings.account_scan = false;
+        assert_eq!(bio_copy_match(&db, &settings, chat, offer, &registry, 101).await, None);
+        settings.account_scan = true;
+        settings.moderation_mode = ModerationMode::Shadow;
+        assert_eq!(bio_copy_match(&db, &settings, chat, offer, &registry, 101).await, None);
+        settings.moderation_mode = ModerationMode::Confirmed;
+        assert!(
+            db.teaching_change()
+                .await
+                .remove_teaching(&scope, Mode::Blacklist, blocked, 2)
+                .await
+                .unwrap()
+        );
+        assert!(!has_bio_rules(&db, &settings, chat).await);
+        assert_eq!(bio_copy_match(&db, &settings, chat, offer, &registry, 101).await, None);
+    }
+
+    #[tokio::test]
+    async fn bio_copy_matches_only_trusted_owner_text_in_the_active_pool() {
+        let db = Db::open(":memory:").await.unwrap();
+        let mut settings = bio_settings();
         let scope = Scope::configured(&settings).unwrap();
         let key = db.teaching_key(&scope, 90).await.unwrap();
         let original = "招募兼職每天三百元 @example_seller";

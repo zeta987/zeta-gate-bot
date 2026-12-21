@@ -209,7 +209,7 @@ impl Dispatcher {
             };
         }
         if self.settings.admin_chat_id == Some(message.chat.id)
-            && let Some((name @ ("blacklist" | "teach" | "teachall" | "teachstatus"), args)) =
+            && let Some((name @ ("black" | "blacklist" | "teach" | "teachall" | "teachstatus"), args)) =
                 targets::command(message, &self.bot.username)
         {
             // Never let a rejected or edited teaching command enter the ordinary judge.
@@ -344,10 +344,15 @@ impl Dispatcher {
                 }
                 Ok(())
             }
-            (false, "private", Some(("start", args))) => match args.strip_prefix("pick_") {
-                Some(token) => self.start_kick_picker(message, token).await,
-                None => self.on_private_start(message, args).await,
-            },
+            (false, "private", Some(("start", args))) => {
+                if let Some(token) = args.strip_prefix("pick_") {
+                    self.start_kick_picker(message, token).await
+                } else if let Some(id) = args.strip_prefix("material_") {
+                    self.start_teaching_material(message, id).await
+                } else {
+                    self.on_private_start(message, args).await
+                }
+            }
             (false, "private", Some(("help", _))) => {
                 let locale = self.private_fallback_locale(message);
                 self.send_help(message, texts::group(locale).help_private).await

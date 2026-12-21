@@ -1,6 +1,8 @@
 //! One bounded request on stdin. Never start a second poller, register commands or
 //! accept operations from HTTP, group messages or callback data.
 
+mod originals;
+
 use std::io::Read;
 use std::path::Path;
 
@@ -52,6 +54,12 @@ impl Original {
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    Originals {
+        #[serde(default)]
+        originals: Vec<Original>,
+        #[serde(default)]
+        apply: bool,
+    },
     Templates {
         originals: Vec<Original>,
         #[serde(default)]
@@ -95,9 +103,16 @@ pub async fn maintain() -> Result<(), Error> {
     let request = request(io::stdin().lock())?;
     let settings = Arc::new(Settings::from_env()?);
     let scope = Scope::configured(&settings).ok_or_else(|| invalid("no shared review pool"))?;
+    // Preview must never open the ordinary read/write maintenance connection.
+    if let Request::Originals { originals, apply } = request {
+        let result = originals::run(Path::new(&settings.db_path), &scope, originals, apply)?;
+        println!("{result}");
+        return Ok(());
+    }
     let db = Db::for_maintenance(Path::new(&settings.db_path)).await?;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let result = match request {
+        Request::Originals { .. } => unreachable!(),
         Request::Templates { originals, apply } => {
             let originals = originals
                 .into_iter()
@@ -238,6 +253,11 @@ mod tests {
 
     #[test]
     fn maintenance_defaults_to_preview_and_has_no_disciplinary_operation() {
+        let raw = br#"{"operation":"originals"}"#;
+        assert!(matches!(
+            request(&raw[..]),
+            Ok(Request::Originals { originals, apply: false }) if originals.is_empty()
+        ));
         let raw = br#"{"operation":"templates","originals":[[1,"example"]]}"#;
         assert!(matches!(request(&raw[..]), Ok(Request::Templates { apply: false, .. })));
         for invalid in [

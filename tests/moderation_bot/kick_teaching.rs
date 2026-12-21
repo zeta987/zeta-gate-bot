@@ -1,4 +1,4 @@
-use super::teaching::{PHOTO_AD, ROTATED_PHOTO_AD};
+use super::teaching::{PHOTO_AD, ROTATED_PHOTO_AD, keep_legacy_mode};
 use super::*;
 use rusqlite::{Connection, OpenFlags};
 use tempfile::TempDir;
@@ -144,9 +144,38 @@ fn samples(dir: &TempDir) -> Vec<(String, Option<f32>, i64)> {
         .unwrap()
 }
 
+fn automatic_originals(dir: &TempDir) -> Value {
+    let db = Connection::open_with_flags(dir.path().join("fixture.db"), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let rows: String = db
+        .query_row(
+            "SELECT json_group_array(json_array(kind,body,json(urls)))
+             FROM (SELECT kind,body,urls FROM teaching_auto_originals ORDER BY kind,sample_id)",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    serde_json::from_str(&rows).unwrap()
+}
+
+async fn teach_owner(f: &Fixture, judge: &Teacher, dir: &TempDir, text: &str) -> Vec<(String, Option<f32>, i64)> {
+    f.enable_review_owner(CENTER_ADMIN);
+    f.dispatch(
+        "message",
+        learner::admin_command(10, CENTER_ADMIN, &format!("/teachall {text}")),
+    )
+    .await;
+    assert_eq!(*judge.messages.lock().unwrap(), [text]);
+    let rows = samples(dir);
+    assert_eq!(rows, [("blacklist".into(), None, 10), ("teach".into(), Some(1.0), 10)]);
+    rows
+}
+
 fn assert_evidence(dir: &TempDir, pairs: usize, statuses: i64) {
     let samples = samples(dir);
     assert_eq!(samples.len(), 2 * pairs, "{samples:?}");
+    if pairs == 0 {
+        assert_eq!(automatic_originals(dir), json!([]));
+    }
     for pair in samples.as_chunks::<2>().0 {
         assert_eq!(pair, &[("blacklist".into(), None, 0), ("teach".into(), Some(1.0), 0)]);
     }
@@ -168,22 +197,16 @@ fn change(old: &str, new: &str, at: i64) -> Value {
 #[tokio::test]
 async fn confirmed_profile_card_teaches_the_rotated_copy_once_and_unban_retracts_only_its_source() {
     let (f, judge, dir) = setup("enforce", &[("LLM_BAN_CHAT_IDS", "-100321")]).await;
-    f.enable_review_owner(CENTER_ADMIN);
-    f.dispatch(
-        "message",
-        learner::admin_command(10, CENTER_ADMIN, &format!("/blacklist {PHOTO_AD}")),
-    )
-    .await;
+    let owner = teach_owner(&f, &judge, &dir, PHOTO_AD).await;
     let profile = json!({"id":SENDER,"type":"private","bio":ROTATED_PHOTO_AD});
     f.api.wire.push_result("getChat", Ok(profile.clone()));
     bio_gate::join(&f, SENDER).await;
     let data = bio_gate::review_action(&f, false);
     let click = callback(&data, ADMIN, CARD_CHAT, f.last_sent_id());
-    assert!(f.card()["text"].as_str().unwrap().contains("簡介文案符合共用樣本 #1"));
+    assert!(f.card()["text"].as_str().unwrap().contains("簡介文案符合共用樣本 #2"));
     assert!(f.calls("banChatMember").is_empty());
     assert!(judge.kicks.lock().unwrap().is_empty());
-    let owner = samples(&dir);
-    assert_eq!(owner, [("blacklist".into(), None, 10)]);
+    assert_eq!(samples(&dir), owner);
 
     // Check the current profile and source before banning, then collect a fresh
     // profile for learning. The review must not deadlock on the teaching reader.
@@ -225,8 +248,12 @@ async fn confirmed_profile_card_teaches_the_rotated_copy_once_and_unban_retracts
         assert!(input.destinations.is_empty());
     }
     let rows = samples(&dir);
-    assert_eq!(rows.len(), 2);
-    assert!(rows.contains(&owner[0]));
+    assert_eq!(rows.len(), 3);
+    assert!(owner.iter().all(|row| rows.contains(row)));
+    assert_eq!(
+        automatic_originals(&dir),
+        json!([["bio", ROTATED_PHOTO_AD, ["https://t.me/+XyZ_nEw-73"]]])
+    );
     assert!(
         rows.iter()
             .any(|(mode, score, command)| mode == "teach" && *command == 0 && score.is_some_and(|s| s < 0.98))
@@ -246,18 +273,14 @@ async fn confirmed_profile_card_teaches_the_rotated_copy_once_and_unban_retracts
     f.dispatch("message", message(202, ADMIN, "/unban 50")).await;
     assert_eq!(f.calls("unbanChatMember").len(), 1);
     assert_eq!(samples(&dir), owner);
+    assert_eq!(automatic_originals(&dir), json!([]));
 }
 
 #[tokio::test]
 async fn failed_released_expired_or_withdrawn_copy_reviews_cannot_start_learning() {
     for outcome in ["refused", "unknown", "release", "expired", "withdrawn", "unauthorized"] {
         let (f, judge, dir) = setup("confirmed", &[]).await;
-        f.enable_review_owner(CENTER_ADMIN);
-        f.dispatch(
-            "message",
-            learner::admin_command(10, CENTER_ADMIN, &format!("/blacklist {PHOTO_AD}")),
-        )
-        .await;
+        let owner = teach_owner(&f, &judge, &dir, PHOTO_AD).await;
         let profile = json!({"id":SENDER,"type":"private","bio":ROTATED_PHOTO_AD});
         f.api.wire.push_result("getChat", Ok(profile.clone()));
         bio_gate::join(&f, SENDER).await;
@@ -269,7 +292,7 @@ async fn failed_released_expired_or_withdrawn_copy_reviews_cannot_start_learning
             "withdrawn" => {
                 f.dispatch(
                     "message",
-                    learner::admin_command(11, CENTER_ADMIN, "/blacklist remove 1"),
+                    learner::admin_command(11, CENTER_ADMIN, "/teachall remove 2"),
                 )
                 .await
             }
@@ -292,7 +315,7 @@ async fn failed_released_expired_or_withdrawn_copy_reviews_cannot_start_learning
         );
         assert!(judge.kicks.lock().unwrap().is_empty(), "{outcome}");
         assert!(f.db.ban_record(CHAT, SENDER).await.unwrap().is_none());
-        assert_eq!(samples(&dir).len(), usize::from(outcome != "withdrawn"));
+        assert_eq!(samples(&dir), if outcome == "withdrawn" { vec![] } else { owner });
         if outcome == "release" {
             assert!(f.db.active_session(CHAT, SENDER).await.unwrap().is_none());
         }
@@ -360,17 +383,7 @@ async fn successful_status_and_offer_reviews_load_the_source_only_after_the_ban(
 #[tokio::test]
 async fn rotating_a_greeting_invite_does_not_teach_a_profile_even_after_a_human_removal() {
     let (f, judge, dir) = setup("confirmed", &[]).await;
-    f.enable_review_owner(CENTER_ADMIN);
-    f.dispatch(
-        "message",
-        learner::admin_command(
-            10,
-            CENTER_ADMIN,
-            "/blacklist 大家好謝謝大家支持 https://t.me/+AbC_fIx-42",
-        ),
-    )
-    .await;
-    let before = samples(&dir);
+    let before = teach_owner(&f, &judge, &dir, "大家好謝謝大家支持 https://t.me/+AbC_fIx-42").await;
     f.api.wire.push_result(
         "getChat",
         Ok(json!({
@@ -535,12 +548,7 @@ async fn only_observed_rapid_edits_supply_later_kick_context_and_unban_withdraws
 #[tokio::test]
 async fn corroborated_kick_teaches_only_the_variant_and_preserves_independent_offer_decisions() {
     let (f, judge, dir) = setup("enforce", &[("LLM_BAN_CHAT_IDS", "-100321")]).await;
-    f.enable_review_owner(CENTER_ADMIN);
-    f.dispatch(
-        "message",
-        learner::admin_command(10, CENTER_ADMIN, &format!("/blacklist {ANCHOR}")),
-    )
-    .await;
+    let owner = teach_owner(&f, &judge, &dir, ANCHOR).await;
     let variant = ANCHOR.replace('春', "秋");
     *judge.teaching_verdict.lock().unwrap() = Some(JudgeOutcome::Verdict {
         provider: "gemini".into(),
@@ -549,11 +557,12 @@ async fn corroborated_kick_teaches_only_the_variant_and_preserves_independent_of
     f.dispatch("message", message(101, SENDER, &variant)).await;
     f.dispatch("message", message(102, ADMIN, "/kick 50")).await;
     f.bot.wait_for_kick_teaching().await;
-    assert_eq!(*judge.messages.lock().unwrap(), [variant.as_str()]);
+    assert_eq!(*judge.messages.lock().unwrap(), [ANCHOR, variant.as_str()]);
     let rows = samples(&dir);
-    assert_eq!(rows.len(), 2, "{rows:?}");
-    assert!(rows.contains(&("blacklist".into(), None, 10)));
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert!(owner.iter().all(|row| rows.contains(row)));
     assert!(rows.contains(&("teach".into(), Some(0.60), 0)));
+    assert_eq!(automatic_originals(&dir), json!([["text", variant, ["@example_shop"]]]));
 
     // The original blacklist still matches by similarity. Neither match may mask a live seller verdict.
     for (sender, text, score, action, suffix) in [
@@ -586,7 +595,7 @@ async fn corroborated_kick_teaches_only_the_variant_and_preserves_independent_of
     assert_eq!(bans.len(), 3);
     assert_eq!(bans[1], json!({"chat_id":CHANNEL,"user_id":62,"revoke_messages":true}));
     f.dispatch("message", message(103, ADMIN, "/unban 50")).await;
-    assert_eq!(samples(&dir), [("blacklist".into(), None, 10)]);
+    assert_eq!(samples(&dir), owner);
 }
 
 #[tokio::test]
@@ -615,9 +624,12 @@ async fn a_matching_attachment_needs_a_commercial_caption_unless_gemini_is_decis
         }
         f.dispatch(
             "message",
-            reply_to(learner::admin_command(10, CENTER_ADMIN, "/blacklist"), photo.clone()),
+            reply_to(learner::admin_command(10, CENTER_ADMIN, "/teachall"), photo.clone()),
         )
         .await;
+        assert_eq!(*judge.messages.lock().unwrap(), [caption]);
+        // A historical blacklist-only attachment leaves the Teach slot available to a kick.
+        keep_legacy_mode(&dir, 10, "blacklist");
         assert_eq!(samples(&dir), [("blacklist".into(), None, 10)]);
         *judge.teaching_verdict.lock().unwrap() = Some(JudgeOutcome::Verdict {
             provider: "gemini".into(),
@@ -628,24 +640,56 @@ async fn a_matching_attachment_needs_a_commercial_caption_unless_gemini_is_decis
             .await;
         f.bot.wait_for_kick_teaching().await;
         assert_eq!(f.calls("getFile").len(), 2);
-        assert_eq!(*judge.messages.lock().unwrap(), [caption]);
+        assert_eq!(*judge.messages.lock().unwrap(), [caption, caption]);
         let mut expected = vec![("blacklist".to_owned(), None, 10)];
         if teach {
             expected.push(("teach".to_owned(), Some(score), 0));
         }
         assert_eq!(samples(&dir), expected, "{caption} {score}");
+        if teach && !caption.is_empty() {
+            assert_eq!(
+                automatic_originals(&dir),
+                json!([["caption", caption, ["@example_seller"]]])
+            );
+        } else {
+            assert_eq!(automatic_originals(&dir), json!([]));
+        }
     }
+}
+
+#[tokio::test]
+async fn accepted_media_keeps_only_the_caption_and_its_literal_hidden_url() {
+    const URL: &str = "https://example.org/Shop?plan=gold#Offers";
+    let (f, judge, dir) = setup("confirmed", &[("LLM_MEDIA_CHAT_IDS", "-100123")]).await;
+    let photo = json!({
+        "chat":group(CHAT),"date":NOW,"from":user(SENDER),"message_id":101,
+        "caption":"出售會員，請聯絡客服",
+        "caption_entities":[{"type":"text_link","offset":8,"length":2,"url":URL}],
+        "photo":[{"file_id":"photo","file_unique_id":"fixture","width":24,"height":24}],
+        "reply_to_message":message(99, 61, CONTACT)
+    });
+    f.api.wire.push_result(
+        "getFile",
+        Ok(json!({"file_unique_id":"fixture","file_path":"photos/fixture.jpg"})),
+    );
+    f.api.wire.push_download(Some(b"\xff\xd8\xffsample".to_vec()));
+    f.api.wire.push_result(
+        "getChat",
+        Ok(json!({"id":SENDER,"type":"private","first_name":"Example","username":"example_owner","bio":CHATTER})),
+    );
+    f.dispatch("message", reply_to(message(102, ADMIN, "/kick"), photo))
+        .await;
+    f.bot.wait_for_kick_teaching().await;
+    assert_eq!(judge.kicks.lock().unwrap()[0].1.bio.as_deref(), Some(CHATTER));
+    let saved = json!(["caption", "出售會員，請聯絡客服", [URL]]);
+    assert_eq!(automatic_originals(&dir), json!([saved, saved]));
 }
 
 #[tokio::test]
 async fn profile_corroboration_never_creates_a_destination_and_withdrawing_the_anchor_retires_it() {
     let (f, judge, dir) = setup("confirmed", &[]).await;
-    f.enable_review_owner(CENTER_ADMIN);
-    f.dispatch(
-        "message",
-        learner::admin_command(10, CENTER_ADMIN, &format!("/teach {ANCHOR}")),
-    )
-    .await;
+    teach_owner(&f, &judge, &dir, ANCHOR).await;
+    keep_legacy_mode(&dir, 10, "teach");
     assert_eq!(samples(&dir), [("teach".into(), Some(1.0), 10)]);
     *judge.profile_verdict.lock().unwrap() = Some(JudgeOutcome::Verdict {
         provider: "gemini".into(),
@@ -663,8 +707,11 @@ async fn profile_corroboration_never_creates_a_destination_and_withdrawing_the_a
     let rows = samples(&dir);
     assert_eq!(rows.len(), 2, "{rows:?}");
     assert!(rows.contains(&("teach".into(), Some(0.84), 0)));
-    f.dispatch("message", learner::admin_command(11, CENTER_ADMIN, "/teach remove 1"))
-        .await;
+    f.dispatch(
+        "message",
+        learner::admin_command(11, CENTER_ADMIN, "/teachall remove 2"),
+    )
+    .await;
     assert!(samples(&dir).is_empty());
 }
 
@@ -688,12 +735,7 @@ async fn a_rotated_owner_offer_teaches_only_the_complete_copy_for_posts_and_bios
         ),
     ] {
         let (f, judge, dir) = setup("confirmed", &[]).await;
-        f.enable_review_owner(CENTER_ADMIN);
-        f.dispatch(
-            "message",
-            learner::admin_command(10, CENTER_ADMIN, &format!("/blacklist {source}")),
-        )
-        .await;
+        let owner = teach_owner(&f, &judge, &dir, source).await;
         let verdict = JudgeOutcome::Verdict {
             provider: "gemini".into(),
             p_spam: score,
@@ -715,8 +757,8 @@ async fn a_rotated_owner_offer_teaches_only_the_complete_copy_for_posts_and_bios
             assert_eq!((calls[0].1.is_bio, calls[0].1.owner_copy_match), (bio, bio));
         }
         let rows = samples(&dir);
-        assert_eq!(rows.len(), 2, "{variant} {score}: {rows:?}");
-        assert!(rows.contains(&("blacklist".into(), None, 10)));
+        assert_eq!(rows.len(), 3, "{variant} {score}: {rows:?}");
+        assert!(owner.iter().all(|row| rows.contains(row)));
         assert!(
             rows.iter()
                 .any(|(mode, rating, command)| mode == "teach" && *command == 0 && rating.is_some_and(|p| p < 0.98))
@@ -739,7 +781,7 @@ async fn a_rotated_owner_offer_teaches_only_the_complete_copy_for_posts_and_bios
         );
         f.dispatch(
             "message",
-            learner::admin_command(11, CENTER_ADMIN, "/blacklist remove 1"),
+            learner::admin_command(11, CENTER_ADMIN, "/teachall remove 2"),
         )
         .await;
         assert!(samples(&dir).is_empty());
@@ -750,25 +792,24 @@ async fn a_rotated_owner_offer_teaches_only_the_complete_copy_for_posts_and_bios
 async fn weak_manual_teach_at_the_new_route_never_masks_a_rotated_owner_offer() {
     for bio in [false, true] {
         let (f, judge, dir) = setup("confirmed", &[]).await;
-        f.enable_review_owner(CENTER_ADMIN);
         let variant = ANCHOR.replace("example_shop", "example_store");
-        f.dispatch(
-            "message",
-            learner::admin_command(10, CENTER_ADMIN, &format!("/blacklist {ANCHOR}")),
-        )
-        .await;
+        let owner = teach_owner(&f, &judge, &dir, ANCHOR).await;
         *judge.teaching_verdict.lock().unwrap() = Some(JudgeOutcome::Verdict {
             provider: "gemini".into(),
             p_spam: 0.25,
         });
         f.dispatch(
             "message",
-            learner::admin_command(11, CENTER_ADMIN, &format!("/teach {variant}")),
+            learner::admin_command(11, CENTER_ADMIN, &format!("/teachall {variant}")),
         )
         .await;
         *judge.teaching_verdict.lock().unwrap() = None;
+        assert_eq!(*judge.messages.lock().unwrap(), [ANCHOR, variant.as_str()]);
+        // A legacy weak Teach must not grant the variant an exact blacklist match.
+        keep_legacy_mode(&dir, 11, "teach");
         let before = samples(&dir);
-        assert_eq!(before.len(), 2);
+        assert_eq!(before.len(), 3);
+        assert!(owner.iter().all(|row| before.contains(row)));
         assert!(before.contains(&("teach".into(), Some(0.25), 11)));
         if bio {
             f.api
@@ -793,12 +834,7 @@ async fn weak_manual_teach_at_the_new_route_never_masks_a_rotated_owner_offer() 
 #[tokio::test]
 async fn an_unreadable_owner_snapshot_allows_assessment_but_never_a_strong_write() {
     let (f, judge, dir) = setup("confirmed", &[]).await;
-    f.enable_review_owner(CENTER_ADMIN);
-    f.dispatch(
-        "message",
-        learner::admin_command(10, CENTER_ADMIN, &format!("/blacklist {ANCHOR}")),
-    )
-    .await;
+    let owner = teach_owner(&f, &judge, &dir, ANCHOR).await;
     let db = Connection::open(dir.path().join("fixture.db")).unwrap();
     let signature: String = db
         .query_row("SELECT signature FROM teaching_samples WHERE command_id=10", [], |r| {
@@ -834,19 +870,14 @@ async fn an_unreadable_owner_snapshot_allows_assessment_but_never_a_strong_write
     assert_eq!(calls.len(), 1);
     assert!(calls[0].1.is_bio && !calls[0].1.owner_copy_match);
     assert_eq!(calls[0].0.text, COPY);
-    assert_eq!(samples(&dir), [("blacklist".into(), None, 10)]);
+    assert_eq!(samples(&dir), owner);
 }
 
 #[tokio::test]
 async fn a_pending_rotated_offer_cannot_become_a_strong_pair_after_withdrawal_or_edit() {
     for (bio, withdraw) in [(false, true), (true, true), (false, false)] {
         let (f, judge, dir) = setup("confirmed", &[]).await;
-        f.enable_review_owner(CENTER_ADMIN);
-        f.dispatch(
-            "message",
-            learner::admin_command(10, CENTER_ADMIN, &format!("/blacklist {ANCHOR}")),
-        )
-        .await;
+        let owner = teach_owner(&f, &judge, &dir, ANCHOR).await;
         let mut variant = message(101, SENDER, &ANCHOR.replace("example_shop", "example_store"));
         if bio {
             f.api.wire.push_result(
@@ -866,7 +897,7 @@ async fn a_pending_rotated_offer_cannot_become_a_strong_pair_after_withdrawal_or
             if withdraw {
                 f.dispatch(
                     "message",
-                    learner::admin_command(11, CENTER_ADMIN, "/blacklist remove 1"),
+                    learner::admin_command(11, CENTER_ADMIN, "/teachall remove 2"),
                 )
                 .await;
             } else {
@@ -880,9 +911,8 @@ async fn a_pending_rotated_offer_cannot_become_a_strong_pair_after_withdrawal_or
         })
         .await
         .expect("a pending assessment blocked withdrawal");
-        let rows = samples(&dir);
-        assert_eq!(rows.len(), usize::from(!withdraw), "{rows:?}");
-        assert!(rows.iter().all(|(_, _, command)| *command == 10));
+        assert_eq!(samples(&dir), if withdraw { vec![] } else { owner });
+        assert_eq!(automatic_originals(&dir), json!([]));
     }
 }
 
@@ -929,22 +959,13 @@ async fn a_similar_offer_still_requires_a_trusted_route_and_an_eligible_gemini_v
             &[("LLM_REVIEW_THRESHOLD", floor), ("LLM_DELETE_THRESHOLD", "0.99")],
         )
         .await;
-        f.enable_review_owner(CENTER_ADMIN);
-        f.dispatch(
-            "message",
-            learner::admin_command(10, CENTER_ADMIN, &format!("/blacklist {anchor}")),
-        )
-        .await;
+        let owner = teach_owner(&f, &judge, &dir, &anchor).await;
         *judge.teaching_verdict.lock().unwrap() = Some(verdict.clone());
         f.dispatch("message", message(101, SENDER, &variant)).await;
         f.dispatch("chat_member", change("member", "kicked", NOW)).await;
         f.bot.wait_for_kick_teaching().await;
-        assert_eq!(*judge.messages.lock().unwrap(), [variant.as_str()]);
-        assert_eq!(
-            samples(&dir),
-            [("blacklist".into(), None, 10)],
-            "{anchor} {floor} {verdict:?}"
-        );
+        assert_eq!(*judge.messages.lock().unwrap(), [anchor.as_str(), variant.as_str()]);
+        assert_eq!(samples(&dir), owner, "{anchor} {floor} {verdict:?}");
     }
 }
 
@@ -972,9 +993,11 @@ async fn an_independent_offer_respects_both_floors_and_unban_revokes_its_only_so
         assert_eq!(*judge.messages.lock().unwrap(), [COPY]);
         if !accepted {
             assert!(samples(&dir).is_empty(), "review floor {floor}, score {score}");
+            assert_eq!(automatic_originals(&dir), json!([]));
             continue;
         }
         assert_eq!(samples(&dir), [("teach".into(), Some(score), 0)]);
+        assert_eq!(automatic_originals(&dir), json!([["text", COPY, ["@example_seller"]]]));
         let db = Connection::open_with_flags(dir.path().join("fixture.db"), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
         assert_eq!(
             db.query_row("SELECT source_tier FROM kick_teaching_sources", [], |r| r
@@ -989,6 +1012,7 @@ async fn an_independent_offer_respects_both_floors_and_unban_revokes_its_only_so
         assert!(!f.calls("banChatMember").iter().any(|call| call["chat_id"] == CHANNEL));
         f.dispatch("message", message(103, ADMIN, "/unban 50")).await;
         assert!(samples(&dir).is_empty());
+        assert_eq!(automatic_originals(&dir), json!([]));
         assert_eq!(
             db.query_row("SELECT count(*) FROM kick_teaching_sources", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
@@ -1041,12 +1065,24 @@ async fn a_silent_members_mixed_profile_is_judged_verbatim_and_only_the_complete
         assert_eq!(
             *judge.profiles.lock().unwrap(),
             [JudgeInput {
-                text: bio,
+                text: bio.clone(),
                 ..Default::default()
             }]
         );
         if can_learn {
             assert_eq!(samples(&dir), [("teach".into(), Some(0.85), 0)]);
+            assert_eq!(
+                automatic_originals(&dir),
+                json!([[
+                    "bio",
+                    bio,
+                    [
+                        "@example_shop",
+                        "@example_store",
+                        "https://example.org/shop?item=3#info"
+                    ]
+                ]])
+            );
             let db =
                 Connection::open_with_flags(dir.path().join("fixture.db"), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
             let signature: String = db
@@ -1056,8 +1092,10 @@ async fn a_silent_members_mixed_profile_is_judged_verbatim_and_only_the_complete
             assert_eq!(signature["format"], "Text");
             assert!(signature["destination"].is_null());
             assert_eq!(signature["links"].as_array().unwrap().len(), 3);
+            assert!(!signature.to_string().contains("example_shop"));
         } else {
             assert!(samples(&dir).is_empty());
+            assert_eq!(automatic_originals(&dir), json!([]));
         }
     }
 }
@@ -1106,6 +1144,8 @@ async fn named_removals_recheck_only_the_senders_recent_history_and_enforce_it_i
         expected.sort();
         assert_eq!(seen, expected);
         assert_evidence(&dir, 1, 0);
+        let saved = json!(["text", COPY, ["@example_seller"]]);
+        assert_eq!(automatic_originals(&dir), json!([saved, saved]));
         assert!(!f.calls("getChat").iter().any(|body| body["chat_id"] == SENDER));
 
         for (sender, text) in [(62, CHATTER), (63, COPY)] {
@@ -1332,6 +1372,13 @@ async fn native_kick_checks_one_full_profile_and_unban_retracts_destination_and_
     );
     assert!(judge.messages.lock().unwrap().is_empty());
     assert_evidence(&dir, 2, 1);
+    let bio = json!([
+        "bio",
+        "Example Person 出售 API key，請私訊 @Example_Seller",
+        ["@Example_Seller"]
+    ]);
+    let target = json!(["destination", "@example_seller", ["@example_seller"]]);
+    assert_eq!(automatic_originals(&dir), json!([bio, bio, target, target]));
     // Telegram's immediate ban/unban pair represents a kick. A later release is a reversal.
     f.clock.advance(Duration::from_secs(5));
     f.dispatch("chat_member", change("kicked", "left", NOW + 5)).await;

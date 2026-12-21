@@ -43,6 +43,11 @@ enum Decision {
 enum ReviewContext {
     Bio,
     SamePack,
+    ListedReference {
+        sample: i64,
+        fingerprint: String,
+        same_pack: bool,
+    },
     Rule {
         _guard: tokio::sync::OwnedRwLockReadGuard<()>,
         same_pack: bool,
@@ -59,16 +64,30 @@ pub(super) struct ReviewBinding {
     joined: i64,
     status_rule: Option<i64>,
     sample: Option<i64>,
+    reference: Option<String>,
 }
 
 pub(super) fn review_binding(session: &Session) -> Option<ReviewBinding> {
     let [kind, chat, message, joined] = serde_json::from_str::<[String; 4]>(session.flags.as_deref()?).ok()?;
     let number = |value: &str| value.parse::<i64>().ok().filter(|id| *id > 0);
-    let (sample, status_rule) = match kind.split(':').collect::<Vec<_>>().as_slice() {
-        [REVIEW] => (None, None),
-        ["status", rule] => (None, Some(number(rule)?)),
-        ["sample", id] => (Some(number(id)?), None),
-        ["sample", id, rule] => (Some(number(id)?), Some(number(rule)?)),
+    let (sample, status_rule, reference) = match kind.split(':').collect::<Vec<_>>().as_slice() {
+        [REVIEW] => (None, None, None),
+        ["status", rule] => (None, Some(number(rule)?), None),
+        ["sample", id] => (Some(number(id)?), None, None),
+        ["sample", id, rule] => (Some(number(id)?), Some(number(rule)?), None),
+        ["reference", id, tag] => {
+            let sample = number(id)?;
+            if sample.to_string() != *id
+                || tag.len() != 32
+                || !tag.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                || !chat.starts_with('-')
+                || number(&message)?.to_string() != message
+                || number(&joined)?.to_string() != joined
+            {
+                return None;
+            }
+            (Some(sample), None, Some((*tag).to_owned()))
+        }
         _ => return None,
     };
     Some(ReviewBinding {
@@ -77,6 +96,7 @@ pub(super) fn review_binding(session: &Session) -> Option<ReviewBinding> {
         joined: joined.parse().ok()?,
         status_rule,
         sample,
+        reference,
     })
 }
 
@@ -118,7 +138,9 @@ impl Verifier {
             }
             let guard = self.db.teaching_guard.clone().read_owned().await;
             // A newer matching example can own a review, never the earlier example's verdict.
-            if let Some(sample) = self.profile_copy_match(chat, user, &profile).await? {
+            if let Some(sample) = self.profile_copy_match(chat, user, &profile).await?
+                && let Some(material) = self.db.teaching_material_id(sample.id).await?
+            {
                 let status = self.profile_status_rule(group, id, &profile).await.ok().flatten();
                 let now = self.clock.unix_seconds();
                 let same_pack = if status.is_none()
@@ -131,7 +153,11 @@ impl Verifier {
                     false
                 };
                 return Ok(Decision::Review(
-                    texts::ProfileSignal::Sample { id: sample.id, status },
+                    texts::ProfileSignal::Sample {
+                        id: sample.id,
+                        material,
+                        status,
+                    },
                     ReviewContext::Rule {
                         _guard: guard,
                         same_pack,
@@ -152,7 +178,11 @@ impl Verifier {
                     .await
                     .unwrap_or(false)
             {
-                *context = ReviewContext::SamePack;
+                if let ReviewContext::ListedReference { same_pack, .. } = context {
+                    *same_pack = true;
+                } else {
+                    *context = ReviewContext::SamePack;
+                }
             }
             return Ok(bio);
         };
@@ -199,6 +229,70 @@ impl Verifier {
             allowed.insert(name.trim_start_matches('@').to_ascii_lowercase());
         }
         allowed
+    }
+
+    // A moderator's decision is about this complete warning or quotation. A
+    // different text mentioning the same destination needs a separate review.
+    async fn reference_fingerprint(
+        &self,
+        group: i64,
+        user: i64,
+        joined: i64,
+        sample: i64,
+        bio: &str,
+    ) -> Result<Option<String>, DbError> {
+        let Some(scope) = teaching::Scope::source(&self.settings, group) else {
+            return Ok(None);
+        };
+        let key = self.db.teaching_key(&scope, self.clock.unix_seconds()).await?;
+        Ok(Some(learner_features::hashed(
+            &key,
+            b"profile-reference-v1",
+            &format!("{group}:{user}:{joined}:{sample}:{bio}"),
+        )))
+    }
+
+    async fn reference_matches(
+        &self,
+        chat: &Chat,
+        user: &User,
+        profile: &Chat,
+        joined: i64,
+        sample: i64,
+        fingerprint: &str,
+    ) -> Result<bool, DbError> {
+        let Some(bio) = profile.bio.as_deref() else {
+            return Ok(false);
+        };
+        if profile.id != user.id
+            || profile.kind != "private"
+            || !moderation::manual_caution(bio)
+            || self
+                .reference_fingerprint(chat.id, user.id, joined, sample, bio)
+                .await?
+                .as_deref()
+                != Some(fingerprint)
+        {
+            return Ok(false);
+        }
+        let prepared = spam::prepare(&Authored {
+            text: bio.to_owned(),
+            ..Default::default()
+        });
+        let now = self.clock.unix_seconds();
+        let registry = self
+            .db
+            .pooled_registry_snapshot(
+                chat.id,
+                &prepared,
+                self.profile_allowlist(chat, user, profile),
+                now,
+                None,
+                &self.settings.shared_confirmation_peers(chat.id),
+            )
+            .await?;
+        Ok(!spam::profile_offer::has_exempt_route(&prepared, &registry)
+            && teaching::blacklisted_bio(&self.db, &self.settings, chat.id, bio, &registry, now).await == Some(sample))
     }
 
     async fn profile_copy_match(&self, chat: &Chat, user: &User, profile: &Chat) -> Result<Option<BioCopy>, DbError> {
@@ -499,9 +593,19 @@ impl Verifier {
                 == Some(sample)
         {
             if moderation::manual_caution(&prepared.original) {
+                let Some(fingerprint) = self
+                    .reference_fingerprint(group, id, at, sample, &prepared.original)
+                    .await?
+                else {
+                    return Ok(Decision::Verify);
+                };
                 return Ok(Decision::Review(
                     texts::ProfileSignal::ListedReference,
-                    ReviewContext::Bio,
+                    ReviewContext::ListedReference {
+                        sample,
+                        fingerprint,
+                        same_pack: false,
+                    },
                 ));
             }
             return Ok(Decision::Denylist { sample: Some(sample) });
@@ -689,6 +793,17 @@ impl Verifier {
         let Some(admin) = self.settings.admin_chat_id.filter(|&id| id != 0 && id != chat) else {
             return Ok(false);
         };
+        // Do not hold this reader during assessment, which can itself look up
+        // status and full-copy rules. Serialize card creation with withdrawal.
+        let _reference_guard = if let ReviewContext::ListedReference { sample, .. } = &context {
+            let guard = self.db.teaching_guard.clone().read_owned().await;
+            if !teaching::still_active(&self.db, &self.settings, chat, *sample).await {
+                return Ok(false);
+            }
+            Some(guard)
+        } else {
+            None
+        };
         let now = self.clock.unix_seconds();
         let claim = {
             let state = self.raid_chat(chat);
@@ -714,10 +829,23 @@ impl Verifier {
                 .await?
         };
         if claim == ReviewClaim::Started {
-            let kind = match &signal {
-                texts::ProfileSignal::Status { rule, .. } => format!("status:{rule}"),
-                texts::ProfileSignal::Sample { id, status: Some(rule) } => format!("sample:{id}:{rule}"),
-                texts::ProfileSignal::Sample { id, status: None } => format!("sample:{id}"),
+            let kind = match (&signal, &context) {
+                (texts::ProfileSignal::Status { rule, .. }, _) => format!("status:{rule}"),
+                (
+                    texts::ProfileSignal::Sample {
+                        id, status: Some(rule), ..
+                    },
+                    _,
+                ) => format!("sample:{id}:{rule}"),
+                (texts::ProfileSignal::Sample { id, status: None, .. }, _) => format!("sample:{id}"),
+                (
+                    texts::ProfileSignal::ListedReference,
+                    ReviewContext::ListedReference {
+                        sample, fingerprint, ..
+                    },
+                ) => {
+                    format!("reference:{sample}:{fingerprint}")
+                }
                 _ => REVIEW.to_owned(),
             };
             let text = texts::profile_review_card(
@@ -725,7 +853,9 @@ impl Verifier {
                 signal,
                 matches!(
                     context,
-                    ReviewContext::SamePack | ReviewContext::Rule { same_pack: true, .. }
+                    ReviewContext::SamePack
+                        | ReviewContext::Rule { same_pack: true, .. }
+                        | ReviewContext::ListedReference { same_pack: true, .. }
                 ),
                 self.settings.review_timeout,
             );
@@ -819,6 +949,7 @@ impl Verifier {
             joined,
             status_rule,
             sample,
+            reference,
         }) = review_binding(&session)
         else {
             return Ok(texts::SESSION_GONE);
@@ -884,14 +1015,22 @@ impl Verifier {
         }
         let guard = if let Some(profile) = bound_profile {
             let guard = self.db.teaching_guard.clone().read_owned().await;
-            if let Some(source) = &source
-                && self
-                    .profile_copy_match(source, &live.user, &profile)
-                    .await?
-                    .map(|hit| hit.id)
-                    != sample
-            {
-                return Ok(texts::SESSION_GONE);
+            if let Some(source) = &source {
+                let matches = if let Some(fingerprint) = &reference {
+                    let Some(id) = sample else {
+                        return Ok(texts::SESSION_GONE);
+                    };
+                    self.reference_matches(source, &live.user, &profile, joined, id, fingerprint)
+                        .await?
+                } else {
+                    self.profile_copy_match(source, &live.user, &profile)
+                        .await?
+                        .map(|hit| hit.id)
+                        == sample
+                };
+                if !matches {
+                    return Ok(texts::SESSION_GONE);
+                }
             }
             if status_rule.is_some() && self.profile_status_rule(chat, user, &profile).await? != status_rule
                 || session.expires_at <= self.clock.unix_seconds()

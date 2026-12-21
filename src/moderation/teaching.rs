@@ -13,7 +13,7 @@ pub(crate) fn is_command(text: &str) -> bool {
         return false;
     };
     let name = token.split_once('@').map_or(token, |(name, _)| name);
-    ["/teach", "/blacklist", "/teachall", "/teachstatus"]
+    ["/black", "/blacklist", "/teach", "/teachall", "/teachstatus"]
         .iter()
         .any(|cmd| name.eq_ignore_ascii_case(cmd))
 }

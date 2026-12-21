@@ -69,6 +69,26 @@ fn samples(dir: &tempfile::TempDir) -> Vec<i64> {
         .unwrap()
 }
 
+// Recreate a single-purpose sample from before /teachall. A second connection
+// makes the bot reload its cached samples through SQLite's data_version.
+pub(super) fn keep_legacy_mode(dir: &tempfile::TempDir, command_id: i64, mode: &str) {
+    assert!(matches!(mode, "blacklist" | "teach"));
+    let conn = rusqlite::Connection::open_with_flags(
+        dir.path().join("fixture.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )
+    .unwrap();
+    conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+    assert_eq!(
+        conn.execute(
+            "DELETE FROM teaching_samples WHERE command_id=?1 AND mode<>?2",
+            rusqlite::params![command_id, mode],
+        )
+        .unwrap(),
+        1
+    );
+}
+
 fn post(chat: i64, id: i64, sender: i64, text: &str) -> Value {
     let mut raw = message(id, sender, text);
     raw["chat"] = group(chat);
@@ -110,10 +130,12 @@ async fn assert_card(f: &Fixture, chat: i64, sender: i64, id: i64, banned: bool)
 
 #[tokio::test]
 async fn nine_character_owner_copy_with_a_new_invite_only_opens_a_review_in_the_pool() {
-    for verb in ["/blacklist", "/teach"] {
+    for mode in ["blacklist", "teach"] {
         let (f, dir) = setup(Some(1.0)).await;
-        command(&f, 10, "/blacklist 大家好謝謝大家支持 https://t.me/+AbC_fIx-42").await;
-        command(&f, 11, &format!("{verb} {PHOTO_AD}")).await;
+        command(&f, 10, "/teachall 大家好謝謝大家支持 https://t.me/+AbC_fIx-42").await;
+        keep_legacy_mode(&dir, 10, "blacklist");
+        command(&f, 11, &format!("/teachall {PHOTO_AD}")).await;
+        keep_legacy_mode(&dir, 11, mode);
         let ids = samples(&dir);
         assert_eq!(ids.len(), 2);
         // Neither a generic greeting nor an identical template outside the pool
@@ -145,13 +167,20 @@ async fn nine_character_owner_copy_with_a_new_invite_only_opens_a_review_in_the_
 }
 
 #[tokio::test]
-async fn one_blacklist_entry_applies_to_four_groups_and_removal_survives_redelivery() {
+async fn one_teachall_pair_applies_to_four_groups_and_removal_survives_redelivery() {
     let (f, dir) = setup(None).await;
-    let add = format!("/blacklist {COPY}");
+    let add = format!("/teachall {COPY}");
     command(&f, 10, &add).await;
     command(&f, 11, &add).await;
     let entries = samples(&dir);
-    assert_eq!(entries.len(), 1);
+    assert_eq!(entries.len(), 2);
+    command(&f, 12, "/teachall list").await;
+    let replies = f.calls("sendMessage");
+    let list = replies.last().unwrap()["text"].as_str().unwrap();
+    assert!(
+        list.contains("1 筆") && list.contains(&format!("#{}", entries[1])),
+        "{list}"
+    );
     f.db.approve_member(CHAT, 62).await.unwrap();
     for (chat, sender) in [(OTHER, 60), (CARD_CHAT, 61), (CHAT, ADMIN), (CHAT, 62)] {
         publish(&f, post(chat, 101, sender, COPY)).await;
@@ -161,7 +190,11 @@ async fn one_blacklist_entry_applies_to_four_groups_and_removal_survives_redeliv
         publish(&f, post(chat, 102, sender, COPY)).await;
         assert_card(&f, chat, sender, 102, true).await;
     }
-    command(&f, 12, &format!("/blacklist remove {}", entries[0])).await;
+    let card = f.card();
+    let case = f.case_for(&Fixture::callback_data(&card, ":undo")).await;
+    assert_eq!(case.reasons[0].evidence, entries[0].to_string());
+    assert!(rich_markdown(&card).contains(&format!("<pre>{}</pre>", entries[1])));
+    command(&f, 13, &format!("/teachall remove {}", entries[1])).await;
     command(&f, 10, &add).await;
     assert!(samples(&dir).is_empty());
     for (chat, sender) in POOL.into_iter().zip(80..) {
@@ -173,8 +206,8 @@ async fn one_blacklist_entry_applies_to_four_groups_and_removal_survives_redeliv
 #[tokio::test]
 async fn withdrawing_a_sample_during_live_member_check_cancels_ban_and_repeat_evidence() {
     let (f, dir) = setup(None).await;
-    command(&f, 10, &format!("/blacklist {COPY}")).await;
-    let id = samples(&dir)[0];
+    command(&f, 10, &format!("/teachall {COPY}")).await;
+    let id = *samples(&dir).last().unwrap();
     // Cache the initial role check so the barrier stops the live pre-ban check.
     assert!(!f.verifier.is_admin(CHAT, SENDER).await);
     let (entered, waiting) = tokio::sync::oneshot::channel();
@@ -183,7 +216,7 @@ async fn withdrawing_a_sample_during_live_member_check_cancels_ban_and_repeat_ev
     let withdraw = async {
         waiting.await.unwrap();
         assert!(f.db.latest_revision(CHAT, 101).await.unwrap().is_some());
-        command(&f, 11, &format!("/blacklist remove {id}")).await;
+        command(&f, 11, &format!("/teachall remove {id}")).await;
         assert!(samples(&dir).is_empty());
         resume.send(()).unwrap();
     };
@@ -200,7 +233,7 @@ async fn withdrawing_a_sample_during_live_member_check_cancels_ban_and_repeat_ev
 #[tokio::test]
 async fn undo_protects_the_released_sender_without_removing_the_sample_for_others() {
     let (f, _dir) = setup(None).await;
-    command(&f, 10, &format!("/blacklist {COPY}")).await;
+    command(&f, 10, &format!("/teachall {COPY}")).await;
     publish(&f, message(101, SENDER, COPY)).await;
     let case = f.assert_unguarded_ban(101).await;
     let data = Fixture::callback_data(&f.card(), ":undo");
@@ -220,7 +253,7 @@ async fn undo_protects_the_released_sender_without_removing_the_sample_for_other
 #[tokio::test]
 async fn a_blacklisted_post_is_not_a_ban_when_quoted_forwarded_or_only_similar() {
     let (f, _dir) = setup(None).await;
-    command(&f, 10, &format!("/blacklist {COPY}")).await;
+    command(&f, 10, &format!("/teachall {COPY}")).await;
     let mut forwarded = message(101, 60, COPY);
     forwarded["forward_origin"] = json!({"type":"user","date":NOW-1,"sender_user":user(90)});
     let mut quote = message(102, 61, COPY);
@@ -240,7 +273,7 @@ async fn a_blacklisted_post_is_not_a_ban_when_quoted_forwarded_or_only_similar()
 #[tokio::test]
 async fn blacklist_matches_whole_url_and_hidden_link_without_expanding_to_site_or_query() {
     let (f, _dir) = setup(None).await;
-    command(&f, 10, &format!("/blacklist {URL}")).await;
+    command(&f, 10, &format!("/teachall {URL}")).await;
     for (id, url) in [(101, URL.replace("blue", "red")), (102, URL.replace("gold", "silver"))] {
         publish(&f, message(id, id, &format!("出售夏季限定方案，立即購買 {url}"))).await;
     }
@@ -256,7 +289,7 @@ async fn blacklist_matches_whole_url_and_hidden_link_without_expanding_to_site_o
 #[tokio::test]
 async fn exact_blacklisted_invite_in_join_bio_stops_pow_only_for_matching_case() {
     let (f, _dir) = setup(None).await;
-    command(&f, 10, "/blacklist https://t.me/+AbC_fIx-42").await;
+    command(&f, 10, "/teachall https://t.me/+AbC_fIx-42").await;
     for (sender, invite) in [(60, "abc_fIx-42"), (61, "AbC_fIx-42")] {
         f.api.wire.push_result(
             "getChat",
@@ -291,7 +324,8 @@ async fn exact_blacklisted_invite_in_join_bio_stops_pow_only_for_matching_case()
 async fn teach_needs_strong_gemini_evidence_for_exact_text_even_on_edits() {
     for score in [Some(0.98), Some(0.97), None] {
         let (f, dir) = setup(score).await;
-        command(&f, 10, &format!("/teach {COPY}")).await;
+        command(&f, 10, &format!("/teachall {COPY}")).await;
+        keep_legacy_mode(&dir, 10, "teach");
         assert_eq!(samples(&dir).len(), 1);
         publish(&f, message(101, SENDER, "今天有點熱")).await;
         let mut edit = message(101, SENDER, COPY);
@@ -349,7 +383,12 @@ async fn teaching_commands_outside_hq_stay_local_without_bypassing_confirmed_ads
     assert!(f.calls("sendMessage").is_empty());
     assert!(f.calls("sendRichMessage").is_empty());
     assert!(!f.db.recent_actionable(CHAT, 90, 104, NOW + 1).await.unwrap());
-    for (id, verb) in [(101, "/teach"), (102, "/blacklist@fixture_gate_bot")] {
+    for (id, verb) in [
+        (101, "/teach"),
+        (102, "/blacklist@fixture_gate_bot"),
+        (104, "/teachall"),
+        (105, "/black"),
+    ] {
         publish(&f, message(id, id, &format!("{verb} {PITCH}"))).await;
         let mut edit = message(id, id, &format!("{verb} {OFFER}"));
         edit["edit_date"] = json!(NOW + 2);
@@ -365,14 +404,16 @@ async fn teaching_commands_outside_hq_stay_local_without_bypassing_confirmed_ads
     f.seed_confirmed().await;
     publish(&f, message(103, SENDER, &format!("/teach {OFFER}"))).await;
     assert_card(&f, CHAT, SENDER, 103, true).await;
+    publish(&f, message(106, 63, &format!("/teachall {OFFER}"))).await;
+    assert_card(&f, CHAT, 63, 106, true).await;
     assert!(samples(&dir).is_empty());
 }
 
 async fn teach_file(f: &Fixture, kind: &str, bytes: &[u8]) {
     let mut raw = media(kind, "original", 10, CENTER_ADMIN);
     raw["chat"] = group(CARD_CHAT);
-    raw["caption"] = json!("/teach");
-    raw["caption_entities"] = json!([{"type":"bot_command","offset":0,"length":6}]);
+    raw["caption"] = json!("/teachall");
+    raw["caption_entities"] = json!([{"type":"bot_command","offset":0,"length":9}]);
     queue_file(f, "original", bytes);
     f.dispatch("message", raw).await;
 }
@@ -380,13 +421,16 @@ async fn teach_file(f: &Fixture, kind: &str, bytes: &[u8]) {
 #[tokio::test]
 async fn same_voice_needs_review_without_a_verdict_unless_explicitly_blacklisted() {
     for blacklist in [false, true] {
-        let (f, _dir) = setup(None).await;
+        let (f, dir) = setup(None).await;
         let mut sample = media("voice", "original", 9, 72);
         sample["chat"] = group(CARD_CHAT);
-        let verb = if blacklist { "/blacklist" } else { "/teach" };
         queue_file(&f, "original", b"OggS");
-        f.dispatch("message", reply_to(post(CARD_CHAT, 10, CENTER_ADMIN, verb), sample))
-            .await;
+        f.dispatch(
+            "message",
+            reply_to(post(CARD_CHAT, 10, CENTER_ADMIN, "/teachall"), sample),
+        )
+        .await;
+        keep_legacy_mode(&dir, 10, if blacklist { "blacklist" } else { "teach" });
         publish(&f, media("voice", "original", 101, SENDER)).await;
         assert_card(&f, CHAT, SENDER, 101, blacklist).await;
     }
@@ -399,29 +443,35 @@ async fn taught_photo_video_and_voice_match_across_the_pool_until_removed() {
         ("video", b"\0\0\0\x18ftypisom"),
         ("voice", b"OggS"),
     ] {
-        let (f, dir) = setup(Some(0.99)).await;
-        teach_file(&f, kind, bytes).await;
-        let entries = samples(&dir);
-        assert_eq!(entries.len(), 1, "{kind}");
-        let mut exact = media(kind, "original", 101, SENDER);
-        exact["chat"] = group(CHANNEL);
-        publish(&f, exact).await;
-        assert_card(&f, CHANNEL, SENDER, 101, true).await;
-        command(&f, 11, &format!("/teach remove {}", entries[0])).await;
-        assert!(samples(&dir).is_empty());
-        publish(&f, media(kind, "original", 102, 61)).await;
-        assert_eq!(f.calls("banChatMember").len(), 1);
+        for legacy in [false, true] {
+            let (f, dir) = setup(Some(0.99)).await;
+            teach_file(&f, kind, bytes).await;
+            if legacy {
+                keep_legacy_mode(&dir, 10, "teach");
+            }
+            let entries = samples(&dir);
+            assert_eq!(entries.len(), if legacy { 1 } else { 2 }, "{kind}");
+            let mut exact = media(kind, "original", 101, SENDER);
+            exact["chat"] = group(CHANNEL);
+            publish(&f, exact).await;
+            assert_card(&f, CHANNEL, SENDER, 101, true).await;
+            command(&f, 11, &format!("/teachall remove {}", entries.last().unwrap())).await;
+            assert!(samples(&dir).is_empty());
+            publish(&f, media(kind, "original", 102, 61)).await;
+            assert_eq!(f.calls("banChatMember").len(), 1);
+        }
     }
 }
 
 #[tokio::test]
 async fn changed_caption_and_lightly_modified_bytes_get_review_but_an_exact_edit_can_ban() {
-    let (f, _dir) = setup(Some(0.99)).await;
+    let (f, dir) = setup(Some(0.99)).await;
     let mut bytes: Vec<u8> = (0u64..8192)
         .flat_map(|i| xxhash_rust::xxh3::xxh3_64(&i.to_le_bytes()).to_le_bytes())
         .collect();
     bytes[..3].copy_from_slice(b"\xff\xd8\xff");
     teach_file(&f, "photo", &bytes).await;
+    keep_legacy_mode(&dir, 10, "teach");
     let mut captioned = media("photo", "original", 101, 60);
     captioned["caption"] = json!("夏季攝影展");
     queue_file(&f, "original", &bytes);

@@ -370,14 +370,6 @@ async fn configure_bot(bot: &Bot, settings: &Settings) {
                     command: "teachstatus",
                     description: texts::COMMAND_TEACHSTATUS,
                 },
-                BotCommand {
-                    command: "blacklist",
-                    description: texts::COMMAND_BLACKLIST,
-                },
-                BotCommand {
-                    command: "teach",
-                    description: texts::COMMAND_TEACH,
-                },
             ]);
         }
         if settings.learner_on {
@@ -395,7 +387,7 @@ async fn configure_bot(bot: &Bot, settings: &Settings) {
         admin.extend([
             BotCommand {
                 command: "sweep",
-                description: "巡查群組成員（輸入群組 ID）",
+                description: texts::COMMAND_SWEEP,
             },
             BotCommand {
                 command: "sweepstatus",
@@ -603,34 +595,39 @@ mod tests {
 
     #[tokio::test]
     async fn teaching_commands_are_scoped_to_the_review_group_with_one_explicit_pool() {
-        let api = Arc::new(FakeTelegram::default());
-        let bot = Bot::new(api.clone(), 5, "ExampleBot");
-        let settings = Settings::from_pairs([
-            ("BOT_TOKEN", "example"),
-            ("CAP_ADMIN_KEY", "example"),
-            ("PUBLIC_BASE_URL", "https://example.test"),
-            ("ADMIN_CHAT_ID", "-100789"),
-            ("ALLOWED_CHAT_IDS", "-100111,-100112,-100113,-100114,-100789"),
-            ("SHARED_CONFIRMATION_GROUPS", "-100111,-100112,-100113,-100114"),
-        ])
-        .unwrap();
-        configure_bot(&bot, &settings).await;
-        let commands: Vec<_> = api
-            .calls()
-            .into_iter()
-            .filter(|(method, _)| method == "setMyCommands")
-            .collect();
-        assert_eq!(commands.len(), 3);
-        for (_, body) in commands {
-            let hq = body["scope"] == json!({"type":"chat","chat_id":-100789});
-            for key in ["teachall", "teachstatus", "blacklist", "teach"] {
-                let matches = body["commands"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .filter(|item| item["command"] == key)
-                    .count();
-                assert_eq!(matches, usize::from(hq));
+        for (pools, enabled) in [
+            ("-100111,-100112,-100113,-100114", true),
+            ("", false),
+            ("-100111,-100112;-100113,-100114", false),
+        ] {
+            let api = Arc::new(FakeTelegram::default());
+            let bot = Bot::new(api.clone(), 5, "ExampleBot");
+            let settings = Settings::from_pairs([
+                ("BOT_TOKEN", "example"),
+                ("CAP_ADMIN_KEY", "example"),
+                ("PUBLIC_BASE_URL", "https://example.test"),
+                ("ADMIN_CHAT_ID", "-100789"),
+                ("ALLOWED_CHAT_IDS", "-100111,-100112,-100113,-100114,-100789"),
+                ("SHARED_CONFIRMATION_GROUPS", pools),
+            ])
+            .unwrap();
+            assert!(settings.openai_api_key.is_none() && settings.gemini_api_key.is_none());
+            configure_bot(&bot, &settings).await;
+            let menus: Vec<_> = api
+                .calls()
+                .into_iter()
+                .filter_map(|(method, body)| (method == "setMyCommands").then_some(body))
+                .collect();
+            assert_eq!(menus.len(), 3);
+            let review = json!({"type":"chat","chat_id":-100789});
+            assert_eq!(menus.iter().filter(|body| body["scope"] == review).count(), 1);
+            for body in menus {
+                let commands = body["commands"].as_array().unwrap();
+                for key in ["teachall", "teachstatus", "blacklist", "teach", "black"] {
+                    let expected = enabled && body["scope"] == review && matches!(key, "teachall" | "teachstatus");
+                    let count = commands.iter().filter(|item| item["command"] == key).count();
+                    assert_eq!(count, usize::from(expected), "{key} with pools {pools:?}");
+                }
             }
         }
     }

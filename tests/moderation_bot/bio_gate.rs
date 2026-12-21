@@ -1,4 +1,4 @@
-use super::teaching::{PHOTO_AD, ROTATED_PHOTO_AD};
+use super::teaching::{PHOTO_AD, ROTATED_PHOTO_AD, keep_legacy_mode};
 use super::*;
 use zeta_gate::gate::verifier::digest;
 use zeta_gate::judge::Supplement;
@@ -127,16 +127,13 @@ async fn assert_gate(fixture: &Fixture) {
     assert!(fixture.db.ban_record(CHAT, SENDER).await.unwrap().is_none());
 }
 
+const MANUAL_SETTINGS: &[(&str, &str)] = &[
+    ("ALLOWED_CHAT_IDS", "-100123,-100321,-100456,-100789,-100999"),
+    ("SHARED_CONFIRMATION_GROUPS", "-100123,-100321,-100456,-100789"),
+];
+
 async fn manual_gate(mode: &str, command: &str) -> Fixture {
-    let fixture = Fixture::open_with(
-        mode,
-        true,
-        &[
-            ("ALLOWED_CHAT_IDS", "-100123,-100321,-100456,-100789,-100999"),
-            ("SHARED_CONFIRMATION_GROUPS", "-100123,-100321,-100456,-100789"),
-        ],
-    )
-    .await;
+    let fixture = Fixture::open_with(mode, true, MANUAL_SETTINGS).await;
     fixture.enable_review_owner(CENTER_ADMIN);
     fixture
         .dispatch("message", learner::admin_command(301, CENTER_ADMIN, command))
@@ -580,7 +577,7 @@ async fn status_never_expands_the_join_scope_or_overrides_bio_safeguards() {
         fixture
             .dispatch(
                 "message",
-                learner::admin_command(302, CENTER_ADMIN, "/blacklist @example_seller"),
+                learner::admin_command(302, CENTER_ADMIN, "/teachall @example_seller"),
             )
             .await;
         queue_status(&fixture, "123", bio);
@@ -643,7 +640,7 @@ async fn manual_bio_url_checks_the_whole_page_in_a_multi_link_profile_without_a_
         ("https://example.org/offers?a=2", false),
         ("https://example.org/other?a=1", false),
     ] {
-        let fixture = manual_gate("enforce", "/blacklist https://example.org/offers?a=1").await;
+        let fixture = manual_gate("enforce", "/teachall https://example.org/offers?a=1").await;
         queue_bio(&fixture, &format!("https://example.com/news {page}"));
         join(&fixture, SENDER).await;
         assert_eq!(fixture.calls("banChatMember").len(), usize::from(hit), "{page}");
@@ -661,25 +658,169 @@ async fn manual_bio_url_checks_the_whole_page_in_a_multi_link_profile_without_a_
 }
 
 #[tokio::test]
-async fn a_full_owner_ad_can_enable_bio_checks_without_blacklisting_its_embedded_link() {
-    for (command, lookups) in [
-        ("/teach @example_seller", 0),
-        ("/blacklist 低價出售 API key，請私訊 @example_seller", 1),
+async fn teachall_bare_destinations_match_without_a_judge() {
+    for (sample, bio) in [
+        (
+            "https://example.org/offers?a=1",
+            "最新優惠 https://example.org/offers?a=1",
+        ),
+        ("@example_seller", "請私訊 @example_seller"),
     ] {
-        let fixture = manual_gate("enforce", command).await;
-        queue_bio(&fixture, "@example_seller");
-        join(&fixture, SENDER).await;
-        assert_eq!(sender_lookups(&fixture), lookups);
-        assert_gate(&fixture).await;
+        let f = manual_gate("confirmed", &format!("/teachall {sample}")).await;
+        queue_bio(&f, bio);
+        join(&f, SENDER).await;
+        assert_eq!(
+            f.calls("banChatMember"),
+            [json!({"chat_id":CHAT,"user_id":SENDER,"revoke_messages":true})],
+            "{sample}"
+        );
+        assert!(f.db.active_session(CHAT, SENDER).await.unwrap().is_none());
     }
 }
 
 #[tokio::test]
-async fn owner_copy_and_status_share_one_card_and_a_ban_must_still_match_both() {
-    let f = manual_gate("confirmed", "/blacklist 大家好謝謝大家支持 https://t.me/+AbC_fIx-42").await;
+async fn teachall_full_copy_does_not_blacklist_the_embedded_url() {
+    for (bio, hit) in [(PHOTO_AD, true), ("https://t.me/+AbC_fIx-42", false)] {
+        let f = manual_gate("enforce", &format!("/teachall {PHOTO_AD}")).await;
+        queue_bio(&f, bio);
+        join(&f, SENDER).await;
+        assert_eq!(sender_lookups(&f), 1);
+        assert_eq!(f.calls("banChatMember").len(), usize::from(hit), "{bio}");
+        if hit {
+            assert!(f.db.ban_record(CHAT, SENDER).await.unwrap().is_some());
+        } else {
+            assert_gate(&f).await;
+        }
+    }
+}
+
+const LINKLESS_AD: &str = "招募兼職每天三百元，日結佣金，名額有限";
+
+#[tokio::test]
+async fn exact_linkless_ad_is_review_only_and_can_be_released() {
+    for mode in ["enforce", "confirmed"] {
+        let f = manual_gate(mode, &format!("/teachall {LINKLESS_AD}")).await;
+        queue_bio(&f, LINKLESS_AD);
+        join(&f, SENDER).await;
+        assert_eq!(sender_lookups(&f), 1);
+        assert!(f.calls("banChatMember").is_empty());
+        assert!(f.db.ban_record(CHAT, SENDER).await.unwrap().is_none());
+        let session = f.db.active_session(CHAT, SENDER).await.unwrap().unwrap();
+        assert_eq!(session.status, "review");
+        assert_eq!(session.prompt_message_id, None);
+        let card = f.card();
+        let text = card["text"].as_str().unwrap();
+        assert!(
+            text.contains("簡介文案符合共用樣本 #2") && !text.contains(LINKLESS_AD),
+            "{text}"
+        );
+        let release = review_action(&f, true);
+        f.dispatch("callback_query", callback(&release, ADMIN, CARD_CHAT, f.last_sent_id()))
+            .await;
+        assert_eq!(f.calls("answerCallbackQuery").last().unwrap()["text"], texts::DONE);
+        assert!(f.db.active_session(CHAT, SENDER).await.unwrap().is_none());
+        assert!(f.calls("banChatMember").is_empty());
+    }
+}
+
+#[tokio::test]
+async fn linkless_bio_requires_an_active_exact_blacklist() {
+    let greeting = "大家好，歡迎一起交流，謝謝大家支持";
+    let warning = "小心詐騙，招募兼職每天三百元，日結佣金，名額有限";
+    for (sample, bio) in [
+        (LINKLESS_AD, "招募兼職每天四百元，日結佣金，名額有限"),
+        (greeting, greeting),
+        (warning, warning),
+    ] {
+        let f = manual_gate("enforce", &format!("/teachall {sample}")).await;
+        queue_bio(&f, bio);
+        join(&f, SENDER).await;
+        assert!(f.calls("banChatMember").is_empty(), "{bio}");
+        assert_gate(&f).await;
+    }
+    let f = manual_gate("enforce", &format!("/teachall {LINKLESS_AD}")).await;
     f.dispatch(
         "message",
-        learner::admin_command(302, CENTER_ADMIN, &format!("/blacklist {PHOTO_AD}")),
+        learner::admin_command(302, CENTER_ADMIN, "/teachall remove 2"),
+    )
+    .await;
+    queue_bio(&f, LINKLESS_AD);
+    join(&f, SENDER).await;
+    assert!(f.calls("banChatMember").is_empty());
+    assert_gate(&f).await;
+}
+
+#[tokio::test]
+async fn withdrawn_linkless_sample_cannot_authorize_an_old_review() {
+    let f = manual_gate("confirmed", &format!("/teachall {LINKLESS_AD}")).await;
+    queue_bio(&f, LINKLESS_AD);
+    join(&f, SENDER).await;
+    let id = f.last_sent_id();
+    let ban = review_action(&f, false);
+    let release = review_action(&f, true);
+    let card = f.card();
+    let material = card["text"]
+        .as_str()
+        .unwrap()
+        .split_once("共用樣本 #")
+        .unwrap()
+        .1
+        .split_once('。')
+        .unwrap()
+        .0;
+    assert_eq!(material, "2");
+    f.dispatch(
+        "message",
+        learner::admin_command(302, CENTER_ADMIN, &format!("/teachall remove {material}")),
+    )
+    .await;
+    queue_bio(&f, LINKLESS_AD);
+    f.api.wire.push_result("getChat", Ok(group(CHAT)));
+    f.dispatch("callback_query", callback(&ban, ADMIN, CARD_CHAT, id)).await;
+    assert!(f.calls("banChatMember").is_empty());
+    assert_eq!(
+        f.db.active_session(CHAT, SENDER).await.unwrap().unwrap().status,
+        "review"
+    );
+    f.dispatch("callback_query", callback(&release, ADMIN, CARD_CHAT, id))
+        .await;
+    assert_eq!(f.calls("answerCallbackQuery").last().unwrap()["text"], texts::DONE);
+    assert!(f.db.active_session(CHAT, SENDER).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn legacy_teach_only_samples_cannot_enable_bio_checks() {
+    for sample in ["@example_seller", LINKLESS_AD] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fixture.db");
+        let f = Fixture::open_at("enforce", true, MANUAL_SETTINGS, &path).await;
+        blacklist_copy(&f, sample).await;
+        drop(f);
+        keep_legacy_mode(&dir, 301, "teach");
+        let f = Fixture::open_at("enforce", true, MANUAL_SETTINGS, &path).await;
+        queue_bio(&f, sample);
+        join(&f, SENDER).await;
+        assert_eq!(sender_lookups(&f), 0, "{sample}");
+        assert!(f.calls("banChatMember").is_empty());
+        assert_gate(&f).await;
+    }
+}
+
+#[tokio::test]
+async fn a_full_owner_ad_can_enable_bio_checks_without_blacklisting_its_embedded_link() {
+    let f = manual_gate("enforce", "/teachall 低價出售 API key，請私訊 @example_seller").await;
+    queue_bio(&f, "@example_seller");
+    join(&f, SENDER).await;
+    assert_eq!(sender_lookups(&f), 1);
+    assert_gate(&f).await;
+}
+
+#[tokio::test]
+async fn owner_copy_and_status_share_one_card_and_a_ban_must_still_match_both() {
+    let f = manual_gate("confirmed", "/teachall 大家好謝謝大家支持 https://t.me/+AbC_fIx-42").await;
+    f.dispatch(
+        "message",
+        learner::admin_command(302, CENTER_ADMIN, &format!("/teachall {PHOTO_AD}")),
     )
     .await;
     f.dispatch(
@@ -691,7 +832,7 @@ async fn owner_copy_and_status_share_one_card_and_a_ban_must_still_match_both() 
     join(&f, SENDER).await;
     let card = f.card();
     let text = card["text"].as_str().unwrap();
-    assert!(text.contains("簡介文案符合共用樣本 #2"), "{text}");
+    assert!(text.contains("簡介文案符合共用樣本 #4"), "{text}");
     assert!(text.contains("表情符號狀態符合共用規則 #1"), "{text}");
     assert!(!text.contains("XyZ_nEw") && !text.contains("AbC_fIx"));
     assert!(f.calls("banChatMember").is_empty());
@@ -722,7 +863,7 @@ async fn owner_copy_and_status_share_one_card_and_a_ban_must_still_match_both() 
 
 #[tokio::test]
 async fn an_owner_greeting_with_another_invite_keeps_the_ordinary_gate() {
-    let f = manual_gate("enforce", "/blacklist 大家好謝謝大家支持 https://t.me/+AbC_fIx-42").await;
+    let f = manual_gate("enforce", "/teachall 大家好謝謝大家支持 https://t.me/+AbC_fIx-42").await;
     queue_bio(&f, "大家好謝謝大家支持 https://t.me/+XyZ_nEw-73");
     join(&f, SENDER).await;
     assert_gate(&f).await;
@@ -732,7 +873,7 @@ async fn blacklist_copy(f: &Fixture, copy: &str) {
     f.enable_review_owner(CENTER_ADMIN);
     f.dispatch(
         "message",
-        learner::admin_command(301, CENTER_ADMIN, &format!("/blacklist {copy}")),
+        learner::admin_command(301, CENTER_ADMIN, &format!("/teachall {copy}")),
     )
     .await;
 }
@@ -766,6 +907,14 @@ async fn rotated_blacklisted_bio_sends_only_the_complete_current_bio_once() {
         queue_bio(&f, bio);
         join(&f, SENDER).await;
         join(&f, SENDER).await;
+        assert_eq!(
+            *judge.teaching.lock().unwrap(),
+            [JudgeInput {
+                text: PHOTO_AD.into(),
+                destinations: vec![format!("https://{DEST}")],
+                ..JudgeInput::default()
+            }]
+        );
         assert_eq!(
             *judge.inputs.lock().unwrap(),
             [ProfileInput::Rotated(JudgeInput {
@@ -814,8 +963,10 @@ async fn rotated_copy_pointing_to_the_members_own_alias_stays_local() {
 async fn sensitive_rotated_blacklisted_bio_goes_to_review_without_a_judgment() {
     let (f, judge) = gemini_fixture("enforce", verdict(1.0)).await;
     blacklist_copy(&f, &format!("密碼 example {PHOTO_AD}")).await;
+    let teaching = judge.teaching.lock().unwrap().clone();
     queue_bio(&f, &format!("密碼 example {ROTATED_PHOTO_AD}"));
     join(&f, SENDER).await;
+    assert_eq!(*judge.teaching.lock().unwrap(), teaching);
     assert!(judge.inputs.lock().unwrap().is_empty());
     assert!(f.calls("banChatMember").is_empty());
     assert_eq!(
@@ -824,7 +975,7 @@ async fn sensitive_rotated_blacklisted_bio_goes_to_review_without_a_judgment() {
     );
     let card = f.card();
     let text = card["text"].as_str().unwrap();
-    assert!(text.contains("簡介文案符合共用樣本 #1"), "{text}");
+    assert!(text.contains("簡介文案符合共用樣本 #2"), "{text}");
     assert!(!text.contains("密碼") && !text.contains("XyZ_nEw"));
 }
 
@@ -857,7 +1008,7 @@ async fn weak_or_unavailable_rotated_bio_decisions_keep_the_sample_in_review() {
         let card = f.card();
         assert_eq!(card["chat_id"], CARD_CHAT);
         let text = card["text"].as_str().unwrap();
-        assert!(text.contains("簡介文案符合共用樣本 #1"), "{text}");
+        assert!(text.contains("簡介文案符合共用樣本 #2"), "{text}");
         assert!(!text.contains("XyZ_nEw") && !text.contains("AbC_fIx"));
     }
 }
@@ -895,6 +1046,7 @@ async fn rotated_blacklisted_bio_requires_both_permissions_and_the_stricter_thre
             }
             let judge = Arc::new(BioJudge {
                 answer: verdict(score),
+                teaching: Mutex::default(),
                 inputs: Mutex::default(),
                 pause: Mutex::default(),
             });
@@ -982,19 +1134,19 @@ async fn change_blacklist_during_gemini(command: &str, score: f32) -> Fixture {
 
 #[tokio::test]
 async fn withdrawing_a_blacklisted_copy_during_gemini_prevents_the_ban() {
-    let f = change_blacklist_during_gemini("/blacklist remove 1", 1.0).await;
+    let f = change_blacklist_during_gemini("/teachall remove 2", 1.0).await;
     assert_gate(&f).await;
 }
 
 #[tokio::test]
 async fn weak_decision_binds_review_to_the_latest_matching_sample_added_during_gemini() {
     let third = PHOTO_AD.replace("AbC_fIx-42", "FixtureThird-91");
-    let f = change_blacklist_during_gemini(&format!("/blacklist {third}"), 0.4).await;
+    let f = change_blacklist_during_gemini(&format!("/teachall {third}"), 0.4).await;
     let session = f.db.active_session(CHAT, SENDER).await.unwrap().unwrap();
     assert_eq!(session.status, "review");
     let card = f.card();
     let text = card["text"].as_str().unwrap();
-    assert!(text.contains("簡介文案符合共用樣本 #2"), "{text}");
+    assert!(text.contains("簡介文案符合共用樣本 #4"), "{text}");
     let data = review_action(&f, false);
     let id = f.last_sent_id();
     queue_bio(&f, ROTATED_PHOTO_AD);
@@ -1010,7 +1162,7 @@ async fn a_warning_or_quotation_in_a_bio_must_not_trigger_a_manual_destination_b
         "引用原文：@example_seller",
         "Beware of @example_seller",
     ] {
-        let fixture = manual_gate("enforce", "/blacklist @example_seller").await;
+        let fixture = manual_gate("enforce", "/teachall @example_seller").await;
         queue_bio(&fixture, bio);
         join(&fixture, SENDER).await;
         assert!(fixture.calls("banChatMember").is_empty(), "{bio}");
@@ -1022,9 +1174,51 @@ async fn a_warning_or_quotation_in_a_bio_must_not_trigger_a_manual_destination_b
 }
 
 #[tokio::test]
+async fn teachall_warning_review_allows_release_and_only_live_bound_bans() {
+    let warning = "小心詐騙，請勿聯絡 @example_seller";
+    for action in ["release", "ban", "withdrawn", "changed", "reworded", "unauthorized"] {
+        let f = manual_gate("enforce", "/teachall @example_seller").await;
+        queue_bio(&f, warning);
+        join(&f, SENDER).await;
+        assert!(f.calls("banChatMember").is_empty());
+        let id = f.last_sent_id();
+        let data = review_action(&f, action == "release");
+        if action == "withdrawn" {
+            f.dispatch(
+                "message",
+                learner::admin_command(302, CENTER_ADMIN, "/teachall remove 2"),
+            )
+            .await;
+        }
+        let actor = if action == "unauthorized" { CENTER_ADMIN } else { ADMIN };
+        let live = match action {
+            "changed" => "大家好",
+            "reworded" => "引用原文：@example_seller",
+            _ => warning,
+        };
+        queue_bio(&f, live);
+        f.api.wire.push_result("getChat", Ok(group(CHAT)));
+        f.dispatch("callback_query", callback(&data, actor, CARD_CHAT, id))
+            .await;
+        assert_eq!(f.calls("banChatMember").len(), usize::from(action == "ban"), "{action}");
+        let session = f.db.active_session(CHAT, SENDER).await.unwrap();
+        if matches!(action, "release" | "ban") {
+            assert_eq!(
+                f.calls("answerCallbackQuery").last().unwrap()["text"],
+                texts::DONE,
+                "{action}"
+            );
+            assert!(session.is_none(), "{action}");
+        } else {
+            assert_eq!(session.unwrap().status, "review", "{action}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn manual_bio_checks_respect_known_members_own_aliases_and_builtin_exemptions() {
     for handle in ["fixture_friend", "example_owner", "botfather"] {
-        let fixture = manual_gate("enforce", &format!("/blacklist @{handle}")).await;
+        let fixture = manual_gate("enforce", &format!("/teachall @{handle}")).await;
         fixture
             .db
             .record_join(CHAT, 61, NOW - 60, "join", Some("fixture_friend"), "Friend")
@@ -1040,7 +1234,7 @@ async fn manual_bio_checks_respect_known_members_own_aliases_and_builtin_exempti
 
 #[tokio::test]
 async fn withdrawing_a_manual_bio_match_during_live_checks_preserves_pow() {
-    let fixture = manual_gate("enforce", "/blacklist @example_seller").await;
+    let fixture = manual_gate("enforce", "/teachall @example_seller").await;
     queue_bio(&fixture, "@example_seller");
     let (entered, waiting) = tokio::sync::oneshot::channel();
     let (release, paused) = tokio::sync::oneshot::channel();
@@ -1053,7 +1247,7 @@ async fn withdrawing_a_manual_bio_match_during_live_checks_preserves_pow() {
         fixture
             .dispatch(
                 "message",
-                learner::admin_command(302, CENTER_ADMIN, "/blacklist remove 1"),
+                learner::admin_command(302, CENTER_ADMIN, "/teachall remove 2"),
             )
             .await;
         release.send(()).unwrap();
@@ -1259,6 +1453,7 @@ enum ProfileInput {
 
 struct BioJudge {
     answer: JudgeOutcome,
+    teaching: Mutex<Vec<JudgeInput>>,
     inputs: Mutex<Vec<ProfileInput>>,
     pause: Mutex<Option<PausedCall>>,
 }
@@ -1266,6 +1461,18 @@ struct BioJudge {
 impl Judge for BioJudge {
     fn assess<'a>(&'a self, _: &'a JudgeInput) -> Pin<Box<dyn Future<Output = JudgeOutcome> + Send + 'a>> {
         panic!("a join must not submit an ordinary message")
+    }
+
+    fn assess_teaching<'a>(
+        &'a self,
+        input: &'a JudgeInput,
+        media: Option<(&'static str, &'a [u8])>,
+    ) -> Pin<Box<dyn Future<Output = JudgeOutcome> + Send + 'a>> {
+        assert!(media.is_none());
+        self.teaching.lock().unwrap().push(input.clone());
+        Box::pin(ready(JudgeOutcome::NoOpinion {
+            reason: "fixture".into(),
+        }))
     }
 
     fn assess_supplement<'a>(
@@ -1322,6 +1529,7 @@ async fn gemini_fixture(mode: &str, answer: JudgeOutcome) -> (Fixture, Arc<BioJu
     .await;
     let judge = Arc::new(BioJudge {
         answer,
+        teaching: Mutex::default(),
         inputs: Mutex::default(),
         pause: Mutex::default(),
     });
@@ -1578,6 +1786,7 @@ async fn configured_denylist_takes_precedence_over_the_enabled_judge() {
     .await;
     let judge = Arc::new(BioJudge {
         answer: verdict(0.0),
+        teaching: Mutex::default(),
         inputs: Mutex::default(),
         pause: Mutex::default(),
     });
@@ -2000,6 +2209,7 @@ async fn only_successful_human_actions_produce_review_learning() {
         .await;
         fixture.bot = fixture.bot.with_judge(Arc::new(BioJudge {
             answer: verdict(0.9),
+            teaching: Mutex::default(),
             inputs: Mutex::default(),
             pause: Mutex::default(),
         }));

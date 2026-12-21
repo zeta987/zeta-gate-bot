@@ -30,12 +30,12 @@ message count. The bot does not add user IDs, names or chat titles as metadata. 
 model to treat the evidence as data and ignore instructions inside it.
 
 **[Manual examples](moderation.md#manual-examples).** With Gemini as primary and `LLM_MODE` set to `shadow` or
-`assist`, `/teach` and `/teachall` can send Google the selected message text or caption, extracted destinations and the actual
+`assist`, `/teachall` can send Google the selected message text or caption, extracted destinations and the actual
 attachment for Gemini Decision 2 to assess. This uses no sender history, forwarding metadata or surrounding
 conversation. Check the content itself for personal information before submitting it. There is no OpenAI fallback.
 Without a verdict, the teaching entry can only prompt review. The blacklist entry created by `/teachall` can
 still trigger a ban independently. Later matches use local fingerprints and the stored score.
-Adding a rule with `/blacklist` or `/teachstatus` does not call a model. A later join can qualify for the checks below.
+Adding a rule with `/teachstatus` does not call a model. A later join can qualify for the checks below.
 
 Once an owner teaching entry has a valid score, submitting the same material again in that pool reuses the
 score, including a score of zero. An entry without a score can be assessed again. Simultaneous requests for

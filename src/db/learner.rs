@@ -1678,6 +1678,7 @@ mod tests {
     #[test]
     fn teaching_commands_are_never_provider_examples() {
         for norm in [
+            "/black selected",
             "/teach selected",
             "  /blacklist@gate_bot selected",
             "/teachall@other_bot selected",

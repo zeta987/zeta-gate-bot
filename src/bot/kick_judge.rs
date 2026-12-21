@@ -16,7 +16,7 @@ use crate::kick_history::{self, Item};
 use crate::model::Authored;
 use crate::moderation;
 use crate::spam::{self, Prepared, RegistrySnapshot};
-use crate::teaching::{self, Scope, Signature};
+use crate::teaching::{self, Scope, Signature, Submission};
 use crate::tg::media::MediaRef;
 use crate::tg::types::Chat;
 
@@ -491,7 +491,7 @@ impl Dispatcher {
                     .save_copy_teaching(
                         scope,
                         job,
-                        signature,
+                        Submission::new(signature, authored, is_bio),
                         (p_spam, owner_id),
                         self.clock.unix_seconds(),
                         version,
@@ -516,37 +516,39 @@ impl Dispatcher {
             }
             let independent = !strong && evidence == Evidence::RoutedOffer && p_spam >= teaching::INDEPENDENT_FLOOR;
             // Only the strong tier can promote a standalone profile route.
-            let destination = target
-                .filter(|_| strong)
-                .and_then(|target| Signature::build(key, &target, None, None));
+            let destination = target.filter(|_| strong).and_then(|target| {
+                let signature = Signature::build(key, &target, None, None)?;
+                Some(Submission::new(signature, &target, true))
+            });
+            let submission = Submission::new(signature, authored, is_bio);
             let now = self.clock.unix_seconds();
             let (route, result) = if let Some(destination) = destination {
                 // Both writes must see the same owner templates and withdrawal fences.
                 (
                     "strong_bio_pair",
                     self.db
-                        .save_kick_bio(scope, job, signature, destination, p_spam, now)
+                        .save_kick_bio(scope, job, submission, destination, p_spam, now)
                         .await,
                 )
             } else if strong {
                 (
                     "strong_pair",
                     self.db
-                        .save_kick_teaching(scope, job, signature, p_spam, now, version)
+                        .save_kick_teaching(scope, job, submission, p_spam, now, version)
                         .await,
                 )
             } else if independent {
                 (
                     "independent_teach_only",
                     self.db
-                        .save_independent_teaching(scope, job, signature, p_spam, now, version)
+                        .save_independent_teaching(scope, job, submission, p_spam, now, version)
                         .await,
                 )
             } else {
                 (
                     "matched_teach_only",
                     self.db
-                        .save_matched_teaching(scope, job, signature, p_spam, now, version)
+                        .save_matched_teaching(scope, job, submission, p_spam, now, version)
                         .await,
                 )
             };

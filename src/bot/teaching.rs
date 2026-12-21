@@ -16,16 +16,17 @@ use crate::status;
 use crate::teaching::{self, Mode, Scope};
 use crate::tg::extract::{head_authored, utf16_slice};
 use crate::tg::media::MediaRef;
-use crate::tg::types::Message;
+use crate::tg::types::{Message, SendMessageOptions};
 
-enum Action {
+enum Action<'a> {
     Help,
-    List(usize),
+    List(usize, &'a str),
     Remove(i64),
     Add,
 }
 
-fn action(message: &Message, args: &str) -> Option<Action> {
+fn action<'a>(message: &Message, args: &'a str) -> Option<Action<'a>> {
+    let args = args.trim();
     let mut words = args.split_whitespace();
     let verb = words.next().unwrap_or_default();
     if ["list", "remove", "help"].iter().any(|s| verb.eq_ignore_ascii_case(s)) {
@@ -34,11 +35,27 @@ fn action(message: &Message, args: &str) -> Option<Action> {
             return None;
         }
         let arg = words.next();
+        if verb.eq_ignore_ascii_case("list") {
+            let Some(first) = arg else {
+                return Some(Action::List(1, ""));
+            };
+            let rest = args[verb.len()..].trim_start();
+            if first.bytes().all(|b| b.is_ascii_digit()) {
+                let page = first.parse().ok().filter(|&page| page > 0)?;
+                return Some(Action::List(page, rest[first.len()..].trim_start()));
+            }
+            if first
+                .strip_prefix(['+', '-'])
+                .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            {
+                return None;
+            }
+            return Some(Action::List(1, rest));
+        }
         if words.next().is_some() || arg.is_some_and(|s| !s.bytes().all(|c| c.is_ascii_digit())) {
             return None;
         }
         return match verb.to_ascii_lowercase().as_str() {
-            "list" => Some(Action::List(arg.unwrap_or("1").parse().ok().filter(|&page| page > 0)?)),
             "remove" => Some(Action::Remove(arg?.parse().ok().filter(|&id| id > 0)?)),
             "help" if arg.is_none() => Some(Action::Help),
             _ => None,
@@ -119,7 +136,60 @@ fn selected_sample(message: &Message, args: &str) -> Option<(Authored, Option<Me
     Some((authored, file))
 }
 
+// A repeated submission can enable plain bio review, but cannot revoke it.
+// The writer checks that this exact blacklist row survived before replying.
+fn receipt_material(signature: &teaching::Signature, blacklist: Option<&teaching::Sample>) -> texts::TeachingMaterial {
+    let retained = blacklist.filter(|row| row.command_id > 0 && row.signature.plain_bio_review());
+    texts::teaching_material(retained.map_or(signature, |row| &row.signature))
+}
+
 impl Dispatcher {
+    pub(super) async fn start_teaching_material(&self, message: &Message, payload: &str) -> HandlerResult {
+        let Some(actor) = owner_command_actor(message) else {
+            return Ok(());
+        };
+        if message.chat.kind != "private"
+            || message.message_id <= 0
+            || message.text.is_none()
+            || message.caption.is_some()
+            || !payload.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Ok(());
+        }
+        let Some(id) = payload.parse::<i64>().ok().filter(|&id| id > 0) else {
+            return Ok(());
+        };
+        let Some(scope) = Scope::configured(&self.settings) else {
+            return Ok(());
+        };
+        // The public link only selects a material. The current review owner
+        // must still be authorized when each private message is sent.
+        if !self.command_allowed(message) || !self.is_review_owner(actor, true).await {
+            return Ok(());
+        }
+        let Some(original) = self.db.teaching_original(&scope, id).await? else {
+            self.bot
+                .send_plain_message(
+                    actor,
+                    texts::TEACHING_ORIGINAL_UNAVAILABLE,
+                    SendMessageOptions::default(),
+                )
+                .await?;
+            return Ok(());
+        };
+        for part in texts::teaching_original_parts(id, &original) {
+            if !self.is_review_owner(actor, true).await
+                || self.db.teaching_original(&scope, id).await?.as_ref() != Some(&original)
+            {
+                break;
+            }
+            self.bot
+                .send_plain_message(actor, &part, SendMessageOptions::default())
+                .await?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn cmd_teaching(&self, message: &Message, name: &str, args: &str) -> HandlerResult {
         let Some(actor) = owner_command_actor(message) else {
             return Ok(());
@@ -127,7 +197,15 @@ impl Dispatcher {
         if !is_group(&message.chat) || !private_admin_chat(&message.chat) || message.message_id <= 0 {
             return Ok(());
         }
-        let requested = action(message, args);
+        // Retired commands never interpret their payload as a sample or a withdrawal.
+        let legacy = matches!(name, "black" | "blacklist" | "teach");
+        let requested = if legacy { None } else { action(message, args) };
+        // Do not quote a search phrase in the bot's response.
+        let reply = name != "teachall"
+            || !args
+                .split_whitespace()
+                .next()
+                .is_some_and(|verb| verb.eq_ignore_ascii_case("list"));
         // An owner must be able to withdraw a mistake while a different sample
         // is awaiting Gemini, including after the regular command quota is used.
         let allowed = if matches!(requested, Some(Action::Remove(_))) {
@@ -139,7 +217,7 @@ impl Dispatcher {
             self.command_allowed(message)
         };
         if !allowed {
-            self.send_to_message(message, texts::TEACHING_BUSY, None, true).await?;
+            self.send_to_message(message, texts::TEACHING_BUSY, None, reply).await?;
             return Ok(());
         }
         let guard = if matches!(requested, Some(Action::Add)) {
@@ -149,10 +227,12 @@ impl Dispatcher {
         };
         let response = if !self.is_review_owner(actor, true).await {
             texts::TEACHING_DENIED.to_owned()
+        } else if legacy {
+            texts::TEACHING_MIGRATED.to_owned()
         } else if let Some(scope) = Scope::configured(&self.settings) {
             if name == "teachstatus"
                 && message.caption.is_none()
-                && let Some(Action::List(page)) = requested
+                && let Some(Action::List(page, "")) = requested
             {
                 return self.send_status_list(&scope, actor, message, page).await;
             }
@@ -170,7 +250,7 @@ impl Dispatcher {
             texts::TEACHING_SCOPE.to_owned()
         };
         drop(guard);
-        self.send_to_message(message, &response, None, true).await?;
+        self.send_to_message(message, &response, None, reply).await?;
         Ok(())
     }
 
@@ -181,33 +261,22 @@ impl Dispatcher {
         actor: i64,
         message: &Message,
         args: &str,
-        requested: Option<Action>,
+        requested: Option<Action<'_>>,
     ) -> Result<String, DbError> {
         if name == "teachstatus" {
             return self.status_action(scope, actor, message, args, requested).await;
         }
-        let both = name == "teachall";
-        let mode = if name == "blacklist" {
-            Mode::Blacklist
-        } else {
-            Mode::Teach
-        };
         match requested {
-            None | Some(Action::Help) if both => return Ok(texts::TEACH_ALL_HELP.to_owned()),
-            None => return Ok(texts::TEACHING_INVALID.to_owned()),
-            Some(Action::Help) => return Ok(texts::teaching_help(mode)),
-            Some(Action::List(page)) if both => {
-                let (total, items) = self.db.teaching_list(scope, page).await?;
-                return Ok(texts::teaching_pair_list(scope.admin, total, &items, page));
-            }
-            Some(Action::List(page)) => {
-                let samples = self.db.teaching_samples(scope).await?;
-                return Ok(texts::teaching_list(
-                    mode,
-                    scope,
-                    &samples,
+            None | Some(Action::Help) => return Ok(texts::TEACH_ALL_HELP.to_owned()),
+            Some(Action::List(page, query)) => {
+                let (total, items) = self.db.search_teaching(scope, page, query).await?;
+                return Ok(texts::teaching_pair_list(
+                    scope.admin,
+                    &self.bot.username,
+                    total,
+                    &items,
                     page,
-                    self.clock.unix_seconds(),
+                    !query.is_empty(),
                 ));
             }
             Some(Action::Remove(id)) => {
@@ -218,12 +287,8 @@ impl Dispatcher {
                 if !self.is_review_owner(actor, true).await {
                     return Ok(texts::TEACHING_DENIED.to_owned());
                 }
-                if both {
-                    let removed = change.remove_teaching_pair(scope, id, message.message_id).await?;
-                    return Ok(texts::teaching_pair_removed(id, removed));
-                }
-                let removed = change.remove_teaching(scope, mode, id, message.message_id).await?;
-                return Ok(texts::teaching_removed(mode, id, removed));
+                let removed = change.remove_teaching_pair(scope, id, message.message_id).await?;
+                return Ok(texts::teaching_pair_removed(id, removed));
             }
             Some(Action::Add) => {}
         }
@@ -251,35 +316,37 @@ impl Dispatcher {
         // Hash the whole selected sample off the runtime thread. Move the original
         // buffer back for a possible assessment instead of copying the attachment.
         let prepared = tokio::task::spawn_blocking(move || {
-            let signature = teaching::Signature::build(&key, &authored, file.as_ref(), bytes.as_deref())?;
+            let mut signature = teaching::Signature::build(&key, &authored, file.as_ref(), bytes.as_deref())?;
+            signature.enable_plain_bio_review(&authored);
             let find = |mode| {
                 before
                     .iter()
                     .find(|row| row.mode == mode && row.signature.same_material(&signature))
             };
-            let blacklist = find(Mode::Blacklist).map(|row| row.id);
+            let blacklist = find(Mode::Blacklist);
+            let material = receipt_material(&signature, blacklist);
             let teach = find(Mode::Teach);
             let score = teach
                 .filter(|row| row.command_id > 0)
                 .and_then(|row| row.score)
                 .filter(|score| (0.0..=1.0).contains(score));
-            let state = (blacklist, teach.map(|row| row.id), score);
-            Some((signature, authored, file, bytes, state))
+            let state = (blacklist.map(|row| row.id), teach.map(|row| row.id), score);
+            let submission = teaching::Submission::new(signature, &authored, false);
+            Some((submission, authored, file, bytes, material, state))
         })
         .await;
-        let Ok(Some((signature, authored, file, bytes, (blacklist_before, teach_before, manual_score)))) = prepared
+        let Ok(Some((submission, authored, file, bytes, material, (blacklist_before, teach_before, manual_score)))) =
+            prepared
         else {
             return Ok(texts::TEACHING_INVALID.to_owned());
         };
-        let identity = signature.identity();
-        let prior = manual_score.filter(|_| mode == Mode::Teach);
-        let score = if let Some(score) = prior {
-            Some(score)
-        } else if mode == Mode::Teach
-            && self.settings.llm_mode != LlmMode::Off
-            && self.settings.llm_provider == LlmProvider::Gemini
-            && let Some(judge) = &self.moderation.judge
-        {
+        let identity = submission.signature.identity();
+        let assessor = self.moderation.judge.as_deref().filter(|_| {
+            manual_score.is_none()
+                && self.settings.llm_mode != LlmMode::Off
+                && self.settings.llm_provider == LlmProvider::Gemini
+        });
+        let score = if let Some(judge) = assessor {
             if file.is_some() && !self.is_review_owner(actor, true).await {
                 return Ok(texts::TEACHING_DENIED.to_owned());
             }
@@ -299,7 +366,7 @@ impl Dispatcher {
                 _ => None,
             }
         } else {
-            None
+            manual_score
         };
         drop(bytes);
         let change = self.db.teaching_change().await;
@@ -315,44 +382,21 @@ impl Dispatcher {
             change.discard_teaching(scope, message.message_id).await?;
             return Ok(texts::TEACHING_CHANGED.to_owned());
         }
-        let score = current_score.filter(|_| mode == Mode::Teach).or(score);
-        let format = signature.format;
+        let score = current_score.or(score);
         let now = self.clock.unix_seconds();
-        let (blocked, (id, inserted)) = if both {
-            let Some([blocked, taught]) = change
-                .save_teaching_pair(scope, message.message_id, now, signature, score)
-                .await?
-            else {
-                return Ok(texts::TEACHING_REPLAY.to_owned());
-            };
-            (Some(blocked), taught)
-        } else {
-            let Some(sample) = change
-                .save_teaching(scope, mode, message.message_id, now, signature, score)
-                .await?
-            else {
-                return Ok(texts::TEACHING_REPLAY.to_owned());
-            };
-            (None, sample)
+        let Some([blocked, taught]) = change
+            .save_teaching_pair(scope, message.message_id, now, submission, score)
+            .await?
+        else {
+            return Ok(texts::TEACHING_REPLAY.to_owned());
         };
-        if let Some(blocked) = blocked {
-            return Ok(texts::teaching_pair_saved(
-                blocked,
-                (id, inserted),
-                format,
-                score,
-                scope.chats.len(),
-                prior.is_some(),
-            ));
-        }
-        Ok(texts::teaching_saved(
-            mode,
-            (id, inserted),
-            format,
+        Ok(texts::teaching_pair_saved(
+            blocked,
+            taught,
+            material,
             score,
             scope.chats.len(),
-            teaching::strong_score(&self.settings, score),
-            prior.is_some(),
+            assessor.is_some(),
         ))
     }
 
@@ -411,14 +455,14 @@ impl Dispatcher {
         actor: i64,
         message: &Message,
         args: &str,
-        requested: Option<Action>,
+        requested: Option<Action<'_>>,
     ) -> Result<String, DbError> {
         let body = head_authored(&message.raw);
         if body.has_media || body.has_rich_message || message.caption.is_some() {
             return Ok(texts::TEACH_STATUS_HELP.to_owned());
         }
         match requested {
-            None | Some(Action::Help | Action::List(_)) => return Ok(texts::TEACH_STATUS_HELP.to_owned()),
+            None | Some(Action::Help | Action::List(..)) => return Ok(texts::TEACH_STATUS_HELP.to_owned()),
             Some(Action::Remove(_) | Action::Add) => {}
         }
         let command = message.message_id;
@@ -487,32 +531,78 @@ mod tests {
         })
     }
 
+    #[tokio::test]
+    async fn repeated_formatted_copy_reports_the_retained_blacklist_use() {
+        let db = crate::db::Db::open(":memory:").await.unwrap();
+        let scope = Scope {
+            admin: -100111,
+            chats: vec![-100112, -100113],
+        };
+        let mut authored = Authored {
+            text: "招募兼職每天三百元".into(),
+            ..Default::default()
+        };
+        for (command, kind) in [(1, None), (2, Some("code")), (3, Some("spoiler"))] {
+            authored.entities = kind
+                .into_iter()
+                .map(|kind| crate::model::TextEntity {
+                    kind: kind.into(),
+                    length: authored.text.encode_utf16().count(),
+                    ..Default::default()
+                })
+                .collect();
+            let mut signature = teaching::Signature::build(b"test", &authored, None, None).unwrap();
+            signature.enable_plain_bio_review(&authored);
+            assert_eq!(signature.plain_bio_review(), kind.is_none());
+            let before = db.teaching_samples(&scope).await.unwrap();
+            let material = receipt_material(&signature, before.iter().find(|row| row.mode == Mode::Blacklist));
+            let [blocked, taught] = db
+                .teaching_change()
+                .await
+                .save_teaching_pair(&scope, command, 100, signature, None)
+                .await
+                .unwrap()
+                .unwrap();
+            let after = db.teaching_samples(&scope).await.unwrap();
+            let saved = &after.iter().find(|row| row.id == blocked.0).unwrap().signature;
+            assert!(saved.plain_bio_review());
+            let receipt = |material| texts::teaching_pair_saved(blocked, taught, material, None, 2, false);
+            assert_eq!(receipt(material), receipt(texts::teaching_material(saved)));
+        }
+    }
+
     #[test]
     fn management_commands_do_not_become_examples() {
-        let command = Message::from_raw(post(2, "/teach"));
-        assert!(matches!(action(&command, ""), Some(Action::Help)));
-        assert!(matches!(action(&command, "help"), Some(Action::Help)));
-        assert!(matches!(action(&command, "list"), Some(Action::List(1))));
-        assert!(matches!(action(&command, "LIST 2"), Some(Action::List(2))));
-        assert!(matches!(action(&command, "remove 7"), Some(Action::Remove(7))));
-        assert!(matches!(action(&command, "listing examples"), Some(Action::Add)));
+        let command = Message::from_raw(post(2, "/teachall"));
+        let parse = |args| action(&command, args);
+        assert!(matches!(parse(""), Some(Action::Help)));
+        assert!(matches!(parse("help"), Some(Action::Help)));
+        assert!(matches!(parse("list"), Some(Action::List(1, ""))));
+        assert!(matches!(parse("LIST 2"), Some(Action::List(2, ""))));
+        assert!(matches!(parse("list two words"), Some(Action::List(1, "two words"))));
+        assert!(matches!(parse("list 2 two words"), Some(Action::List(2, "two words"))));
+        assert!(matches!(parse("list 1 123"), Some(Action::List(1, "123"))));
+        assert!(matches!(parse("remove 7"), Some(Action::Remove(7))));
+        assert!(matches!(parse("listing examples"), Some(Action::Add)));
         for args in [
             "remove",
             "remove -1",
             "remove 0",
             "remove 1 example",
+            "remove blacklist 1",
+            "remove teach 2",
             "list 0",
             "list +3",
-            "list 1 2",
+            "list -1 keyword",
             "help 1",
         ] {
-            assert!(action(&command, args).is_none(), "{args}");
+            assert!(parse(args).is_none(), "{args}");
         }
     }
 
     #[test]
     fn direct_caption_wins_and_rebases_the_hidden_link_in_utf16() {
-        let prefix = "/teach@Example_bot  ";
+        let prefix = "/teachall@Example_bot  ";
         let mut raw = post(2, "");
         raw.as_object_mut().unwrap().remove("text");
         raw["caption"] = json!(format!("{prefix}🦀 Link"));
@@ -534,7 +624,7 @@ mod tests {
 
     #[test]
     fn forwarded_reply_only_includes_its_own_content() {
-        let mut raw = post(2, "/blacklist");
+        let mut raw = post(2, "/teachall");
         let mut reply = post(1, "sample");
         reply["forward_origin"] = json!({"sender_user":{"first_name":"Example"}});
         reply["via_bot"] = json!({"username":"example_bot"});
@@ -568,12 +658,12 @@ mod tests {
             ("text", json!(" ".repeat(10))),
             ("text", json!("X".repeat(4097))),
         ] {
-            let mut raw = post(2, "/teach");
+            let mut raw = post(2, "/teachall");
             raw["reply_to_message"] = post(1, "example");
             raw["reply_to_message"][field] = value;
             assert!(selected_sample(&Message::from_raw(raw), "").is_none(), "{field}");
         }
-        let mut raw = post(2, "/teach");
+        let mut raw = post(2, "/teachall");
         raw["reply_to_message"] = post(1, "unrelated");
         raw["sticker"] = json!({"file_id":"example"});
         assert!(selected_sample(&Message::from_raw(raw), "").is_none());

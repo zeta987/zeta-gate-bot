@@ -2,7 +2,7 @@
 use super::{Db, DbError, teaching::import_copy_teaching};
 use crate::clock::{Clock, SystemClock};
 use crate::judge::{self, KickContext};
-use crate::teaching::{MATCH_FLOOR, Scope, Signature};
+use crate::teaching::{MATCH_FLOOR, Original, Scope, Signature};
 use rusqlite::{Connection, OptionalExtension, params};
 
 #[derive(Clone, PartialEq)]
@@ -124,11 +124,20 @@ impl ConfirmedReview {
                 if !apply {
                     conn.execute_batch("SAVEPOINT preview_copy")?;
                 }
+                let original = Original::new(
+                    &crate::model::Authored {
+                        text: bio,
+                        ..Default::default()
+                    },
+                    signature.format,
+                    true,
+                );
                 let stored = import_copy_teaching(
                     conn,
                     &pool,
                     (self.chat, self.user, self.at),
                     &signature,
+                    original.as_ref(),
                     (p, owner),
                     now,
                 )?;
@@ -207,11 +216,23 @@ mod tests {
         assert_eq!(run(0.80, true).await.unwrap(), None);
         assert_eq!(run(0.60, false).await.unwrap(), Some((0.78, false)));
         assert_eq!(db.teaching_samples(&scope).await.unwrap().len(), 1);
+        assert_eq!(
+            db.call(
+                |conn| conn.query_row("SELECT count(*) FROM teaching_auto_originals", [], |r| r
+                    .get::<_, i64>(0))
+            )
+            .await
+            .unwrap(),
+            0
+        );
         assert_eq!(run(0.60, true).await.unwrap(), Some((0.78, true)));
         assert!(run(0.60, false).await.unwrap().is_none());
         assert_eq!(run(0.60, true).await.unwrap(), Some((0.78, false)));
         let active = db.teaching_samples(&scope).await.unwrap();
         assert_eq!(active.len(), 2);
+        let stored = db.teaching_original(&scope, active[0].id).await.unwrap().unwrap();
+        assert_eq!(stored.kind, "bio");
+        assert_eq!(stored.body, bio);
         assert!(
             active
                 .iter()

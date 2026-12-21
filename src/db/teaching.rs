@@ -3,6 +3,7 @@
 mod backfill;
 mod kick;
 mod list;
+mod originals;
 
 pub(crate) use kick::KickJob;
 pub(super) use kick::{import_copy_teaching, prune, revoke_kick};
@@ -14,7 +15,7 @@ use std::sync::Arc;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use super::{Db, DbError, learner_features::ensure_chat_key};
-use crate::teaching::{Mode, Sample, Scope, Signature};
+use crate::teaching::{Mode, Sample, Scope, Signature, Submission};
 
 pub(super) type Cache = HashMap<String, (i64, Arc<Vec<Sample>>)>;
 
@@ -68,6 +69,28 @@ CREATE TABLE IF NOT EXISTS kick_teaching_sources (
     PRIMARY KEY(sample_id,account)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS kick_teaching_account ON kick_teaching_sources(account,at);
+CREATE TABLE IF NOT EXISTS teaching_manual_originals (
+    sample_id INTEGER PRIMARY KEY REFERENCES teaching_samples(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    body TEXT NOT NULL,
+    urls TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS teaching_auto_originals (
+    sample_id INTEGER NOT NULL,
+    account TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    body TEXT NOT NULL,
+    urls TEXT NOT NULL,
+    PRIMARY KEY(sample_id,account),
+    FOREIGN KEY(sample_id,account) REFERENCES kick_teaching_sources(sample_id,account) ON DELETE CASCADE
+) WITHOUT ROWID;
+-- Source upserts assign at even when a higher tier wins at the same instant.
+-- Older writers cannot refresh the original. Current writers refill it in this transaction.
+CREATE TRIGGER IF NOT EXISTS forget_replaced_teaching_original
+AFTER UPDATE OF at ON kick_teaching_sources
+BEGIN
+    DELETE FROM teaching_auto_originals WHERE sample_id=OLD.sample_id AND account=OLD.account;
+END;
 CREATE TABLE IF NOT EXISTS kick_teaching_withdrawals (
     scope TEXT NOT NULL,
     fingerprint TEXT NOT NULL,
@@ -141,6 +164,7 @@ impl Db {
                         mode,
                         signature,
                         score: row.get(3)?,
+                        #[cfg(test)]
                         created_at: row.get(4)?,
                         command_id: row.get(5)?,
                         rapid_edit: row.get(6)?,
@@ -224,6 +248,7 @@ impl TeachingChange<'_> {
         .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn save_teaching(
         self,
         scope: &Scope,
@@ -264,9 +289,10 @@ impl TeachingChange<'_> {
         scope: &Scope,
         command_id: i64,
         now: i64,
-        signature: Signature,
+        submission: impl Into<Submission>,
         score: Option<f32>,
     ) -> Result<Option<[(i64, bool); 2]>, DbError> {
+        let Submission { signature, original } = submission.into();
         let admin = scope.admin;
         self.change_teaching(scope, move |conn, key| {
             // Neither sample owns the replay marker. Withdrawing either or both must not restore them.
@@ -276,6 +302,11 @@ impl TeachingChange<'_> {
             count_duplicate(conn, key, &signature, None, score)?;
             let blocked = upsert_sample(conn, key, Mode::Blacklist, command_id, now, &signature, None)?;
             let taught = upsert_sample(conn, key, Mode::Teach, command_id, now, &signature, score)?;
+            if command_id > 0
+                && let Some(original) = original
+            {
+                originals::manual(conn, [blocked.0, taught.0], &original)?;
+            }
             Ok(Some([blocked, taught]))
         })
         .await
@@ -290,6 +321,7 @@ impl TeachingChange<'_> {
         .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn remove_teaching(
         self,
         scope: &Scope,
@@ -355,7 +387,8 @@ fn claim_command(conn: &Connection, admin: i64, command: i64) -> rusqlite::Resul
 }
 
 // Called once per fresh command, before either mode changes. Filling a missing
-// score, adding a mode or promoting an automatic row is a substantive change.
+// score, opting into plain bio review, adding a mode or promoting an automatic
+// row is a substantive change.
 fn count_duplicate(
     conn: &Connection,
     scope: &str,
@@ -369,9 +402,16 @@ fn count_duplicate(
              SELECT count(*) FROM teaching_samples
              WHERE scope=?1 AND identity=?2 AND command_id>0 AND (?3 IS NULL OR mode=?3)
                AND NOT (mode='teach' AND score IS NULL AND ?4)
+               AND NOT (mode='blacklist' AND ?5 AND coalesce(json_extract(signature,'$.plain_bio_review'),0)=0)
          )=CASE WHEN ?3 IS NULL THEN 2 ELSE 1 END
          ON CONFLICT(scope,identity) DO UPDATE SET duplicates=duplicates+1",
-        params![scope, signature.identity(), mode.map(Mode::as_str), score.is_some()],
+        params![
+            scope,
+            signature.identity(),
+            mode.map(Mode::as_str),
+            score.is_some(),
+            signature.plain_bio_review()
+        ],
     )?;
     Ok(())
 }
@@ -389,6 +429,7 @@ fn upsert_sample(
         return Err(rusqlite::Error::ToSqlConversionFailure("invalid teaching score".into()));
     }
     let identity = signature.identity();
+    let plain_review = mode == Mode::Blacklist && command_id > 0 && signature.plain_bio_review();
     let mut retained = None;
     if let Some((id, previous, duplicates)) = conn
         .query_row(
@@ -407,6 +448,14 @@ fn upsert_sample(
         .optional()?
     {
         if command_id == 0 || previous != 0 {
+            if plain_review && previous > 0 {
+                // Preserve the original id, fingerprints and any unknown metadata.
+                conn.execute(
+                    "UPDATE teaching_samples SET signature=json_set(signature,'$.plain_bio_review',json('true'))
+                     WHERE id=? AND coalesce(json_extract(signature,'$.plain_bio_review'),0)=0",
+                    [id],
+                )?;
+            }
             if command_id != 0
                 && mode == Mode::Teach
                 && let Some(value) = score
@@ -427,8 +476,17 @@ fn upsert_sample(
         serde_json::to_string(signature).map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
     conn.execute(
         "INSERT INTO teaching_samples(scope,mode,identity,signature,score,command_id,created_at)
-         VALUES(?,?,?,?,?,?,?)",
-        params![key, mode.as_str(), identity, data, score, command_id, now],
+         VALUES(?1,?2,?3,CASE WHEN ?8 THEN json_remove(?4,'$.plain_bio_review') ELSE ?4 END,?5,?6,?7)",
+        params![
+            key,
+            mode.as_str(),
+            identity,
+            data,
+            score,
+            command_id,
+            now,
+            signature.plain_bio_review() && !plain_review
+        ],
     )?;
     let id = conn.last_insert_rowid();
     if let Some(count) = retained {
@@ -449,6 +507,122 @@ mod tests {
             admin: -100111,
             chats: vec![-100112, -100113],
         }
+    }
+
+    #[tokio::test]
+    async fn only_a_fresh_manual_blacklist_submission_opts_in_a_legacy_row() {
+        let db = Db::open(":memory:").await.unwrap();
+        let scope = scope();
+        let authored = crate::model::Authored {
+            text: "招募兼職每天三百元".into(),
+            ..Default::default()
+        };
+        let mut signature = Signature::build(b"test", &authored, None, None).unwrap();
+        let mut legacy = signature.clone();
+        legacy.template = None;
+        let [(blocked, _), (taught, _)] = db
+            .teaching_change()
+            .await
+            .save_teaching_pair(&scope, 10, 100, legacy, None)
+            .await
+            .unwrap()
+            .unwrap();
+        db.call(move |conn| {
+            conn.execute(
+                "UPDATE teaching_samples SET signature=json_set(signature,'$.other',42) WHERE id=?",
+                [blocked],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        signature.enable_plain_bio_review(&authored);
+        assert!(signature.plain_bio_review());
+        assert_eq!(
+            db.teaching_change()
+                .await
+                .save_teaching_pair(&scope, 10, 101, signature.clone(), None)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            db.teaching_change()
+                .await
+                .save_teaching(&scope, Mode::Teach, 11, 102, signature.clone(), Some(1.0))
+                .await
+                .unwrap(),
+            Some((taught, false))
+        );
+        assert!(
+            db.teaching_samples(&scope)
+                .await
+                .unwrap()
+                .iter()
+                .all(|s| !s.signature.plain_bio_review())
+        );
+
+        assert_eq!(
+            db.teaching_change()
+                .await
+                .save_teaching_pair(&scope, 12, 103, signature.clone(), None)
+                .await
+                .unwrap(),
+            Some([(blocked, false), (taught, false)])
+        );
+        let rows = db.teaching_samples(&scope).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in rows.iter() {
+            assert_eq!(row.signature.plain_bio_review(), row.id == blocked);
+            assert_eq!(row.signature.template, None);
+            assert_eq!(row.command_id, 10);
+            assert_eq!(row.signature.identity(), signature.identity());
+        }
+        let preserved = db
+            .call(move |conn| {
+                conn.query_row(
+                    "SELECT json_extract(signature,'$.other') FROM teaching_samples WHERE id=?",
+                    [blocked],
+                    |row| row.get::<_, i64>(0),
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(preserved, 42);
+        assert_eq!(db.teaching_list(&scope, 1).await.unwrap().1[0].duplicates, 0);
+        assert_eq!(
+            db.teaching_change()
+                .await
+                .save_teaching(&scope, Mode::Blacklist, 13, 104, signature, None)
+                .await
+                .unwrap(),
+            Some((blocked, false))
+        );
+        assert_eq!(db.teaching_list(&scope, 1).await.unwrap().1[0].duplicates, 1);
+    }
+
+    #[tokio::test]
+    async fn shared_signature_does_not_mark_automatic_or_teach_rows() {
+        let db = Db::open(":memory:").await.unwrap();
+        let scope = scope();
+        let authored = crate::model::Authored {
+            text: "招募兼職每天三百元".into(),
+            ..Default::default()
+        };
+        let mut signature = Signature::build(b"test", &authored, None, None).unwrap();
+        signature.enable_plain_bio_review(&authored);
+        db.teaching_change()
+            .await
+            .change_teaching(&scope, move |conn, key| {
+                upsert_sample(conn, key, Mode::Blacklist, 0, 100, &signature, None)?;
+                upsert_sample(conn, key, Mode::Teach, 1, 101, &signature, Some(1.0))?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let rows = db.teaching_samples(&scope).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|s| !s.signature.plain_bio_review()));
     }
 
     #[tokio::test]

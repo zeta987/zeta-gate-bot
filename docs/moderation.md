@@ -213,18 +213,31 @@ Configure exactly one `SHARED_CONFIRMATION_GROUPS` pool of at least two groups l
 excluding the review group. Samples belong to that review group and exact set of groups. Changing either selects
 a different collection. Restoring the old settings reactivates its samples.
 
-- Use `/teachall` to add one example to both lists. Use `/blacklist` for local matching alone or `/teach` for the
-  assessed list alone. All three accept a destination or text, such as `/teachall https://example.org/offer`.
+Use `/teachall` for samples and `/teachstatus` for emoji statuses. The bot recognizes a standalone URL,
+@handle or invite link as a destination. Links embedded in a longer sample are not separately blacklisted.
+
+- Send text or a destination, such as `/teachall https://example.org/offer`.
   For a photo, video or audio file, start its caption with the command.
   Submit one attachment at a time, up to 8 MiB and, for audio and video, 120 seconds.
-- Alternatively, post or forward one sample into the review group and reply with just the chosen command.
+- Alternatively, post or forward one sample into the review group and reply with `/teachall`.
   Text or media on the command itself takes precedence over the reply. Protected content is rejected.
   A partial quote cannot select a sample. To submit only part of a post, paste that text after the command.
-- Use `/teach list`, `/teach list 2`, `/teach remove 7` or `/teach help`. Substitute `/blacklist` to manage its
-  separate collection. Use the sample ID shown in the list. Removing a sample stops future matches and leaves
-  earlier bans and `GATE_BIO_DENYLIST` unchanged.
+- Use `/teachall list [page] [keyword]` to see eight samples per page, including older and automatic samples with only
+  one use. Enter `/teachall remove <combined-id>` using the current number shown to withdraw that entire
+  sample. Variants, prior bans and `GATE_BIO_DENYLIST` are unaffected.
 
-**`/blacklist`** stores a local fingerprint without sending the sample to Google. An exact repeat can trigger a
+Search saved text, URLs, bios and media captions with `/teachall list example.org` or
+`/teachall list 2 example`. For a numeric keyword, specify the page first, as in `/teachall list 1 123`.
+Search neither adds samples nor requests a score. For older records with fingerprints alone, try the
+exact full text, URL or handle. Fragments may not match. There is no automatic backfill.
+
+Only successfully recorded manual and automatic samples retain their original text locally. It may
+include sensitive information. Attachments themselves are not stored. Only the current review group
+owner can follow **私訊查看** from the list to read a saved original in their private chat with the bot,
+even after the command is deleted. Removing the whole sample deletes its original. Unbanning removes
+the corresponding automatic data for that source.
+
+**Local matching.** The bot stores a blacklist fingerprint. An exact repeat can trigger a
 permanent ban. With `ACCOUNT_SCAN` in `confirmed` or `enforce`, the bot permanently bans an eligible new member
 without AI when the full bio and its nonempty set of destination fingerprints match a manual owner blacklist entry.
 The bot trims outer whitespace and normalizes line endings and Unicode (NFC). A separately listed link or
@@ -232,20 +245,23 @@ handle can still match independently. Warnings and quoted references go to revie
 A promotional post with other wording can match a single listed destination, including a link behind text.
 The URL path, query and fragment matter. Listing a page does not block the whole domain.
 
-**`/teach`** requests a [Gemini assessment](decision-ai.md) of the selected sample. Only a full repeat with a saved
+Starting in v0.1.1, manually saving or explicitly resubmitting plain text with `/teachall`
+can also flag a full bio without contact details. The text must clearly solicit business and match the
+entire bio after the same normalization. This match **only requests review**. Older samples do not qualify
+until resubmitted. Withdrawing the sample stops this check. A teaching score alone never enables it.
+Ordinary text remains eligible for post matching.
+
+**Scoring.** When enabled, [Gemini assesses the selected sample](decision-ai.md). Only a full repeat with a saved
 score of at least `max(0.98, LLM_DELETE_THRESHOLD)` can trigger a permanent ban under this rule. The source group
 must also qualify for `LLM_BAN_CHAT_IDS` with Gemini, `assist` and `enforce`. A missing or lower score allows review
 only. A new submission can fill in a missing score. Otherwise a duplicate retains the first valid score.
-These commands do not fine-tune Gemini.
+This does not fine-tune Gemini.
 
-**`/teachall`** saves both uses of the same material in one transaction. If the owner already taught that exact
-material in this pool and it has a valid score, both `/teach` and `/teachall` reuse it without asking Gemini again.
-Submitting an existing teaching example with `/teachall` adds the missing blacklist entry. Submitting a blacklist
-entry adds the teaching use and requests a score when enabled. A missing score does not disable the blacklist.
+**Existing samples.** Existing uses and scores remain in effect. Submitting the same material with
+`/teachall` saves both uses in one transaction, adding any missing use. The bot reuses a valid score in
+the same pool and requests a missing score only when assessment is enabled. Local blacklist matching
+works without a decision API.
 
-Use `/teachall list` or `/teachall list 2` for eight materials per page. The combined ID is the larger of the
-current entry IDs. `/teachall remove 7` removes all current uses of material 7 and leaves variants intact.
-For just one use, pass its own ID to `/blacklist remove` or `/teach remove`. Refresh the list if an ID changed.
 The bot counts each automatic source once per group and account, even when it supports both uses. The repeat
 counter starts with this version and counts new manual submissions that duplicate all requested uses. Telegram
 redelivery, filling in a score and adding a missing use do not count.
@@ -263,7 +279,7 @@ position and type of every destination must match. A handle, private invite and 
 types. Generic wording and warnings can carry an `inactive-v1` fingerprint that cannot trigger template
 matching. Older examples without a template still support exact matching.
 
-A manual owner blacklist template or a manual `/teach` template scored at least 0.98 can prompt review.
+A manual owner blacklist template or a manual teaching template scored at least 0.98 can prompt review.
 A template alone never adds a new address to the blacklist or authorizes a ban. Only an eligible join bio
 with a changed destination and a manual blacklist template can also qualify for a
 [Gemini-backed ban](decision-ai.md). Posts and teaching-only matches do not qualify for this exception.
@@ -330,8 +346,8 @@ or exhausted budget adds nothing.
 
 | Gemini score | Additional requirement | Result |
 |---|---|---|
-| At least `max(0.60, LLM_REVIEW_THRESHOLD)` | A post or bio matches a trusted owner's active text template with a changed destination. It has a real contact route and a clear offer or a request for images at a stated per-image rate. | Full text in `/teach` only, even at 0.98 or above |
-| At least `max(0.85, LLM_REVIEW_THRESHOLD)` | A per-image solicitation in a bio with the original destination, a trusted owner match and no independent sales offer | Full bio in `/teach` only, even at 0.98 or above |
+| At least `max(0.60, LLM_REVIEW_THRESHOLD)` | A post or bio matches a trusted owner's active text template with a changed destination. It has a real contact route and a clear offer or a request for images at a stated per-image rate. | Full text saved for teaching only, even at 0.98 or above |
+| At least `max(0.85, LLM_REVIEW_THRESHOLD)` | A per-image solicitation in a bio with the original destination, a trusted owner match and no independent sales offer | Full bio saved for teaching only, even at 0.98 or above |
 | At least `max(0.98, LLM_DELETE_THRESHOLD)` | Existing strong-evidence checks | Blacklist and teaching entries |
 | At least `max(0.85, LLM_REVIEW_THRESHOLD)` and below 0.98 | A clear commercial offer and an actual contact or order destination, verified locally | Full example only, for review |
 | At least `max(0.60, LLM_REVIEW_THRESHOLD)` and below 0.98 | Commercial evidence and a close match to a trusted owner example with the same destinations | Full example only, for review |
@@ -349,7 +365,7 @@ each side. At least 90% of the larger set must occur in both, with the same comp
 Without a destination the text must also match exactly. Matching media requires identical content and caption.
 Below 98%, an attachment also needs a caption with a clear offer and a destination.
 
-The review-only routes add only the full example to `/teach`. None can add a blacklist entry, authorize a
+The review-only routes save the full example for teaching only. None can add a blacklist entry, authorize a
 ban on its own or serve as a trusted reference for another example. Removing the last qualifying owner
 reference withdraws only the evidence that depended on it. Independently qualifying offers, stronger
 sources and manually added examples retain their own effect.
@@ -387,7 +403,7 @@ each with a 120-second deadline from removal. After the selected post and bio, l
 Capacity, shared daily budget, missing media or a restart may leave some items unprocessed.
 These limits never cause a default ad verdict.
 
-Automatic entries appear in the existing `/blacklist list` and `/teach list` views. Unbanning the account
+Automatic entries appear in `/teachall list`. Unbanning the account
 in the source group withdraws its automatic contributions there, including pending assessments. Independent
 support from other removals and owner-submitted entries remains. A quick unban that is part of Telegram's
 native kick operation counts as a kick. If the person is already marked as having left, an authorized
@@ -400,6 +416,26 @@ See [privacy and retention](privacy.md) for limits on available history.
 
 `zeta-gate maintain` reads one JSON request of at most 1 MiB from standard input on the host. It requires
 one configured review pool and starts no poller. These operations have no chat command or HTTP endpoint.
+
+**Restoring originals.** Send `{"operation":"originals"}` for a read-only inventory. To preview
+specific originals, supply one request like this through standard input.
+
+```json
+{"operation":"originals","originals":[[7,"example"],[8,"💡 example.org",[[3,11]]]],"apply":false}
+```
+
+Each entry starts with the original manual command ID, distinct from the combined sample ID.
+Optional visible URL ranges use UTF-16 `[offset,length]`. Preview leaves older databases unchanged.
+Only explicit `"apply":true` after upgrade can store supplied content that matches the original command
+and local fingerprints. Supply the actual text. A match verifies normalized content, not every byte of
+the original spelling. Restoration supports manual text with visible links and complete external HTTP(S)
+URLs. It cannot reconstruct hidden targets from their labels, Telegram aliases, attachments or missing
+automatic sources. Fingerprints alone cannot recover missing text.
+
+The response includes `counts`, `unmatched` and `rows` with `id`, `command_id` and `status`.
+Statuses are `already` (stored), `verified` (eligible), `updated` (restored), `missing` (input needed),
+`mismatch` (verification failed) and `unsupported` (missing automatic source or key, attachment or
+other unverifiable content).
 
 - `templates` previews historical owner examples by default. Applying a backfill requires the original
   command and text to match the stored fingerprints and metadata. It adds only the template fingerprint,

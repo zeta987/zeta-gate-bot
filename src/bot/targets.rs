@@ -129,6 +129,7 @@ pub(super) enum KickTarget {
     User {
         user: User,
         anchor: Option<i64>,
+        handle: Option<String>,
     },
     Channel {
         id: i64,
@@ -136,7 +137,36 @@ pub(super) enum KickTarget {
         anchor: Option<i64>,
     },
     AnonymousPost,
+    UnknownHandle(String),
     Unresolved(String),
+}
+
+pub(super) fn valid_public_handle(handle: &str) -> bool {
+    (4..=32).contains(&handle.len())
+        && handle.starts_with(|c: char| c.is_ascii_alphabetic())
+        && handle.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+pub(super) fn kick_handle(args: &str) -> Option<&str> {
+    let token = args.trim();
+    let handle = token
+        .strip_prefix('@')
+        .or_else(|| token.strip_prefix("https://t.me/"))
+        .or_else(|| token.strip_prefix("t.me/"))?;
+    valid_public_handle(handle).then_some(handle)
+}
+
+// A text_mention binds an ID to arbitrary visible text. An apparent second
+// identity must never silently resolve to the hidden account.
+fn misleading_kick_label(label: &str) -> bool {
+    label.contains(['@', '＠', '/'])
+        || label.split(|c: char| !c.is_alphanumeric() && c != '.').any(|word| {
+            let word = word.trim_matches('.');
+            numeric_id(word).is_some()
+                || word.rsplit_once('.').is_some_and(|(host, suffix)| {
+                    !host.is_empty() && suffix.len() >= 2 && suffix.chars().all(char::is_alphabetic)
+                })
+        })
 }
 
 pub(super) async fn resolve_kick_target(
@@ -147,20 +177,72 @@ pub(super) async fn resolve_kick_target(
     locale: Locale,
 ) -> Result<KickTarget, DbError> {
     let chat_id = message.chat.id;
-    match first_mention(message) {
-        Some(Mention::User(user)) => return Ok(KickTarget::User { user, anchor: None }),
-        Some(Mention::Handle(handle)) => {
-            return Ok(match lookup_handle(bot, db, chat_id, handle).await? {
-                Some(id) => KickTarget::User {
-                    user: member_user(bot, chat_id, id).await,
-                    anchor: None,
-                },
-                None => KickTarget::Unresolved(texts::unban_unknown(handle)),
+    let ambiguous = || KickTarget::Unresolved(texts::group(locale).kick_unknown_target.to_owned());
+    let mut identities = message.raw["entities"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entity| {
+            matches!(
+                entity["type"].as_str(),
+                Some("mention" | "text_mention" | "text_link" | "url")
+            )
+        });
+    let identity = identities.next();
+    if identities.next().is_some() {
+        return Ok(ambiguous());
+    }
+    if let Some(entity) = identity {
+        let kind = entity["type"].as_str();
+        if kind == Some("text_link") {
+            return Ok(ambiguous());
+        }
+        if kind != Some("mention") {
+            let prefix = message.text.as_deref().and_then(|text| text.strip_suffix(args));
+            if args.trim_end().is_empty()
+                || !prefix.is_some_and(|s| entity["offset"] == s.encode_utf16().count())
+                || entity["length"] != args.trim_end().encode_utf16().count()
+                || (kind == Some("text_mention") && misleading_kick_label(args))
+                || (kind == Some("url") && !args.contains('/'))
+            {
+                return Ok(ambiguous());
+            }
+        }
+    }
+    let handle = match first_mention(message) {
+        Some(Mention::User(user)) => {
+            return Ok(KickTarget::User {
+                user,
+                anchor: None,
+                handle: None,
             });
         }
-        None => {}
+        Some(Mention::Handle(label)) => {
+            // Retain a leading emoji on an existing mention, but never choose
+            // one of several targets or reinterpret extra arguments.
+            let prefix = args.trim_end().strip_suffix(label);
+            if !label.starts_with('@')
+                || !prefix.is_some_and(|s| !s.contains(|c: char| c.is_alphanumeric() || matches!(c, '@' | '/')))
+            {
+                return Ok(ambiguous());
+            }
+            kick_handle(label)
+        }
+        None if identity.is_some_and(|entity| entity["type"] != "url") => return Ok(ambiguous()),
+        None => kick_handle(args),
+    };
+    if let Some(handle) = handle {
+        return Ok(match lookup_handle(bot, db, chat_id, handle).await? {
+            Some(id) => KickTarget::User {
+                user: member_user(bot, chat_id, id).await,
+                anchor: None,
+                handle: Some(handle.to_owned()),
+            },
+            None => KickTarget::UnknownHandle(handle.to_owned()),
+        });
     }
-    if let Some(arg) = args.split_whitespace().next() {
+    let arg = args.trim();
+    if !arg.is_empty() {
         return Ok(match numeric_id(arg) {
             Some(id) if id < 0 => KickTarget::Channel {
                 id,
@@ -170,6 +252,7 @@ pub(super) async fn resolve_kick_target(
             Some(id) if id > 0 => KickTarget::User {
                 user: member_user(bot, chat_id, id).await,
                 anchor: None,
+                handle: None,
             },
             _ => KickTarget::Unresolved(texts::unban_unknown(arg)),
         });
@@ -190,7 +273,11 @@ pub(super) async fn resolve_kick_target(
         });
     }
     Ok(match reply.from.clone().filter(|user| user.id > 0) {
-        Some(user) => KickTarget::User { user, anchor },
+        Some(user) => KickTarget::User {
+            user,
+            anchor,
+            handle: None,
+        },
         None => KickTarget::Unresolved(texts::group(locale).kick_unknown_target.to_owned()),
     })
 }
@@ -200,6 +287,47 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn selected_member_labels_cannot_supply_a_different_target() {
+        for label in [
+            "@example",
+            "Alice @example",
+            "t.me/example",
+            "https://example.org",
+            "example.org",
+            "42",
+            "Alice (-42)",
+            "Alice（42）",
+        ] {
+            assert!(misleading_kick_label(label), "{label}");
+        }
+        for label in ["Alice Example", "小明 🧭", "J. R. Example"] {
+            assert!(!misleading_kick_label(label), "{label}");
+        }
+    }
+
+    #[test]
+    fn kick_handle_accepts_only_one_public_username() {
+        for token in ["@Example_user", "t.me/Example_user", "https://t.me/Example_user"] {
+            assert_eq!(kick_handle(token), Some("Example_user"));
+        }
+        for token in [
+            "@abc",
+            "@1account",
+            "@example-name",
+            "@example @another",
+            "42 @example",
+            "t.me/example/1",
+            "https://t.me/example?start=1",
+            "https://t.me/example#fragment",
+            "https://t.me.example.org/example",
+            "t.me/+example",
+            "@example\u{200b}",
+        ] {
+            assert_eq!(kick_handle(token), None, "{token}");
+        }
+    }
 
     #[test]
     fn anonymous_admin_is_detected_from_sender_chat() {

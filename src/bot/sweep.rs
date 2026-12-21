@@ -1,30 +1,40 @@
 mod actions;
 mod card;
+mod chooser;
 mod direct;
 mod nominated;
+mod report;
+mod source;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::time::timeout;
+use tokio::time::{Instant, sleep, sleep_until, timeout};
 
 use crate::config::ModerationMode;
+use crate::db::sweep_scoring::SweepRosterRow;
 use crate::db::sweep_state::{NewSweep, SweepAction, SweepBatch, SweepCallback, SweepCandidate};
 use crate::learner_features::{self, Identity};
 use crate::tg::TgError;
 use crate::tg::types::{CallbackQuery, ChatMember, Message, SendMessageOptions};
 
 use self::card::SweepChoice;
+pub(super) use self::chooser::SweepChoices;
+use self::report::SweepReport;
+use self::source::Source;
 use super::commands::accessible_callback_message;
-use super::dispatch::{Dispatcher, HandlerResult};
+use super::dispatch::{Dispatcher, HandlerError, HandlerResult};
 use super::probe::{ordinary_probe_member, private_admin_chat};
 use super::texts;
 
 const PAGE: usize = 12;
+const CARD_INTERVAL: Duration = Duration::from_secs(3);
+const MAX_SWEEP_WAIT: Duration = Duration::from_secs(30);
 const SWEEP_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
 const ROLE_TIMEOUT: Duration = Duration::from_secs(5);
 const STALE: &str = "這個巡查操作已失效。";
-const USAGE: &str = "請在私密管理員聊天室輸入 /sweep 群組ID。繼續巡查時可附上上一頁的游標。";
+const BUSY: &str = "已有巡查進行中。";
 
 impl Dispatcher {
     pub(super) async fn cmd_sweep_status(&self, message: &Message, args: &str) -> HandlerResult {
@@ -59,14 +69,30 @@ impl Dispatcher {
         let Some(author) = message.from.as_ref().filter(|user| user.id > 0 && !user.is_bot) else {
             return Ok(());
         };
-        let Some((source, after)) = parse_args(args) else {
-            return self.sweep_notice(message.chat.id, USAGE).await;
+        let Some((source, after)) = source::parse(args) else {
+            return self.sweep_notice(message.chat.id, texts::SWEEP_USAGE).await;
         };
         if !self.sweep_admin_chat_is_private(message.chat.id).await {
             return self
                 .sweep_notice(message.chat.id, "目前無法確認這是私密管理聊天室。")
                 .await;
         }
+        let source = match source {
+            Source::Id(id) => id,
+            Source::Handle(handle) => {
+                let Some(id) = source::resolve_handle(&self.bot, handle).await else {
+                    return self.sweep_notice(message.chat.id, texts::SWEEP_SOURCE_NOT_FOUND).await;
+                };
+                id
+            }
+            Source::Search(term) => return self.search_sweep_sources(message.chat.id, author.id, term).await,
+            Source::WebPeer(peer) => {
+                let candidates = vec![-peer, -1_000_000_000_000 - peer];
+                return self
+                    .choose_sweep_source(message.chat.id, author.id, "", candidates)
+                    .await;
+            }
+        };
         if !self.sweep_enabled(source, message.chat.id) {
             return self.sweep_notice(message.chat.id, "這個來源群組目前未開放巡查。").await;
         }
@@ -75,27 +101,95 @@ impl Dispatcher {
                 .sweep_notice(message.chat.id, "巡查需要來源群組的群主，或有封鎖成員權限的管理員。")
                 .await;
         }
-        let Ok(permit) = Arc::clone(&self.sweep_slot).try_acquire_owned() else {
-            return self.sweep_notice(message.chat.id, "已有巡查進行中。").await;
-        };
-        let task = self.clone();
-        let admin = author.id;
-        let destination = message.chat.id;
-        tokio::spawn(async move {
-            let _permit = permit;
-            if let Err(error) = task.scan_sweep_page(source, admin, destination, after).await {
-                tracing::warn!(%error, "could not build member sweep proposal");
-            }
-        });
+        if !self.start_sweep(source, author.id, message.chat.id, after) {
+            return self.sweep_notice(message.chat.id, BUSY).await;
+        }
         Ok(())
     }
 
-    async fn scan_sweep_page(&self, chat: i64, actor: i64, destination: i64, after: i64) -> HandlerResult {
+    fn start_sweep(&self, source: i64, admin: i64, destination: i64, after: i64) -> bool {
+        let Ok(permit) = Arc::clone(&self.sweep_slot).try_acquire_owned() else {
+            return false;
+        };
+        let task = self.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            if let Err(error) = task.scan_sweep(source, admin, destination, after).await {
+                tracing::warn!(%error, "could not build member sweep proposal");
+            }
+        });
+        true
+    }
+
+    async fn scan_sweep(&self, chat: i64, actor: i64, destination: i64, mut after: i64) -> HandlerResult {
         if self.settings.is_profile_attribution_test_chat(chat) {
             return self.scan_attribution_test_page(chat, actor, destination, after).await;
         }
+        match self.scan_sweep_roster(chat, actor, destination, &mut after).await {
+            Ok(Some(report)) => self.send_sweep_report(chat, actor, destination, &report).await,
+            Ok(None) => Ok(()),
+            Err(error) => {
+                tracing::warn!(%error, "member sweep interrupted");
+                if let HandlerError::Telegram(TgError {
+                    code: 429,
+                    retry_after: Some(seconds),
+                    ..
+                }) = error
+                {
+                    let delay = Duration::from_secs(seconds);
+                    // Do not send early or tie up the only scan slot indefinitely.
+                    if delay > MAX_SWEEP_WAIT {
+                        return Ok(());
+                    }
+                    sleep(delay).await;
+                }
+                if self.sweep_scan_access(chat, actor, destination).await {
+                    let notice = format!("{}\n/sweep {chat} {after}", texts::SWEEP_INTERRUPTED);
+                    self.sweep_notice(destination, &notice).await?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    async fn sweep_scan_access(&self, chat: i64, actor: i64, destination: i64) -> bool {
+        if !self.sweep_enabled(chat, destination) {
+            return false;
+        }
+        let check = async || -> Result<bool, TgError> {
+            // Match current_moderation_rights, using single-attempt Telegram
+            // calls so a transport retry cannot hide the requested delay.
+            let (member, _) = self.bot.probe_kick_member(chat, actor).await?;
+            if !sweep_moderator(&member, actor) {
+                return Ok(false);
+            }
+            let profile = self.bot.profile_chat(destination).await?;
+            Ok(profile.id == destination && private_admin_chat(&profile))
+        };
+        // Retry a transient failure once, never a confirmed denial or a public chat.
+        let delay = match timeout(ROLE_TIMEOUT, check()).await {
+            Ok(Ok(allowed)) => return allowed,
+            Ok(Err(error)) if matches!(error.code, 0 | 408 | 429 | 500..=599) => error.retry_after.unwrap_or(1),
+            Err(_) => 1,
+            _ => return false,
+        };
+        let delay = Duration::from_secs(delay);
+        if delay > MAX_SWEEP_WAIT {
+            return false;
+        }
+        sleep(delay).await;
+        matches!(timeout(ROLE_TIMEOUT, check()).await, Ok(Ok(true)))
+    }
+
+    async fn scan_sweep_roster(
+        &self,
+        chat: i64,
+        actor: i64,
+        destination: i64,
+        after: &mut i64,
+    ) -> Result<Option<SweepReport>, HandlerError> {
+        let upper = self.db.sweep_roster_upper_bound(chat).await?;
         let now = self.clock.unix_seconds();
-        let page = self.db.sweep_roster_page(chat, after, PAGE, now).await?;
         let repeated = self
             .db
             .sweep_repeat_rejections(
@@ -104,33 +198,89 @@ impl Dispatcher {
                 now,
             )
             .await?;
+        let mut report = SweepReport::default();
+        let mut next_card = Instant::now();
+        loop {
+            let now = self.clock.unix_seconds();
+            let page = self.db.sweep_roster_page(chat, *after, PAGE, now, upper).await?;
+            if page.next_after.is_some_and(|next| next <= *after || next > upper) {
+                return Err(TgError::new(0, "invalid sweep cursor").into());
+            }
+            if report.examined == 0 && page.next_after.is_some() {
+                self.sweep_notice(destination, texts::SWEEP_STARTED).await?;
+                next_card = Instant::now() + CARD_INTERVAL;
+            }
+            report.examined += page.examined;
+            let candidates = self
+                .sweep_candidates(chat, actor, now, page.rows, &repeated, &mut report.incomplete)
+                .await?;
+            // The report itself rechecks access on a final page without a card.
+            if candidates.is_empty() && page.next_after.is_none() {
+                break;
+            }
+            if !candidates.is_empty() && next_card > Instant::now() {
+                sleep_until(next_card).await;
+            }
+            if !self.sweep_scan_access(chat, actor, destination).await {
+                return Ok(None);
+            }
+            if !candidates.is_empty() {
+                self.send_sweep_page(chat, actor, destination, candidates, &mut report)
+                    .await?;
+                let interval = if page.next_after.is_none() && report.examined == page.examined {
+                    Duration::from_secs(1)
+                } else {
+                    CARD_INTERVAL
+                };
+                next_card = Instant::now() + interval;
+            }
+            // Only advance past a page once any proposed card has been bound.
+            let Some(next) = page.next_after else { break };
+            *after = next;
+        }
+        if next_card > Instant::now() {
+            sleep_until(next_card).await;
+        }
+        Ok(Some(report))
+    }
+
+    async fn sweep_candidates(
+        &self,
+        chat: i64,
+        actor: i64,
+        now: i64,
+        rows: Vec<SweepRosterRow>,
+        repeated: &HashSet<i64>,
+        incomplete: &mut usize,
+    ) -> Result<Vec<SweepCandidate>, HandlerError> {
         let mut candidates = Vec::new();
-        let mut incomplete = 0;
-        for row in page.rows {
+        for row in rows {
             let user = row.user_id;
-            let member = match self.sweep_member(chat, actor, user).await {
-                Ok(Some(member)) => member,
-                Ok(None) => continue,
-                Err(_) => {
-                    incomplete += 1;
-                    continue;
-                }
+            if user == actor {
+                continue;
+            }
+            // Use the single-attempt getChatMember path so an HTTP retry delay
+            // cannot turn a flood limit into a per-member timeout.
+            let lookup = timeout(SWEEP_LOOKUP_TIMEOUT, self.bot.probe_kick_member(chat, user)).await;
+            let Some((member, _)) = sweep_lookup(lookup)? else {
+                *incomplete += 1;
+                continue;
             };
+            if !ordinary_probe_member(&member, user) {
+                continue;
+            }
             let (profile, photos) = tokio::join!(
                 timeout(SWEEP_LOOKUP_TIMEOUT, self.bot.profile_chat(user)),
                 timeout(SWEEP_LOOKUP_TIMEOUT, self.bot.profile_photos(user)),
             );
-            let profile = profile
-                .ok()
-                .and_then(Result::ok)
-                .filter(|profile| profile.id == user && profile.kind == "private");
-            let photos = photos.ok().and_then(Result::ok);
-            incomplete += usize::from(profile.is_none() || photos.is_none());
+            let profile = sweep_lookup(profile)?.filter(|profile| profile.id == user && profile.kind == "private");
+            let photos = sweep_lookup(photos)?;
+            *incomplete += usize::from(profile.is_none() || photos.is_none());
             let facts =
                 learner_features::sweep_profile(&self.db, chat, &member.user, now, profile.as_ref(), photos.as_ref())
                     .await;
             let avatar_match = match &facts.avatar {
-                Some(hash) => self.db.sweep_avatar_match(chat, user, hash, now).await.ok(),
+                Some(hash) => Some(self.db.sweep_avatar_match(chat, user, hash, now).await?),
                 None => None,
             };
             let mut signals = row.signals;
@@ -150,62 +300,58 @@ impl Dispatcher {
                 });
             }
         }
-        if !self.sweep_enabled(chat, destination)
-            || !self.sweep_authorized(chat, actor).await
-            || !self.sweep_admin_chat_is_private(destination).await
-        {
+        candidates.sort_unstable_by_key(|candidate| (std::cmp::Reverse(candidate.score), candidate.user_id));
+        Ok(candidates)
+    }
+
+    async fn send_sweep_page(
+        &self,
+        chat: i64,
+        actor: i64,
+        destination: i64,
+        candidates: Vec<SweepCandidate>,
+        report: &mut SweepReport,
+    ) -> HandlerResult {
+        let batch = self
+            .db
+            .create_sweep(NewSweep {
+                source_chat_id: chat,
+                actor_id: actor,
+                card_chat_id: destination,
+                now: self.clock.unix_seconds(),
+                candidates,
+                nomination_snapshot: None,
+            })
+            .await?;
+        if batch.entries.is_empty() {
             return Ok(());
         }
-        candidates.sort_unstable_by_key(|candidate| (std::cmp::Reverse(candidate.score), candidate.user_id));
-        if !candidates.is_empty() {
-            let batch = self
-                .db
-                .create_sweep(NewSweep {
-                    source_chat_id: chat,
-                    actor_id: actor,
-                    card_chat_id: destination,
-                    now: self.clock.unix_seconds(),
-                    candidates,
-                    nomination_snapshot: None,
-                })
-                .await?;
-            if batch.entries.is_empty() {
-                self.sweep_notice(destination, "候選的成員狀態已更新，請重新巡查。")
-                    .await?;
-            } else {
-                let (source, username) = texts::CardIdentity::resolve_chat(&self.db, &self.bot, chat).await;
-                let (body, markup, entities) =
-                    card::render(&batch, &source, username.as_deref(), Some(self.clock.unix_seconds()));
-                let sent = self
-                    .bot
-                    .send_plain_card(
-                        destination,
-                        &body,
-                        SendMessageOptions {
-                            reply_markup: Some(&markup),
-                            ..Default::default()
-                        },
-                        entities,
-                        false,
-                    )
-                    .await?;
-                self.db
-                    .anchor_sweep(batch.id, destination, sent.message_id, self.clock.unix_seconds())
-                    .await?;
-            }
-        } else if incomplete > 0 {
-            self.sweep_notice(
+        let (source, username) = texts::CardIdentity::resolve_chat(&self.db, &self.bot, chat).await;
+        let (body, markup, entities) =
+            card::render(&batch, &source, username.as_deref(), Some(self.clock.unix_seconds()));
+        let sent = self
+            .bot
+            .send_plain_card(
                 destination,
-                &format!("這一頁沒有已確認的巡查候選，有 {incomplete} 位成員的即時資料未能查完。"),
+                &body,
+                SendMessageOptions {
+                    reply_markup: Some(&markup),
+                    ..Default::default()
+                },
+                entities,
+                true,
             )
             .await?;
-        } else {
-            self.sweep_notice(destination, "這一頁沒有符合條件的巡查候選。").await?;
+        if sent.chat.id != destination
+            || !self
+                .db
+                .anchor_sweep(batch.id, destination, sent.message_id, self.clock.unix_seconds())
+                .await?
+        {
+            return Err(TgError::new(0, "sweep card binding not confirmed").into());
         }
-        if let Some(next) = page.next_after {
-            self.sweep_notice(destination, &format!("下一頁 /sweep {chat} {next}"))
-                .await?;
-        }
+        report.cards.push((batch.id, sent.message_id));
+        report.candidates += batch.entries.len();
         Ok(())
     }
 
@@ -230,7 +376,7 @@ impl Dispatcher {
                 .sweep_notice(destination, "巡查測試：目前沒有有效的頻道歸因。")
                 .await;
         };
-        let page = self.db.sweep_roster_page(chat, after, PAGE, now).await?;
+        let page = self.db.sweep_roster_page(chat, after, PAGE, now, i64::MAX).await?;
         let mut matches = Vec::new();
         for row in page.rows {
             let Ok(Some(member)) = self.sweep_member(chat, actor, row.user_id).await else {
@@ -282,14 +428,18 @@ impl Dispatcher {
 
     pub(super) async fn on_sweep_button(&self, query: &CallbackQuery, data: &str) -> HandlerResult {
         let actor = query.from.id;
-        let (Some(message), Some((id, version, nominated, choice))) =
-            (accessible_callback_message(query), card::parse(data))
-        else {
+        let Some(message) = accessible_callback_message(query) else {
             return self.answer_sweep(query, STALE).await;
         };
         if query.from.is_bot || actor <= 0 || self.settings.admin_chat_id != Some(message.chat.id) {
             return self.answer_sweep(query, STALE).await;
         }
+        if let Some(source) = data.strip_prefix("sw:source:") {
+            return self.on_sweep_source(query, message, source).await;
+        }
+        let Some((id, version, nominated, choice)) = card::parse(data) else {
+            return self.answer_sweep(query, STALE).await;
+        };
         let callback = SweepCallback {
             id,
             actor_id: actor,
@@ -464,9 +614,16 @@ impl Dispatcher {
     }
 }
 
-fn parse_args(args: &str) -> Option<(i64, i64)> {
-    let mut parts = args.split_ascii_whitespace();
-    let chat: i64 = parts.next()?.parse().ok()?;
-    let after: i64 = parts.next().map_or(Some(0), |part| part.parse().ok())?;
-    (chat < 0 && after >= 0 && parts.next().is_none()).then_some((chat, after))
+fn sweep_moderator(member: &ChatMember, actor: i64) -> bool {
+    member.user.id == actor
+        && (member.status == "creator" || (member.status == "administrator" && member.can_restrict_members))
+}
+
+// Missing evidence affects one member. A flood limit applies to the scan.
+fn sweep_lookup<T>(lookup: Result<Result<T, TgError>, tokio::time::error::Elapsed>) -> Result<Option<T>, TgError> {
+    match lookup {
+        Ok(Ok(value)) => Ok(Some(value)),
+        Ok(Err(error)) if error.code == 429 => Err(error),
+        _ => Ok(None),
+    }
 }

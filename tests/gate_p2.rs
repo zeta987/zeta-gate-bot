@@ -1031,6 +1031,7 @@ async fn authorized_kick_commands_learn_without_a_text_reply() {
     for case in [
         "id",
         "username",
+        "renamed",
         "anonymous",
         "absent",
         "kicked",
@@ -1044,8 +1045,8 @@ async fn authorized_kick_commands_learn_without_a_text_reply() {
         let mut command = json!({
             "date":NOW,"chat":fx.chat.raw,"from":{"id":7},"message_id":21,"text":format!("/kick {USER_ID}"),
         });
-        if case == "username" {
-            let handle = "sample_member";
+        let handle = "sample_member";
+        if matches!(case, "username" | "renamed") {
             fx.db
                 .record_join(CHAT_ID, USER_ID, NOW as i64 - 1, "join", Some(handle), "Example")
                 .await
@@ -1069,6 +1070,11 @@ async fn authorized_kick_commands_learn_without_a_text_reply() {
             fx.fake.push_result("getChatMember", Ok(moderator()));
         }
         match case {
+            "username" | "renamed" => {
+                let mut target = member("member").raw;
+                target["user"]["username"] = json!(if case == "renamed" { "example_seller" } else { handle });
+                fx.fake.push_result("getChatMember", Ok(target));
+            }
             "absent" => fx.fake.push_result("getChatMember", Ok(member("left").raw)),
             "kicked" => fx.fake.push_result("getChatMember", Ok(member("kicked").raw)),
             "api_false" => fx.fake.push_result("banChatMember", Ok(json!(false))),
@@ -1111,7 +1117,7 @@ async fn authorized_kick_commands_learn_without_a_text_reply() {
             matches!(case, "id" | "username" | "anonymous").then_some("admin_kick"),
             "{case}"
         );
-        if matches!(case, "lookup_error" | "mismatched" | "unknown_status") {
+        if matches!(case, "lookup_error" | "mismatched" | "unknown_status" | "renamed") {
             assert!(
                 fx.fake.calls().iter().all(|(name, _)| name != "banChatMember"),
                 "{case}"

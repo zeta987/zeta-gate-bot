@@ -147,6 +147,22 @@ The bot cannot detect manual changes it missed on Telegram. Unstamped buttons re
 moderator checks. If the bot cannot verify a button, the review group owner can check the current ban and send
 `/unban <negative-group-ID> <positive-user-ID>` privately or in any group where the bot receives commands.
 
+### Identifying a member with `/kick` in the source group
+
+Reply with `/kick` to the member's own original message, even one sent before the bot joined.
+For a known `@username` or `t.me/username`, the bot checks the account's current username.
+
+The Bot API cannot look up a user ID from an unfamiliar username alone. A moderator with ban rights
+can send `/kick @example_seller` from their own account in the source supergroup, specifying just one
+username. Tap the button to open a private chat with the bot and choose the account in Telegram's
+user picker. The list can include people outside the group and may omit some members.
+
+The bot uses the selected ID to check membership and the current username. Check the source group
+and target shown in the private chat. **Only confirming the selection permanently bans the member.**
+Only the requester can use the picker request. It expires after five minutes or on restart and creates
+no global username binding. Anonymous admins, ordinary members and review-group commands keep their
+existing procedures.
+
 ### Permanent bans from the review group
 
 **A cross-group `/kick` permanently bans the selected members.** Send a new text message

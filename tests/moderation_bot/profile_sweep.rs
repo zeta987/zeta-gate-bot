@@ -146,7 +146,14 @@ async fn test_profile_confirmation_previews_linked_channel_without_enforcement()
     queue_linked_profile(&fixture, SENDER);
     queue_private_center(&fixture);
     let unrelated = sweep_test_result(&fixture, 717, OTHER).await;
-    assert!(unrelated["text"].as_str().unwrap().contains("沒有符合條件的巡查候選"));
+    assert_eq!(
+        unrelated["text"],
+        format!(
+            "<b>巡查完成</b>\n來源群：<code>{OTHER}</code>\n讀取名單：1 人\n候選人：0 人\n審核卡：0 張\n\
+             資料未查完：0 人\n沒有符合條件的巡查候選。"
+        )
+    );
+    assert!(unrelated["reply_markup"].is_null());
     for method in [
         "banChatMember",
         "unbanChatMember",
@@ -183,6 +190,7 @@ async fn explicitly_attributed_profile_channel_is_detected_by_later_sweep() {
         .await;
     assert!(fixture.db.confirmed_destination(CHAT, LINKED_CHANNEL).await);
 
+    fixture.db.note_chat(CHAT, "Example Group", NOW).await.unwrap();
     fixture
         .db
         .record_seen(CHAT, SWEEP_TARGET, None, "Fixture", NOW)
@@ -191,24 +199,19 @@ async fn explicitly_attributed_profile_channel_is_detected_by_later_sweep() {
     queue_private_center(&fixture);
     queue_linked_profile(&fixture, SWEEP_TARGET);
     queue_private_center(&fixture);
+    queue_private_center(&fixture);
+    let before = fixture.calls("sendMessage").len();
     let mut command = message(712, ADMIN, &format!("/sweep {CHAT}"));
     command["chat"] = group(CARD_CHAT);
     fixture.dispatch("message", command).await;
 
-    let sweep_card = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if let Some(card) = fixture
-                .calls("sendMessage")
-                .into_iter()
-                .find(|call| call["reply_markup"]["inline_keyboard"].to_string().contains("sw:"))
-            {
-                break card;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("a matching profile should produce a sweep card");
+    sweep::wait_for_summary(&fixture).await;
+    let messages = fixture.calls("sendMessage");
+    let [sweep_card, summary] = &messages[before..] else {
+        panic!("a matching profile should produce a sweep card and a summary");
+    };
+    assert!(Fixture::callback_data(sweep_card, ":all").starts_with("sw:"));
+    assert_eq!(summary["chat_id"], CARD_CHAT);
 
     let text = sweep_card["text"].as_str().unwrap();
     assert_eq!(sweep_card["chat_id"], CARD_CHAT);

@@ -21,6 +21,8 @@ use zeta_gate::tg::{Bot, TelegramApi, TgError, testing::FakeTelegram, update::Up
 mod help;
 #[path = "bot_handlers/join_gate.rs"]
 mod join_gate;
+#[path = "bot_handlers/kick_picker.rs"]
+mod kick_picker;
 #[path = "bot_handlers/owner_unban.rs"]
 mod owner_unban;
 #[path = "bot_handlers/status_events.rs"]
@@ -42,6 +44,7 @@ struct TestTelegram {
     file_requested: tokio::sync::Notify,
     release_file: tokio::sync::Notify,
     statuses: Mutex<HashMap<i64, &'static str>>,
+    members: Mutex<HashMap<(i64, i64), Value>>,
     banned_until: Mutex<HashMap<i64, Option<i64>>>,
     chats: Mutex<HashMap<i64, Value>>,
 }
@@ -70,6 +73,11 @@ impl TelegramApi for TestTelegram {
                 return Ok(chat.clone());
             }
             if let ("getChatMember", Some(id)) = (method, user_id) {
+                if let Some(chat) = chat_id
+                    && let Some(member) = self.members.lock().unwrap().get(&(chat, id))
+                {
+                    return Ok(member.clone());
+                }
                 let status = self.statuses.lock().unwrap().get(&id).copied().unwrap_or("member");
                 let mut response = member(id, status);
                 if status == "kicked" {

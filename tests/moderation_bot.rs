@@ -1865,10 +1865,10 @@ async fn admin_mention_kick_does_not_learn_the_latest_clean_contact() {
     let revision = fixture.db.latest_revision(CHAT, 101).await.unwrap().unwrap();
     assert!(revision.excerpt.is_none());
 
-    let mut kick = message(102, ADMIN, "/kick @member");
+    let mut kick = message(102, ADMIN, "/kick Example Member");
     kick["entities"] = json!([
         {"type":"bot_command","offset":0,"length":5},
-        {"type":"text_mention","offset":6,"length":7,"user":user(member)}
+        {"type":"text_mention","offset":6,"length":14,"user":user(member)}
     ]);
     fixture.dispatch("message", kick).await;
     assert_eq!(fixture.calls("banChatMember")[0]["user_id"], member);

@@ -43,17 +43,29 @@ async fn sweep_command(fixture: &Fixture, actor: i64) {
     fixture.dispatch("message", update).await;
 }
 
-async fn wait_for_call(fixture: &Fixture, method: &str, matches: impl Fn(&Value) -> bool) -> Value {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if let Some(call) = fixture.calls(method).into_iter().rev().find(&matches) {
-                return call;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+async fn matching_call(fixture: &Fixture, method: &str, matches: impl Fn(&Value) -> bool) -> Value {
+    loop {
+        if let Some(call) = fixture.calls(method).into_iter().rev().find(&matches) {
+            return call;
         }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("missing {method} call with expected sweep state"))
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn wait_for_call(fixture: &Fixture, method: &str, matches: impl Fn(&Value) -> bool) -> Value {
+    tokio::time::timeout(Duration::from_secs(5), matching_call(fixture, method, matches))
+        .await
+        .unwrap_or_else(|_| panic!("missing {method} call with expected sweep state"))
+}
+
+pub(super) async fn wait_for_summary(fixture: &Fixture) -> Value {
+    let summary = matching_call(fixture, "sendMessage", |call| {
+        call["text"].as_str().is_some_and(|text| text.contains("巡查完成"))
+    });
+    // A multi-page sweep spaces out consecutive card sends.
+    tokio::time::timeout(Duration::from_secs(15), summary)
+        .await
+        .expect("missing sweep summary")
 }
 
 #[tokio::test]
@@ -92,6 +104,200 @@ async fn sweep_reports_an_out_of_scope_source_before_checking_moderator_permissi
     assert!(fixture.calls("banChatMember").is_empty());
 }
 
+#[tokio::test]
+async fn sweep_resolves_ids_and_post_links_without_treating_post_ids_as_cursors() {
+    const SOURCE: i64 = -1001234567890;
+    for (input, expected, by_name) in [
+        ("-1001234567890 51", 1, false),
+        ("1234567890", 2, false),
+        ("t.me/c/1234567890/123", 2, false),
+        ("@example_group", 2, true),
+        ("https://t.me/example_group/123", 2, true),
+    ] {
+        let f = Fixture::open_with("enforce", true, &[("ALLOWED_CHAT_IDS", "-1001234567890")]).await;
+        f.api.chat_admins.lock().unwrap().insert((SOURCE, ADMIN));
+        queue_admin_chat(&f, false);
+        if by_name {
+            let mut source = group(SOURCE);
+            source["username"] = json!("example_group");
+            f.api.wire.push_result("getChat", Ok(source));
+        }
+        queue_admin_chat(&f, false);
+        for id in [51, 52] {
+            f.db.record_seen(SOURCE, id, None, "Test", NOW).await.unwrap();
+            f.db.approve_member(SOURCE, id).await.unwrap();
+        }
+        let command = learner::admin_command(201, ADMIN, &format!("/sweep {input}"));
+        f.dispatch("message", command).await;
+        let summary = wait_for_summary(&f).await;
+        assert_eq!(f.calls("sendMessage").len(), 1, "{input}");
+        let text = summary["text"].as_str().unwrap();
+        assert!(
+            text.contains(&format!("來源群：<code>{SOURCE}</code>\n讀取名單：{expected} 人")),
+            "{input}: {text}"
+        );
+        assert_eq!(
+            f.calls("getChat")
+                .iter()
+                .any(|call| call["chat_id"] == "@example_group"),
+            by_name,
+            "{input}"
+        );
+        assert!(f.calls("getChatMember").iter().all(|call| call["chat_id"] == SOURCE));
+    }
+}
+
+#[tokio::test]
+async fn sweep_rejects_invites_wrong_public_targets_and_out_of_scope_resolutions() {
+    const SOURCE: i64 = -1001234567890;
+    for (input, resolved) in [
+        ("https://t.me/+example_invite", None),
+        ("@example_group", Some((SOURCE, "channel", "example_group"))),
+        ("@example_group", Some((SOURCE, "supergroup", "another_group"))),
+        ("@example_group", Some((-1001234567891, "supergroup", "example_group"))),
+    ] {
+        let f = Fixture::open_with("enforce", true, &[("ALLOWED_CHAT_IDS", "-1001234567890")]).await;
+        f.api.chat_admins.lock().unwrap().insert((SOURCE, ADMIN));
+        queue_admin_chat(&f, false);
+        if let Some((id, kind, username)) = resolved {
+            f.api
+                .wire
+                .push_result("getChat", Ok(json!({"id":id,"type":kind,"username":username})));
+        }
+        let command = learner::admin_command(201, ADMIN, &format!("/sweep {input}"));
+        f.dispatch("message", command).await;
+        let messages = f.calls("sendMessage");
+        assert_eq!(messages.len(), 1, "{input}");
+        assert!(messages[0]["reply_markup"].is_null());
+        assert!(!messages[0]["text"].as_str().unwrap().contains("巡查完成"));
+        assert_eq!(
+            f.calls("getChat").iter().any(|call| call["chat_id"].is_string()),
+            resolved.is_some()
+        );
+        assert!(f.calls("getChatMember").is_empty());
+        assert!(f.calls("getUserProfilePhotos").is_empty());
+    }
+}
+
+#[tokio::test]
+async fn sweep_web_peer_offers_both_authorized_groups_and_stops_on_flood_control() {
+    const BASIC: i64 = -1234567890;
+    const SUPER: i64 = -1001234567890;
+    let f = Fixture::open_with("enforce", true, &[("ALLOWED_CHAT_IDS", "-1234567890,-1001234567890")]).await;
+    f.api
+        .chat_admins
+        .lock()
+        .unwrap()
+        .extend([(BASIC, ADMIN), (SUPER, ADMIN)]);
+    for (id, kind) in [(CARD_CHAT, "supergroup"), (BASIC, "group"), (SUPER, "supergroup")] {
+        let mut chat = group(id);
+        chat["type"] = json!(kind);
+        f.api.chat_overrides.lock().unwrap().insert(id, chat);
+    }
+    let link = "/sweep https://web.telegram.org/k/#-1234567890";
+    f.dispatch("message", learner::admin_command(201, ADMIN, link)).await;
+    let menus = f.calls("sendMessage");
+    assert_eq!(menus.len(), 1);
+    for source in [BASIC, SUPER] {
+        assert_eq!(
+            Fixture::callback_data(&menus[0], &format!(":{source}")),
+            format!("sw:source:{source}")
+        );
+    }
+    let checked = f.calls("getChatMember").len();
+    f.api
+        .member_overrides
+        .lock()
+        .unwrap()
+        .insert((BASIC, ADMIN), Err(TgError::new(429, "slow down")));
+    f.dispatch("message", learner::admin_command(202, ADMIN, link)).await;
+    assert_eq!(f.calls("getChatMember").len(), checked + 1);
+    assert!(f.calls("sendMessage")[1]["reply_markup"].is_null());
+    assert!(f.calls("getUserProfilePhotos").is_empty());
+}
+
+#[tokio::test]
+async fn sweep_source_picker_filters_groups_and_binds_the_choice_to_the_sender_and_message() {
+    const OTHER: i64 = -100124;
+    const HIDDEN: i64 = -100125;
+    let f = Fixture::open_with("enforce", true, &[("ALLOWED_CHAT_IDS", "-100123,-100124,-100125")]).await;
+    f.api
+        .chat_admins
+        .lock()
+        .unwrap()
+        .extend([(OTHER, ADMIN), (CHAT, CENTER_ADMIN)]);
+    f.api.chat_overrides.lock().unwrap().insert(CARD_CHAT, group(CARD_CHAT));
+    for (chat, title) in [(CHAT, "Example Group"), (OTHER, "Workshop"), (HIDDEN, "Example Hidden")] {
+        f.db.note_chat(chat, "Old Title", NOW).await.unwrap();
+        let mut source = group(chat);
+        source["title"] = json!(title);
+        f.api.chat_overrides.lock().unwrap().insert(chat, source);
+    }
+    f.dispatch("message", learner::admin_command(201, ADMIN, "/sweep"))
+        .await;
+    f.dispatch("message", learner::admin_command(202, ADMIN, "/sweep ample"))
+        .await;
+    let menus = f.calls("sendMessage");
+    let [all, filtered] = menus.as_slice() else {
+        panic!("expected only the two group pickers, got {menus:?}");
+    };
+    let data = Fixture::callback_data(filtered, &format!(":{CHAT}"));
+    assert_eq!(data, format!("sw:source:{CHAT}"));
+    let other = Fixture::callback_data(all, &format!(":{OTHER}"));
+    assert_eq!(other, format!("sw:source:{OTHER}"));
+    assert_eq!(all["reply_markup"]["inline_keyboard"].as_array().unwrap().len(), 2);
+    assert_eq!(filtered["reply_markup"]["inline_keyboard"].as_array().unwrap().len(), 1);
+    for menu in &menus {
+        assert_eq!(menu["chat_id"], CARD_CHAT);
+        assert!(menu.to_string().contains("Example Group"));
+        assert!(!menu.to_string().contains("Example Hidden"));
+        assert!(!menu.to_string().contains(&HIDDEN.to_string()));
+    }
+    assert!(!filtered.to_string().contains("Workshop"));
+    assert!(f.calls("getUserProfilePhotos").is_empty());
+
+    let id = FIXTURE_SENT_ID_BASE + 2;
+    let stale = "這個巡查操作已失效。";
+    for invalid in [
+        callback(&data, CENTER_ADMIN, CARD_CHAT, id),
+        callback(&data, ADMIN, CARD_CHAT, id - 1),
+        callback(&other, ADMIN, CARD_CHAT, id),
+    ] {
+        f.dispatch("callback_query", invalid).await;
+        assert_eq!(f.calls("answerCallbackQuery").last().unwrap()["text"], stale);
+    }
+    let before = f.calls("getChatMember").len();
+    f.api.restrict_revoked.lock().unwrap().insert(ADMIN);
+    f.dispatch("callback_query", callback(&data, ADMIN, CARD_CHAT, id))
+        .await;
+    assert!(f.calls("getChatMember").len() > before);
+    assert_eq!(f.calls("answerCallbackQuery").last().unwrap()["text"], stale);
+
+    f.api.restrict_revoked.lock().unwrap().remove(&ADMIN);
+    f.clock.advance(Duration::from_secs(300));
+    f.dispatch("callback_query", callback(&data, ADMIN, CARD_CHAT, id))
+        .await;
+    assert_eq!(f.calls("answerCallbackQuery").last().unwrap()["text"], stale);
+    assert_eq!(f.calls("sendMessage"), menus);
+
+    f.dispatch("message", learner::admin_command(203, ADMIN, "/sweep ample"))
+        .await;
+    f.dispatch("callback_query", callback(&data, ADMIN, CARD_CHAT, id + 1))
+        .await;
+    assert_eq!(f.calls("answerCallbackQuery").last().unwrap()["text"], "已開始巡查。");
+    let summary = wait_for_summary(&f).await;
+    assert!(
+        summary["text"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("<code>{CHAT}</code>"))
+    );
+    f.dispatch("callback_query", callback(&data, ADMIN, CARD_CHAT, id + 1))
+        .await;
+    assert_eq!(f.calls("answerCallbackQuery").last().unwrap()["text"], stale);
+    assert_eq!(f.calls("sendMessage").len(), 4);
+}
+
 pub(super) async fn ready_sweep(
     fixture: &Fixture,
     database: &Path,
@@ -115,37 +321,291 @@ pub(super) async fn ready_sweep(
     if let Some(source) = live_source {
         fixture.api.wire.push_result("getChat", Ok(source.clone()));
     }
+    queue_admin_chat(fixture, false);
     sweep_command(fixture, ADMIN).await;
-    let card = wait_for_call(fixture, "sendMessage", |call| call["reply_markup"].is_object()).await;
+    wait_for_summary(fixture).await;
+    let messages = fixture.calls("sendMessage");
+    let [card, summary] = messages.as_slice() else {
+        panic!("expected one review card followed by one summary, got {messages:?}");
+    };
+    assert_eq!(summary["chat_id"], CARD_CHAT);
+    assert!(summary["text"].as_str().unwrap().contains("巡查完成"));
     let source = live_source.map_or(stored_title, |chat| chat["title"].as_str().unwrap());
     let url = live_source.and_then(|chat| chat["username"].as_str()).map_or_else(
         || format!("https://web.telegram.org/k/#{CHAT}"),
         |username| format!("https://t.me/{username}"),
     );
     let members: Vec<_> = targets.iter().map(|&id| (id, "Test")).collect();
-    assert_sweep_links(&card, source, &url, &members);
-    let all = Fixture::callback_data(&card, ":all");
+    assert_sweep_links(card, source, &url, &members);
+    let all = Fixture::callback_data(card, ":all");
     let batch_id: i64 = all.split(':').nth(1).unwrap().parse().unwrap();
     assert_eq!(all, format!("sw:{batch_id}:0:all"));
+    assert!(summary["reply_markup"].is_null());
+    assert!(
+        summary["text"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("巡查卡 #{batch_id}"))
+    );
     let db = rusqlite::Connection::open(database).unwrap();
-    let card_id = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let card_id: Option<i64> = db
-                .query_row(
-                    "SELECT card_message_id FROM member_sweeps WHERE id=?",
-                    [batch_id],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            if let Some(id) = card_id {
-                break id;
+    let card_id = db
+        .query_row(
+            "SELECT card_message_id FROM member_sweeps WHERE id=?",
+            [batch_id],
+            |row| row.get(0),
+        )
+        .expect("sweep card must be bound before the summary");
+    (card.clone(), card_id)
+}
+
+#[tokio::test]
+async fn sweep_resumes_past_protected_pages_and_links_only_the_bound_review_cards() {
+    const REVIEW: i64 = -1001234567890;
+    let f = Fixture::open_with("enforce", false, &[("ADMIN_CHAT_ID", "-1001234567890")]).await;
+    f.seed_confirmed().await;
+    f.db.note_chat(CHAT, "Example Group", NOW).await.unwrap();
+    f.api.chat_overrides.lock().unwrap().insert(REVIEW, group(REVIEW));
+    // The cursor excludes 100. Two full pages are protected, then two pages have hits.
+    for id in 100..=137 {
+        f.db.record_seen(CHAT, id, None, "Test", NOW).await.unwrap();
+        match id {
+            100 | 125 | 136 | 137 => {
+                f.api.chat_overrides.lock().unwrap().insert(
+                    id,
+                    json!({"id":id,"type":"private","bio":"https://t.me/fixture_deals_bot"}),
+                );
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            127 => {} // Missing profile, counted as incomplete.
+            _ => f.db.approve_member(CHAT, id).await.unwrap(),
         }
+    }
+    let mut command = message(201, ADMIN, &format!("/sweep {CHAT} 100"));
+    command["chat"] = group(REVIEW);
+    f.dispatch("message", command).await;
+    wait_for_summary(&f).await;
+
+    let messages = f.calls("sendMessage");
+    let [start, first, second, summary] = messages.as_slice() else {
+        panic!("expected a start notice, two cards and a summary, got {messages:?}");
+    };
+    for message in &messages {
+        assert_eq!(message["chat_id"], REVIEW);
+        assert!(!message["text"].as_str().unwrap().contains("/sweep "));
+    }
+    assert!(start["text"].as_str().unwrap().contains("開始巡查"));
+    assert!(start["reply_markup"].is_null());
+    assert_ne!(summary["disable_notification"], true);
+    assert_eq!(summary["parse_mode"], "HTML");
+    assert_eq!(
+        summary["text"],
+        format!(
+            "<b>巡查完成</b>\n來源群：<code>{CHAT}</code>\n讀取名單：37 人\n候選人：3 人\n審核卡：2 張\n資料未查完：1 人"
+        )
+    );
+    assert_eq!(f.calls("getUserProfilePhotos").len(), 4);
+    let buttons: Vec<_> = summary["reply_markup"]["inline_keyboard"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|row| row.as_array().unwrap())
+        .collect();
+    assert_eq!(buttons.len(), 2);
+    for (card, button, expected, members) in [
+        (first, buttons[0], FIXTURE_SENT_ID_BASE + 2, &[125, 136][..]),
+        (second, buttons[1], FIXTURE_SENT_ID_BASE + 3, &[137][..]),
+    ] {
+        assert_eq!(card["disable_notification"], true);
+        let text = card["text"].as_str().unwrap();
+        assert_eq!(text.matches("Test（").count(), members.len());
+        for id in members {
+            assert!(text.contains(&format!("Test（{id}）")), "{text}");
+        }
+        assert_eq!(button["url"], format!("https://t.me/c/1234567890/{expected}"));
+        assert!(button["callback_data"].is_null());
+        // Exercise the original card at the message ID used by its jump button.
+        let all = Fixture::callback_data(card, ":all");
+        let batch = all.split(':').nth(1).unwrap();
+        assert_eq!(button["text"], format!("巡查卡 #{batch}"));
+        f.dispatch("callback_query", callback(&all, ADMIN, REVIEW, expected))
+            .await;
+        assert_eq!(f.calls("editMessageText").last().unwrap()["message_id"], expected);
+    }
+    for method in [
+        "banChatMember",
+        "unbanChatMember",
+        "restrictChatMember",
+        "deleteMessage",
+        "deleteMessages",
+    ] {
+        assert!(f.calls(method).is_empty(), "{method}");
+    }
+}
+
+async fn one_candidate() -> Fixture {
+    let f = Fixture::open("enforce", true).await;
+    f.seed_confirmed().await;
+    f.db.note_chat(CHAT, "Example Group", NOW).await.unwrap();
+    f.db.record_seen(CHAT, 101, None, "Test", NOW).await.unwrap();
+    f.api.chat_overrides.lock().unwrap().insert(
+        101,
+        json!({"id":101,"type":"private","bio":"https://t.me/fixture_deals_bot"}),
+    );
+    f.api.chat_overrides.lock().unwrap().insert(CARD_CHAT, group(CARD_CHAT));
+    f
+}
+
+#[tokio::test]
+async fn sweep_rejects_a_second_run_and_stops_when_the_actor_loses_rights() {
+    let f = one_candidate().await;
+    for id in 102..=113 {
+        f.db.record_seen(CHAT, id, None, "Test", NOW).await.unwrap();
+        if id != 113 {
+            f.db.approve_member(CHAT, id).await.unwrap();
+        }
+    }
+    let (entered, started) = tokio::sync::oneshot::channel();
+    let (release, resume) = tokio::sync::oneshot::channel();
+    *f.api.pause_profile_photos.lock().unwrap() = Some((entered, resume));
+    sweep_command(&f, ADMIN).await;
+    tokio::time::timeout(Duration::from_secs(5), started)
+        .await
+        .unwrap()
+        .unwrap();
+    f.dispatch("message", learner::admin_command(202, ADMIN, &format!("/sweep {CHAT}")))
+        .await;
+    let notices = f.calls("sendMessage");
+    assert_eq!(notices.len(), 2);
+    assert!(notices[0]["text"].as_str().unwrap().contains("開始巡查"));
+    assert_eq!(notices[1]["text"], "已有巡查進行中。");
+
+    let before = f.calls("getChatMember").len();
+    f.api.restrict_revoked.lock().unwrap().insert(ADMIN);
+    release.send(()).unwrap();
+    wait_for_call(&f, "getChatMember", |call| {
+        call["user_id"] == ADMIN && f.calls("getChatMember").len() > before
     })
-    .await
-    .expect("sweep card was never bound");
-    (card, card_id)
+    .await;
+    assert_eq!(f.calls("sendMessage"), notices);
+    assert!(!f.calls("getChatMember").iter().any(|call| call["user_id"] == 113));
+    assert!(f.calls("banChatMember").is_empty());
+}
+
+#[tokio::test]
+async fn sweep_keeps_the_cursor_if_a_card_cannot_be_sent_or_bound() {
+    for result in [
+        Err(TgError::new(400, "fixture send failed")),
+        Ok(json!({"message_id":0,"chat":group(CARD_CHAT)})),
+    ] {
+        let f = one_candidate().await;
+        f.api.wire.push_result("sendMessage", result);
+        f.dispatch(
+            "message",
+            learner::admin_command(201, ADMIN, &format!("/sweep {CHAT} 100")),
+        )
+        .await;
+        let report = wait_for_call(&f, "sendMessage", |call| {
+            call["text"].as_str().is_some_and(|text| text.contains("巡查中斷"))
+        })
+        .await;
+        let messages = f.calls("sendMessage");
+        assert_eq!(messages.len(), 2);
+        assert!(Fixture::callback_data(&messages[0], ":all").starts_with("sw:"));
+        assert!(report["reply_markup"].is_null());
+        assert!(
+            report["text"]
+                .as_str()
+                .unwrap()
+                .ends_with(&format!("/sweep {CHAT} 100"))
+        );
+        assert!(f.calls("banChatMember").is_empty());
+    }
+}
+
+#[tokio::test]
+async fn sweep_rechecks_a_transient_access_error_and_finishes_an_all_protected_roster() {
+    let f = Fixture::open("enforce", true).await;
+    for id in 101..=113 {
+        f.db.record_seen(CHAT, id, None, "Test", NOW).await.unwrap();
+        f.db.approve_member(CHAT, id).await.unwrap();
+    }
+    queue_admin_chat(&f, false);
+    // The first page's privacy check fails once. The retry and final check both succeed.
+    f.api
+        .wire
+        .push_result("getChat", Err(TgError::new(503, "fixture unavailable")));
+    queue_admin_chat(&f, false);
+    queue_admin_chat(&f, false);
+    sweep_command(&f, ADMIN).await;
+    wait_for_summary(&f).await;
+
+    let messages = f.calls("sendMessage");
+    let [start, summary] = messages.as_slice() else {
+        panic!("expected a start notice and one empty summary, got {messages:?}");
+    };
+    assert!(start["text"].as_str().unwrap().contains("開始巡查"));
+    assert_eq!(summary["chat_id"], CARD_CHAT);
+    assert_eq!(
+        summary["text"],
+        format!(
+            "<b>巡查完成</b>\n來源群：<code>{CHAT}</code>\n讀取名單：13 人\n候選人：0 人\n審核卡：0 張\n\
+             資料未查完：0 人\n沒有符合條件的巡查候選。"
+        )
+    );
+    assert!(summary["reply_markup"].is_null());
+    assert_eq!(f.calls("getChat").len(), 4);
+    assert!(f.calls("getChatMember").iter().all(|call| call["user_id"] == ADMIN));
+    assert!(f.calls("getUserProfilePhotos").is_empty());
+}
+
+#[tokio::test]
+async fn sweep_stops_at_a_rate_limit_instead_of_skipping_the_member() {
+    let f = one_candidate().await;
+    f.db.record_seen(CHAT, 102, None, "Test", NOW).await.unwrap();
+    let mut throttled = TgError::new(429, "fixture flood limit");
+    throttled.retry_after = Some(1);
+    f.api
+        .member_overrides
+        .lock()
+        .unwrap()
+        .insert((CHAT, 101), Err(throttled));
+    let started = tokio::time::Instant::now();
+    sweep_command(&f, ADMIN).await;
+    let report = wait_for_call(&f, "sendMessage", |call| {
+        call["text"].as_str().is_some_and(|text| text.contains("巡查中斷"))
+    })
+    .await;
+    assert!(started.elapsed() >= Duration::from_secs(1));
+    assert_eq!(f.calls("sendMessage").len(), 1);
+    let lookups = f.calls("getChatMember");
+    assert_eq!(lookups.iter().filter(|call| call["user_id"] == 101).count(), 1);
+    assert!(!lookups.iter().any(|call| call["user_id"] == 102));
+    assert!(report["text"].as_str().unwrap().ends_with(&format!("/sweep {CHAT} 0")));
+    assert!(f.calls("banChatMember").is_empty());
+}
+
+#[tokio::test]
+async fn sweep_withholds_the_summary_if_the_review_group_goes_public_during_card_delivery() {
+    let f = one_candidate().await;
+    let (entered, started) = tokio::sync::oneshot::channel();
+    let (release, resume) = tokio::sync::oneshot::channel();
+    *f.api.pause_send.lock().unwrap() = Some((entered, resume));
+    sweep_command(&f, ADMIN).await;
+    tokio::time::timeout(Duration::from_secs(5), started)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut public = group(CARD_CHAT);
+    public["username"] = json!("public_fixture_admins");
+    f.api.chat_overrides.lock().unwrap().insert(CARD_CHAT, public);
+    let before = f.calls("getChat").len();
+    release.send(()).unwrap();
+    wait_for_call(&f, "getChat", |call| {
+        call["chat_id"] == CARD_CHAT && f.calls("getChat").len() > before
+    })
+    .await;
+    let messages = f.calls("sendMessage");
+    assert_eq!(messages.len(), 1);
+    assert!(Fixture::callback_data(&messages[0], ":all").starts_with("sw:"));
 }
 
 #[tokio::test]
@@ -169,13 +629,13 @@ async fn sweep_accepts_a_member_lookup_that_exceeds_the_old_deadline() {
     status["chat"] = group(CARD_CHAT);
     fixture.dispatch("message", status).await;
     let notices = fixture.calls("sendMessage");
-    assert_eq!(notices.len(), 2);
+    assert_eq!(notices.len(), 3);
     let original = card["text"].as_str().unwrap();
     let (body, hint) = original.rsplit_once("\n\n").unwrap();
     assert!(hint.contains("回覆此卡 /kick 1 "));
-    assert_eq!(notices[1]["text"], body);
+    assert_eq!(notices[2]["text"], body);
     assert!(!body.contains("/kick"));
-    assert_eq!(notices[1]["entities"], card["entities"]);
+    assert_eq!(notices[2]["entities"], card["entities"]);
     assert!(fixture.calls("banChatMember").is_empty());
 }
 
@@ -202,7 +662,7 @@ async fn sweep_uses_the_username_already_returned_with_the_source_title() {
     let mut status = message(202, ADMIN, &format!("/sweepstatus {id}"));
     status["chat"] = group(CARD_CHAT);
     fixture.dispatch("message", status).await;
-    assert_eq!(fixture.calls("sendMessage")[1]["entities"], card["entities"]);
+    assert_eq!(fixture.calls("sendMessage")[2]["entities"], card["entities"]);
     assert_eq!(
         fixture
             .calls("getChat")
@@ -307,10 +767,15 @@ async fn sweep_reports_incomplete_lookup_after_its_deadline() {
     queue_admin_chat(&fixture, false);
 
     sweep_command(&fixture, ADMIN).await;
-    let notice = wait_for_call(&fixture, "sendMessage", |call| call["chat_id"] == CARD_CHAT).await;
+    let notice = wait_for_summary(&fixture).await;
+    assert_eq!(fixture.calls("sendMessage").len(), 1);
+    assert_eq!(notice["chat_id"], CARD_CHAT);
     assert_eq!(
         notice["text"],
-        "這一頁沒有已確認的巡查候選，有 1 位成員的即時資料未能查完。"
+        format!(
+            "<b>巡查完成</b>\n來源群：<code>{CHAT}</code>\n讀取名單：1 人\n候選人：0 人\n審核卡：0 張\n\
+             資料未查完：1 人"
+        )
     );
     assert!(notice["reply_markup"].is_null());
     assert!(fixture.calls("banChatMember").is_empty());

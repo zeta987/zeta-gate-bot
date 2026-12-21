@@ -631,6 +631,59 @@ pub const KICK_STALE: &str = group(Locale::ZhTw).kick_stale;
 pub const KICK_EXPIRED: &str = group(Locale::ZhTw).kick_expired;
 pub const PERMISSION_DENIED: &str = group(Locale::ZhTw).permission_denied;
 pub const ANONYMOUS_MODERATION_DENIED: &str = "匿名管理員中有人沒有封鎖權限，請改用本人帳號操作。";
+pub(super) const PICK_OFFER: &str =
+    "找不到可核對的帳號。請回覆對方在本群的原訊息輸入 /kick，或在 5 分鐘內私訊選人。選人後仍須確認才會封鎖。";
+pub(super) const PICK_OPEN: &str = "私訊選人";
+pub(super) const PICK_SELECT: &str = "選擇 Telegram 使用者";
+pub(super) const PICK_INVALID: &str = "選人請求已失效，或無法確認帳號、群籍及管理權限。請回原群重新輸入 /kick。";
+pub(super) const PICK_REVIEW: &str = "已選擇使用者，尚未封鎖。";
+pub(super) const PICK_CONFIRM: &str = "確認永久封鎖";
+pub(super) const PICK_PROCESSING: &str = "正在核對群籍與權限。";
+pub(super) const PICK_DONE: &str = "已在指定群組永久封鎖這位成員。";
+pub(super) const PICK_UNCONFIRMED: &str = "未能確認封鎖成功。請先查看原群的封鎖名單，機器人不會自動重試。";
+
+pub(super) fn pick_prompt(handle: &str) -> String {
+    format!(
+        "請在下方選擇 <code>@{}</code>。選人清單不限於原群成員，我會再核對帳號與群籍。",
+        escape(handle)
+    )
+}
+
+pub(super) fn pick_preview(title: &str, chat: i64, name: &str, handle: &str, user: i64) -> String {
+    format!(
+        "<b>請確認永久封鎖對象</b>\n群組：{}（<code>{chat}</code>）\n成員：{}（<code>{user}</code>）\n\
+         帳號：<code>@{}</code>\n\n確認後會在上方群組永久封鎖這位成員，並可能刪除對方的訊息。",
+        escape(&clean_name(title, chat)),
+        escape(&clean_name(name, user)),
+        escape(handle)
+    )
+}
+
+pub(super) const SWEEP_USAGE: &str =
+    "輸入 /sweep 選群，或在指令後貼上群組 ID、@群組帳號、公開群網址或私密群訊息連結。邀請連結無法用來辨識群組。";
+pub(super) const SWEEP_CHOOSE_SOURCE: &str =
+    "請選擇要巡查的群組。只列出這次確認有管理權限的群組，最多顯示 12 個。找不到時可直接貼上群組 ID 或連結。";
+pub(super) const SWEEP_SOURCE_NOT_FOUND: &str =
+    "這次未能找到可巡查的群組。搜尋範圍有限，請試試 /sweep 加上完整群組 ID。";
+pub(super) const SWEEP_SOURCE_SELECTED: &str = "已開始巡查。";
+pub(super) const SWEEP_STARTED: &str = "開始巡查，會自動查完已記錄的成員。找到候選人時會送出審核卡。";
+pub(super) const SWEEP_INTERRUPTED: &str = "巡查中斷，請稍後用以下指令從中斷處繼續。";
+pub(super) const SWEEP_NAVIGATION: &str = "巡查卡導覽";
+
+pub(super) fn sweep_report(chat: i64, examined: usize, candidates: usize, cards: usize, incomplete: usize) -> String {
+    let mut text = format!(
+        "<b>巡查完成</b>\n來源群：<code>{chat}</code>\n讀取名單：{examined} 人\n候選人：{candidates} 人\n審核卡：{cards} 張\n資料未查完：{incomplete} 人"
+    );
+    if candidates == 0 && incomplete == 0 {
+        text.push_str("\n沒有符合條件的巡查候選。");
+    }
+    text
+}
+
+pub(super) fn sweep_card_label(id: i64) -> String {
+    format!("巡查卡 #{id}")
+}
+
 pub const UNBAN_USAGE: &str = "用法：/unban 會列出最近的封鎖名單；也可以 /unban @使用者名稱 或 /unban 名字。";
 pub const UNBAN_LIST_TITLE: &str = "最近被封鎖的成員，點按鈕解除封鎖：";
 pub const UNBAN_LIST_EMPTY: &str = "目前沒有我記錄的封鎖名單。也可以輸入 /unban @使用者名稱 或 /unban 名字。";
@@ -729,7 +782,7 @@ pub(super) fn admin_help(review_group: bool, teaching: bool, learner: bool, auto
         );
     }
     text.push_str(
-        "\n| `/sweep 群組ID` | 巡查，續查加游標 |\n\
+        "\n| `/sweep` | 按鈕選群，或加上群名關鍵字搜尋 |\n\
          | `/sweepstatus 巡查編號` | 發起人查進度 |",
     );
     if review_group {
@@ -739,7 +792,8 @@ pub(super) fn admin_help(review_group: bool, teaching: bool, learner: bool, auto
     }
     text.push_str(
         "\n\n\
-         巡查限來源群群主或有封鎖權限的管理員，請用本人帳號並保留群組 ID 的負號。\n\n\
+         巡查限來源群群主或有封鎖權限的管理員，請用本人帳號。輸入 `/sweep 群組ID` 可自動巡完，也可改用 @群組帳號、公開群網址或私密群訊息連結。\n\
+         一般群組 ID 請保留負號。超級群組可省略負號或開頭的 -100。中斷時可在完整群組 ID 後加上游標續查。\n\n\
          用按鈕處分已勾選的成員後，未勾選者仍待審。巡查卡會保留到全部處理完或手動略過。",
     );
     if review_group {

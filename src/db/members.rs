@@ -243,6 +243,17 @@ impl Db {
         .await
     }
 
+    /// Only candidate IDs. Titles and rights must be verified with Telegram.
+    pub(crate) async fn sweep_source_ids(&self, admin: i64, limit: usize) -> Result<Vec<i64>, DbError> {
+        let limit = i64::try_from(limit).unwrap_or(0);
+        self.call(move |conn| {
+            conn.prepare("SELECT chat_id FROM chats WHERE chat_id < 0 AND chat_id != ? ORDER BY chat_id LIMIT ?")?
+                .query_map(params![admin, limit], |row| row.get(0))?
+                .collect()
+        })
+        .await
+    }
+
     /// Source group title and target name for a delayed card. Either may be missing.
     pub(crate) async fn card_names(&self, chat_id: i64, user_id: i64) -> Result<(String, String), DbError> {
         self.call(move |conn| {

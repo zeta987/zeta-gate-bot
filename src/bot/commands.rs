@@ -4,6 +4,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use tokio::sync::OwnedMutexGuard;
 use tokio::time::Instant;
 
 use crate::config::ModerationMode;
@@ -13,13 +14,17 @@ use crate::gate::policy::{InitiatorCheck, TargetVerdict, check_initiator, check_
 use crate::learner_features::Event;
 use crate::tg::TgError;
 use crate::tg::types::{
-    ButtonAction, CallbackQuery, Chat, InlineKeyboardButton, InlineKeyboardMarkup, Message, SendMessageOptions, User,
+    ButtonAction, CallbackQuery, Chat, ChatMember, InlineKeyboardButton, InlineKeyboardMarkup, Message,
+    SendMessageOptions, User,
 };
 
 use super::dispatch::{Dispatcher, HandlerError, HandlerResult};
 use super::join::membership;
+use super::kick_picker;
+use super::probe::ordinary_probe_member;
 use super::targets::{self, KickTarget, full_name, is_anonymous_admin, member_user};
 use super::texts;
+use super::unban::owner_command_actor;
 
 pub(super) const REPLY_TTL: u64 = 30;
 const KICK_PROMPT_TTL: i64 = 180;
@@ -201,6 +206,7 @@ impl Dispatcher {
             return Ok(());
         }
         let target = match targets::resolve_kick_target(message, args, &self.bot, &self.db, locale).await? {
+            KickTarget::UnknownHandle(handle) => return self.offer_kick_picker(message, &handle).await,
             KickTarget::Unresolved(text) => {
                 self.reply_temp(message, &text, REPLY_TTL).await;
                 return Ok(());
@@ -214,14 +220,13 @@ impl Dispatcher {
             } else {
                 false
             };
-        // The authenticated group sender exposes no named moderator's restriction rights.
-        let (learning_actor, learning_signal) = actor.map_or((0, RegistrySignal::Member), |actor| {
-            (actor.id, RegistrySignal::AdminConfirmation)
-        });
-        let (target, anchor) = match target {
-            KickTarget::User { user, anchor } => (user, anchor),
+        let (target, anchor, handle) = match target {
+            KickTarget::User { user, anchor, handle } => (user, anchor, handle),
             KickTarget::Channel { id, title, anchor } => {
                 if actor_admin {
+                    let (learning_actor, learning_signal) = actor.map_or((0, RegistrySignal::Member), |actor| {
+                        (actor.id, RegistrySignal::AdminConfirmation)
+                    });
                     self.ban_channel(message, id, title.as_deref(), anchor, learning_actor, learning_signal)
                         .await?;
                 } else {
@@ -234,10 +239,17 @@ impl Dispatcher {
                 self.reply_temp(message, catalog.kick_target_admin, REPLY_TTL).await;
                 return Ok(());
             }
-            KickTarget::Unresolved(_) => unreachable!("unresolved targets are handled above"),
+            KickTarget::Unresolved(_) | KickTarget::UnknownHandle(_) => {
+                unreachable!("unresolved targets are handled above")
+            }
         };
 
-        let problem = if actor.is_some_and(|actor| actor.id == target.id) {
+        // Plain text and public links are new command forms. Keep Telegram
+        // mentions, selected users, replies and numeric IDs on their existing paths.
+        let plain_handle = handle.as_deref().filter(|_| targets::first_mention(message).is_none());
+        let problem = if plain_handle.is_some_and(|name| !self.kick_picker_source(message, name)) {
+            Some(catalog.kick_unknown_target)
+        } else if actor.is_some_and(|actor| actor.id == target.id) {
             Some(catalog.kick_self)
         } else if target.id == self.bot.id {
             Some(catalog.kick_bot_self)
@@ -248,111 +260,200 @@ impl Dispatcher {
             self.reply_temp(message, problem, REPLY_TTL).await;
             return Ok(());
         }
-        let guard = if actor_admin {
-            Some(self.verifier.user_lock(chat_id, target.id).await)
-        } else {
-            None
-        };
-        let member = if actor_admin {
-            match self.bot.get_chat_member(chat_id, target.id).await {
-                Ok(member) if member.user.id == target.id && membership(&member).is_some() => Some(member),
+        if actor_admin {
+            let guard = self.verifier.user_lock(chat_id, target.id).await;
+            let member = match self.bot.get_chat_member(chat_id, target.id).await {
+                Ok(member) if member.user.id == target.id && membership(&member).is_some() => member,
                 _ => {
                     drop(guard);
                     self.reply_temp(message, catalog.kick_failed, REPLY_TTL).await;
                     return Ok(());
                 }
-            }
-        } else {
-            None
-        };
-        let protected = if actor_admin {
-            member
-                .as_ref()
-                .is_some_and(|member| matches!(member.status.as_str(), "creator" | "administrator"))
-        } else {
-            self.verifier.is_admin(chat_id, target.id).await
-        };
-        if protected {
-            drop(guard);
-            self.reply_temp(message, catalog.kick_target_admin, REPLY_TTL).await;
-            return Ok(());
-        }
-        let target_link = texts::mention(target.id, &full_name(&target));
-        if actor_admin {
-            let human_moderator = anonymous || actor.is_some_and(|actor| !actor.is_bot && actor.id != self.bot.id);
-            let present = member.as_ref().filter(|member| membership(member) == Some(true));
-            let admin_kick = human_moderator && present.is_some_and(|member| !member.user.is_bot);
-            let automatic_teaching = !anonymous
-                && !target.is_bot
-                && member.as_ref().is_some_and(|member| !member.user.is_bot)
-                && crate::kick_history::enabled(&self.settings, chat_id);
-            // An explicit reply identifies what the moderator judged even if the sender left.
-            let epoch = if human_moderator && (anchor.is_some() || present.is_some()) && !automatic_teaching {
-                self.kick_epoch(chat_id, target.id).await
-            } else {
-                None
             };
-            let banned = if admin_kick
-                && message.chat.kind == "supergroup"
-                && message.sender_chat.is_none()
-                && actor.is_some_and(|actor| actor.raw["is_bot"] == false)
-                && !target.is_bot
-                && let Some(member) = present.filter(|member| member.user.raw["is_bot"] == false)
-            {
-                let reply = targets::explicit_reply(message).filter(|reply| Some(reply.message_id) == anchor);
-                self.ban_and_collect_removal(
-                    &message.chat,
-                    &target,
-                    learning_actor,
-                    &member.user,
-                    message.date,
-                    reply,
-                )
-                .await?
-            } else {
-                // Zero attributes an anonymous moderator's ban without a user identity.
-                let banned = self
-                    .ban_member_and_freeze(chat_id, &target, Some(learning_actor), admin_kick)
-                    .await?;
-                if banned && automatic_teaching {
-                    let reason = if present.is_none() {
-                        "target_not_present"
-                    } else if !self.can_collect_removal(chat_id, message.date) {
-                        "stale_event"
-                    } else {
-                        "unverified_participants"
-                    };
-                    tracing::info!(kind = "command", reason, "kick teaching skipped");
-                }
-                banned
-            };
-            if !banned {
+            if matches!(member.status.as_str(), "creator" | "administrator") {
                 drop(guard);
-                self.reply_temp(message, catalog.kick_failed, REPLY_TTL).await;
+                self.reply_temp(message, catalog.kick_target_admin, REPLY_TTL).await;
                 return Ok(());
             }
-            let purge = self.messages_to_purge(chat_id, target.id, anchor).await?;
-            self.db.clear_failures(chat_id, target.id).await?;
-            // A moderator can reverse the ban while Telegram is deleting old messages.
-            drop(guard);
-            let deleted = self.delete_purge_messages(chat_id, &purge).await?;
-            if let Some(epoch) = epoch {
-                let _guard = self.verifier.user_lock(chat_id, target.id).await;
-                if self.kick_epoch(chat_id, target.id).await == Some(epoch)
-                    && self.db.ban_record(chat_id, target.id).await?.is_some()
+            let target = if let Some(expected) = handle.as_deref() {
+                if (plain_handle.is_some()
+                    && (!central_fresh(message, self.clock.unix_seconds())
+                        || !ordinary_probe_member(&member, target.id)))
+                    || !member
+                        .user
+                        .username
+                        .as_deref()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(expected))
                 {
-                    self.learn_admin_kick(message, target.id, anchor, learning_actor, learning_signal, Some(epoch))
-                        .await;
+                    drop(guard);
+                    self.reply_temp(message, catalog.kick_failed, REPLY_TTL).await;
+                    return Ok(());
                 }
-            }
-            self.reply_temp(message, &texts::admin_ban_done_in(locale, &target_link, deleted), 10)
-                .await;
-            tracing::info!(chat_id, user_id = target.id, deleted, "administrator kick");
+                &member.user
+            } else {
+                &target
+            };
+            self.finish_admin_kick(message, target, anchor, &member, guard).await?;
         } else if let Some(actor) = actor {
+            if self.verifier.is_admin(chat_id, target.id).await {
+                self.reply_temp(message, catalog.kick_target_admin, REPLY_TTL).await;
+                return Ok(());
+            }
+            let target_link = texts::mention(target.id, &full_name(&target));
             self.create_kick_prompt(message, actor.id, target.id, anchor, &target_link)
                 .await?;
         }
         Ok(())
+    }
+
+    pub(super) fn kick_picker_source(&self, message: &Message, handle: &str) -> bool {
+        let chat = message.chat.id;
+        message.chat.kind == "supergroup"
+            && chat < 0
+            && self.settings.chat_allowed(chat)
+            && self.settings.admin_chat_id != Some(chat)
+            && !self.settings.is_profile_attribution_test_chat(chat)
+            && owner_command_actor(message).is_some_and(|actor| actor != self.bot.id)
+            && message.message_id > 0
+            && message.text.is_some()
+            && message.caption.is_none()
+            && [
+                "reply_to_message",
+                "external_reply",
+                "reply_to_story",
+                "quote",
+                "rich_message",
+            ]
+            .iter()
+            .all(|key| message.raw[*key].is_null())
+            && matches!(targets::command(message, &self.bot.username), Some(("kick", args))
+                if targets::kick_handle(args).is_some_and(|name| name.eq_ignore_ascii_case(handle)))
+    }
+
+    pub(super) async fn confirm_picked_kick(
+        &self,
+        original: &Message,
+        handle: &str,
+        user_id: i64,
+    ) -> Result<bool, HandlerError> {
+        let chat = original.chat.id;
+        let Some(actor) = owner_command_actor(original) else {
+            return Ok(false);
+        };
+        if user_id <= 0 || user_id == actor || user_id == self.bot.id {
+            return Ok(false);
+        }
+        let guard = self.verifier.user_lock(chat, user_id).await;
+        if !self.kick_picker_source(original, handle) {
+            return Ok(false);
+        }
+        let (true, Ok((bot, _))) = tokio::join!(
+            self.picker_moderator(chat, actor),
+            self.bot.probe_kick_member(chat, self.bot.id),
+        ) else {
+            return Ok(false);
+        };
+        if bot.user.id != self.bot.id || !bot.user.is_bot || bot.status != "administrator" || !bot.can_restrict_members
+        {
+            return Ok(false);
+        }
+        let Ok((member, _)) = self.bot.probe_kick_member(chat, user_id).await else {
+            return Ok(false);
+        };
+        if !(-5..kick_picker::TTL).contains(&self.clock.unix_seconds().saturating_sub(original.date))
+            || !ordinary_probe_member(&member, user_id)
+            || !member
+                .user
+                .username
+                .as_deref()
+                .is_some_and(|name| name.eq_ignore_ascii_case(handle))
+        {
+            return Ok(false);
+        }
+        self.finish_admin_kick(original, &member.user, None, &member, guard)
+            .await
+    }
+
+    async fn finish_admin_kick(
+        &self,
+        message: &Message,
+        target: &User,
+        anchor: Option<i64>,
+        member: &ChatMember,
+        guard: OwnedMutexGuard<()>,
+    ) -> Result<bool, HandlerError> {
+        let chat_id = message.chat.id;
+        let locale = self.settings.group_language_for(chat_id);
+        let anonymous = is_anonymous_admin(message);
+        let actor = message.from.as_ref().filter(|_| !anonymous);
+        let (learning_actor, learning_signal) = actor.map_or((0, RegistrySignal::Member), |actor| {
+            (actor.id, RegistrySignal::AdminConfirmation)
+        });
+        let target_link = texts::mention(target.id, &full_name(target));
+        let human_moderator = anonymous || actor.is_some_and(|actor| !actor.is_bot && actor.id != self.bot.id);
+        let present = (membership(member) == Some(true)).then_some(member);
+        let admin_kick = human_moderator && present.is_some_and(|member| !member.user.is_bot);
+        let automatic_teaching = !anonymous
+            && !target.is_bot
+            && !member.user.is_bot
+            && crate::kick_history::enabled(&self.settings, chat_id);
+        // An explicit reply identifies what the moderator judged even if the sender left.
+        let epoch = if human_moderator && (anchor.is_some() || present.is_some()) && !automatic_teaching {
+            self.kick_epoch(chat_id, target.id).await
+        } else {
+            None
+        };
+        let banned = if admin_kick
+            && message.chat.kind == "supergroup"
+            && message.sender_chat.is_none()
+            && actor.is_some_and(|actor| actor.raw["is_bot"] == false)
+            && !target.is_bot
+            && let Some(member) = present.filter(|member| member.user.raw["is_bot"] == false)
+        {
+            let reply = targets::explicit_reply(message).filter(|reply| Some(reply.message_id) == anchor);
+            self.ban_and_collect_removal(&message.chat, target, learning_actor, &member.user, message.date, reply)
+                .await?
+        } else {
+            // Zero attributes an anonymous moderator's ban without a user identity.
+            let banned = self
+                .ban_member_and_freeze(chat_id, target, Some(learning_actor), admin_kick)
+                .await?;
+            if banned && automatic_teaching {
+                let reason = if present.is_none() {
+                    "target_not_present"
+                } else if !self.can_collect_removal(chat_id, message.date) {
+                    "stale_event"
+                } else {
+                    "unverified_participants"
+                };
+                tracing::info!(kind = "command", reason, "kick teaching skipped");
+            }
+            banned
+        };
+        if !banned {
+            drop(guard);
+            self.reply_temp(message, texts::group(locale).kick_failed, REPLY_TTL)
+                .await;
+            return Ok(false);
+        }
+        let purge = self.messages_to_purge(chat_id, target.id, anchor).await?;
+        self.db.clear_failures(chat_id, target.id).await?;
+        // A moderator can reverse the ban while Telegram is deleting old messages.
+        drop(guard);
+        let deleted = self.delete_purge_messages(chat_id, &purge).await?;
+        if let Some(epoch) = epoch {
+            let _guard = self.verifier.user_lock(chat_id, target.id).await;
+            if self.kick_epoch(chat_id, target.id).await == Some(epoch)
+                && self.db.ban_record(chat_id, target.id).await?.is_some()
+            {
+                self.learn_admin_kick(message, target.id, anchor, learning_actor, learning_signal, Some(epoch))
+                    .await;
+            }
+        }
+        self.reply_temp(message, &texts::admin_ban_done_in(locale, &target_link, deleted), 10)
+            .await;
+        tracing::info!(chat_id, user_id = target.id, deleted, "administrator kick");
+        Ok(true)
     }
 
     async fn create_kick_prompt(

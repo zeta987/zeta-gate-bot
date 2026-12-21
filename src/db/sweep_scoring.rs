@@ -95,6 +95,8 @@ pub(crate) struct SweepRosterRow {
 #[derive(Debug, Default)]
 pub(crate) struct SweepRosterPage {
     pub rows: Vec<SweepRosterRow>,
+    /// Observed members before filtering, excluding the lookahead row.
+    pub(crate) examined: usize,
     /// Cursor over observed members, including rows screened out by the local filters.
     pub next_after: Option<i64>,
 }
@@ -103,7 +105,7 @@ pub(crate) struct SweepRosterPage {
 const ROSTER: &str = "
 WITH page AS MATERIALIZED (
     SELECT user_id, joined_at, source FROM members
-    WHERE chat_id=?1 AND user_id>max(?3,0) ORDER BY user_id LIMIT ?4
+    WHERE chat_id=?1 AND user_id>max(?3,0) AND user_id<=?8 ORDER BY user_id LIMIT ?4
 )
 SELECT m.user_id,m.joined_at,
        m.source IS NOT 'left'
@@ -188,7 +190,8 @@ pub(super) fn nominated_member(
         1,
         now.saturating_sub(TRUST_AGE),
         BIO_DEST,
-        CHANNEL_DEST
+        CHANNEL_DEST,
+        user,
     ])?;
     let Some(row) = rows.next()? else { return Ok(None) };
     if row.get::<_, i64>(0)? != user || !row.get::<_, bool>(2)? {
@@ -213,12 +216,25 @@ fn avatar_match(conn: &Connection, chat: i64, user: i64, digest: &str, now: i64)
 }
 
 impl Db {
+    /// Fix the largest ID for this run while keeping each page's eligibility checks live.
+    pub(crate) async fn sweep_roster_upper_bound(&self, chat: i64) -> Result<i64, DbError> {
+        self.call(move |conn| {
+            conn.query_row(
+                "SELECT coalesce(max(user_id),0) FROM members WHERE chat_id=?1 AND user_id>0",
+                [chat],
+                |row| row.get(0),
+            )
+        })
+        .await
+    }
+
     pub(crate) async fn sweep_roster_page(
         &self,
         chat: i64,
         after_user: i64,
         limit: usize,
         now: i64,
+        upper: i64,
     ) -> Result<SweepRosterPage, DbError> {
         let limit = limit.min(ROSTER_LIMIT);
         if limit == 0 {
@@ -234,6 +250,7 @@ impl Db {
                 now.saturating_sub(TRUST_AGE),
                 BIO_DEST,
                 CHANNEL_DEST,
+                upper,
             ])?;
             let mut page = SweepRosterPage::default();
             let mut after = None;
@@ -241,6 +258,7 @@ impl Db {
                 let Some(row) = rows.next()? else { return Ok(page) };
                 let user_id = row.get(0)?;
                 after = Some(user_id);
+                page.examined += 1;
                 if !row.get::<_, bool>(2)? {
                     continue;
                 }
@@ -402,13 +420,14 @@ mod tests {
     #[tokio::test]
     async fn roster_bounds_observed_members_and_skips_protected_rows() {
         let db = Db::open(":memory:").await.unwrap();
+        assert_eq!(db.sweep_roster_upper_bound(CHAT).await.unwrap(), 0);
         db.call(|conn| {
             conn.execute_batch(
                 "INSERT INTO members(chat_id,user_id,joined_at,source,updated_at) VALUES
                     (-100,-1,NULL,'seen',1),(-100,0,NULL,'seen',1),(-100,1,NULL,'seen',1),
                     (-100,2,NULL,'seen',1),(-100,3,1,'join',1),(-100,4,NULL,'left',1),
                     (-100,5,NULL,'seen',1),(-100,6,NULL,'seen',1),(-100,7,NULL,'seen',1),
-                    (-101,8,NULL,'seen',1);
+                    (-101,8,NULL,'seen',1),(-101,99,NULL,'seen',1),(-102,-1,NULL,'seen',1);
                  INSERT INTO member_meta(chat_id,user_id,approved,clean_msgs) VALUES (-100,1,1,0),(-100,2,0,3);
                  INSERT INTO sessions(sid,kind,chat_id,user_id,status,created_at,expires_at)
                     VALUES ('pending','direct',-100,5,'pending',1,2);",
@@ -432,12 +451,23 @@ mod tests {
         .await
         .unwrap();
 
-        let first = db.sweep_roster_page(CHAT, 0, 6, NOW).await.unwrap();
+        assert_eq!(db.sweep_roster_upper_bound(-102).await.unwrap(), 0);
+        let upper = db.sweep_roster_upper_bound(CHAT).await.unwrap();
+        assert_eq!(upper, 8);
+        let first = db.sweep_roster_page(CHAT, 0, 6, NOW, upper).await.unwrap();
         assert!(first.rows.is_empty());
+        assert_eq!(first.examined, 6);
         assert_eq!(first.next_after, Some(6));
 
-        let last = db.sweep_roster_page(CHAT, 6, 6, NOW).await.unwrap();
+        db.call(|conn| {
+            conn.execute_batch("INSERT INTO members(chat_id,user_id,source,updated_at) VALUES(-100,9,'seen',1)")
+        })
+        .await
+        .unwrap();
+        assert_eq!(db.sweep_roster_upper_bound(CHAT).await.unwrap(), 9);
+        let last = db.sweep_roster_page(CHAT, 6, 2, NOW, upper).await.unwrap();
         assert_eq!(last.next_after, None);
+        assert_eq!(last.examined, 2);
         assert_eq!(last.rows.len(), 2);
         assert_eq!(last.rows[0].user_id, 7);
         assert_eq!(last.rows[0].joined_at, None);
@@ -447,6 +477,11 @@ mod tests {
         assert_eq!(last.rows[1].joined_at, Some(NOW - 10));
         assert_eq!(last.rows[1].generation, 0);
         assert_eq!(last.rows[1].signals.score(), None);
+
+        let end = db.sweep_roster_page(CHAT, upper, 6, NOW, upper).await.unwrap();
+        assert_eq!(end.examined, 0);
+        assert!(end.rows.is_empty());
+        assert_eq!(end.next_after, None);
     }
 
     #[tokio::test]

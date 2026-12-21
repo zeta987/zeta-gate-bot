@@ -252,7 +252,33 @@ a 24-hour exemption from all join rules in that group. A verification pass contr
 
 ## Member sweep
 
-From the configured private admin chat, a source-group moderator can run `/sweep <group-id>`. Each page checks up to 12 members already observed by the bot. The card lists the evidence behind each score. Name and verification signals only supplement confirmed profile destinations or qualifying avatar matches. The next-page command includes its cursor.
+In the configured private admin chat, a source-group moderator can run `/sweep` to see available groups
+or `/sweep <part of group name>` to narrow the list. Both show up to 12 buttons and wait for a selection,
+even for a single match. Only the requester can choose a group on the original message within five minutes.
+The bot checks up to 32 sources within eight seconds. If a group is missing, use its full ID or a message
+link. A Telegram Web K link such as `https://web.telegram.org/k/#-42` also opens a picker because the
+number can refer to a basic group or a supergroup.
+
+To start immediately, use `/sweep <group> [cursor]` with any of these identifiers:
+
+- The full negative group ID. For a supergroup, you can omit the minus sign or supply the bare channel
+  ID. The bot adds 1,000,000,000,000 to the bare ID and negates the result.
+- A public group's `@username`, `t.me/username` or `t.me/username/message_id`.
+- A private group's message link, `t.me/c/channel_id/message_id`. Invite links are unsupported.
+
+Omit the cursor to scan all members the bot has observed,
+or supply a cursor from an older sweep to start after that user ID. The bot scans automatically in
+ascending user ID order, up to the highest ID on the list when the sweep began. A restart interrupts
+the scan and it does not resume automatically.
+
+The bot reads up to 12 entries at a time and posts one review card per batch with candidates. It skips
+batches without candidates and never removes or bans anyone automatically during a sweep. Each card
+lists the evidence behind each score. Name and verification signals only supplement confirmed profile
+destinations or qualifying avatar matches.
+
+The final report counts entries read, successfully bound cards, candidates on those cards and members
+with incomplete live lookups. Some candidates may also have incomplete lookups. In a private review
+supergroup, Telegram buttons open each original card. Other chats show card numbers.
 
 On ordinary sweeps and [A/B nomination cards](moderation.md#host-maintenance-and-manual-nominations),
 tap a name to open the profile. Telegram link offsets and lengths use UTF-16, so emoji in a name stay

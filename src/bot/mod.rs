@@ -7,6 +7,7 @@ mod dispatch;
 mod join;
 mod join_rule_actions;
 mod kick_judge;
+mod kick_picker;
 mod kick_teaching;
 mod learner;
 mod learner_review;

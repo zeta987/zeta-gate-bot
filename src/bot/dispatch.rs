@@ -52,8 +52,10 @@ pub struct Dispatcher {
     pub(super) learner: Option<tokio::sync::mpsc::Sender<crate::learner::Trigger>>,
     pub(super) learner_edits: Arc<tokio::sync::Mutex<()>>,
     pub(super) kick_tasks: Arc<Mutex<tokio::task::JoinSet<()>>>,
+    pub(super) kick_pickers: Arc<Mutex<Vec<super::kick_picker::Picker>>>,
     pub(super) sweep_slot: Arc<tokio::sync::Semaphore>,
     pub(super) sweep_edits: Arc<tokio::sync::Mutex<()>>,
+    pub(super) sweep_choices: Arc<Mutex<HashMap<i64, super::sweep::SweepChoices>>>,
     pub(super) profile_attribution_test: Arc<Mutex<Option<TestAttribution>>>,
 }
 
@@ -79,8 +81,10 @@ impl Dispatcher {
             learner: None,
             learner_edits: Arc::default(),
             kick_tasks: Arc::default(),
+            kick_pickers: Arc::default(),
             sweep_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             sweep_edits: Arc::default(),
+            sweep_choices: Arc::default(),
             profile_attribution_test: Arc::default(),
         }
     }
@@ -151,6 +155,7 @@ impl Dispatcher {
             UpdateKind::CallbackQuery(query) => match query.data.as_deref().unwrap_or_default() {
                 data if data.starts_with("g:") => self.on_prompt_button(&query, data).await,
                 data if data.starts_with("k:") => self.on_kick_button(&query, data).await,
+                data if data.starts_with("kp:") => self.on_pick_button(&query, data).await,
                 data if data.starts_with("ub:") => self.on_unban_button(&query, data).await,
                 data if data.starts_with("ju:") || data.starts_with("jp:") => {
                     self.on_rule_member_action(&query, data, &data[..3]).await
@@ -195,6 +200,13 @@ impl Dispatcher {
         }
         if message.chat.id == 0 || message.message_id == 0 {
             return Ok(());
+        }
+        if message.chat.kind == "private" && !message.raw["users_shared"].is_null() {
+            return if edited {
+                Ok(())
+            } else {
+                self.share_kick_user(message).await
+            };
         }
         if self.settings.admin_chat_id == Some(message.chat.id)
             && let Some((name @ ("blacklist" | "teach" | "teachall" | "teachstatus"), args)) =
@@ -332,7 +344,10 @@ impl Dispatcher {
                 }
                 Ok(())
             }
-            (false, "private", Some(("start", args))) => self.on_private_start(message, args).await,
+            (false, "private", Some(("start", args))) => match args.strip_prefix("pick_") {
+                Some(token) => self.start_kick_picker(message, token).await,
+                None => self.on_private_start(message, args).await,
+            },
             (false, "private", Some(("help", _))) => {
                 let locale = self.private_fallback_locale(message);
                 self.send_help(message, texts::group(locale).help_private).await

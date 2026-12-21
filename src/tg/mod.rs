@@ -241,6 +241,37 @@ impl Bot {
             .await
     }
 
+    pub(crate) async fn send_user_picker(
+        &self,
+        chat: i64,
+        text: &str,
+        label: &str,
+        request_id: i32,
+    ) -> Result<Message, TgError> {
+        self.call(
+            "sendMessage",
+            json!({
+                "chat_id": chat, "text": text, "parse_mode": "HTML",
+                "reply_markup": {
+                    "keyboard": [[{
+                        "text": label,
+                        "request_users": {"request_id": request_id, "user_is_bot": false, "max_quantity": 1}
+                    }]],
+                    "resize_keyboard": true, "one_time_keyboard": true
+                }
+            }),
+        )
+        .await
+    }
+
+    pub(crate) async fn remove_user_picker(&self, chat: i64, text: &str) -> Result<Message, TgError> {
+        self.call(
+            "sendMessage",
+            json!({"chat_id": chat, "text": text, "parse_mode": "HTML", "reply_markup": {"remove_keyboard": true}}),
+        )
+        .await
+    }
+
     pub(crate) async fn send_rich_message(
         &self,
         chat_id: i64,
@@ -631,6 +662,11 @@ impl Bot {
 
     pub async fn get_chat(&self, chat_id: i64) -> Result<Chat, TgError> {
         self.call("getChat", json!({"chat_id": chat_id})).await
+    }
+
+    pub(crate) async fn public_chat_once(&self, handle: &str) -> Result<Chat, TgError> {
+        self.profile_call("getChat", json!({"chat_id": format!("@{handle}")}))
+            .await
     }
 
     pub async fn get_user_profile_photos(&self, user_id: i64, limit: Option<u8>) -> Result<UserProfilePhotos, TgError> {

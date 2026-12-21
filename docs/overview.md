@@ -43,6 +43,18 @@ English · [正體中文](zh-TW/overview.md) · [README](../README.md)
 
 - A local-only binary, `zeta-gate-lab`, runs the real gate against a fake Telegram, so you can aim browsers and automation tools at the verification page and read the verdict.
 
+## Delayed message deletion
+
+Telegram's [deleteMessages](https://core.telegram.org/bots/api#deletemessages) accepts up to 100 messages
+from one chat per request. Telegram sets no display duration for notices. The bot first tries to delete
+ordinary verification results after 20 seconds. Other temporary messages keep their own schedules.
+
+On HTTP 429, the bot pauses delayed deletions in that chat alone for the full positive
+[`retry_after`](https://core.telegram.org/bots/api#responseparameters) interval. Without a positive value,
+or for transient network or server errors, it waits 1, 2 and 4 seconds between attempts. Each batch gets
+up to three retries within 10 minutes of its scheduled deletion. If the wait would exceed that window,
+the bot stops instead of retrying early. Permanent errors end retries. Pending jobs are lost on restart.
+
 ## Raid mode
 
 Raid mode starts independently in each group. By default, any of these triggers can start it:

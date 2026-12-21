@@ -1,5 +1,6 @@
 //! Join verification lifecycle and Telegram side effects.
 
+mod delayed_delete;
 mod join_rules;
 mod profile;
 mod raid;
@@ -203,6 +204,7 @@ pub struct Verifier {
     join_rule_ban_locks: Mutex<HashMap<i64, Arc<AsyncMutex<()>>>>,
     joining: Mutex<HashSet<MemberKey>>,
     raids: Mutex<HashMap<i64, Arc<RaidChat>>>,
+    delayed_deletes: Mutex<HashMap<i64, delayed_delete::ChatSlot>>,
     background: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -224,6 +226,7 @@ impl Verifier {
             join_rule_ban_locks: Mutex::default(),
             joining: Mutex::default(),
             raids: Mutex::default(),
+            delayed_deletes: Mutex::default(),
             background: Mutex::default(),
         }
     }
@@ -393,16 +396,6 @@ impl Verifier {
             .lock()
             .expect("joining members lock poisoned")
             .contains(&(chat_id, user_id))
-    }
-
-    pub fn delete_later(&self, chat_id: i64, message_ids: Vec<i64>, delay_secs: u64) {
-        let bot = self.bot.clone();
-        let mut background = self.background.lock().expect("background tasks lock poisoned");
-        background.retain(|task| !task.is_finished());
-        background.push(tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(delay_secs)).await;
-            safe(bot.delete_messages(chat_id, &message_ids), "delete_later").await;
-        }));
     }
 
     pub async fn cancel_background(&self) {

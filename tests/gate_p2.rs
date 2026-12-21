@@ -1,5 +1,7 @@
 #![cfg(feature = "lab")]
 
+#[path = "gate_p2/delayed_delete.rs"]
+mod delayed_delete;
 #[path = "gate_p2/raid.rs"]
 mod raid;
 

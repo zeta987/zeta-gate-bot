@@ -112,32 +112,40 @@ async fn single_id_bans_only_the_unique_live_source_and_never_replays() {
 
 #[tokio::test]
 async fn single_id_rechecks_uniqueness_after_waiting_for_the_member_lock() {
-    let f = managed_hq().await;
-    member_status(&f, CHANNEL, "left");
-    let held = f.verifier.user_lock(CHAT, SENDER).await;
-    // This fixture has no other lock users. A new strong reference means the
-    // command has selected the unique source and queued on this exact member.
-    let lock = tokio::sync::OwnedMutexGuard::mutex(&held);
-    let before = Arc::strong_count(lock);
-    let kick = f.dispatch("message", command(301, "/kick 50"));
-    tokio::pin!(kick);
-    tokio::select! {
-        () = &mut kick => panic!("single-ID command did not wait for the member lock"),
-        () = learner::wait_for(|| (Arc::strong_count(lock) > before).then_some(())) => {}
+    // Either a target joining or the actor gaining rights can create a second match.
+    for absent in [SENDER, ADMIN] {
+        let f = managed_hq().await;
+        f.api
+            .member_overrides
+            .lock()
+            .unwrap()
+            .insert((CHANNEL, absent), Ok(json!({"status":"left","user":user(absent)})));
+        let held = f.verifier.user_lock(CHAT, SENDER).await;
+        // This fixture has no other lock users. A new strong reference means the
+        // command has selected the unique source and queued on this exact member.
+        let lock = tokio::sync::OwnedMutexGuard::mutex(&held);
+        let before = Arc::strong_count(lock);
+        let kick = f.dispatch("message", command(301, "/kick 50"));
+        tokio::pin!(kick);
+        tokio::select! {
+            () = &mut kick => panic!("single-ID command did not wait for the member lock"),
+            () = learner::wait_for(|| (Arc::strong_count(lock) > before).then_some(())) => {}
+        }
+        let peer_lookups = || {
+            f.calls("getChatMember")
+                .iter()
+                .filter(|body| body["chat_id"] == CHANNEL && body["user_id"] == SENDER)
+                .count()
+        };
+        let initial = usize::from(absent == SENDER);
+        assert_eq!(peer_lookups(), initial);
+        f.api.member_overrides.lock().unwrap().remove(&(CHANNEL, absent));
+        drop(held);
+        kick.await;
+        assert!(peer_lookups() > initial);
+        assert_bans(&f, &[]);
+        assert!(f.calls("deleteMessages").is_empty());
     }
-    let peer_lookups = || {
-        f.calls("getChatMember")
-            .iter()
-            .filter(|body| body["chat_id"] == CHANNEL && body["user_id"] == SENDER)
-            .count()
-    };
-    assert_eq!(peer_lookups(), 1);
-    f.api.member_overrides.lock().unwrap().remove(&(CHANNEL, SENDER));
-    drop(held);
-    kick.await;
-    assert!(peer_lookups() > 1);
-    assert_bans(&f, &[]);
-    assert!(f.calls("deleteMessages").is_empty());
 }
 
 #[tokio::test]
@@ -182,17 +190,51 @@ async fn single_id_lists_each_confirmed_group_and_only_a_new_explicit_command_ac
 }
 
 #[tokio::test]
-async fn single_id_ignores_a_source_where_the_bot_is_confirmed_as_an_ordinary_member() {
+async fn single_id_skips_sources_where_the_bot_or_actor_explicitly_lacks_ban_rights() {
+    for id in [BOT, ADMIN] {
+        for status in ["member", "administrator"] {
+            let f = managed_hq().await;
+            // The target is present in both groups, but only CHAT can be acted on.
+            let mut role = json!({"status":status,"user":user(id)});
+            if status == "administrator" {
+                role["can_restrict_members"] = json!(false);
+            }
+            f.api.member_overrides.lock().unwrap().insert((CHANNEL, id), Ok(role));
+            f.db.index_message(CHANNEL, 41, SENDER, NOW, false).await.unwrap();
+            f.dispatch("message", command(301, "/kick 50")).await;
+            let lookups = f.calls("getChatMember");
+            assert!(lookups.contains(&json!({"chat_id":CHANNEL,"user_id":id})));
+            assert!(
+                !lookups
+                    .iter()
+                    .any(|call| call["chat_id"] == CHANNEL && call["user_id"] == SENDER)
+            );
+            assert_bans(&f, &[SENDER]);
+            assert!(f.calls("deleteMessages").is_empty());
+            assert!(f.db.ban_record(CHANNEL, SENDER).await.unwrap().is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn denied_explicit_source_never_falls_back_and_no_authorized_source_never_bans() {
     let f = managed_hq().await;
-    // The target is present in both chats, but the bot only manages CHAT.
-    f.api.chat_admins.lock().unwrap().remove(&(CHANNEL, BOT));
-    f.dispatch("message", command(301, "/kick 50")).await;
-    assert!(
-        f.calls("getChatMember")
-            .contains(&json!({"chat_id":CHANNEL,"user_id":BOT}))
-    );
-    assert_bans(&f, &[SENDER]);
-    assert!(f.db.ban_record(CHANNEL, SENDER).await.unwrap().is_none());
+    f.api.chat_admins.lock().unwrap().remove(&(CHANNEL, ADMIN));
+    f.dispatch("message", command(301, &format!("/kick {CHANNEL} {SENDER}")))
+        .await;
+    assert_bans(&f, &[]);
+    f.api.chat_admins.lock().unwrap().remove(&(CHAT, BOT));
+    let request = command(302, "/kick 50");
+    f.dispatch("message", request.clone()).await;
+    assert!(f.calls("getChatMember").iter().all(|call| call["user_id"] != SENDER));
+    let choices = choice_text(&f);
+    assert!(choices.contains("查無") && !choices.contains("未完成"), "{choices}");
+    assert!(!choices.contains("Example") && !choices.contains("/kick "), "{choices}");
+    // Restoring rights must not turn the same update into a fresh command.
+    f.api.chat_admins.lock().unwrap().insert((CHAT, BOT));
+    f.dispatch("message", request).await;
+    assert_bans(&f, &[]);
+    assert!(f.calls("deleteMessages").is_empty());
 }
 
 #[tokio::test]
@@ -202,7 +244,10 @@ async fn single_id_distinguishes_zero_memberships_from_partial_results_and_never
         "error",
         "wrong_user",
         "unknown_status",
-        "admin",
+        "actor_missing_rights",
+        "bot_missing_rights",
+        "actor_malformed_rights",
+        "actor_lookup_error",
         "bot_lookup_error",
     ] {
         let f = managed_hq().await;
@@ -226,19 +271,21 @@ async fn single_id_distinguishes_zero_memberships_from_partial_results_and_never
                     .insert((CHANNEL, SENDER), Ok(json!({"status":"left","user":user(77)})));
             }
             "unknown_status" => member_status(&f, CHANNEL, "unexpected"),
-            "admin" => {
-                // The target is present, but the owner cannot ban in this managed group.
-                f.api.member_overrides.lock().unwrap().insert(
-                    (CHANNEL, ADMIN),
-                    Ok(json!({"status":"administrator", "user":user(ADMIN), "can_restrict_members":false})),
-                );
+            "actor_missing_rights" | "bot_missing_rights" | "actor_malformed_rights" => {
+                let id = if scenario == "bot_missing_rights" { BOT } else { ADMIN };
+                let mut role = json!({"status":"administrator","user":user(id)});
+                if scenario == "actor_malformed_rights" {
+                    role["can_restrict_members"] = json!("false");
+                }
+                f.api.member_overrides.lock().unwrap().insert((CHANNEL, id), Ok(role));
             }
-            "bot_lookup_error" => {
+            "actor_lookup_error" | "bot_lookup_error" => {
+                let id = if scenario == "bot_lookup_error" { BOT } else { ADMIN };
                 f.api
                     .member_overrides
                     .lock()
                     .unwrap()
-                    .insert((CHANNEL, BOT), Err(TgError::new(503, "bot membership unavailable")));
+                    .insert((CHANNEL, id), Err(TgError::new(503, "membership unavailable")));
             }
             _ => unreachable!(),
         }

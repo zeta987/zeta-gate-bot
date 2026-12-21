@@ -10,7 +10,7 @@ use crate::bot::dispatch::is_group;
 use crate::bot::probe::{ordinary_probe_member, private_admin_chat};
 use crate::bot::unban::{forwarded, owner_command_actor};
 use crate::tg::Bot;
-use crate::tg::types::Message;
+use crate::tg::types::{ChatMember, Message};
 
 fn direct_target(args: &str) -> Option<(Option<i64>, i64)> {
     let mut words = args.split_whitespace();
@@ -79,22 +79,40 @@ enum Location {
     Incomplete,
 }
 
+// Missing or malformed flags default to false on the typed ChatMember.
+// Only an explicit denial can eliminate a group from the search.
+fn restriction_rights(member: &ChatMember) -> Option<bool> {
+    match member.status.as_str() {
+        "member" | "left" | "kicked" | "restricted" => Some(false),
+        "administrator" => member.raw["can_restrict_members"].as_bool(),
+        "creator" if member.user.raw["is_bot"] == false => Some(true),
+        _ => None,
+    }
+}
+
 // Use the one-shot reads. In particular, a failed lookup must never be
 // interpreted as proof that a second matching group does not exist.
 async fn locate_member(bot: &Bot, source: i64, actor: i64, user: i64) -> Location {
     let Ok((me, _)) = bot.probe_kick_member(source, bot.id).await else {
         return Location::Incomplete;
     };
-    if me.user.id != bot.id || !me.user.is_bot {
+    if me.user.id != bot.id || me.user.raw["is_bot"] != true {
         return Location::Incomplete;
     }
-    match me.status.as_str() {
-        "member" | "left" | "kicked" | "restricted" => return Location::Absent,
-        "administrator" => {}
-        _ => return Location::Incomplete,
+    match restriction_rights(&me) {
+        Some(false) => return Location::Absent,
+        Some(true) => {}
+        None => return Location::Incomplete,
     }
-    // Only administrators can establish that another user is absent. Ban
-    // rights are required for a possible target, not for this negative lookup.
+    let actor_rights = match bot.probe_kick_member(source, actor).await {
+        Ok((admin, _)) if admin.user.id == actor && admin.user.raw["is_bot"] == false => restriction_rights(&admin),
+        _ => None,
+    };
+    if actor_rights == Some(false) {
+        return Location::Absent;
+    }
+    // Even when the actor lookup failed, the verified bot administrator
+    // can still establish that the target is absent.
     let Ok((target, _)) = bot.probe_kick_member(source, user).await else {
         return Location::Incomplete;
     };
@@ -106,19 +124,13 @@ async fn locate_member(bot: &Bot, source: i64, actor: i64, user: i64) -> Locatio
     {
         return Location::Absent;
     }
-    if !me.can_restrict_members || !ordinary_probe_member(&target, user) {
+    if actor_rights != Some(true) || !ordinary_probe_member(&target, user) {
         return Location::Incomplete;
     }
-    let (Ok(chat), Ok((admin, _))) = tokio::join!(bot.profile_chat(source), bot.probe_kick_member(source, actor),)
-    else {
+    let Ok(chat) = bot.profile_chat(source).await else {
         return Location::Incomplete;
     };
-    if chat.id != source
-        || chat.kind != "supergroup"
-        || admin.user.id != actor
-        || admin.user.raw["is_bot"] != false
-        || !(admin.status == "creator" || admin.status == "administrator" && admin.can_restrict_members)
-    {
+    if chat.id != source || chat.kind != "supergroup" {
         return Location::Incomplete;
     }
     Location::Member(source, chat.title.unwrap_or_default())
@@ -356,22 +368,32 @@ mod tests {
     use crate::tg::testing::FakeTelegram;
 
     #[tokio::test]
-    async fn only_verified_non_admin_bot_status_excludes_a_group_without_further_lookups() {
-        for (id, is_bot, status, excluded) in [
-            (42, true, "member", true),
-            (42, true, "restricted", true),
-            (42, true, "left", true),
-            (42, true, "kicked", true),
-            (42, false, "member", false),
-            (43, true, "left", false),
-            (42, true, "unexpected", false),
+    async fn only_verified_denial_of_bot_rights_excludes_a_group_without_further_lookups() {
+        let me = json!({"id":42,"is_bot":true});
+        for (response, excluded) in [
+            (json!({"user":me,"status":"member"}), true),
+            (json!({"user":me,"status":"restricted"}), true),
+            (json!({"user":me,"status":"left"}), true),
+            (json!({"user":me,"status":"kicked"}), true),
+            (
+                json!({"user":me,"status":"administrator","can_restrict_members":false}),
+                true,
+            ),
+            (json!({"user":me,"status":"administrator"}), false),
+            (
+                json!({"user":me,"status":"administrator","can_restrict_members":"false"}),
+                false,
+            ),
+            (json!({"user":me,"status":"creator"}), false),
+            (json!({"user":me,"status":"unexpected"}), false),
+            (json!({"user":me}), false),
+            (json!({"user":{"id":42,"is_bot":false},"status":"member"}), false),
+            (json!({"user":{"id":42},"status":"member"}), false),
+            (json!({"user":{"id":43,"is_bot":true},"status":"left"}), false),
         ] {
             let api = std::sync::Arc::new(FakeTelegram::default());
             let bot = Bot::new(api.clone(), 42, "fixture_bot");
-            api.push_result(
-                "getChatMember",
-                Ok(json!({"user":{"id":id,"is_bot":is_bot},"status":status})),
-            );
+            api.push_result("getChatMember", Ok(response));
             let result = locate_member(&bot, -100111, 7, 43).await;
             if excluded {
                 assert!(matches!(result, Location::Absent));
@@ -394,18 +416,76 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_verified_absence_can_exclude_a_group_during_id_lookup() {
-        for (status, is_member, bot_can_ban) in [
-            ("member", None, true),
-            ("left", None, true),
-            ("kicked", None, true),
-            ("restricted", Some(true), true),
-            ("restricted", Some(false), true),
-            ("restricted", None, true),
-            ("administrator", None, true),
-            ("unknown", None, true),
-            ("left", None, false),
-            ("member", None, false),
+    async fn confirmed_actor_denial_skips_the_target_and_chat_lookups() {
+        for status in ["member", "restricted", "left", "kicked", "administrator"] {
+            let api = std::sync::Arc::new(FakeTelegram::default());
+            let bot = Bot::new(api.clone(), 42, "fixture_bot");
+            api.push_result(
+                "getChatMember",
+                Ok(json!({"user":{"id":42,"is_bot":true},"status":"administrator","can_restrict_members":true})),
+            );
+            api.push_result(
+                "getChatMember",
+                Ok(json!({"user":{"id":7,"is_bot":false},"status":status,"can_restrict_members":false})),
+            );
+            assert!(matches!(locate_member(&bot, -100111, 7, 43).await, Location::Absent));
+            assert_eq!(
+                api.calls(),
+                [42, 7].map(|id| ("getChatMember".to_owned(), json!({"chat_id":-100111,"user_id":id})))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_actor_rights_require_verified_target_absence_to_exclude_a_group() {
+        let actor = json!({"id":7,"is_bot":false});
+        for response in [
+            Err(crate::tg::TgError::new(503, "unavailable")),
+            Ok(json!({"user":actor,"status":"administrator"})),
+            Ok(json!({"user":actor,"status":"administrator","can_restrict_members":0})),
+            Ok(json!({"user":actor,"status":"unexpected"})),
+            Ok(json!({"user":{"id":7},"status":"member"})),
+            Ok(json!({"user":{"id":7,"is_bot":true},"status":"left"})),
+            Ok(json!({"user":{"id":8,"is_bot":false},"status":"member"})),
+        ] {
+            for status in ["member", "left"] {
+                let api = std::sync::Arc::new(FakeTelegram::default());
+                let bot = Bot::new(api.clone(), 42, "fixture_bot");
+                api.push_result(
+                    "getChatMember",
+                    Ok(json!({"user":{"id":42,"is_bot":true},"status":"administrator","can_restrict_members":true})),
+                );
+                api.push_result("getChatMember", response.clone());
+                api.push_result(
+                    "getChatMember",
+                    Ok(json!({"user":{"id":43,"is_bot":false},"status":status})),
+                );
+                let result = locate_member(&bot, -100111, 7, 43).await;
+                if status == "left" {
+                    assert!(matches!(result, Location::Absent));
+                } else {
+                    assert!(matches!(result, Location::Incomplete));
+                }
+                assert_eq!(
+                    api.calls(),
+                    [42, 7, 43].map(|id| ("getChatMember".to_owned(), json!({"chat_id":-100111,"user_id":id})))
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn authorized_lookup_requires_an_ordinary_target_or_verified_absence() {
+        for (status, is_member) in [
+            ("member", None),
+            ("left", None),
+            ("kicked", None),
+            ("restricted", Some(true)),
+            ("restricted", Some(false)),
+            ("restricted", None),
+            ("administrator", None),
+            ("creator", None),
+            ("unknown", None),
         ] {
             let api = std::sync::Arc::new(FakeTelegram::default());
             let bot = Bot::new(api.clone(), 42, "fixture_bot");
@@ -414,25 +494,25 @@ mod tests {
                 Ok(json!({"id":-100111,"type":"supergroup","title":"Example Group"})),
             );
             for response in [
-                json!({"user":{"id":42,"is_bot":true},"status":"administrator","can_restrict_members":bot_can_ban}),
-                json!({"user":{"id":43,"is_bot":false},"status":status,"is_member":is_member}),
+                json!({"user":{"id":42,"is_bot":true},"status":"administrator","can_restrict_members":true}),
                 json!({"user":{"id":7,"is_bot":false},"status":"creator"}),
+                json!({"user":{"id":43,"is_bot":false},"status":status,"is_member":is_member}),
             ] {
                 api.push_result("getChatMember", Ok(response));
             }
             let result = locate_member(&bot, -100111, 7, 43).await;
-            match (status, is_member, bot_can_ban) {
-                ("member", _, true) | ("restricted", Some(true), true) => {
+            match (status, is_member) {
+                ("member", _) | ("restricted", Some(true)) => {
                     assert!(matches!(result, Location::Member(-100111, title) if title == "Example Group"));
                     assert_eq!(api.calls().len(), 4);
                 }
-                ("left" | "kicked", _, _) | ("restricted", Some(false), _) => {
+                ("left" | "kicked", _) | ("restricted", Some(false)) => {
                     assert!(matches!(result, Location::Absent));
-                    assert_eq!(api.calls().len(), 2);
+                    assert_eq!(api.calls().len(), 3);
                 }
                 _ => {
                     assert!(matches!(result, Location::Incomplete));
-                    assert_eq!(api.calls().len(), 2);
+                    assert_eq!(api.calls().len(), 3);
                 }
             }
         }

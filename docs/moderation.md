@@ -180,11 +180,15 @@ moderation mode other than `off`. The target must still be a human member withou
 | Reply to the original ordinary sweep card | `/kick 1 2` | The numbered rows on that page |
 | Reply to an original single-member ad review card | `/kick` | The member in the current open or muted case. A confirmed ban completes the ad decision. |
 
-Only the owner can use `/kick 42` in the review group. It never bans locally. The bot checks live membership
-and ban rights across the listed sources above. It excludes a group if Telegram confirms the bot is not
-an admin. An unknown bot role counts as an incomplete check. **Multiple matches or incomplete checks
-mean no ban.** For each verified option, the bot lists the group name and full two-ID command. Send
-the chosen command as a new message.
+Only the owner can use `/kick 42` in the review group. It never bans locally. If Telegram confirms that
+either the bot or the owner lacks admin status or ban rights in a source group, the bot skips that group
+without looking up the target there. This still allows a ban in the sole eligible group.
+
+An API error, timeout or missing permission field does not prove a lack of ban rights. If the owner's
+rights are unknown, a verified bot administrator can still rule out a group by confirming the target
+is absent. **Multiple matches or unresolved groups mean no ban.** For each verified option, the bot lists the group name and
+full two-ID command. Send the chosen command as a new message. A two-ID command checks only the named
+group and never switches to another. The bot rechecks permissions and membership under lock before banning.
 
 For replies, the bot uses the stored binding to the original card. Forwarded
 cards and `/sweepstatus` reports cannot authorize a ban. A superseded ad case or a subsequent rejoin

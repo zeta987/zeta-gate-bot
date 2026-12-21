@@ -700,7 +700,7 @@ pub const ADMIN_ONLY_COMMAND: &str = "只有能封鎖成員的管理員可以操
 pub(super) const CENTRAL_KICK_USAGE: &str = concat!(
     "<b>永久封鎖</b>（限審核群群主，且須有來源群封鎖權）\n",
     "直接傳送　<code>/kick 使用者ID</code>（正整數）\n",
-    "只有查詢完整、確認成員只在一個來源群時才會直接封鎖。\n",
+    "已確認你或機器人無封鎖權的群組會略過。其餘群組查證完整且只有一個符合時才會直接封鎖。\n",
     "指定來源群　<code>/kick 群組ID 使用者ID</code>（保留群組 ID 的負號）\n",
     "回覆巡查卡　<code>/kick A1 A3</code> 或 <code>/kick 1 2</code>\n",
     "回覆單人廣告審核卡　<code>/kick</code>\n",
@@ -786,7 +786,7 @@ pub(super) fn admin_help(review_group: bool, teaching: bool, learner: bool, auto
          | `/sweepstatus 巡查編號` | 發起人查進度 |",
     );
     if review_group {
-        text.push_str("\n| `/kick 使用者ID` | 限審核群群主，唯一來源群立即永久封鎖 |");
+        text.push_str("\n| `/kick 使用者ID` | 限審核群群主，只有一個可處置的來源群時永久封鎖 |");
     } else {
         text.push_str("\n| `/help` | 查看指令 |");
     }
@@ -799,7 +799,7 @@ pub(super) fn admin_help(review_group: bool, teaching: bool, learner: bool, auto
     if review_group {
         text.push_str(
             "\n\n<details><summary>跨群永久封鎖 · 限審核群群主</summary>\n\n\
-             直接傳送 `/kick 使用者ID`，使用者 ID 須為正整數。查詢完整且只確認一個來源群時會立即封鎖。若有多群或查詢不全，會列出可確認的群組供選擇。也可直接傳送 `/kick 群組ID 使用者ID` 指定一群。\n\n\
+             直接傳送 `/kick 使用者ID`，使用者 ID 須為正整數。已確認你或機器人無封鎖權的群組會略過。其餘群組查證完整且只有一個符合時會立即封鎖。若有多群或查詢不全，會列出可確認的群組供選擇。也可直接傳送 `/kick 群組ID 使用者ID` 指定一群。\n\n\
              | 回覆原卡 | 指令 |\n| --- | --- |\n\
              | 人工提名 | `/kick A1 A3` |\n\
              | 一般巡查 | `/kick 1 2` |\n\

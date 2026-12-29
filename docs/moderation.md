@@ -419,8 +419,20 @@ See [privacy and retention](privacy.md) for limits on available history.
 
 ### Host maintenance and manual nominations
 
-`zeta-gate maintain` reads one JSON request of at most 1 MiB from standard input on the host. It requires
-one configured review pool and starts no poller. These operations have no chat command or HTTP endpoint.
+`zeta-gate maintain` reads one JSON request of at most 1 MiB from standard input on the host. It starts
+no poller. These operations have no chat command or HTTP endpoint. All except `join_names` require one
+configured review pool.
+
+**Historical join names.** After upgrading, send `{"operation":"join_names"}` for a read-only inventory.
+It considers up to 30 days of retained direct joins in eligible groups and matches a unique verification
+session from the same membership. It includes normal controls as well as failed sessions. The report contains
+aggregate counts only. Outcome groups may overlap. A failed verification does not label an account as spam.
+Inspect the counts and take a consistent backup before applying. Submit the same operation with `"apply":true`
+and the exact `cutoff`, `expected` and `fingerprint` fields from the preview. A changed batch is rejected.
+Only missing `join_name_kind` values are filled. No photo, bio, rule hit, verdict or ban is created. Repeat
+the inventory with the same cutoff to verify that no eligible row remains. On preview, `stored_replay`
+evaluates the currently stored observations over the configured learner window and shows proposal counts.
+It does not publish rules or advance the scheduled checks. Compare it before and after the update.
 
 **Restoring originals.** Send `{"operation":"originals"}` for a read-only inventory. To preview
 specific originals, supply one request like this through standard input.

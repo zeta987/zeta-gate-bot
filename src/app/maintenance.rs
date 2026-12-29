@@ -1,6 +1,7 @@
 //! One bounded request on stdin. Never start a second poller, register commands or
 //! accept operations from HTTP, group messages or callback data.
 
+mod join_names;
 mod originals;
 
 use std::io::Read;
@@ -54,6 +55,7 @@ impl Original {
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    JoinNames(join_names::Options),
     Originals {
         #[serde(default)]
         originals: Vec<Original>,
@@ -102,6 +104,11 @@ fn request(input: impl Read) -> Result<Request, Error> {
 pub async fn maintain() -> Result<(), Error> {
     let request = request(io::stdin().lock())?;
     let settings = Arc::new(Settings::from_env()?);
+    if let Request::JoinNames(options) = request {
+        let result = join_names::run(&settings, SystemClock.unix_seconds(), options)?;
+        println!("{result}");
+        return Ok(());
+    }
     let scope = Scope::configured(&settings).ok_or_else(|| invalid("no shared review pool"))?;
     // Preview must never open the ordinary read/write maintenance connection.
     if let Request::Originals { originals, apply } = request {
@@ -112,7 +119,7 @@ pub async fn maintain() -> Result<(), Error> {
     let db = Db::for_maintenance(Path::new(&settings.db_path)).await?;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let result = match request {
-        Request::Originals { .. } => unreachable!(),
+        Request::JoinNames(_) | Request::Originals { .. } => unreachable!(),
         Request::Templates { originals, apply } => {
             let originals = originals
                 .into_iter()

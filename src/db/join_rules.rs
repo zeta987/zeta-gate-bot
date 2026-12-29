@@ -29,7 +29,7 @@ use crate::learner_features::{DAY, enabled};
 
 pub(crate) const MINING_INTERVAL: i64 = 3600;
 const CONTROL_WINDOW: i64 = 30 * DAY;
-pub(super) const JOIN_PROFILE_MAX_AGE: i64 = 180;
+pub(crate) const JOIN_PROFILE_MAX_AGE: i64 = 180;
 
 const TABLES: &str = "
 CREATE TABLE IF NOT EXISTS join_rules (
@@ -375,7 +375,7 @@ impl EpisodeSnapshot {
     }
 }
 
-fn join_evidence_ctes() -> String {
+pub(crate) fn join_evidence_ctes() -> String {
     format!(
         "{VERIFICATION_EPISODES}, join_evidence AS (
             SELECT f.chat_id,f.user_id,f.episode,f.outcome_at AS at,0 AS kind
@@ -634,6 +634,27 @@ fn inputs_fingerprint(episodes: &[Episode], cutoff: i64) -> u64 {
     hasher.finish()
 }
 
+pub(crate) fn read_join_rule_inputs(
+    conn: &Connection,
+    settings: &Settings,
+    since: i64,
+    now: i64,
+) -> rusqlite::Result<Inputs> {
+    let cutoff = settings.learner_new_account_id_cutoff;
+    let episodes: Vec<Episode> = episode_snapshots(conn, settings, since, now, false)?
+        .iter()
+        .map(|episode| episode.episode(cutoff))
+        .collect();
+    let fingerprint = inputs_fingerprint(&episodes, cutoff);
+    let (existing, stored) = stored_rules(conn)?;
+    Ok(Inputs {
+        episodes,
+        existing,
+        stored,
+        fingerprint,
+    })
+}
+
 impl Db {
     pub(crate) async fn claim_join_rule_check(&self, now: i64) -> Result<bool, DbError> {
         self.call(move |conn| {
@@ -654,21 +675,10 @@ impl Db {
         now: i64,
     ) -> Result<Inputs, DbError> {
         self.call(move |conn| {
-            let cutoff = settings.learner_new_account_id_cutoff;
             let tx = conn.transaction()?;
-            let episodes: Vec<Episode> = episode_snapshots(&tx, &settings, since, now, false)?
-                .iter()
-                .map(|episode| episode.episode(cutoff))
-                .collect();
-            let fingerprint = inputs_fingerprint(&episodes, cutoff);
-            let (existing, stored) = stored_rules(&tx)?;
+            let inputs = read_join_rule_inputs(&tx, &settings, since, now)?;
             tx.commit()?;
-            Ok(Inputs {
-                episodes,
-                existing,
-                stored,
-                fingerprint,
-            })
+            Ok(inputs)
         })
         .await
     }

@@ -684,6 +684,77 @@ async fn sweep_keeps_the_cursor_if_a_card_cannot_be_sent_or_bound() {
 }
 
 #[tokio::test]
+async fn sweep_skips_repeated_local_only_pages_but_rechecks_after_live_lookups() {
+    let f = Fixture::open("enforce", true).await;
+    f.api.chat_overrides.lock().unwrap().insert(CARD_CHAT, group(CARD_CHAT));
+    // Three protected pages, then a live member on each of the two remaining pages.
+    for id in 101..=149 {
+        f.db.record_seen(CHAT, id, None, "Test", NOW).await.unwrap();
+        if matches!(id, 137 | 149) {
+            f.api
+                .chat_overrides
+                .lock()
+                .unwrap()
+                .insert(id, json!({"id":id,"type":"private"}));
+        } else {
+            f.db.approve_member(CHAT, id).await.unwrap();
+        }
+    }
+    sweep_command(&f, ADMIN).await;
+    let summary = wait_for_summary(&f).await;
+    let body = summary["text"].as_str().unwrap();
+    assert!(
+        body.contains("讀取名單：49 人") && body.contains("資料未查完：0 人"),
+        "{body}"
+    );
+    // Command, first page, resume after local-only pages, live page, and summary.
+    assert_eq!(
+        f.calls("getChatMember")
+            .iter()
+            .map(|call| call["user_id"].as_i64().unwrap())
+            .collect::<Vec<_>>(),
+        [ADMIN, ADMIN, ADMIN, 137, ADMIN, 149, ADMIN]
+    );
+    assert_eq!(
+        f.calls("getChat")
+            .iter()
+            .filter(|call| call["chat_id"] == CARD_CHAT)
+            .count(),
+        5
+    );
+    assert_eq!(f.calls("getUserProfilePhotos").len(), 2);
+    assert!(f.calls("sendDocument").is_empty());
+}
+
+#[tokio::test]
+async fn sweep_rechecks_revoked_access_before_the_first_lookup_after_skipped_pages() {
+    let f = Fixture::open("enforce", true).await;
+    f.api.chat_overrides.lock().unwrap().insert(CARD_CHAT, group(CARD_CHAT));
+    for id in 101..=125 {
+        f.db.record_seen(CHAT, id, None, "Test", NOW).await.unwrap();
+        if id != 125 {
+            f.db.approve_member(CHAT, id).await.unwrap();
+        }
+    }
+    // The command and first protected page are authorized. Access is gone on resumption.
+    for _ in 0..2 {
+        f.api.wire.push_result(
+            "getChatMember",
+            Ok(json!({"status":"administrator","user":user(ADMIN)})),
+        );
+    }
+    f.api
+        .wire
+        .push_result("getChatMember", Err(TgError::new(403, "access revoked")));
+    sweep_command(&f, ADMIN).await;
+    wait_for_call(&f, "getChatMember", |_| f.calls("getChatMember").len() >= 3).await;
+    assert!(f.calls("getChatMember").iter().all(|call| call["user_id"] == ADMIN));
+    assert!(f.calls("getUserProfilePhotos").is_empty());
+    assert_eq!(f.calls("sendMessage").len(), 1);
+    assert!(f.calls("sendDocument").is_empty());
+}
+
+#[tokio::test]
 async fn sweep_rechecks_a_transient_access_error_and_finishes_an_all_protected_roster() {
     let f = Fixture::open("enforce", true).await;
     for id in 101..=113 {

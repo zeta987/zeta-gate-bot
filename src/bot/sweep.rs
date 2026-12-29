@@ -200,6 +200,7 @@ impl Dispatcher {
             .await?;
         let mut report = SweepReport::default();
         let mut next_card = Instant::now();
+        let mut skipped_access_check = false;
         loop {
             let now = self.clock.unix_seconds();
             let page = self.db.sweep_roster_page(chat, *after, PAGE, now, upper).await?;
@@ -210,6 +211,12 @@ impl Dispatcher {
                 self.sweep_notice(destination, texts::SWEEP_STARTED).await?;
                 next_card = Instant::now() + CARD_INTERVAL;
             }
+            // After any skipped local-only pages, renew access before looking up members.
+            if skipped_access_check && !page.rows.is_empty() && !self.sweep_scan_access(chat, actor, destination).await
+            {
+                return Ok(None);
+            }
+            skipped_access_check = report.examined != 0 && page.rows.is_empty();
             report.examined += page.examined;
             let candidates = self
                 .sweep_candidates(chat, actor, now, page.rows, &repeated, &mut report.incomplete)
@@ -221,7 +228,7 @@ impl Dispatcher {
             if !candidates.is_empty() && next_card > Instant::now() {
                 sleep_until(next_card).await;
             }
-            if !self.sweep_scan_access(chat, actor, destination).await {
+            if !skipped_access_check && !self.sweep_scan_access(chat, actor, destination).await {
                 return Ok(None);
             }
             if !candidates.is_empty() {

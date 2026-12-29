@@ -754,6 +754,48 @@ async fn learner_off_commands_match_unknown_commands_in_telegram_and_every_core_
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn learned_registers_each_automatic_page_and_keeps_legacy_navigation_working() {
+    let directory = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let path = directory.path().join("lists.db");
+    let mut fixture = Fixture::open_at("off", true, &ENABLED, &path).await;
+    let db = Connection::open(path).unwrap();
+    for term in PATTERNS {
+        let pattern = json!({"kind":"term","term":canonical(term)}).to_string();
+        db.execute(
+            "INSERT INTO learner_rules(pattern,category,state,created_at,shadow_until) VALUES(?,'sell','shadow',?,?)",
+            params![pattern, NOW, NOW + 72 * 3600],
+        )
+        .unwrap();
+    }
+    let (dispatcher, task) = fixture.bot.clone().launch_learner_for_lab("http://127.0.0.1:1");
+    fixture.bot = dispatcher;
+    fixture
+        .dispatch("message", admin_command(100, CENTER_ADMIN, "/learned"))
+        .await;
+    let sent = fixture.calls("sendMessage");
+    assert_eq!(sent.len(), 2);
+    assert_eq!(count(&db, "SELECT count(*) FROM learner_lists"), 2);
+    let last = fixture.last_sent_id();
+    for (body, id, label) in [(&sent[0], last - 1, "停用 #6"), (&sent[1], last, "停用 #1")] {
+        assert!(buttons(body).iter().all(|(_, data)| !data.starts_with("lw:p:")));
+        click(&fixture, &select_button(body, label), id).await;
+        assert_eq!(fixture.calls("editMessageText").pop().unwrap()["message_id"], id);
+    }
+    assert_eq!(
+        rule_states(&db),
+        ["disabled", "shadow", "shadow", "shadow", "shadow", "disabled"]
+    );
+    click(&fixture, "lw:p:1", last - 1).await;
+    let old = fixture.calls("editMessageText").pop().unwrap();
+    assert_eq!(old["message_id"], last - 1);
+    assert!(old["text"].as_str().unwrap().contains("第 2／2 頁"));
+    assert_eq!(select_button(&old, "上一頁"), "lw:p:0");
+    let task = task.unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+}
+
 #[tokio::test]
 async fn five_learner_commands_use_their_own_bucket_and_do_not_throttle_kick() {
     let mut fixture = Fixture::open_with("off", true, &ENABLED).await;

@@ -200,6 +200,13 @@ async fn taught_status_and_commercial_bio_require_one_full_judgment_then_a_live_
             })]
         );
         assert_eq!(sender_lookups(&f), 2, "{bio}");
+        let sends = f.calls("sendMessage");
+        let text = sends.last().unwrap()["text"].as_str().unwrap();
+        assert!(
+            text.contains("表情符號狀態符合共用規則 #1") && text.contains("Gemini"),
+            "{text}"
+        );
+        assert!(!text.contains(bio) && !text.contains("入群規則") && !text.contains("/teachall"));
         assert_eq!(
             f.calls("banChatMember"),
             [json!({"chat_id":CHAT,"user_id":SENDER,"revoke_messages":true})],
@@ -675,6 +682,13 @@ async fn teachall_bare_destinations_match_without_a_judge() {
             "{sample}"
         );
         assert!(f.db.active_session(CHAT, SENDER).await.unwrap().is_none());
+        let sends = f.calls("sendMessage");
+        let text = sends.last().unwrap()["text"].as_str().unwrap();
+        assert!(
+            text.contains("共用素材 #2") && text.contains("/teachall list"),
+            "{text}"
+        );
+        assert!(!text.contains(sample) && !text.contains("Gemini"));
     }
 }
 
@@ -892,6 +906,10 @@ async fn exact_blacklisted_bio_bans_without_a_profile_judgment() {
         );
         assert!(f.db.ban_record(CHAT, SENDER).await.unwrap().is_some());
         assert!(f.db.active_session(CHAT, SENDER).await.unwrap().is_none());
+        let sends = f.calls("sendMessage");
+        let text = sends.last().unwrap()["text"].as_str().unwrap();
+        assert!(text.contains("共用素材 #2") && text.contains("共用黑名單"), "{text}");
+        assert!(!text.contains("Gemini") && !text.contains("AbC_fIx"));
     }
 }
 
@@ -928,6 +946,10 @@ async fn rotated_blacklisted_bio_sends_only_the_complete_current_bio_once() {
         );
         assert!(f.db.ban_record(CHAT, SENDER).await.unwrap().is_some());
         assert!(f.db.active_session(CHAT, SENDER).await.unwrap().is_none());
+        let sends = f.calls("sendMessage");
+        let text = sends.last().unwrap()["text"].as_str().unwrap();
+        assert!(text.contains("共用素材 #2") && text.contains("Gemini"), "{text}");
+        assert!(!text.contains("AbC_fIx") && !text.contains("XyZ_nEw") && !text.contains("abc_fix"));
     }
 }
 
@@ -1911,6 +1933,9 @@ async fn shared_list_and_gemini_notices_identify_the_source_without_disclosing_t
             assert!(!text.contains(private));
         }
         assert_eq!(text.contains("Gemini"), !denied);
+        assert_eq!(text.contains("GATE_BIO_DENYLIST"), denied);
+        assert!(text.contains(&format!("/unban {CHAT} {SENDER}")));
+        assert!(!text.contains("入群規則") && !text.contains("/teachall") && !text.contains("/teachstatus"));
     }
 }
 
@@ -1935,6 +1960,8 @@ async fn uncertain_ban_notice_uses_explicit_placeholders_when_names_are_missing(
         "{text}"
     );
     assert!(!text.contains(DEST));
+    assert!(text.contains("GATE_BIO_DENYLIST") && text.contains("尚未確認封鎖結果"));
+    assert!(!text.contains("/unban"));
 }
 
 #[tokio::test]

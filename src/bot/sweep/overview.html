@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="zh-Hant">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-{{digest}}'; base-uri 'none'; form-action 'none'">
+<title>成員巡查 · {{chat}}</title>
+<style>
+  :root { color-scheme: light dark; --bg:#f2f2f7; --paper:white; --ink:#19232e; --muted:#58697a; --blue:#116cb0; --line:#dfe5eb; --tint:#e8f4ff }
+  @media(prefers-color-scheme:dark) {
+    :root { --bg:#101920; --paper:#1b2935; --ink:#edf5ff; --muted:#b2c2d2; --line:#354754; --blue:#7bc6ff; --tint:#223f59 }
+  }
+  * { box-sizing:border-box }
+  body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.55 -apple-system,BlinkMacSystemFont,"PingFang TC","Microsoft JhengHei",sans-serif }
+  main { max-width:1080px; margin:auto; padding:42px 24px }
+  h1 { margin:0; font-size:28px; line-height:1.35 }
+  p,small,output { color:var(--muted); font-size:14px; margin:6px 0 }
+  .summary,nav { display:flex; gap:8px 20px; flex-wrap:wrap; align-items:center }
+  .summary { margin:24px 0 14px; color:var(--muted) }
+  b { font-size:19px; color:var(--ink); font-variant-numeric:tabular-nums }
+  section { background:var(--paper); border:1px solid var(--line); border-radius:16px }
+  nav { padding:16px; gap:10px; border-bottom:1px solid var(--line); position:sticky; top:0; background:var(--paper); border-radius:16px 16px 0 0 }
+  nav[hidden],tr[hidden] { display:none }
+  input,select { font:inherit; background:var(--paper); color:inherit; padding:9px 12px; border:1px solid var(--line); border-radius:9px; min-width:0 }
+  input { flex:1; max-width:420px }
+  output { margin-left:auto }
+  table { width:100%; border-collapse:collapse; text-align:left }
+  th,td { padding:14px 18px; border-bottom:1px solid var(--line) }
+  th { color:var(--muted); font-size:13px; white-space:nowrap }
+  td:first-child { width:29%; font-weight:600; overflow-wrap:anywhere }
+  td:nth-child(2) { width:9% }
+  td:last-child { width:18%; white-space:nowrap }
+  small { display:block; margin:2px 0 0; font:13px/1.4 ui-monospace,monospace }
+  tr:last-child td { border-bottom:none }
+  tbody tr:hover { background:var(--tint) }
+  strong, a { color:var(--blue); text-underline-offset:3px }
+  td span { display:inline-block; font-size:13px; background:var(--bg); border-radius:6px; margin:2px 5px 2px 0; padding:3px 7px }
+  #empty { text-align:center; padding:30px }
+  footer { margin:15px 3px; color:var(--muted); font-size:13px }
+  @media(max-width:700px) {
+    main { padding:22px 12px }
+    h1 { font-size:24px }
+    .summary { gap:5px 14px; margin-top:15px }
+    nav { padding:12px; gap:8px }
+    input { flex-basis:100%; max-width:none }
+    table,tbody { display:block }
+    thead { display:none }
+    tr { display:grid; grid-template-columns:minmax(0,1fr) auto; padding:15px 13px; gap:6px; border-bottom:1px solid var(--line) }
+    tr:last-child { border:none }
+    td,td:first-child,td:nth-child(2),td:last-child { display:block; width:auto; border:none; padding:0 }
+    td:nth-child(2)::after { content:" 分"; color:var(--muted); font-size:13px }
+    td:nth-child(3),td:last-child { grid-column:1/-1 }
+    td:last-child { text-align:right }
+  }
+</style>
+<main>
+  <h1>成員巡查</h1>
+  <p>來源群 {{chat}}　<time data-at="{{time}}"></time></p>
+  <div class="summary">
+    <div>候選 <b>{{count}}</b> 人</div><div>已查閱 <b>{{examined}}</b> 人</div>
+    <div>資料不全 <b>{{incomplete}}</b> 人</div><div>審核卡 <b>{{cards}}</b> 張</div>
+  </div>
+  <section>
+    <nav hidden>
+      <input type="search" aria-label="搜尋" placeholder="搜尋名稱、帳號 ID、原因或卡號" autocomplete="off">
+      <select aria-label="排序"><option value="original">依審核卡順序</option><option value="score">分數由高到低</option></select>
+      <output aria-live="polite"></output>
+    </nav>
+    <table>
+      <thead><tr><th>成員與帳號 ID</th><th>分數</th><th>列入原因</th><th>原審核卡</th></tr></thead>
+      <tbody>{{rows}}</tbody>
+    </table>
+    <p id="empty" hidden>沒有符合條件的成員</p>
+  </section>
+  <footer>這是巡查當下的名單。點卡號回 Telegram 查看最新狀態及批次處理。請勿轉傳。</footer>
+</main>
+<script>
+  const el = s => document.querySelector(s);
+  const rows = Array.from(el("tbody").rows);
+  function filter() {
+    const q = el("input").value.trim().toLowerCase();
+    let count = 0;
+    for (const row of rows) {
+      row.hidden = !row.textContent.toLowerCase().includes(q);
+      if (!row.hidden) count++;
+    }
+    el("output").textContent = "顯示 " + count + " / " + rows.length + " 人";
+    el("#empty").hidden = count > 0;
+  }
+  el("time").textContent = new Date(Number(el("time").dataset.at) * 1000).toLocaleString("zh-TW");
+  el("input").addEventListener("input", filter);
+  el("select").addEventListener("change", event => {
+    const order = rows.slice();
+    if (event.target.value === "score") order.sort((a,b) => b.cells[1].textContent - a.cells[1].textContent);
+    el("tbody").replaceChildren(...order);
+  });
+  filter();
+  el("nav").hidden = false;
+</script>
+</html>

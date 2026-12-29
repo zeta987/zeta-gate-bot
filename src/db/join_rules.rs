@@ -80,6 +80,14 @@ END;
 pub(super) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(TABLES)?;
     pending::migrate(conn)?;
+    for column in ["name_kind", "join_name_kind"] {
+        if !super::migrate::has_column(conn, "learner_member_features", column)? {
+            conn.execute_batch(&format!(
+                "ALTER TABLE learner_member_features ADD COLUMN {column} TEXT
+                 CHECK({column} IN ('promo','words','caps','other'));"
+            ))?;
+        }
+    }
     if !super::migrate::has_column(conn, "learner_member_features", "join_shared_avatar")? {
         conn.execute_batch(
             "ALTER TABLE learner_member_features ADD COLUMN join_shared_avatar INTEGER CHECK(join_shared_avatar IN (0,1));",
@@ -246,6 +254,7 @@ pub(crate) struct MiningState {
 pub(crate) struct JoinSnapshot {
     premium: Option<bool>,
     script: Option<String>,
+    name_kind: Option<String>,
     styled: Option<bool>,
     username: Option<bool>,
     complete: bool,
@@ -269,6 +278,7 @@ impl JoinSnapshot {
             channel: row.get(start + 7)?,
             bio_confirmed: row.get(start + 8)?,
             shared_avatar: row.get(start + 9)?,
+            name_kind: row.get(start + 10)?,
         })
     }
 
@@ -276,6 +286,7 @@ impl JoinSnapshot {
         let identity = JoinIdentity {
             premium: self.premium,
             script: self.script.as_deref(),
+            name_kind: self.name_kind.as_deref(),
             styled: self.styled,
             username: self.username,
         };
@@ -303,10 +314,11 @@ fn snapshot_fields() -> String {
         .map(|name| format!("coalesce(f.join_{name},CASE WHEN {legacy_identity} THEN f.{name} END)"))
         .join(",");
     let usable_profile = format!("{} AND f.join_profile_fetched_at<=?2", timely_join_profile("f"));
+    // Older joins never recorded the kind. A later identity refresh cannot supply it.
     format!(
         "{fields},coalesce({usable_profile},0),
             f.join_photo_bucket,f.join_bio_flags,f.join_pchat_flags,f.join_bio_has_confirmed_destination,
-            f.join_shared_avatar"
+            f.join_shared_avatar,f.join_name_kind"
     )
 }
 
@@ -334,7 +346,11 @@ fn trusted_profile_fields() -> String {
     .map(|name| observed(name, &format!("f.{name}")))
     .join(",");
     let shared_avatar = observed("shared_avatar", "CASE WHEN f.photo_bucket='0' THEN 0 END");
-    format!("{identity},1,{profile},{shared_avatar}")
+    format!(
+        "{identity},1,{profile},{shared_avatar},
+         CASE WHEN {identity_at} BETWEEN ?3 AND f.profile_fetched_at
+              THEN json_extract(f.join_control_profile,'$.name_kind') END"
+    )
 }
 
 struct EpisodeSnapshot {
@@ -399,6 +415,8 @@ fn episode_snapshots(
     now: i64,
     activation_only: bool,
 ) -> rusqlite::Result<Vec<EpisodeSnapshot>> {
+    // Both queries project four episode columns followed by the same join snapshot.
+    const AFTER_SNAPSHOT: usize = 4 + 11;
     let control_since = now.saturating_sub(CONTROL_WINDOW);
     let evidence = join_evidence_ctes();
     let excluded_controls = excluded_control_accounts(conn, &evidence, control_since, now)?;
@@ -467,14 +485,14 @@ fn episode_snapshots(
         });
         // A trusted member may have both a frozen join snapshot and a later profile observation.
         // Keep them separate so a rule never combines traits from the two observations.
-        if let Some(at) = row.get(14)? {
+        if let Some(at) = row.get(AFTER_SNAPSHOT)? {
             episodes.push(EpisodeSnapshot {
                 chat,
                 user,
                 at,
                 cohort,
                 veto_only_passer: false,
-                snapshot: JoinSnapshot::from_row(row, 15)?,
+                snapshot: JoinSnapshot::from_row(row, AFTER_SNAPSHOT + 1)?,
             });
         }
     }
@@ -497,7 +515,7 @@ fn episode_snapshots(
                 user,
                 at: row.get(2)?,
                 cohort: Cohort::Passer,
-                veto_only_passer: row.get::<_, bool>(14)? || decided_at > now.saturating_sub(DAY),
+                veto_only_passer: row.get::<_, bool>(AFTER_SNAPSHOT)? || decided_at > now.saturating_sub(DAY),
                 snapshot: JoinSnapshot::from_row(row, 4)?,
             });
         }
@@ -610,7 +628,7 @@ fn inputs_fingerprint(episodes: &[Episode], cutoff: i64) -> u64 {
         .collect::<Vec<_>>();
     episode_hashes.sort_unstable();
     let mut hasher = DefaultHasher::new();
-    "join-rule-inputs/v4".hash(&mut hasher);
+    "join-rule-inputs/v5".hash(&mut hasher);
     cutoff.hash(&mut hasher);
     episode_hashes.hash(&mut hasher);
     hasher.finish()

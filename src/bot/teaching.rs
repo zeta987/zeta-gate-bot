@@ -9,7 +9,7 @@ use super::probe::private_admin_chat;
 use super::unban::owner_command_actor;
 use super::{targets, texts};
 use crate::config::{LlmMode, LlmProvider};
-use crate::db::DbError;
+use crate::db::{DbError, TeachingListItem};
 use crate::judge::{self, JudgeInput, JudgeOutcome};
 use crate::model::Authored;
 use crate::status;
@@ -20,7 +20,7 @@ use crate::tg::types::{Message, SendMessageOptions};
 
 enum Action<'a> {
     Help,
-    List(usize, &'a str),
+    List(Option<usize>, &'a str),
     Remove(i64),
     Add,
 }
@@ -37,12 +37,12 @@ fn action<'a>(message: &Message, args: &'a str) -> Option<Action<'a>> {
         let arg = words.next();
         if verb.eq_ignore_ascii_case("list") {
             let Some(first) = arg else {
-                return Some(Action::List(1, ""));
+                return Some(Action::List(None, ""));
             };
             let rest = args[verb.len()..].trim_start();
             if first.bytes().all(|b| b.is_ascii_digit()) {
                 let page = first.parse().ok().filter(|&page| page > 0)?;
-                return Some(Action::List(page, rest[first.len()..].trim_start()));
+                return Some(Action::List(Some(page), rest[first.len()..].trim_start()));
             }
             if first
                 .strip_prefix(['+', '-'])
@@ -50,7 +50,7 @@ fn action<'a>(message: &Message, args: &'a str) -> Option<Action<'a>> {
             {
                 return None;
             }
-            return Some(Action::List(1, rest));
+            return Some(Action::List(None, rest));
         }
         if words.next().is_some() || arg.is_some_and(|s| !s.bytes().all(|c| c.is_ascii_digit())) {
             return None;
@@ -236,6 +236,11 @@ impl Dispatcher {
             {
                 return self.send_status_list(&scope, actor, message, page).await;
             }
+            if name == "teachall"
+                && let Some(Action::List(page, query)) = requested
+            {
+                return self.send_teaching_list(&scope, actor, message, page, query).await;
+            }
             match self
                 .teaching_action(&scope, name, actor, message, args, requested)
                 .await
@@ -267,18 +272,7 @@ impl Dispatcher {
             return self.status_action(scope, actor, message, args, requested).await;
         }
         match requested {
-            None | Some(Action::Help) => return Ok(texts::TEACH_ALL_HELP.to_owned()),
-            Some(Action::List(page, query)) => {
-                let (total, items) = self.db.search_teaching(scope, page, query).await?;
-                return Ok(texts::teaching_pair_list(
-                    scope.admin,
-                    &self.bot.username,
-                    total,
-                    &items,
-                    page,
-                    !query.is_empty(),
-                ));
-            }
+            None | Some(Action::Help | Action::List(..)) => return Ok(texts::TEACH_ALL_HELP.to_owned()),
             Some(Action::Remove(id)) => {
                 let change = self.db.teaching_change().await;
                 if self.db.seen_teaching_command(scope.admin, message.message_id).await? {
@@ -400,7 +394,55 @@ impl Dispatcher {
         ))
     }
 
-    async fn send_status_list(&self, scope: &Scope, actor: i64, message: &Message, page: usize) -> HandlerResult {
+    async fn send_teaching_list(
+        &self,
+        scope: &Scope,
+        actor: i64,
+        message: &Message,
+        requested: Option<usize>,
+        query: &str,
+    ) -> HandlerResult {
+        let (total, items) = match self.db.search_teaching(scope, requested, query).await {
+            Ok(results) => results,
+            Err(error) => {
+                tracing::warn!(%error, "could not list teaching materials");
+                self.send_to_message(message, texts::TEACHING_FAILED, None, false)
+                    .await?;
+                return Ok(());
+            }
+        };
+        let mut chunks = items.chunks(TeachingListItem::PAGE_SIZE);
+        // Empty and out-of-range requests still need one response.
+        for index in 0..chunks.len().max(1) {
+            if index > 0 {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                if !self.is_review_owner(actor, true).await {
+                    self.send_to_message(message, texts::TEACHING_DENIED, None, false)
+                        .await?;
+                    break;
+                }
+            }
+            let text = texts::teaching_pair_list(
+                scope.admin,
+                &self.bot.username,
+                total,
+                chunks.next().unwrap_or_default(),
+                requested.unwrap_or(index + 1),
+                !query.is_empty(),
+                requested.is_some(),
+            );
+            self.send_to_message(message, &text, None, false).await?;
+        }
+        Ok(())
+    }
+
+    async fn send_status_list(
+        &self,
+        scope: &Scope,
+        actor: i64,
+        message: &Message,
+        requested: Option<usize>,
+    ) -> HandlerResult {
         const PAGE: usize = 8;
         let Ok(rules) = status::list(&self.db, scope, self.clock.unix_seconds()).await else {
             self.send_to_message(message, texts::TEACHING_FAILED, None, true)
@@ -408,43 +450,55 @@ impl Dispatcher {
             return Ok(());
         };
         let pages = rules.len().div_ceil(PAGE);
-        let rows = rules.chunks(PAGE).nth(page - 1).unwrap_or_default();
-        let ids: Vec<_> = rows
-            .iter()
-            .filter_map(|rule| rule.emoji_id.as_deref())
-            .filter(|id| status::valid_id(id))
-            .collect();
-        let icons = if ids.is_empty() {
-            Default::default()
-        } else {
-            let icons = timeout(Duration::from_secs(4), self.bot.status_icons(&ids))
-                .await
-                .unwrap_or_default();
-            if !self.is_review_owner(actor, true).await {
-                self.send_to_message(message, texts::TEACHING_DENIED, None, true)
-                    .await?;
-                return Ok(());
+        let first = requested.unwrap_or(1);
+        for page in first..=requested.unwrap_or(pages.max(1)) {
+            if page > first {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                if !self.is_review_owner(actor, true).await {
+                    self.send_to_message(message, texts::TEACHING_DENIED, None, true)
+                        .await?;
+                    break;
+                }
             }
-            icons
-        };
-        let text = texts::status_list(rows, page, pages, &icons, true);
-        if let Err(error) = self.send_to_message(message, &text, None, true).await {
-            // Only a definitive entity rejection proves that Telegram did not deliver the first reply.
-            let description = error.description.to_ascii_lowercase();
-            if icons.is_empty()
-                || error.code != 400
-                || !["can't parse entities", "custom_emoji", "custom emoji", "tg-emoji"]
-                    .iter()
-                    .any(|reason| description.contains(reason))
-            {
-                return Err(error.into());
-            }
-            let fallback = if self.is_review_owner(actor, true).await {
-                texts::status_list(rows, page, pages, &icons, false)
+            let rows = rules.chunks(PAGE).nth(page - 1).unwrap_or_default();
+            let ids: Vec<_> = rows
+                .iter()
+                .filter_map(|rule| rule.emoji_id.as_deref())
+                .filter(|id| status::valid_id(id))
+                .collect();
+            let icons = if ids.is_empty() {
+                Default::default()
             } else {
-                texts::TEACHING_DENIED.to_owned()
+                let icons = timeout(Duration::from_secs(4), self.bot.status_icons(&ids))
+                    .await
+                    .unwrap_or_default();
+                if !self.is_review_owner(actor, true).await {
+                    self.send_to_message(message, texts::TEACHING_DENIED, None, true)
+                        .await?;
+                    break;
+                }
+                icons
             };
-            self.send_to_message(message, &fallback, None, true).await?;
+            let text = texts::status_list(rows, page, pages, &icons, true, requested.is_some());
+            if let Err(error) = self.send_to_message(message, &text, None, true).await {
+                // Only a definitive entity rejection proves that Telegram did not deliver the first reply.
+                let description = error.description.to_ascii_lowercase();
+                if icons.is_empty()
+                    || error.code != 400
+                    || !["can't parse entities", "custom_emoji", "custom emoji", "tg-emoji"]
+                        .iter()
+                        .any(|reason| description.contains(reason))
+                {
+                    return Err(error.into());
+                }
+                if !self.is_review_owner(actor, true).await {
+                    self.send_to_message(message, texts::TEACHING_DENIED, None, true)
+                        .await?;
+                    break;
+                }
+                let fallback = texts::status_list(rows, page, pages, &icons, false, requested.is_some());
+                self.send_to_message(message, &fallback, None, true).await?;
+            }
         }
         Ok(())
     }
@@ -577,11 +631,14 @@ mod tests {
         let parse = |args| action(&command, args);
         assert!(matches!(parse(""), Some(Action::Help)));
         assert!(matches!(parse("help"), Some(Action::Help)));
-        assert!(matches!(parse("list"), Some(Action::List(1, ""))));
-        assert!(matches!(parse("LIST 2"), Some(Action::List(2, ""))));
-        assert!(matches!(parse("list two words"), Some(Action::List(1, "two words"))));
-        assert!(matches!(parse("list 2 two words"), Some(Action::List(2, "two words"))));
-        assert!(matches!(parse("list 1 123"), Some(Action::List(1, "123"))));
+        assert!(matches!(parse("list"), Some(Action::List(None, ""))));
+        assert!(matches!(parse("LIST 2"), Some(Action::List(Some(2), ""))));
+        assert!(matches!(parse("list two words"), Some(Action::List(None, "two words"))));
+        assert!(matches!(
+            parse("list 2 two words"),
+            Some(Action::List(Some(2), "two words"))
+        ));
+        assert!(matches!(parse("list 1 123"), Some(Action::List(Some(1), "123"))));
         assert!(matches!(parse("remove 7"), Some(Action::Remove(7))));
         assert!(matches!(parse("listing examples"), Some(Action::Add)));
         for args in [

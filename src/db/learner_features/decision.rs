@@ -229,6 +229,7 @@ mod tests {
     const JOIN: Event = Event::Join {
         identity: Identity {
             script: "latin",
+            name_kind: "other",
             styled: false,
             username: false,
             premium: false,

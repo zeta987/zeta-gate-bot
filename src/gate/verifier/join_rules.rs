@@ -18,14 +18,16 @@ use super::{
 pub(crate) struct JoinObservation<'a> {
     pub at: i64,
     pub update_id: Option<i64>,
-    pub check_profile: bool,
-    pub judge: Option<&'a dyn crate::judge::Judge>,
+    pub profile: Option<super::ProfileChecks<'a>>,
+    // A service message may start the lookup before its native twin authorizes review.
+    pub wait_for_avatar: bool,
     pub queue: Option<&'a ProfileQueue>,
     pub learner: Option<&'a mpsc::Sender<Trigger>>,
 }
 
 pub(super) enum JoinRuleOutcome {
     Continue,
+    Holdout,
     Banned(i64),
     RolledBack,
     RollbackFailed(i64),
@@ -51,7 +53,7 @@ impl Verifier {
         Ok(rules)
     }
 
-    fn join_rule_enforcement_destination(&self, chat: i64) -> Option<i64> {
+    pub(super) fn join_rule_enforcement_destination(&self, chat: i64) -> Option<i64> {
         self.join_rule_notice_destination(chat).filter(|_| {
             self.settings.chat_allowed(chat)
                 && self.settings.join_rule_learning()
@@ -200,6 +202,8 @@ impl Verifier {
                 .select_join_rule_ban(key, &matching, gate.sid, chat, user.id, observed_at)
         };
         let mut selected = match select().await {
+            // Any holdout hits written by selection must keep gate.sid through verification.
+            Ok(None) if is_holdout(&key, chat, user.id) => return JoinRuleOutcome::Holdout,
             Ok(id) => id,
             Err(error) => {
                 tracing::warn!(chat_id = chat, user_id = user.id, %error, "could not select an active join rule");
@@ -549,6 +553,12 @@ impl Verifier {
         };
         match (observation.queue, request) {
             (Some(queue), Ok(Some(request))) if priority => queue.wait_for_join(request).await,
+            // A known name can use the same bounded lookup for review. It must
+            // not promote an otherwise asynchronous rule hit to enforcement.
+            (Some(queue), Ok(Some(request))) if !raid && observation.wait_for_avatar => queue
+                .wait_for_join(request)
+                .await
+                .map(|(snapshot, _)| (snapshot, false)),
             (Some(queue), Ok(Some(request))) => {
                 queue.push(request);
                 None
@@ -603,7 +613,7 @@ impl Verifier {
         let identity = texts::CardIdentity::resolve(&self.db, &self.bot, notice.chat, title, notice.user, &notice.name)
             .await
             .with_group_username(source.and_then(|group| group.username.as_deref()));
-        let text = texts::join_rule_ban_notice(notice.rule_id, &identity, &notice.rule.label());
+        let text = texts::join_rule_ban_notice(notice.rule_id, &identity, notice.rule, notice.evidence);
         let data = match notice.unban_stamp {
             Some(stamp) => format!(
                 "ju:2:{}",

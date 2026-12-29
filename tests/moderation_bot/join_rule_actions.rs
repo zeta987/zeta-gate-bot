@@ -84,9 +84,9 @@ async fn join_rule_actions_render_in_learned_and_digest_and_follow_learner_admin
     let approve = format!("jr:a:{rule}");
     let disable = format!("jr:d:{rule}");
     let row = json!([
-        {"callback_data":approve,"text":"✅ 提前啟用"},
-        {"callback_data":disable,"text":"⛔ 停用"},
-        {"callback_data":format!("jb:{rule}"),"text":"🔓 解封近 24 小時的封鎖"},
+        {"callback_data":approve,"text":format!("#{rule} ✅ 提前啟用")},
+        {"callback_data":disable,"text":format!("#{rule} ⛔ 停用")},
+        {"callback_data":format!("jb:{rule}"),"text":format!("#{rule} 🔓 解封近 24 小時的封鎖")},
     ]);
     assert_eq!(list["reply_markup"]["inline_keyboard"][0], row);
 

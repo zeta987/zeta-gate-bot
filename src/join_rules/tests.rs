@@ -80,7 +80,7 @@ fn inspect(rows: &[Episode], key: &str) -> (Option<Proposal>, Diagnostics) {
 }
 
 #[test]
-fn canonical_join_keys_and_labels_use_only_the_thirteen_traits() {
+fn canonical_join_keys_and_labels_use_only_join_traits() {
     let rule = JoinRule::parse("shared_avatar+premium", CUTOFF).unwrap();
     assert_eq!(rule.key(), PAIR);
     assert_eq!(rule.label(), "Premium＋大頭貼與至少兩筆被踢紀錄相同");
@@ -116,6 +116,17 @@ fn rule_traits_must_be_compatible_and_independent() {
         "no_avatar+premium+shared_avatar",
         "bio_ad+latin_name+styled_name",
         "latin_name+premium+styled_name",
+        "promo_name",
+        "promo_name+latin_name",
+        "promo_name+shared_avatar+styled_name",
+        "promo_name+latin_words+bio_ad",
+        "latin_words+latin_caps+shared_avatar",
+        "latin_caps+latin_name+bio_confirmed",
+        "latin_words+styled_name+shared_avatar",
+        "latin_words+new_account+no_username",
+        "latin_caps+premium+no_avatar",
+        "bio_destination+latin_words",
+        "channel_destination+latin_caps+premium",
     ] {
         assert!(JoinRule::parse(key, CUTOFF).is_none(), "{key}");
     }
@@ -126,10 +137,121 @@ fn rule_traits_must_be_compatible_and_independent() {
         "bio_confirmed+has_bio+has_channel",
         "channel_destination+has_channel+no_username",
         "latin_name+no_avatar+premium",
+        "bio_ad+latin_caps",
+        "bio_confirmed+latin_words+new_account",
+        "latin_caps+shared_avatar",
+        "latin_words+shared_avatar",
+        "no_username+promo_name",
     ] {
         let rule = JoinRule::parse(key, CUTOFF).unwrap_or_else(|| panic!("{key}"));
         assert_eq!(rule.key(), key);
     }
+}
+
+#[test]
+fn name_rules_distinguish_missing_categories_from_known_misses() {
+    for (kind, key, label) in [
+        ("promo", "promo_name", "姓名含高風險廣告詞組"),
+        ("words", "latin_words", "姓名由多個英文單字組成"),
+        ("caps", "latin_caps", "姓名為全大寫英文長單字"),
+    ] {
+        let rule = JoinRule::parse(&format!("shared_avatar+{key}"), CUTOFF).unwrap();
+        assert_eq!(rule.key(), format!("{key}+shared_avatar"));
+        assert_eq!(rule.label(), format!("{label}＋大頭貼與至少兩筆被踢紀錄相同"));
+        assert!(rule.needs_profile());
+        for name_kind in [
+            None,
+            Some("unknown"),
+            Some("other"),
+            Some("words"),
+            Some("caps"),
+            Some("promo"),
+        ] {
+            let identity = JoinIdentity {
+                name_kind,
+                ..Default::default()
+            };
+            let expected = name_kind.filter(|&s| s != "unknown").map(|s| s == kind);
+            let partial = derive_traits(identity, None, 42, CUTOFF);
+            assert_eq!(rule.identity_matches(&partial), expected == Some(true));
+            assert_eq!(rule.matches(&partial), None);
+            let profile = JoinProfile {
+                shared_avatar: Some(true),
+                ..Default::default()
+            };
+            assert_eq!(
+                rule.matches(&derive_traits(identity, Some(profile), 42, CUTOFF)),
+                expected
+            );
+        }
+    }
+}
+
+#[test]
+fn promo_name_and_a_non_name_modifier_can_be_mined_without_a_profile() {
+    let mut rows = seed(|_| Cohort::Positive);
+    for row in &mut rows {
+        let identity = JoinIdentity {
+            name_kind: Some(if row.cohort == Cohort::Positive {
+                "promo"
+            } else {
+                "other"
+            }),
+            username: Some(false),
+            ..Default::default()
+        };
+        row.traits = derive_traits(identity, None, row.user, CUTOFF);
+    }
+    let (proposals, _) = run(&rows);
+    assert_eq!(proposals.len(), 1);
+    let rule = JoinRule::parse("no_username+promo_name", CUTOFF).unwrap();
+    assert_eq!(proposals[0].rule, rule);
+    assert!(!rule.needs_profile());
+    assert!(rule.identity_matches(&rows[0].traits));
+    assert_eq!(activation_support(rule, &rows), (5, 1, 0));
+    rows[0].traits = derive_traits(JoinIdentity::default(), None, rows[0].user, CUTOFF);
+    assert!(run(&rows).0.is_empty());
+}
+
+#[test]
+fn different_names_with_a_shared_avatar_and_no_links_can_propose_but_a_control_vetoes() {
+    use crate::learner_features::Identity;
+    use crate::tg::types::User;
+
+    let names = [
+        "Amber Rain Fields",
+        "Silver Maple Grove",
+        "Autumn Clover Lane",
+        "Velvet Orchid Isle",
+        "Azure Willow Pond",
+    ];
+    let traits = |user, name: &str| {
+        let person = User::from_raw(serde_json::json!({"id":user, "first_name":name}));
+        let profile = JoinProfile {
+            photo_bucket: Some("1"),
+            bio: Some(0),
+            channel: Some(0),
+            bio_confirmed: Some(false),
+            shared_avatar: Some(true),
+        };
+        derive_traits(Identity::from(&person).join_snapshot(), Some(profile), user, CUTOFF)
+    };
+    let mut rows = seed(|_| Cohort::Positive);
+    for (index, row) in rows.iter_mut().enumerate() {
+        row.traits = traits(row.user, names.get(index).copied().unwrap_or("Alice"));
+    }
+    // Legacy episodes lack a name kind even if the avatar result is known.
+    rows.push(anchor_row(42, AT, Cohort::Trusted, Some(true)));
+    let (proposals, _) = run(&rows);
+    assert_eq!(proposals.len(), 1);
+    let rule = JoinRule::parse("latin_words+shared_avatar", CUTOFF).unwrap();
+    assert_eq!(proposals[0].rule, rule);
+    assert_eq!(proposals[0].group, EvidenceGroup::Moderator);
+    assert_eq!(proposals[0].counts.trusted_known, 5);
+    assert_eq!(activation_support(rule, &rows), (5, 1, 0));
+    rows.last_mut().unwrap().traits = traits(42, "Winter Garden Hill");
+    assert_eq!(activation_support(rule, &rows), (5, 1, 1));
+    assert!(run(&rows).0.is_empty());
 }
 
 #[test]
@@ -157,6 +279,7 @@ fn derives_every_trait_and_uses_the_rule_cutoff_inclusive() {
     let identity = JoinIdentity {
         premium: Some(true),
         script: Some("styled_latin"),
+        name_kind: Some("other"),
         styled: Some(true),
         username: Some(false),
     };
@@ -172,7 +295,10 @@ fn derives_every_trait_and_uses_the_rule_cutoff_inclusive() {
     for (member, _) in TRAITS {
         assert_eq!(
             at_cutoff.0.matches_mask(member.bit()),
-            Some(!matches!(member, Trait::LatinName | Trait::NoAvatar))
+            Some(!matches!(
+                member,
+                Trait::LatinName | Trait::NoAvatar | Trait::LatinCaps | Trait::LatinWords | Trait::PromoName
+            ))
         );
     }
     assert_eq!(rule.matches(&at_cutoff), Some(true));
@@ -487,6 +613,7 @@ fn selects_at_most_three_rules_in_evidence_priority_order() {
     let plain_identity = JoinIdentity {
         premium: Some(false),
         script: Some("cjk"),
+        name_kind: Some("other"),
         styled: Some(false),
         username: Some(true),
     };

@@ -208,9 +208,25 @@ impl Dispatcher {
                 self.share_kick_user(message).await
             };
         }
+        let raw_command = targets::command(message, &self.bot.username);
+        // Only expand known menu entries. Keep the original argument slice for
+        // moderation offsets and never treat an incomplete emoji command as Add.
+        let expanded;
+        let command = if let Some((name, args)) = raw_command
+            && (targets::TEACHING_ALIASES.contains(&name) || matches!(name, "raid_status" | "raid_on" | "raid_off"))
+            && let Some((base, verb)) = name.split_once('_')
+        {
+            expanded = if verb == "emoji" && args.is_empty() {
+                "help".to_owned()
+            } else {
+                format!("{verb} {args}")
+            };
+            Some((base, expanded.as_str()))
+        } else {
+            raw_command
+        };
         if self.settings.admin_chat_id == Some(message.chat.id)
-            && let Some((name @ ("black" | "blacklist" | "teach" | "teachall" | "teachstatus"), args)) =
-                targets::command(message, &self.bot.username)
+            && let Some((name @ ("black" | "blacklist" | "teach" | "teachall" | "teachstatus"), args)) = command
         {
             // Never let a rejected or edited teaching command enter the ordinary judge.
             if edited {
@@ -220,13 +236,13 @@ impl Dispatcher {
         }
         if !edited
             && self.settings.admin_chat_id == Some(message.chat.id)
-            && let Some(("raid", args)) = targets::command(message, &self.bot.username)
+            && let Some(("raid", args)) = command
         {
             return self.cmd_raid(message, args).await;
         }
         if !edited
             && self.settings.admin_chat_id == Some(message.chat.id)
-            && let Some((name @ ("sweep" | "sweepstatus"), args)) = targets::command(message, &self.bot.username)
+            && let Some((name @ ("sweep" | "sweepstatus"), args)) = command
         {
             return if name == "sweep" {
                 self.cmd_sweep(message, args).await
@@ -235,11 +251,7 @@ impl Dispatcher {
             };
         }
         let group = is_group(&message.chat);
-        let command = if edited {
-            None
-        } else {
-            targets::command(message, &self.bot.username)
-        };
+        let command = if edited { None } else { command };
         let admin_help = matches!(command, Some(("help", _)))
             && self.settings.admin_chat_id == Some(message.chat.id)
             && super::probe::private_admin_chat(&message.chat)
@@ -307,9 +319,13 @@ impl Dispatcher {
                 return Ok(());
             }
         }
+        let moderation_command = command.zip(raw_command).map(|((name, _), (_, args))| (name, args));
         if message.chat.kind == "supergroup"
-            && let Some(authored) =
-                moderation_authored(message, command, self.settings.llm_media_enabled_for(message.chat.id))
+            && let Some(authored) = moderation_authored(
+                message,
+                moderation_command,
+                self.settings.llm_media_enabled_for(message.chat.id),
+            )
         {
             match self.observe_moderation(message, &authored, edited).await {
                 Ok(Some(id)) => self.sync_learner_review(id, Some(message)).await,

@@ -2870,6 +2870,16 @@ async fn c1_stats_window_known_denominators_percentages_and_digest_fit() {
 }
 
 #[test]
+fn join_identity_classifies_first_and_last_names_together() {
+    let user = User::from_raw(json!({"id":42,"first_name":"EXAMPLE","last_name":"CLOUD"}));
+    let identity = Identity::from(&user);
+    assert_eq!(identity.script, "latin_only");
+    assert_eq!(identity.join_snapshot().name_kind, Some("words"));
+    let single = User::from_raw(json!({"id":42,"first_name":"EXAMPLE"}));
+    assert_eq!(Identity::from(&single).join_snapshot().name_kind, Some("caps"));
+}
+
+#[test]
 fn c1_wire_photo_and_local_probes() {
     let u = User::from_raw(json!({"id":1,"first_name":"𝖠ｌｉｃｅ","is_premium":true}));
     let i = Identity::from(&u);

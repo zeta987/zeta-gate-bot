@@ -15,11 +15,13 @@ pub(crate) const SWEEP_CHANNEL_DEST: u8 = 1 << 3;
 pub(crate) const SWEEP_CONFIRMED_DEST: u8 = 1 << 4;
 pub(crate) const SWEEP_SHARED_AVATAR: u8 = 1 << 5;
 pub(crate) const SWEEP_REPEAT_REJECTION: u8 = 1 << 6;
+pub(crate) const SWEEP_NAME_PROMO: u8 = 1 << 7;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct SweepSignals {
     latin_name: bool,
     styled_name: bool,
+    promo_name: bool,
     bio_destination: Option<bool>,
     channel_destination: Option<bool>,
     confirmed_destination: Option<bool>,
@@ -37,6 +39,7 @@ impl SweepSignals {
     pub(crate) fn apply_identity(&mut self, identity: &Identity) {
         self.latin_name = matches!(identity.script, "latin_only" | "styled_latin");
         self.styled_name = identity.styled;
+        self.promo_name = identity.name_kind == "promo";
     }
 
     /// Missing fresh evidence clears the corresponding cached signal.
@@ -60,17 +63,19 @@ impl SweepSignals {
         let channel = self.channel_destination == Some(true);
         let confirmed = self.confirmed_destination == Some(true);
         let avatar = self.shared_avatar == Some(true);
-        if !confirmed && !avatar {
+        if !confirmed && !avatar && !self.promo_name {
             return None;
         }
         let score = u8::from(self.latin_name || self.styled_name)
             + 2 * u8::from(bio || channel)
             + 4 * u8::from(confirmed)
             + 4 * u8::from(avatar)
+            + 4 * u8::from(self.promo_name)
             + u8::from(self.repeat_rejection);
         let flags = [
             (self.latin_name, SWEEP_NAME_LATIN),
             (self.styled_name, SWEEP_NAME_STYLED),
+            (self.promo_name, SWEEP_NAME_PROMO),
             (bio, SWEEP_BIO_DEST),
             (channel, SWEEP_CHANNEL_DEST),
             (confirmed, SWEEP_CONFIRMED_DEST),
@@ -276,6 +281,8 @@ impl Db {
                     signals = SweepSignals {
                         latin_name: row.get::<_, Option<bool>>(4)?.unwrap_or_default(),
                         styled_name: row.get::<_, Option<bool>>(5)?.unwrap_or_default(),
+                        // Only the fresh getChatMember name can qualify on its own.
+                        promo_name: false,
                         bio_destination: row.get(6)?,
                         channel_destination: row.get(7)?,
                         confirmed_destination: row.get(8)?,
@@ -380,10 +387,11 @@ mod tests {
     }
 
     #[test]
-    fn names_and_unconfirmed_destinations_are_supporting_signals() {
+    fn name_style_and_unconfirmed_destinations_are_supporting_signals() {
         let mut signals = SweepSignals::default();
         signals.apply_identity(&Identity {
             script: "styled_latin",
+            name_kind: "other",
             styled: true,
             username: false,
             premium: false,

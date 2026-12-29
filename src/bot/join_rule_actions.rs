@@ -9,15 +9,16 @@ use super::{targets, texts};
 
 pub(crate) fn append_join_rule_buttons(rows: &mut Vec<Vec<InlineKeyboardButton>>, rule: &ListedRule) {
     let id = rule.id;
+    let button = |label: &str, action: &str| callback_button(format!("#{id} {label}"), format!("{action}:{id}"));
     let mut row = Vec::new();
     if rule.can_approve_early {
-        row.push(callback_button(texts::JOIN_RULE_APPROVE_BUTTON, format!("jr:a:{id}")));
+        row.push(button(texts::JOIN_RULE_APPROVE_BUTTON, "jr:a"));
     }
     if rule.can_reobserve {
-        row.push(callback_button(texts::JOIN_RULE_REOBSERVE_BUTTON, format!("jr:s:{id}")));
+        row.push(button(texts::JOIN_RULE_REOBSERVE_BUTTON, "jr:s"));
     }
-    row.push(callback_button(texts::JOIN_RULE_DISABLE_BUTTON, format!("jr:d:{id}")));
-    row.push(callback_button(texts::JOIN_RULE_BULK_UNBAN_BUTTON, format!("jb:{id}")));
+    row.push(button(texts::JOIN_RULE_DISABLE_BUTTON, "jr:d"));
+    row.push(button(texts::JOIN_RULE_BULK_UNBAN_BUTTON, "jb"));
     rows.push(row);
 }
 

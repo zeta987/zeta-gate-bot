@@ -4,7 +4,7 @@ use super::{Db, DbError, JoinRuleBan, MINING_INTERVAL, decode_rule};
 use crate::bot::texts;
 use crate::db::learner_features::ensure_chat_key;
 use crate::db::members::{JOIN_RULE_VETERAN_AGE, store_ban};
-use crate::join_rules::{JoinRule, is_holdout};
+use crate::join_rules::{EvidenceGroup, JoinRule, is_holdout};
 use crate::tg::types::User;
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -56,6 +56,7 @@ pub(crate) struct JoinRuleNotice {
     pub chat: i64,
     pub user: i64,
     pub rule: JoinRule,
+    pub evidence: Option<EvidenceGroup>,
     pub name: String,
     pub(crate) unban_stamp: Option<i64>,
     banned_at: i64,
@@ -429,7 +430,8 @@ impl Db {
             ).optional()?;
             let notice = if let Some((banned_at, attempt)) = claim {
                 let mut stmt = tx.prepare_cached(
-                    "SELECT r.id,r.traits,r.cutoff,r.state,b.name,CASE WHEN b.join_rule_id=r.id THEN b.unban_stamp END
+                    "SELECT r.id,r.traits,r.cutoff,r.state,b.name,CASE WHEN b.join_rule_id=r.id THEN b.unban_stamp END,
+                            r.evidence_group
                          FROM join_rules r LEFT JOIN bans b
                          ON b.chat_id=?2 AND b.user_id=?3 AND b.banned_at=?4 WHERE r.id=?1",
                 )?;
@@ -437,7 +439,10 @@ impl Db {
                 if let Some(row) = rows.next()? && let Some(stored) = decode_rule(row).1 {
                     let name = row.get::<_, Option<String>>(4)?.unwrap_or_else(|| user.to_string());
                     let unban_stamp = row.get(5)?;
-                    Some(JoinRuleNotice { rule_id, chat, user, rule: stored.rule, name, unban_stamp, banned_at, attempt })
+                    let evidence = row.get_ref(6)?.as_str().ok().and_then(EvidenceGroup::from_key);
+                    Some(JoinRuleNotice {
+                        rule_id, chat, user, rule: stored.rule, evidence, name, unban_stamp, banned_at, attempt,
+                    })
                 } else {
                     None
                 }

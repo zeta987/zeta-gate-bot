@@ -214,8 +214,8 @@ fn set_identity(
     conn.execute(
         &format!(
             "UPDATE learner_member_features SET
-            name_script=?5,name_styled=?6,has_username=?7,is_premium=?8,identity_at=?4,is_new_account=?9
-            WHERE {ROW} AND frozen_at IS NULL AND (identity_at IS NULL OR identity_at<=?10)"
+            name_script=?5,name_styled=?6,has_username=?7,is_premium=?8,name_kind=?9,identity_at=?4,is_new_account=?10
+            WHERE {ROW} AND frozen_at IS NULL AND (identity_at IS NULL OR identity_at<=?11)"
         ),
         params![
             chat,
@@ -226,6 +226,7 @@ fn set_identity(
             identity.styled,
             identity.username,
             identity.premium,
+            identity.name_kind,
             new_account(user, cutoff),
             refresh_after
         ],
@@ -461,8 +462,10 @@ impl Db {
                     kind = trigger.then_some(LookupKind::Pointer);
                     update("joined_at=min(coalesce(joined_at,?4),?4), is_admin=?5,
                         join_is_premium=coalesce(join_is_premium,?6), join_name_script=coalesce(join_name_script,?7),
-                        join_name_styled=coalesce(join_name_styled,?8), join_has_username=coalesce(join_has_username,?9)",
-                        &[&chat,&user,&episode,&at,&admin,&identity.premium,&identity.script,&identity.styled,&identity.username])?;
+                        join_name_styled=coalesce(join_name_styled,?8), join_has_username=coalesce(join_has_username,?9),
+                        join_name_kind=CASE WHEN joined_at IS NULL THEN ?10 ELSE join_name_kind END",
+                        &[&chat,&user,&episode,&at,&admin,&identity.premium,&identity.script,&identity.styled,
+                            &identity.username,&identity.name_kind])?;
                     set_identity(&tx, (chat,user,episode), at, &identity, new_account_cutoff, at-600)?;
                     recalculate_buckets(&tx, chat, user, episode)?;
                 }
@@ -969,6 +972,7 @@ impl Db {
                     'identity_at',CASE WHEN ?14 IS NOT NULL THEN ?5 ELSE identity_at END,
                     'is_premium',coalesce(?14,is_premium),'name_script',coalesce(?15,name_script),
                     'name_styled',coalesce(?16,name_styled),'has_username',coalesce(?17,has_username),
+                    'name_kind',coalesce(?18,name_kind),
                     'photo_bucket',?10,'bio_flags',?6,'pchat_flags',?9,'bio_has_confirmed_destination',?8,
                     'shared_avatar',CASE WHEN ?10='0' THEN 0 END
                 )
@@ -976,7 +980,8 @@ impl Db {
                 params![chat,user,episode,claimed,at,profile.bio.as_ref().map(|bio| bio.flags),
                     profile.bio.and_then(|bio| bio.hmac),profile.confirmed,profile.channel_flags,profile.photo_bucket,
                     profile.avatar,profile.destinations,request.kind.name(),identity.map(|i| i.premium),
-                    identity.map(|i| i.script),identity.map(|i| i.styled),identity.map(|i| i.username)])?;
+                    identity.map(|i| i.script),identity.map(|i| i.styled),identity.map(|i| i.username),
+                    identity.map(|i| i.name_kind)])?;
             let change = if changed > 0 {
                 if let Some(identity) = profile.identity {
                     set_identity(&tx, (chat,user,episode), at, &identity, new_account_cutoff, claimed)?;

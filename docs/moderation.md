@@ -215,6 +215,8 @@ a different collection. Restoring the old settings reactivates its samples.
 
 Use `/teachall` for samples and `/teachstatus` for emoji statuses. The bot recognizes a standalone URL,
 @handle or invite link as a destination. Links embedded in a longer sample are not separately blacklisted.
+The review group's Telegram menu also offers `/teachall_help`, `/teachall_list` and `/teachall_remove`.
+These shortcuts use the same arguments and owner checks as the commands with spaces.
 
 - Send text or a destination, such as `/teachall https://example.org/offer`.
   For a photo, video or audio file, start its caption with the command.
@@ -222,8 +224,9 @@ Use `/teachall` for samples and `/teachstatus` for emoji statuses. The bot recog
 - Alternatively, post or forward one sample into the review group and reply with `/teachall`.
   Text or media on the command itself takes precedence over the reply. Protected content is rejected.
   A partial quote cannot select a sample. To submit only part of a post, paste that text after the command.
-- Use `/teachall list [page] [keyword]` to see eight samples per page, including older and automatic samples with only
-  one use. Enter `/teachall remove <combined-id>` using the current number shown to withdraw that entire
+- Use `/teachall list [page] [keyword]` to list all matching samples, including older and automatic samples with only
+  one use. The bot sends up to eight samples per message until the list is complete. Specify a page to receive only
+  that page. Enter `/teachall remove <combined-id>` using the current number shown to withdraw that entire
   sample. Variants, prior bans and `GATE_BIO_DENYLIST` are unaffected.
 
 Search saved text, URLs, bios and media captions with `/teachall list example.org` or
@@ -291,10 +294,12 @@ review expires (`REVIEW_TIMEOUT`, 30 minutes by default), ordinary verification 
 
 The review group owner can teach the custom emoji displayed next to a person's name. In the same review group,
 send `/teachstatus 123456` with a user ID to look up their **current** status, or `/teachstatus emoji 123456789`
-with the custom emoji ID to select a specific design. Use `/teachstatus list`, `/teachstatus list 2` and
-`/teachstatus remove 7` to inspect or withdraw a rule by its number. The rules use the same shared pool.
+with the custom emoji ID to select a specific design. Use `/teachstatus list` for the entire list,
+`/teachstatus list 2` for just the second page or `/teachstatus remove 7` to withdraw rule 7.
+The menu shortcuts are `/teachstatus_emoji`, `/teachstatus_list` and `/teachstatus_remove`.
+The rules use the same shared pool.
 
-Each list page shows up to eight rules. Previews use the emoji ID observed at removal or teaching time.
+Each message shows up to eight rules. Previews use the emoji ID observed at removal or teaching time.
 The bot requests the corresponding designs from Telegram without looking up the removed accounts again.
 Older rules may lack an ID. Teaching the same known design again restores its preview and retains the
 explicit rule number. A missing preview has no effect on matching. Some clients show a fallback emoji.

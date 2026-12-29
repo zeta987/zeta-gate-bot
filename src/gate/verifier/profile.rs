@@ -10,6 +10,7 @@ use super::{
     VerifierError, digest, is_verification_mute, random_token, safe, texts, user_name,
 };
 use crate::config::LlmProvider;
+use crate::db::name_history::NameMatch;
 use crate::db::{ReviewClaim, ReviewRequest};
 use crate::judge::{Judge, JudgeInput, JudgeOutcome, Supplement};
 use crate::model::Authored;
@@ -24,6 +25,13 @@ const RECHECK_SECS: i64 = 30;
 const DENIED: &str = "profile_denylist";
 const REVIEW: &str = "profile_review";
 
+#[derive(Clone, Copy)]
+pub(crate) struct ProfileChecks<'a> {
+    pub bio: bool,
+    pub judge: Option<&'a dyn Judge>,
+    pub name: bool,
+}
+
 enum Decision {
     Verify,
     Changed,
@@ -32,6 +40,7 @@ enum Decision {
         sample: Option<i64>,
     },
     StatusBan {
+        rule: i64,
         guard: tokio::sync::OwnedRwLockReadGuard<()>,
         expires: Option<i64>,
     },
@@ -65,13 +74,27 @@ pub(super) struct ReviewBinding {
     status_rule: Option<i64>,
     sample: Option<i64>,
     reference: Option<String>,
+    name_tag: Option<&'static str>,
+}
+
+fn name_tag(reason: NameMatch) -> &'static str {
+    match reason {
+        NameMatch::Promo => "name:promo",
+        NameMatch::Repeated => "name:repeated",
+        NameMatch::SameAvatar => "name:avatar",
+        NameMatch::Pattern(_) => "name:pattern",
+    }
 }
 
 pub(super) fn review_binding(session: &Session) -> Option<ReviewBinding> {
     let [kind, chat, message, joined] = serde_json::from_str::<[String; 4]>(session.flags.as_deref()?).ok()?;
     let number = |value: &str| value.parse::<i64>().ok().filter(|id| *id > 0);
+    let name_tag = ["name:promo", "name:repeated", "name:avatar", "name:pattern"]
+        .into_iter()
+        .find(|tag| *tag == kind);
     let (sample, status_rule, reference) = match kind.split(':').collect::<Vec<_>>().as_slice() {
         [REVIEW] => (None, None, None),
+        ["name", _] if name_tag.is_some() => (None, None, None),
         ["status", rule] => (None, Some(number(rule)?), None),
         ["sample", id] => (Some(number(id)?), None, None),
         ["sample", id, rule] => (Some(number(id)?), Some(number(rule)?), None),
@@ -97,11 +120,43 @@ pub(super) fn review_binding(session: &Session) -> Option<ReviewBinding> {
         status_rule,
         sample,
         reference,
+        name_tag,
     })
 }
 
 impl Verifier {
+    pub(crate) fn name_review_enabled(&self, chat: i64) -> bool {
+        self.join_rule_enforcement_destination(chat).is_some() && learner_features::enabled(&self.settings, chat)
+    }
+
     async fn assess_join_profile(
+        &self,
+        chat: &Chat,
+        user: &User,
+        at: i64,
+        checks: ProfileChecks<'_>,
+    ) -> Result<Decision, DbError> {
+        if checks.bio {
+            let decision = self.assess_bio_and_status(chat, user, at, checks.judge).await?;
+            if !matches!(decision, Decision::Verify) {
+                return Ok(decision);
+            }
+        }
+        if checks.name
+            && let Some(reason) = self
+                .db
+                .join_name_match(chat.id, user.id, at, self.clock.unix_seconds(), &user_name(user))
+                .await?
+        {
+            if let Some(skip) = self.check_profile_member(chat.id, user.id, at).await? {
+                return Ok(skip);
+            }
+            return Ok(Decision::Review(texts::ProfileSignal::Name(reason), ReviewContext::Bio));
+        }
+        Ok(Decision::Verify)
+    }
+
+    async fn assess_bio_and_status(
         &self,
         chat: &Chat,
         user: &User,
@@ -520,6 +575,7 @@ impl Verifier {
                     && status::explicit_rule(&self.db, &self.settings, group, id, emoji, now).await? == Some(rule)
                 {
                     return Ok(Decision::StatusBan {
+                        rule,
                         guard,
                         expires: profile.raw["emoji_status_expiration_date"].as_i64(),
                     });
@@ -651,11 +707,11 @@ impl Verifier {
         chat: &Chat,
         user: &User,
         at: i64,
-        judge: Option<&dyn Judge>,
+        checks: ProfileChecks<'_>,
         restore: Option<&str>,
         gate: Option<&Session>,
     ) -> Result<bool, VerifierError> {
-        let decision = match timeout(CHECK_TIMEOUT, self.assess_join_profile(chat, user, at, judge)).await {
+        let decision = match timeout(CHECK_TIMEOUT, self.assess_join_profile(chat, user, at, checks)).await {
             Ok(Ok(Decision::Verify)) | Err(_) => return Ok(false),
             Ok(Ok(Decision::Changed)) => {
                 if let Some(gate) = gate {
@@ -698,23 +754,33 @@ impl Verifier {
         };
         let identity = texts::CardIdentity::new(group, intent.chat_title, id, intent.user_name)
             .with_group_username(chat.username.as_deref());
-        if let Decision::Review(signal, context) = decision {
-            return Ok(self
-                .request_profile_review(intent, gate, signal, context, &identity)
-                .await?);
-        }
         // Withdrawal and enforcement serialize here. A withdrawn match leaves
         // the ordinary gate untouched, including a service-first prompt.
-        let (guard, status_expiry) = match decision {
-            Decision::StatusBan { guard, expires } => (Some(guard), expires),
+        use texts::ProfileBanSource;
+        let (guard, status_expiry, source) = match decision {
+            Decision::Review(signal, context) => {
+                return Ok(self
+                    .request_profile_review(intent, gate, signal, context, &identity)
+                    .await?);
+            }
+            Decision::StatusBan { rule, guard, expires } => (Some(guard), expires, ProfileBanSource::Status(rule)),
             Decision::Denylist { sample: Some(sample) } | Decision::Ban { sample: Some(sample) } => {
                 let guard = self.db.teaching_guard.clone().read_owned().await;
                 if !teaching::still_active(&self.db, &self.settings, group, sample).await {
                     return Ok(false);
                 }
-                (Some(guard), None)
+                // Resolve the public material number under the same guard as the match.
+                // A missing display number must never affect enforcement or expose the private row ID.
+                let material = self.db.teaching_material_id(sample).await.ok().flatten();
+                let source = ProfileBanSource::Shared {
+                    material,
+                    rotated: !denied,
+                };
+                (Some(guard), None, source)
             }
-            _ => (None, None),
+            Decision::Denylist { sample: None } => (None, None, ProfileBanSource::Configured),
+            Decision::Ban { sample: None } => (None, None, ProfileBanSource::Offer),
+            Decision::Verify | Decision::Changed => return Ok(false),
         };
         {
             let state = self.raid_chat(group);
@@ -763,7 +829,7 @@ impl Verifier {
                 if let Some(gate) = gate {
                     self.delete_prompt(gate).await;
                 }
-                self.profile_notice(group, &identity, false, denied).await;
+                self.profile_notice(group, &identity, false, source).await;
                 // Membership can prove a ban exists but cannot identify who issued it.
                 if self.bot.get_chat_member(group, id).await.is_ok_and(|m| {
                     m.user.id == id && m.user.raw["is_bot"] == false && m.status == "kicked" && m.until_date == Some(0)
@@ -777,7 +843,8 @@ impl Verifier {
         if let Some(gate) = gate {
             self.delete_prompt(gate).await;
         }
-        self.confirm_profile_ban(intent, user, denied, &identity).await?;
+        self.confirm_profile_ban(intent, user, reason, &identity, source)
+            .await?;
         Ok(true)
     }
 
@@ -830,6 +897,7 @@ impl Verifier {
         };
         if claim == ReviewClaim::Started {
             let kind = match (&signal, &context) {
+                (texts::ProfileSignal::Name(reason), _) => name_tag(*reason).to_owned(),
                 (texts::ProfileSignal::Status { rule, .. }, _) => format!("status:{rule}"),
                 (
                     texts::ProfileSignal::Sample {
@@ -950,11 +1018,13 @@ impl Verifier {
             status_rule,
             sample,
             reference,
+            name_tag: expected_name_tag,
         }) = review_binding(&session)
         else {
             return Ok(texts::SESSION_GONE);
         };
-        if (sample.is_none()
+        if (expected_name_tag.is_none()
+            && sample.is_none()
             && status_rule.is_none()
             && !(self.settings.llm_bio_enabled_for(chat) && self.settings.llm_ban_enabled_for(chat)))
             || !self.settings.chat_allowed(chat)
@@ -1012,6 +1082,26 @@ impl Verifier {
             || session.expires_at <= self.clock.unix_seconds()
         {
             return Ok(texts::SESSION_GONE);
+        }
+        // Never let a stale name card authorize a ban after a rename,
+        // a peer's release, or a change to the group's learning mode.
+        if !approve && let Some(reason) = expected_name_tag {
+            let name = user_name(&live.user);
+            if !self.name_review_enabled(chat)
+                || name != session.user_name
+                || !self.bot.get_chat_member(chat, self.bot.id).await.is_ok_and(|me| {
+                    me.user.id == self.bot.id && me.status == "administrator" && me.can_restrict_members
+                })
+                || self
+                    .db
+                    .join_name_match(chat, user, joined, self.clock.unix_seconds(), &name)
+                    .await?
+                    .map(name_tag)
+                    != Some(reason)
+                || session.expires_at <= self.clock.unix_seconds()
+            {
+                return Ok(texts::SESSION_GONE);
+            }
         }
         let guard = if let Some(profile) = bound_profile {
             let guard = self.db.teaching_guard.clone().read_owned().await;
@@ -1172,13 +1262,19 @@ impl Verifier {
         Ok(())
     }
 
-    async fn profile_notice(&self, group: i64, identity: &texts::CardIdentity, confirmed: bool, denied: bool) {
+    async fn profile_notice(
+        &self,
+        group: i64,
+        identity: &texts::CardIdentity,
+        confirmed: bool,
+        source: texts::ProfileBanSource,
+    ) {
         if let Some(admin) = self
             .settings
             .admin_chat_id
             .filter(|&admin| admin != 0 && admin != group)
         {
-            let text = texts::profile_decision_notice(identity, confirmed, denied);
+            let text = texts::profile_decision_notice(identity, confirmed, source);
             safe(
                 self.bot.send_message(admin, &text, Default::default()),
                 "profile ban notice",
@@ -1208,8 +1304,9 @@ impl Verifier {
         &self,
         intent: NewSession<'_>,
         user: &User,
-        denied: bool,
+        reason: &str,
         identity: &texts::CardIdentity,
+        source: texts::ProfileBanSource,
     ) -> Result<(), DbError> {
         self.db
             .record_ban(
@@ -1221,9 +1318,8 @@ impl Verifier {
                 None,
             )
             .await?;
-        self.finish_profile_intent(intent.sid, "failed", if denied { DENIED } else { "profile_ban" })
-            .await?;
-        self.profile_notice(intent.chat_id, identity, true, denied).await;
+        self.finish_profile_intent(intent.sid, "failed", reason).await?;
+        self.profile_notice(intent.chat_id, identity, true, source).await;
         self.purge_profile_posts(intent.chat_id, user.id, intent.now).await
     }
 

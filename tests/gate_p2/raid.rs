@@ -758,6 +758,48 @@ async fn raid_commands_use_the_current_group_or_the_admin_chats_explicit_target(
 }
 
 #[tokio::test]
+async fn raid_menu_aliases_require_a_fresh_authorized_command_and_an_explicit_review_target() {
+    let admin_chat = ADMIN_CHAT.to_string();
+    let fx = fixture(&[("ADMIN_CHAT_ID", &admin_chat), ("MODERATION_MODE", "off")]).await;
+    let dispatcher = fx.dispatcher();
+    dispatch_command(&dispatcher, &fx, SECOND_CHAT, 31, "/raid_on").await;
+    dispatch_command(&dispatcher, &fx, CHAT_ID, 32, "/raid_on@another_bot").await;
+    dispatcher
+        .dispatch(Update::from_raw(json!({"update_id":33,"edited_message":{
+            "chat":group(CHAT_ID).raw, "from":user(GATE_MODERATOR_ID).raw, "date":fx.clock.unix_seconds(),
+            "message_id":33, "text":"/raid_on"
+        }})))
+        .await;
+    fx.fake.push_result("getChatMember", Ok(gate_moderator()));
+    dispatch_command(&dispatcher, &fx, ADMIN_CHAT, 34, "/raid_on").await;
+    assert!(reply(&fx, ADMIN_CHAT, 34).unwrap().contains("群組 ID"));
+    assert!(fx.verifier.active_raids().await.unwrap().is_empty());
+
+    fx.fake.push_result("getChatMember", Ok(gate_moderator()));
+    dispatch_command(&dispatcher, &fx, CHAT_ID, 35, "/raid_on@GATEBOT").await;
+    dispatch_command(&dispatcher, &fx, CHAT_ID, 36, "/raid_status").await;
+    assert!(reply(&fx, CHAT_ID, 36).unwrap().contains("突襲模式開啟中（手動）"));
+    configure_admin_target(&fx, SECOND_CHAT);
+    dispatch_command(
+        &dispatcher,
+        &fx,
+        ADMIN_CHAT,
+        37,
+        &format!("/raid_on@gatebot {SECOND_CHAT}"),
+    )
+    .await;
+    fx.fake.push_result("getChatMember", Ok(gate_moderator()));
+    dispatch_command(&dispatcher, &fx, ADMIN_CHAT, 38, "/raid_off").await;
+    assert_eq!(fx.verifier.active_raids().await.unwrap().len(), 2);
+
+    configure_admin_target(&fx, SECOND_CHAT);
+    dispatch_command(&dispatcher, &fx, ADMIN_CHAT, 39, &format!("/raid_off {SECOND_CHAT}")).await;
+    assert_eq!(fx.verifier.active_raids().await.unwrap()[0].chat_id, CHAT_ID);
+    dispatch_command(&dispatcher, &fx, CHAT_ID, 40, "/raid_off").await;
+    assert!(fx.verifier.active_raids().await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn active_raid_and_notice_survive_restart_and_end_card_reports_counters() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("gate.db");

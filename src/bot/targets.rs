@@ -6,6 +6,15 @@ use crate::tg::types::{Message, User};
 
 use super::texts;
 
+pub(crate) const TEACHING_ALIASES: [&str; 6] = [
+    "teachall_list",
+    "teachall_remove",
+    "teachall_help",
+    "teachstatus_list",
+    "teachstatus_remove",
+    "teachstatus_emoji",
+];
+
 pub(super) fn full_name(user: &User) -> String {
     if let Some(last_name) = user.last_name.as_deref().filter(|name| !name.is_empty()) {
         format!("{} {last_name}", user.first_name)

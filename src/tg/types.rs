@@ -316,6 +316,7 @@ pub enum BotCommandScope {
     Default,
     AllPrivateChats,
     AllGroupChats,
+    AllChatAdministrators,
     Chat { chat_id: i64 },
 }
 

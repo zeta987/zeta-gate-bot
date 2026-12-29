@@ -32,6 +32,68 @@ fn review(h: &mut Harness, text: &str) -> Value {
     message
 }
 
+async fn teaching_command(h: &mut Harness, text: &str, owners: &[i64]) -> Value {
+    h.api
+        .chats
+        .lock()
+        .unwrap()
+        .insert(REVIEW, json!({"id":REVIEW,"type":"supergroup"}));
+    for &owner in owners {
+        h.api
+            .transport
+            .push_result("getChatAdministrators", Ok(json!([member(owner, "creator")])));
+    }
+    let command = review(h, text);
+    let index = h.calls("sendMessage").len();
+    h.update("message", command).await;
+    h.calls("sendMessage")[index].clone()
+}
+
+#[tokio::test]
+async fn teaching_menu_aliases_keep_owner_checks_and_search_arguments() {
+    let mut h = configured().await;
+    for (kind, text) in [
+        ("message", "/teachall_remove@another_bot 2"),
+        ("edited_message", "/teachall_remove 2"),
+        ("message", "/teachall_unknown 2"),
+    ] {
+        let command = review(&mut h, text);
+        h.update(kind, command).await;
+    }
+    assert!(h.api.transport.calls().is_empty());
+    let saved = teaching_command(&mut h, "/teachall sample phrase", &[ADMIN, ADMIN]).await;
+    assert!(saved["text"].as_str().unwrap().contains("#2"));
+    let denied = teaching_command(&mut h, "/teachall_list", &[VETERAN]).await;
+    assert!(denied["text"].as_str().unwrap().contains("現任群主"));
+    let listed = teaching_command(&mut h, "/teachall_list@GATE_BOT 1 sample phrase", &[ADMIN]).await;
+    assert!(listed["text"].as_str().unwrap().contains("#2"));
+    assert!(listed["reply_parameters"].is_null());
+    let help = teaching_command(&mut h, "/teachall_help", &[ADMIN]).await;
+    let missing = teaching_command(&mut h, "/teachall_remove", &[ADMIN]).await;
+    assert_eq!(missing["text"], help["text"]);
+    let removed = teaching_command(&mut h, "/teachall_remove 2", &[ADMIN, ADMIN]).await;
+    assert!(removed["text"].as_str().unwrap().contains("已撤回"));
+}
+
+#[tokio::test]
+async fn status_menu_aliases_keep_missing_ids_out_of_profile_lookup_and_changes() {
+    let mut h = configured().await;
+    for command in ["/teachstatus_emoji", "/teachstatus_remove"] {
+        let help = teaching_command(&mut h, command, &[ADMIN]).await;
+        assert!(help["text"].as_str().unwrap().contains("/teachstatus emoji"));
+    }
+    assert!(h.calls("getCustomEmojiStickers").is_empty());
+    assert_eq!(h.ids("getChat", "chat_id"), [REVIEW, REVIEW]);
+    let saved = teaching_command(&mut h, "/teachstatus_emoji 123456", &[ADMIN, ADMIN]).await;
+    assert!(saved["text"].as_str().unwrap().contains("#1"));
+    let listed = teaching_command(&mut h, "/teachstatus_list 1", &[ADMIN, ADMIN]).await;
+    assert!(listed["text"].as_str().unwrap().contains("#1"));
+    let removed = teaching_command(&mut h, "/teachstatus_remove 1", &[ADMIN, ADMIN]).await;
+    assert!(removed["text"].as_str().unwrap().contains("已移除"));
+    let empty = teaching_command(&mut h, "/teachstatus_list", &[ADMIN]).await;
+    assert!(empty["text"].as_str().unwrap().contains("目前沒有"));
+}
+
 #[tokio::test(start_paused = true)]
 async fn dedicated_review_group_gets_one_rich_reply_in_topic_and_deletes_it_after_a_minute() {
     let mut h = configured().await;

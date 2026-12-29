@@ -48,6 +48,17 @@ impl FakeTelegram {
 }
 
 impl TelegramApi for FakeTelegram {
+    fn upload_sweep_html(
+        &self,
+        chat: i64,
+        html: String,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, TgError>> + Send + '_>> {
+        self.call_raw(
+            "sendDocument",
+            json!({"chat_id": chat, "document": "sweep.html", "size": html.len()}),
+        )
+    }
+
     fn download_file<'a>(&'a self, _path: &'a str) -> Pin<Box<dyn Future<Output = Option<Vec<u8>>> + Send + 'a>> {
         Box::pin(async move {
             self.state
@@ -84,7 +95,9 @@ impl TelegramApi for FakeTelegram {
 
 fn default_result(method: &str, body: &Value) -> Value {
     match method {
-        "sendMessage" | "sendRichMessage" => json!({"message_id": 1, "chat": {"id": body["chat_id"]}}),
+        "sendMessage" | "sendRichMessage" | "sendDocument" => {
+            json!({"message_id": 1, "chat": {"id": body["chat_id"]}})
+        }
         "editMessageText" | "editMessageReplyMarkup" => {
             json!({"message_id": body["message_id"], "chat": {"id": body["chat_id"]}})
         }
@@ -103,6 +116,51 @@ mod tests {
 
     use super::*;
     use crate::tg::Bot;
+
+    #[tokio::test]
+    async fn sweep_uploads_are_bounded_and_record_only_metadata() {
+        let api = Arc::new(FakeTelegram::default());
+        let bot = Bot::new(api.clone(), 1, "test");
+        let limit = 10 * 1024 * 1024;
+        let oversized = "x".repeat(limit - 2) + "群";
+        assert!(bot.send_sweep_html(-10, oversized).await.is_err());
+        assert!(api.calls().is_empty());
+        bot.send_sweep_html(-10, "x".repeat(limit)).await.unwrap();
+        assert_eq!(
+            api.calls(),
+            [(
+                "sendDocument".to_owned(),
+                json!({"chat_id":-10,"document":"sweep.html","size":limit})
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn sweep_uploads_reject_ambiguous_delivery_without_another_attempt() {
+        let api = Arc::new(FakeTelegram::default());
+        let bot = Bot::new(api.clone(), 1, "test");
+        for result in [
+            Ok(json!({"chat":{"id":-11}})),
+            Ok(json!({})),
+            Err(TgError::new(0, "timeout")),
+        ] {
+            api.push_result("sendDocument", result);
+            assert!(bot.send_sweep_html(-10, "example".to_owned()).await.is_err());
+        }
+        assert_eq!(api.calls().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn json_only_transport_refuses_sweep_uploads() {
+        struct JsonOnly;
+        impl TelegramApi for JsonOnly {
+            fn call_raw<'a>(&'a self, _: &'a str, _: Value) -> Pin<Box<dyn Future<Output = CallResult> + Send + 'a>> {
+                panic!("unexpected JSON request")
+            }
+        }
+        let bot = Bot::new(Arc::new(JsonOnly), 1, "test");
+        assert!(bot.send_sweep_html(-10, "example".to_owned()).await.is_err());
+    }
 
     #[tokio::test]
     async fn rich_cards_use_rich_payloads_and_keyboard_only_edits_keep_the_body() {

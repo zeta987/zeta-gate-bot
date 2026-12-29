@@ -623,19 +623,26 @@ async fn manual_zero_is_reused_and_duplicates_count_once_per_command() {
     assert_saved(h, &dir, &[("blacklist", None), ("teach", Some(0.0))]).await;
 }
 
-#[tokio::test]
-async fn combined_list_paginates_by_material_without_revealing_the_selected_text() {
+#[tokio::test(start_paused = true)]
+async fn combined_list_sends_every_material_by_default_and_honours_explicit_pages() {
     let (mut h, judge, _dir) = setup("gemini", POOL).await;
     for i in 1..=9 {
         let actor = if i <= 5 { OWNER } else { NEXT };
         let response = submit(&mut h, actor, &format!("/teachall fixture-{i}"), &[actor, actor]).await;
         assert!(response.contains("合併編號"), "{response}");
     }
-    let first = submit(&mut h, 53, "/teachall list", &[53]).await;
-    assert!(first.contains("9 筆") && first.contains("/teachall list 2"), "{first}");
+    let before = h.calls("sendMessage").len();
+    let first = submit(&mut h, 53, "/teachall list", &[53, 53]).await;
+    assert!(first.contains("9 筆") && !first.contains("下一頁"), "{first}");
     assert_eq!(first.matches("自動來源 0").count(), 8);
     assert!(!first.contains("fixture-") && !first.contains("#2　"));
+    let sent = h.calls("sendMessage");
+    assert_eq!(sent.len(), before + 2);
+    let explicit = submit(&mut h, 53, "/teachall list 1", &[53]).await;
+    assert!(explicit.contains("/teachall list 2"), "{explicit}");
+    assert_eq!(h.calls("sendMessage").len(), before + 3);
     let last = submit(&mut h, 53, "/teachall list 2", &[53]).await;
+    assert_eq!(sent[before + 1]["text"], last);
     assert_eq!(last.matches("自動來源 0").count(), 1);
     assert!(
         last.contains("#2　") && !last.contains("下一頁") && !last.contains("fixture-"),
@@ -645,10 +652,16 @@ async fn combined_list_paginates_by_material_without_revealing_the_selected_text
     assert!(outside.contains("共有 2 頁"), "{outside}");
     let search = submit(&mut h, 53, "/teachall list fixture-3", &[53]).await;
     assert!(search.contains("1 筆") && search.contains("#6　") && !search.contains("fixture-"));
+    let before = h.calls("sendMessage").len();
+    submit(&mut h, 54, "/teachall list", &[54, NEXT]).await;
+    let sent = h.calls("sendMessage");
+    assert_eq!(sent.len(), before + 2);
+    let denied = sent.last().unwrap()["text"].as_str().unwrap();
+    assert!(denied.contains("現任群主") && !denied.contains("material_"));
     assert_eq!(judge.calls.lock().unwrap().len(), 9);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn offline_search_filters_before_paging_and_never_echoes_material_or_keywords() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("fixture.db");
@@ -665,11 +678,18 @@ async fn offline_search_filters_before_paging_and_never_echoes_material_or_keywo
     }
     let denied = submit(&mut h, 54, "/teachall list 藍色", &[OWNER]).await;
     assert!(denied.contains("現任群主") && !denied.contains("material_"));
-    let first = submit(&mut h, 53, "/teachall list lue Lak", &[53]).await;
+    let before = h.calls("sendMessage").len();
+    let first = submit(&mut h, 53, "/teachall list lue Lak", &[53, 53]).await;
     assert!(first.contains("9 筆") && first.contains("1/2"), "{first}");
-    assert!(first.contains("/teachall list 2 關鍵字"));
+    assert!(!first.contains("下一頁"));
     assert_eq!(first.matches("私訊查看").count(), 8);
     assert!(!first.contains("material_20") && !first.contains("material_2\""));
+    let sent = h.calls("sendMessage");
+    assert_eq!(sent.len(), before + 2);
+    let second = sent[before + 1]["text"].as_str().unwrap();
+    assert!(second.contains("2/2") && second.contains("material_2\""));
+    assert_eq!(second.matches("私訊查看").count(), 1);
+    assert!(sent[before..].iter().all(|body| body["reply_parameters"].is_null()));
     for query in ["2 lue Lak", "色花", "stone-path", "1 74129"] {
         let result = submit(&mut h, 53, &format!("/teachall list {query}"), &[53]).await;
         assert_eq!(result.matches("私訊查看").count(), 1, "{result}");
@@ -990,7 +1010,7 @@ async fn status_previews_fetch_one_page_and_match_reordered_stickers_by_id() {
             preview_sticker("123459", "⭐")
         ])),
     );
-    let first = submit(&mut h, OWNER, "/teachstatus list", &[OWNER, OWNER]).await;
+    let first = submit(&mut h, OWNER, "/teachstatus list 1", &[OWNER, OWNER]).await;
     assert!(
         first.contains("第 1/2 頁") && first.contains("/teachstatus list 2"),
         "{first}"
@@ -1031,6 +1051,13 @@ async fn status_previews_fetch_one_page_and_match_reordered_stickers_by_id() {
     assert_eq!(calls.len(), before + 2);
     assert_eq!(calls[before + 1]["custom_emoji_ids"], json!(["123451"]));
     assert_eq!(h.ids("getChatAdministrators", "chat_id"), [HQ; 23]);
+    let before = h.calls("sendMessage").len();
+    let first = submit(&mut h, OWNER, "/teachstatus list", &[OWNER; 4]).await;
+    let sent = h.calls("sendMessage");
+    assert_eq!(sent.len(), before + 2);
+    assert!(first.contains("第 1/2 頁") && !first.contains("下一頁"));
+    let second = sent[before + 1]["text"].as_str().unwrap();
+    assert!(second.contains("第 2/2 頁") && second.contains("#1 · 群主指定"));
     assert!(h.calls("getStickerSet").is_empty());
     assert!(judge.calls.lock().unwrap().is_empty());
 }

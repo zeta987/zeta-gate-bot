@@ -12,9 +12,13 @@ pub(crate) fn is_command(text: &str) -> bool {
     let Some(token) = text.split_whitespace().next() else {
         return false;
     };
-    let name = token.split_once('@').map_or(token, |(name, _)| name);
-    ["/black", "/blacklist", "/teach", "/teachall", "/teachstatus"]
+    let Some(command) = token.strip_prefix('/') else {
+        return false;
+    };
+    let name = command.split_once('@').map_or(command, |(name, _)| name);
+    ["black", "blacklist", "teach", "teachall", "teachstatus"]
         .iter()
+        .chain(crate::bot::targets::TEACHING_ALIASES.iter())
         .any(|cmd| name.eq_ignore_ascii_case(cmd))
 }
 
@@ -152,6 +156,15 @@ mod tests {
             "message_id": 3, "date": 50, "text": text,
             "from": {"id": 42, "is_bot": false}, "chat": {"id": CHAT, "type": "supergroup"}
         }))
+    }
+
+    #[test]
+    fn teaching_menu_aliases_stay_local_even_when_addressed_to_another_bot() {
+        for name in crate::bot::targets::TEACHING_ALIASES {
+            assert!(is_command(&format!("/{}@other_bot example", name.to_ascii_uppercase())));
+        }
+        assert!(!is_command("/teachall_listed example"));
+        assert!(!is_command("/raid_status"));
     }
 
     #[test]

@@ -253,29 +253,26 @@ impl Dispatcher {
         repeated: &HashSet<i64>,
         incomplete: &mut usize,
     ) -> Result<Vec<SweepCandidate>, HandlerError> {
-        let mut candidates = Vec::new();
-        for row in rows {
+        let inspect = async |row: Option<&SweepRosterRow>| -> Result<_, HandlerError> {
+            let Some(row) = row.filter(|row| row.user_id != actor) else {
+                return Ok((None, false));
+            };
             let user = row.user_id;
-            if user == actor {
-                continue;
-            }
             // Use the single-attempt getChatMember path so an HTTP retry delay
             // cannot turn a flood limit into a per-member timeout.
             let lookup = timeout(SWEEP_LOOKUP_TIMEOUT, self.bot.probe_kick_member(chat, user)).await;
             let Some((member, _)) = sweep_lookup(lookup)? else {
-                *incomplete += 1;
-                continue;
+                return Ok((None, true));
             };
             if !ordinary_probe_member(&member, user) {
-                continue;
+                return Ok((None, false));
             }
-            let (profile, photos) = tokio::join!(
-                timeout(SWEEP_LOOKUP_TIMEOUT, self.bot.profile_chat(user)),
-                timeout(SWEEP_LOOKUP_TIMEOUT, self.bot.profile_photos(user)),
-            );
-            let profile = sweep_lookup(profile)?.filter(|profile| profile.id == user && profile.kind == "private");
-            let photos = sweep_lookup(photos)?;
-            *incomplete += usize::from(profile.is_none() || photos.is_none());
+            let (profile, photos) = tokio::try_join!(
+                async { sweep_lookup(timeout(SWEEP_LOOKUP_TIMEOUT, self.bot.profile_chat(user)).await) },
+                async { sweep_lookup(timeout(SWEEP_LOOKUP_TIMEOUT, self.bot.profile_photos(user)).await) },
+            )?;
+            let profile = profile.filter(|profile| profile.id == user && profile.kind == "private");
+            let partial = profile.is_none() || photos.is_none();
             let facts =
                 learner_features::sweep_profile(&self.db, chat, &member.user, now, profile.as_ref(), photos.as_ref())
                     .await;
@@ -287,17 +284,31 @@ impl Dispatcher {
             signals.repeat_rejection = repeated.contains(&user);
             signals.apply_identity(&Identity::from(&member.user));
             signals.apply_profile(&facts, avatar_match);
-            if let Some(score) = signals.score() {
-                candidates.push(SweepCandidate {
-                    user_id: user,
-                    name: super::targets::full_name(&member.user),
-                    username: None,
-                    joined_at: row.joined_at,
-                    generation: row.generation,
-                    score: score.score,
-                    reasons: score.flags,
-                    nomination: None,
-                });
+            let candidate = signals.score().map(|score| SweepCandidate {
+                user_id: user,
+                name: super::targets::full_name(&member.user),
+                username: None,
+                joined_at: row.joined_at,
+                generation: row.generation,
+                score: score.score,
+                reasons: score.flags,
+                nomination: None,
+            });
+            Ok((candidate, partial))
+        };
+        let mut candidates = Vec::new();
+        for group in rows.chunks(3) {
+            // Start in roster order. A flood limit cancels pending lookups in
+            // this group and prevents starting further members on this page.
+            let (first, second, third) = tokio::try_join!(
+                biased;
+                inspect(group.first()),
+                inspect(group.get(1)),
+                inspect(group.get(2)),
+            )?;
+            for (candidate, partial) in [first, second, third] {
+                *incomplete += usize::from(partial);
+                candidates.extend(candidate);
             }
         }
         candidates.sort_unstable_by_key(|candidate| (std::cmp::Reverse(candidate.score), candidate.user_id));
@@ -350,8 +361,7 @@ impl Dispatcher {
         {
             return Err(TgError::new(0, "sweep card binding not confirmed").into());
         }
-        report.cards.push((batch.id, sent.message_id));
-        report.candidates += batch.entries.len();
+        report.add_card(&batch, sent.message_id);
         Ok(())
     }
 

@@ -6,6 +6,7 @@ mod profile;
 mod raid;
 
 pub(crate) use self::join_rules::JoinObservation;
+pub(crate) use self::profile::ProfileChecks;
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -582,19 +583,18 @@ impl Verifier {
                     )
                     .await;
                 match outcome {
-                    JoinRuleOutcome::Continue => {
-                        if observation.check_profile && raid.is_none() && matches!(restricted, Some(Ok(true))) {
+                    JoinRuleOutcome::Continue | JoinRuleOutcome::Holdout => {
+                        if let Some(mut checks) = observation.profile
+                            && raid.is_none()
+                            && matches!(restricted, Some(Ok(true)))
+                        {
+                            if matches!(outcome, JoinRuleOutcome::Holdout) {
+                                checks.name = false;
+                            }
                             self.attach_new_raid(&mut raid, chat.id, user.id).await?;
                             if raid.is_none()
                                 && self
-                                    .apply_profile_gate(
-                                        chat,
-                                        user,
-                                        observation.at,
-                                        observation.judge,
-                                        restore.as_deref(),
-                                        None,
-                                    )
+                                    .apply_profile_gate(chat, user, observation.at, checks, restore.as_deref(), None)
                                     .await?
                             {
                                 return Ok(DirectJoin::ProfileHandled);

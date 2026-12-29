@@ -359,20 +359,15 @@ async fn configure_bot(bot: &Bot, settings: &Settings) {
     }
     if let Some(chat_id) = settings.admin_chat_id.filter(|&id| id != 0) {
         let mut admin = if chat_id < 0 { group.to_vec() } else { private.to_vec() };
+        if chat_id < 0 {
+            admin.extend(texts::commands::raid(true));
+        }
         let teaching = crate::teaching::Scope::configured(settings);
         if teaching.is_some() {
-            admin.extend([
-                BotCommand {
-                    command: "teachall",
-                    description: texts::COMMAND_TEACHALL,
-                },
-                BotCommand {
-                    command: "teachstatus",
-                    description: texts::COMMAND_TEACHSTATUS,
-                },
-            ]);
+            admin.extend(texts::commands::TEACHING);
         }
-        if settings.learner_on {
+        // Group learner commands pass through the managed-chat gate in dispatch.
+        if settings.learner_on && (chat_id > 0 || settings.chat_allowed(chat_id)) {
             admin.extend([
                 BotCommand {
                     command: "digest",
@@ -405,6 +400,18 @@ async fn configure_bot(bot: &Bot, settings: &Settings) {
                 tracing::warn!(chat_id, error = %error.code, "Telegram admin-chat command registration failed")
             }
         }
+    }
+    // Telegram selects one scope, so keep the ordinary group commands here too.
+    // The review chat's more specific menu includes its own cross-group variants.
+    let mut moderators = group.to_vec();
+    moderators.extend(texts::commands::raid(false));
+    match bot
+        .set_my_commands(&moderators, BotCommandScope::AllChatAdministrators)
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => tracing::warn!("Telegram declined group administrator command registration"),
+        Err(error) => tracing::warn!(error = %error.code, "Telegram group administrator command registration failed"),
     }
     for &chat_id in &settings.allowed_chat_ids {
         match bot.get_chat_member(chat_id, bot.id).await {
@@ -523,7 +530,7 @@ mod tests {
         .unwrap();
         configure_bot(&bot, &settings).await;
         let calls = api.calls();
-        assert_eq!(calls.len(), 9);
+        assert_eq!(calls.len(), 10);
         assert_eq!(calls[0].0, "setMyCommands");
         assert_eq!(calls[0].1["scope"]["type"], "all_group_chats");
         assert_eq!(calls[0].1["commands"][0]["command"], "kick");
@@ -536,8 +543,20 @@ mod tests {
                 json!({"supports_join_request_queries":true})
             )
         );
+        assert_eq!(calls[3].0, "setMyCommands");
+        assert_eq!(calls[3].1["scope"], json!({"type":"all_chat_administrators"}));
+        let names: Vec<_> = calls[3].1["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|command| command["command"].as_str().unwrap())
+            .collect();
         assert_eq!(
-            calls[3],
+            names,
+            ["kick", "unban", "help", "raid", "raid_status", "raid_on", "raid_off"]
+        );
+        assert_eq!(
+            calls[4],
             ("getChatMember".to_owned(), json!({"chat_id":-100123,"user_id":5}))
         );
     }
@@ -618,13 +637,35 @@ mod tests {
                 .into_iter()
                 .filter_map(|(method, body)| (method == "setMyCommands").then_some(body))
                 .collect();
-            assert_eq!(menus.len(), 3);
+            assert_eq!(menus.len(), 4);
             let review = json!({"type":"chat","chat_id":-100789});
             assert_eq!(menus.iter().filter(|body| body["scope"] == review).count(), 1);
             for body in menus {
                 let commands = body["commands"].as_array().unwrap();
-                for key in ["teachall", "teachstatus", "blacklist", "teach", "black"] {
-                    let expected = enabled && body["scope"] == review && matches!(key, "teachall" | "teachstatus");
+                for command in commands {
+                    let name = command["command"].as_str().unwrap();
+                    assert!((1..=32).contains(&name.len()));
+                    assert!(
+                        name.bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                    );
+                    assert!((1..=256).contains(&command["description"].as_str().unwrap().chars().count()));
+                }
+                for key in [
+                    "teachall",
+                    "teachall_list",
+                    "teachall_remove",
+                    "teachall_help",
+                    "teachstatus",
+                    "teachstatus_list",
+                    "teachstatus_remove",
+                    "teachstatus_emoji",
+                    "blacklist",
+                    "teach",
+                    "black",
+                ] {
+                    let expected =
+                        enabled && body["scope"] == review && !matches!(key, "blacklist" | "teach" | "black");
                     let count = commands.iter().filter(|item| item["command"] == key).count();
                     assert_eq!(count, usize::from(expected), "{key} with pools {pools:?}");
                 }
@@ -678,8 +719,52 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            ["kick", "unban", "help", "digest", "learned", "sweep", "sweepstatus"]
+            [
+                "kick",
+                "unban",
+                "help",
+                "raid",
+                "raid_status",
+                "raid_on",
+                "raid_off",
+                "digest",
+                "learned",
+                "sweep",
+                "sweepstatus"
+            ]
         );
+    }
+
+    #[tokio::test]
+    async fn learner_menu_respects_the_group_allowlist_but_does_not_require_a_listed_dm() {
+        for (chat_id, expected) in [("-100789", false), ("-100123", true), ("123", true)] {
+            let api = Arc::new(FakeTelegram::default());
+            let bot = Bot::new(api.clone(), 5, "ExampleBot");
+            let settings = Settings::from_pairs([
+                ("BOT_TOKEN", "example"),
+                ("CAP_ADMIN_KEY", "example"),
+                ("PUBLIC_BASE_URL", "https://example.test"),
+                ("ADMIN_CHAT_ID", chat_id),
+                ("ALLOWED_CHAT_IDS", "-100123"),
+                ("LEARNER_MODE", "on"),
+            ])
+            .unwrap();
+            configure_bot(&bot, &settings).await;
+            let (_, menu) = api
+                .calls()
+                .into_iter()
+                .find(|(method, body)| method == "setMyCommands" && body["scope"]["type"] == "chat")
+                .unwrap();
+            let commands = menu["commands"].as_array().unwrap();
+            for key in ["digest", "learned"] {
+                assert_eq!(
+                    commands.iter().any(|item| item["command"] == key),
+                    expected,
+                    "{key} in {chat_id}"
+                );
+            }
+            assert!(commands.iter().any(|item| item["command"] == "sweep"));
+        }
     }
 
     #[tokio::test]
@@ -700,7 +785,7 @@ mod tests {
         .unwrap();
         configure_bot(&bot, &settings).await;
         let calls = api.calls();
-        assert_eq!(calls.len(), 9);
+        assert_eq!(calls.len(), 10);
         assert_eq!(calls[3].0, "setMyCommands");
         let scoped = &calls[3].1;
         assert_eq!(scoped["scope"], json!({"type":"chat","chat_id":123}));
@@ -741,6 +826,7 @@ mod tests {
                 "setMyCommands",
                 "setMyCommands",
                 "setMySettings",
+                "setMyCommands",
                 "setMyCommands",
                 "getChatMember",
                 "setMyDescription",

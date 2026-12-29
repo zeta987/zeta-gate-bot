@@ -11,6 +11,8 @@ pub(crate) mod learner_features;
 mod members;
 mod migrate;
 pub mod moderation;
+pub(crate) mod name_history;
+pub(crate) mod name_pattern;
 mod passer_history;
 mod permissions;
 pub(crate) mod probe;

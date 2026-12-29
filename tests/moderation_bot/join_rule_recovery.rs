@@ -144,6 +144,11 @@ async fn join_rule_native_unban_ignores_the_member_and_unrelated_temporary_bans(
 async fn join_rule_notice_can_release_a_disabled_rules_ban_after_100_days() {
     let (_dir, fixture, conn) = fixture("enforce", "auto").await;
     let rule = seed_rule(&conn, "disabled", SENDER);
+    conn.execute(
+        "UPDATE join_rules SET traits='latin_words+shared_avatar',evidence_group='<unknown-source>' WHERE id=?",
+        [rule],
+    )
+    .unwrap();
     rule_ban(&fixture, &conn, rule, CHAT, SENDER, NOW, NOW).await;
     fixture.db.note_chat(CHAT, "Example <Group>", NOW).await.unwrap();
     conn.execute(
@@ -168,7 +173,12 @@ async fn join_rule_notice_can_release_a_disabled_rules_ban_after_100_days() {
         "群組 <a href=\"https://web.telegram.org/k/#{CHAT}\">Example &lt;Group&gt;</a> <code>{CHAT}</code>\n對象 {} <code>{SENDER}</code>",
         texts::mention(SENDER, "Alice & Bob")
     );
-    assert!(notice["text"].as_str().unwrap().contains(&identity));
+    let text = notice["text"].as_str().unwrap();
+    assert!(text.contains(&identity));
+    assert!(text.contains("驗證前同時符合：姓名由多個英文單字組成＋大頭貼與至少兩筆被踢紀錄相同"));
+    assert!(text.contains("規則學習來源：不詳"));
+    assert!(!text.contains("unknown-source"));
+    assert!(text.contains("/learned"));
 
     let provenance_counts = || {
         conn.query_row(

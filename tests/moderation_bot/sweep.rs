@@ -86,6 +86,7 @@ async fn sweep_requires_a_private_admin_chat_and_source_chat_moderation_rights()
             .all(|notice| { notice["chat_id"] == CARD_CHAT && notice["reply_markup"].is_null() })
     );
     assert!(fixture.calls("getUserProfilePhotos").is_empty());
+    assert!(fixture.calls("sendDocument").is_empty());
     assert!(fixture.calls("banChatMember").is_empty());
 }
 
@@ -365,6 +366,13 @@ async fn sweep_resumes_past_protected_pages_and_links_only_the_bound_review_card
     f.seed_confirmed().await;
     f.db.note_chat(CHAT, "Example Group", NOW).await.unwrap();
     f.api.chat_overrides.lock().unwrap().insert(REVIEW, group(REVIEW));
+    let mut member = user(136);
+    member["first_name"] = json!("<b>&Test");
+    f.api
+        .member_overrides
+        .lock()
+        .unwrap()
+        .insert((CHAT, 136), Ok(json!({"status":"member","user":member})));
     // The cursor excludes 100. Two full pages are protected, then two pages have hits.
     for id in 100..=137 {
         f.db.record_seen(CHAT, id, None, "Test", NOW).await.unwrap();
@@ -410,6 +418,16 @@ async fn sweep_resumes_past_protected_pages_and_links_only_the_bound_review_card
         .flat_map(|row| row.as_array().unwrap())
         .collect();
     assert_eq!(buttons.len(), 2);
+    let upload = wait_for_call(&f, "sendDocument", |_| true).await;
+    assert_eq!(upload["chat_id"], REVIEW);
+    assert_eq!(f.calls("sendDocument").len(), 1);
+    let html = upload["html"].as_str().unwrap();
+    assert!(html.contains(&format!("<title>成員巡查 · {CHAT}</title>")));
+    assert!(html.trim_end().ends_with("</html>"));
+    assert!(html.contains("<bdi>&lt;b&gt;&amp;Test</bdi><small>136</small>"));
+    assert!(!html.contains("<b>&Test") && !html.contains("fixture_deals_bot"));
+    let rows = html.split_once("<tbody>").unwrap().1.split_once("</tbody>").unwrap().0;
+    assert_eq!(rows.matches("<tr>").count(), 3);
     for (card, button, expected, members) in [
         (first, buttons[0], FIXTURE_SENT_ID_BASE + 2, &[125, 136][..]),
         (second, buttons[1], FIXTURE_SENT_ID_BASE + 3, &[137][..]),
@@ -426,6 +444,18 @@ async fn sweep_resumes_past_protected_pages_and_links_only_the_bound_review_card
         let all = Fixture::callback_data(card, ":all");
         let batch = all.split(':').nth(1).unwrap();
         assert_eq!(button["text"], format!("巡查卡 #{batch}"));
+        for (index, id) in members.iter().enumerate() {
+            let row = rows
+                .split("</tr>")
+                .find(|row| row.contains(&format!("<small>{id}</small>")))
+                .unwrap();
+            assert!(row.contains(&format!("#{batch} · 第 {} 位", index + 1)), "{row}");
+            assert!(
+                row.contains(&format!("href=\"https://t.me/c/1234567890/{expected}\"")),
+                "{row}"
+            );
+            assert!(row.contains("已確認的目的地"));
+        }
         f.dispatch("callback_query", callback(&all, ADMIN, REVIEW, expected))
             .await;
         assert_eq!(f.calls("editMessageText").last().unwrap()["message_id"], expected);
@@ -452,6 +482,138 @@ async fn one_candidate() -> Fixture {
     );
     f.api.chat_overrides.lock().unwrap().insert(CARD_CHAT, group(CARD_CHAT));
     f
+}
+
+#[tokio::test]
+async fn sweep_proposes_only_a_current_promotional_name_without_profile_evidence() {
+    let f = Fixture::open("enforce", true).await;
+    f.api.chat_overrides.lock().unwrap().insert(CARD_CHAT, group(CARD_CHAT));
+    for (id, name) in [
+        (101, "黑充渠道"),
+        (102, "Alice Smith"),
+        (103, "EXAMPLE"),
+        (104, "黑充一手"),
+    ] {
+        // The stored name must neither qualify an ordinary name nor hide a new hit.
+        let stored = if id == 101 { "Test" } else { "黑充渠道" };
+        f.db.record_seen(CHAT, id, None, stored, NOW).await.unwrap();
+        let mut member = user(id);
+        member["first_name"] = json!(name);
+        f.api
+            .member_overrides
+            .lock()
+            .unwrap()
+            .insert((CHAT, id), Ok(json!({"status":"member","user":member})));
+        f.api
+            .chat_overrides
+            .lock()
+            .unwrap()
+            .insert(id, json!({"id":id,"type":"private"}));
+    }
+    sweep_command(&f, ADMIN).await;
+    let summary = wait_for_summary(&f).await;
+    let body = summary["text"].as_str().unwrap();
+    assert!(
+        body.contains("候選人：1 人") && body.contains("資料未查完：0 人"),
+        "{body}"
+    );
+    let messages = f.calls("sendMessage");
+    let card = messages[0]["text"].as_str().unwrap();
+    assert!(
+        card.contains("黑充渠道（101） · 4 分 · 待審\n名稱含高風險宣傳詞組"),
+        "{card}"
+    );
+    assert!(f.calls("banChatMember").is_empty());
+    assert!(f.calls("restrictChatMember").is_empty());
+}
+
+#[tokio::test]
+async fn sweep_overlaps_three_members_and_keeps_results_in_score_order_across_groups() {
+    let f = one_candidate().await;
+    for id in 102..=106 {
+        f.db.record_seen(CHAT, id, None, "Test", NOW).await.unwrap();
+        if id != 106 {
+            f.api.chat_overrides.lock().unwrap().insert(
+                id,
+                json!({"id":id,"type":"private","bio":"https://t.me/fixture_deals_bot"}),
+            );
+        }
+    }
+    f.api
+        .member_overrides
+        .lock()
+        .unwrap()
+        .insert((CHAT, 104), Err(TgError::new(503, "fixture unavailable")));
+    let (entered, started) = tokio::sync::oneshot::channel();
+    let (release, resume) = tokio::sync::oneshot::channel();
+    *f.api.pause_profile_photos.lock().unwrap() = Some((entered, resume));
+    sweep_command(&f, ADMIN).await;
+    tokio::time::timeout(Duration::from_secs(5), started)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // While 101 is blocked, both peers can fetch photos, but 104 must wait.
+    wait_for_call(&f, "getUserProfilePhotos", |call| call["user_id"] == 103).await;
+    assert_eq!(
+        f.calls("getUserProfilePhotos")
+            .iter()
+            .map(|call| call["user_id"].as_i64().unwrap())
+            .collect::<Vec<_>>(),
+        [102, 103]
+    );
+    assert!(!f.calls("getChatMember").iter().any(|call| call["user_id"] == 104));
+    release.send(()).unwrap();
+
+    let summary = wait_for_summary(&f).await;
+    let body = summary["text"].as_str().unwrap();
+    assert!(
+        body.contains("候選人：4 人") && body.contains("資料未查完：2 人"),
+        "{body}"
+    );
+    assert_eq!(f.calls("getUserProfilePhotos").len(), 5);
+    assert_sweep_links(
+        &f.calls("sendMessage")[0],
+        "Example Group",
+        &format!("https://web.telegram.org/k/#{CHAT}"),
+        &[(101, "Test"), (102, "Test"), (103, "Test"), (105, "Test")],
+    );
+}
+
+#[tokio::test]
+async fn sweep_profile_flood_limit_cancels_a_blocked_peer_and_preserves_the_page_cursor() {
+    let f = one_candidate().await;
+    for id in 102..=104 {
+        f.db.record_seen(CHAT, id, None, "Test", NOW).await.unwrap();
+    }
+    let (entered, started) = tokio::sync::oneshot::channel();
+    let (mut release, resume) = tokio::sync::oneshot::channel();
+    *f.api.pause_profile_photos.lock().unwrap() = Some((entered, resume));
+    // The first photo request is paused before it reaches the fake wire.
+    f.api
+        .wire
+        .push_result("getUserProfilePhotos", Err(TgError::new(429, "fixture flood limit")));
+    sweep_command(&f, ADMIN).await;
+    tokio::time::timeout(Duration::from_secs(5), started)
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(1), release.closed())
+        .await
+        .expect("the pending lookup should be dropped before its two-second deadline");
+    let report = wait_for_call(&f, "sendMessage", |call| {
+        call["text"].as_str().is_some_and(|text| text.contains("巡查中斷"))
+    })
+    .await;
+    assert_eq!(f.calls("getUserProfilePhotos")[0]["user_id"], 102);
+    assert!(
+        !f.calls("getChatMember")
+            .iter()
+            .any(|call| matches!(call["user_id"].as_i64(), Some(103 | 104)))
+    );
+    assert_eq!(f.calls("sendMessage").len(), 1);
+    assert!(report["text"].as_str().unwrap().ends_with(&format!("/sweep {CHAT} 0")));
+    assert!(f.calls("banChatMember").is_empty());
 }
 
 #[tokio::test]
@@ -555,6 +717,7 @@ async fn sweep_rechecks_a_transient_access_error_and_finishes_an_all_protected_r
     assert_eq!(f.calls("getChat").len(), 4);
     assert!(f.calls("getChatMember").iter().all(|call| call["user_id"] == ADMIN));
     assert!(f.calls("getUserProfilePhotos").is_empty());
+    assert!(f.calls("sendDocument").is_empty());
 }
 
 #[tokio::test]
@@ -584,6 +747,26 @@ async fn sweep_stops_at_a_rate_limit_instead_of_skipping_the_member() {
 }
 
 #[tokio::test]
+async fn sweep_withholds_html_if_the_review_group_goes_public_after_the_summary() {
+    let f = one_candidate().await;
+    f.api.chat_overrides.lock().unwrap().remove(&CARD_CHAT);
+    queue_admin_chat(&f, false); // Command
+    f.api
+        .wire
+        .push_result("getChat", Ok(json!({"id":101,"type":"private"})));
+    queue_admin_chat(&f, false); // Card
+    queue_admin_chat(&f, false); // Summary
+    queue_admin_chat(&f, true); // Attachment
+    sweep_command(&f, ADMIN).await;
+    wait_for_summary(&f).await;
+    wait_for_call(&f, "getChat", |call| {
+        call["chat_id"] == CARD_CHAT && f.calls("getChat").iter().filter(|c| c["chat_id"] == CARD_CHAT).count() >= 4
+    })
+    .await;
+    assert!(f.calls("sendDocument").is_empty());
+}
+
+#[tokio::test]
 async fn sweep_withholds_the_summary_if_the_review_group_goes_public_during_card_delivery() {
     let f = one_candidate().await;
     let (entered, started) = tokio::sync::oneshot::channel();
@@ -606,6 +789,7 @@ async fn sweep_withholds_the_summary_if_the_review_group_goes_public_during_card
     let messages = f.calls("sendMessage");
     assert_eq!(messages.len(), 1);
     assert!(Fixture::callback_data(&messages[0], ":all").starts_with("sw:"));
+    assert!(f.calls("sendDocument").is_empty());
 }
 
 #[tokio::test]

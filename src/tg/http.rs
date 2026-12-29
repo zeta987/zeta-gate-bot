@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime};
 use reqwest::{
     Client, RequestBuilder, StatusCode,
     header::{AGE, DATE, HeaderMap, RETRY_AFTER},
+    multipart::{Form, Part},
 };
 use serde_json::Value;
 
@@ -32,11 +33,12 @@ impl HttpTelegram {
         Self {
             client,
             // The shared client's redirect policy cannot be changed per request.
-            // Fail closed for both getFile and the file itself if this client is unavailable.
+            // Fail closed for all file operations if this client is unavailable.
             file_client: Client::builder()
                 .connect_timeout(Duration::from_secs(5))
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
                 .build()
                 .ok(),
             token: token.into(),
@@ -65,6 +67,10 @@ impl HttpTelegram {
 
     async fn send(&self, method: &str, body: &Value, capture_date: bool) -> Result<DatedTelegramResponse, TgError> {
         let response = self.request(method, body)?.send().await.map_err(transport_error)?;
+        self.decode(response, capture_date).await
+    }
+
+    async fn decode(&self, response: reqwest::Response, capture_date: bool) -> Result<DatedTelegramResponse, TgError> {
         let status = response.status();
         let server_date = if capture_date {
             official_response_date(response.url(), response.headers())
@@ -118,6 +124,41 @@ impl HttpTelegram {
 }
 
 impl TelegramApi for HttpTelegram {
+    fn upload_sweep_html(
+        &self,
+        chat: i64,
+        html: String,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, TgError>> + Send + '_>> {
+        Box::pin(async move {
+            if html.len() > super::MAX_SWEEP_HTML_BYTES {
+                return Err(TgError::new(0, "sweep report too large"));
+            }
+            let document = Part::bytes(html.into_bytes())
+                .file_name("sweep.html")
+                .mime_str("text/html")
+                .map_err(transport_error)?;
+            let form = Form::new().text("chat_id", chat.to_string()).part("document", document);
+            let response = self
+                .file_client
+                .as_ref()
+                .ok_or_else(|| TgError::new(0, "file uploads unavailable"))?
+                .post(format!("{}/bot{}/sendDocument", self.base_url, self.token))
+                .timeout(Duration::from_secs(60))
+                .multipart(form)
+                .send()
+                .await
+                .map_err(transport_error)?;
+            // A server error could echo report contents. Keep only structured error metadata.
+            self.decode(response, false)
+                .await
+                .map(|response| response.value)
+                .map_err(|error| TgError {
+                    description: "sweep upload failed".to_owned(),
+                    ..error
+                })
+        })
+    }
+
     fn download_file<'a>(&'a self, path: &'a str) -> Pin<Box<dyn Future<Output = Option<Vec<u8>>> + Send + 'a>> {
         Box::pin(async move {
             if !media::valid_file_path(path) {

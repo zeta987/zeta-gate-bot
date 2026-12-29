@@ -166,7 +166,11 @@ async fn active_identity_rule_bans_before_prompt_and_notifies_admins() {
         assert_eq!(
             sends[0]["text"],
             format!(
-                "🚫 入群規則 #{rule} 已封鎖成員\n群組 <a href=\"https://web.telegram.org/k/#{CHAT}\">Test</a> <code>{CHAT}</code>\n對象 {} <code>{ACCOUNT}</code>\n條件：{IDENTITY_LABEL}\n若為誤判，請按下方按鈕解除封鎖；解除後這條規則會立即暫停。",
+                "🚫 入群規則 #{rule} 已自動永久封鎖成員\n\
+                 群組 <a href=\"https://web.telegram.org/k/#{CHAT}\">Test</a> <code>{CHAT}</code>\n\
+                 對象 {} <code>{ACCOUNT}</code>\n驗證前同時符合：{IDENTITY_LABEL}\n規則學習來源：管理員移出\n\
+                 若審核群已開放學習指令，輸入 /learned 可查閱「入群規則 #{rule}」。\n\
+                 若為誤判，請按「誤判解封」。解封後會立即暫停這條規則。",
                 texts::mention(ACCOUNT, "Test")
             )
         );
@@ -523,20 +527,18 @@ async fn learned_lists_join_rules_after_features_and_digest_shows_join_diagnosti
     assert!(digest[join..].contains("、一般組 "));
     assert!(digest[join..].contains("、可信任不足 "));
 
+    let before = fixture.calls("sendMessage").len();
     fixture
         .dispatch("message", admin_command(302, CENTER_ADMIN, "/learned"))
         .await;
-    let first = fixture.card();
+    let sent = fixture.calls("sendMessage");
+    let [first, second, third] = &sent[before..] else {
+        panic!("expected all three rule pages");
+    };
     let text = first["text"].as_str().unwrap();
     assert!(text.contains("第 1／3 頁"));
     assert!(text.contains("特徵 #1"));
     assert!(!text.contains("入群規則 #"));
-    let list = fixture.last_sent_id();
-    let next = Fixture::callback_data(&first, "lw:p:1");
-    fixture
-        .dispatch("callback_query", callback(&next, CENTER_ADMIN, CARD_CHAT, list))
-        .await;
-    let second = fixture.calls("editMessageText").pop().unwrap();
     let text = second["text"].as_str().unwrap();
     assert!(text.contains("第 2／3 頁"));
     assert_eq!(text.matches("入群規則 #").count(), 5);
@@ -544,11 +546,6 @@ async fn learned_lists_join_rules_after_features_and_digest_shows_join_diagnosti
         "\n\n入群規則 #{id} {IDENTITY_LABEL}（影子模式）\n影子命中 1 個帳號"
     )));
     assert!(text.encode_utf16().count() <= 4096);
-    let next = Fixture::callback_data(&second, "lw:p:2");
-    fixture
-        .dispatch("callback_query", callback(&next, CENTER_ADMIN, CARD_CHAT, list))
-        .await;
-    let third = fixture.calls("editMessageText").pop().unwrap();
     let text = third["text"].as_str().unwrap();
     assert!(text.contains("第 3／3 頁"));
     assert!(text.contains("\n\n入群規則 #2 簡介含宣傳連結或帳號＋Premium（影子模式）\n影子命中 0 個帳號"));

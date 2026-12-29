@@ -53,7 +53,7 @@ fn digest_text(digest: &Digest, closed: bool) -> String {
     texts::utf16_prefix(&text, 4096).to_owned()
 }
 
-fn rule_markup(page: &RulePage) -> InlineKeyboardMarkup {
+fn rule_markup(page: &RulePage, navigation_enabled: bool) -> InlineKeyboardMarkup {
     let mut rows: Vec<_> = page
         .rules
         .iter()
@@ -80,10 +80,10 @@ fn rule_markup(page: &RulePage) -> InlineKeyboardMarkup {
         super::append_join_rule_buttons(&mut rows, rule);
     }
     let mut navigation = Vec::new();
-    if page.page > 0 {
+    if navigation_enabled && page.page > 0 {
         navigation.push(callback_button("上一頁", format!("lw:p:{}", page.page - 1)));
     }
-    if page.page + 1 < page.pages {
+    if navigation_enabled && page.page + 1 < page.pages {
         navigation.push(callback_button("下一頁", format!("lw:p:{}", page.page + 1)));
     }
     if !navigation.is_empty() {
@@ -136,18 +136,26 @@ impl Dispatcher {
                 None
             },
         };
-        let problem = if targets::is_anonymous_admin(message) {
-            Some(texts::LEARNER_ANONYMOUS)
-        } else if let Some(user) = message.from.as_ref().filter(|user| user.id > 0 && !user.is_bot)
-            && message.sender_chat.is_none()
-            && self.learner_admin(chat, user.id).await
-        {
-            None
-        } else {
-            Some(texts::ADMIN_ONLY_COMMAND)
+        if targets::is_anonymous_admin(message) {
+            self.bot
+                .send_plain_message(chat, texts::LEARNER_ANONYMOUS, reply.options())
+                .await?;
+            return Ok(());
+        }
+        let actor = message
+            .from
+            .as_ref()
+            .filter(|user| user.id > 0 && !user.is_bot && message.sender_chat.is_none());
+        let Some(actor) = actor else {
+            self.bot
+                .send_plain_message(chat, texts::ADMIN_ONLY_COMMAND, reply.options())
+                .await?;
+            return Ok(());
         };
-        if let Some(problem) = problem {
-            self.bot.send_plain_message(chat, problem, reply.options()).await?;
+        if !self.learner_admin(chat, actor.id).await {
+            self.bot
+                .send_plain_message(chat, texts::ADMIN_ONLY_COMMAND, reply.options())
+                .await?;
         } else if name == "digest" {
             if sender.try_send(Trigger::Manual(reply)).is_err() {
                 learner::busy(
@@ -169,22 +177,36 @@ impl Dispatcher {
                 .await;
             }
         } else {
-            let _edit = self.learner_edits.lock().await;
-            let page = self.db.learner_rule_page(0).await?;
-            let markup = rule_markup(&page);
-            let text = self.learner_list_text(&page).await;
-            let sent = self
-                .bot
-                .send_plain_message(
-                    chat,
-                    &text,
-                    SendMessageOptions {
-                        reply_markup: Some(&markup),
-                        ..reply.options()
-                    },
-                )
-                .await?;
-            if sent.message_id > 0 {
+            let pages = self.db.learner_rule_pages(None).await?;
+            let footer = self.learner_list_footer().await;
+            for page in pages {
+                if page.page > 0 {
+                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    if !self.learner_admin(chat, actor.id).await {
+                        self.bot
+                            .send_plain_message(chat, texts::ADMIN_ONLY_COMMAND, reply.options())
+                            .await?;
+                        break;
+                    }
+                }
+                let markup = rule_markup(&page, false);
+                let text = texts::learner_rule_list(&page) + &footer;
+                // A callback must wait for its own registration, never for the entire list.
+                let _edit = self.learner_edits.lock().await;
+                let sent = self
+                    .bot
+                    .send_plain_message(
+                        chat,
+                        &text,
+                        SendMessageOptions {
+                            reply_markup: Some(&markup),
+                            ..reply.options()
+                        },
+                    )
+                    .await?;
+                if sent.message_id <= 0 {
+                    break;
+                }
                 self.db.learner_record_list(chat, sent.message_id).await?;
             }
         }
@@ -407,15 +429,15 @@ impl Dispatcher {
             .edit_plain_message(
                 message.chat.id,
                 message.message_id,
-                &self.learner_list_text(&page).await,
-                &rule_markup(&page),
+                &(texts::learner_rule_list(&page) + &self.learner_list_footer().await),
+                &rule_markup(&page, true),
             )
             .await?;
         Ok(None)
     }
 
-    async fn learner_list_text(&self, page: &RulePage) -> String {
-        let mut text = texts::learner_rule_list(page);
+    async fn learner_list_footer(&self) -> String {
+        let mut text = String::new();
         match self.db.profile_signal_counts().await {
             Ok((confirmed, avatar)) => {
                 let _ = write!(

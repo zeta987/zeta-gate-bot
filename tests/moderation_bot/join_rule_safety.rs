@@ -632,6 +632,52 @@ async fn holdout_from_a_real_join_opens_a_review() {
 }
 
 #[tokio::test]
+async fn a_matching_holdout_keeps_its_verification_session_instead_of_opening_name_review() {
+    for premium in [false, true] {
+        let (_temp, mut fixture, conn) = setup().await;
+        let rule = seed_rule(&conn, "premium+promo_name", NOW - HOUR, NOW - 1);
+        fixture.api.chat_admins.lock().unwrap().insert((CHAT, BOT));
+        fixture.start_join_rule_learner();
+        let mut account = user(HOLDOUT);
+        account["is_premium"] = json!(premium);
+        account["first_name"] = json!("77X 黑充渠道 89");
+        fixture
+            .dispatch(
+                "chat_member",
+                json!({
+                    "chat":group(CHAT),"from":account,"date":NOW,
+                    "old_chat_member":{"status":"left","user":account},
+                    "new_chat_member":{"status":"member","user":account}
+                }),
+            )
+            .await;
+
+        assert!(fixture.calls("banChatMember").is_empty());
+        let session = fixture.db.active_session(CHAT, HOLDOUT).await.unwrap().unwrap();
+        if !premium {
+            // Sampling alone must not bypass ordinary name review when the rule did not match.
+            assert!(recorded_actions(&conn).is_empty());
+            assert_eq!(session.status, "review");
+            assert_eq!(session.reason.as_deref(), Some("profile_review"));
+            continue;
+        }
+        assert_eq!(session.status, "pending");
+        assert!(session.prompt_message_id.is_some());
+        let sid: String = conn
+            .query_row(
+                "SELECT holdout_sid FROM join_rule_hits WHERE rule_id=? AND chat_id=? AND user_id=? AND action='holdout'",
+                params![rule, CHAT, HOLDOUT],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(sid, session.sid);
+        pass(&fixture, &session).await;
+        assert_eq!(state(&conn, rule).0, "shadow");
+        assert!(holdout_notice(&fixture, rule, "24 小時"));
+    }
+}
+
+#[tokio::test]
 async fn an_identity_ban_records_shadow_hits_for_other_matching_rules() {
     let (_temp, mut fixture, conn) = setup().await;
     let enforcing = seed_rule(&conn, IDENTITY, NOW - HOUR, NOW - 1);

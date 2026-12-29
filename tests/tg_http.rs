@@ -20,6 +20,71 @@ fn telegram(server: &MockServer) -> HttpTelegram {
 }
 
 #[tokio::test]
+async fn uploads_html_as_one_multipart_document() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/bottest/sendDocument"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ok":true, "result":{"message_id":1,"chat":{"id":-10}}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let html = "<p>巡查 &amp; example</p>";
+    let result = telegram(&server).upload_sweep_html(-10, html.to_owned()).await.unwrap();
+    assert_eq!(result["chat"]["id"], -10);
+    let requests = server.received_requests().await.unwrap();
+    let request = &requests[0];
+    let boundary = request.headers["content-type"]
+        .to_str()
+        .unwrap()
+        .strip_prefix("multipart/form-data; boundary=")
+        .unwrap();
+    let body = std::str::from_utf8(&request.body).unwrap();
+    assert!(body.contains("name=\"chat_id\"\r\n\r\n-10\r\n"));
+    assert!(body.contains("name=\"document\"; filename=\"sweep.html\""));
+    assert!(body.to_ascii_lowercase().contains("content-type: text/html\r\n"));
+    assert!(body.contains(&format!("\r\n\r\n{html}\r\n--{boundary}--")));
+}
+
+#[tokio::test]
+async fn sweep_uploads_never_redirect_retry_or_echo_the_report() {
+    let redirect = ResponseTemplate::new(307).insert_header("Location", "/unexpected");
+    let limited = ResponseTemplate::new(429).set_body_json(json!({
+        "ok":false, "error_code":429, "description":"<p>example</p>", "parameters":{"retry_after":0}
+    }));
+    for (response, status) in [(limited, 429), (redirect, 307)] {
+        let server = MockServer::start().await;
+        Mock::given(path("/bottest/sendDocument"))
+            .respond_with(response)
+            .expect(1)
+            .mount(&server)
+            .await;
+        let http = telegram(&server);
+        let error = http
+            .upload_sweep_html(-10, "<p>example</p>".to_owned())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, status);
+        assert!(!error.to_string().contains("example"));
+        assert!(!error.to_string().contains("bottest"));
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn oversized_sweep_upload_never_reaches_the_server() {
+    let server = MockServer::start().await;
+    let http = telegram(&server);
+    let error = http
+        .upload_sweep_html(-10, "x".repeat(10 * 1024 * 1024 + 1))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, 0);
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn retries_a_rate_limited_read_and_maps_the_successful_result() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))

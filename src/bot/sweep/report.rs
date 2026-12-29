@@ -1,5 +1,11 @@
-use super::{CARD_INTERVAL, Dispatcher, HandlerResult, SendMessageOptions, texts};
-use crate::bot::card_identity::group_url;
+use std::fmt::Write as _;
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use sha2::{Digest, Sha256};
+
+use super::{CARD_INTERVAL, Dispatcher, HandlerResult, SendMessageOptions, card, texts};
+use crate::bot::card_identity::{clean_name, group_url};
+use crate::db::sweep_state::SweepBatch;
 use crate::tg::types::{ButtonAction, InlineKeyboardButton, InlineKeyboardMarkup};
 
 const CARDS_PER_MESSAGE: usize = 20;
@@ -10,9 +16,65 @@ pub(super) struct SweepReport {
     pub(super) incomplete: usize,
     pub(super) candidates: usize,
     pub(super) cards: Vec<(i64, i64)>,
+    rows: String,
 }
 
 impl SweepReport {
+    pub(super) fn add_card(&mut self, batch: &SweepBatch, message: i64) {
+        self.cards.push((batch.id, message));
+        self.candidates += batch.entries.len();
+        // Never truncate an overview silently. Larger runs keep their full Telegram index.
+        if self.rows.len() > crate::tg::MAX_SWEEP_HTML_BYTES {
+            return;
+        }
+        let url = group_url(batch.card_chat_id, None, Some(message)).filter(|u| u.starts_with("https://t.me/c/"));
+        for (position, entry) in batch.entries.iter().enumerate() {
+            let c = &entry.candidate;
+            let name = clean_name(&c.name, c.user_id);
+            let name = if name.is_empty() {
+                "未知成員".into()
+            } else {
+                texts::escape(&name)
+            };
+            let _ = write!(
+                self.rows,
+                "<tr><td><bdi>{name}</bdi><small>{}</small></td><td><strong>{}</strong></td><td>",
+                c.user_id, c.score
+            );
+            for reason in card::reasons(c.reasons) {
+                let _ = write!(self.rows, "<span>{reason}</span>");
+            }
+            let label = format!("#{} · 第 {} 位", batch.id, position + 1);
+            self.rows.push_str("</td><td>");
+            if let Some(url) = &url {
+                let _ = write!(self.rows, "<a href=\"{url}\" rel=\"noreferrer\">{label} ↗</a>");
+            } else {
+                self.rows.push_str(&label);
+            }
+            self.rows.push_str("</td></tr>\n");
+        }
+    }
+
+    fn html(&self, chat: i64, at: i64) -> String {
+        let template = include_str!("overview.html").replace("\r\n", "\n");
+        let script = template
+            .split_once("<script>")
+            .unwrap()
+            .1
+            .split_once("</script>")
+            .unwrap()
+            .0;
+        template
+            .replace("{{digest}}", &STANDARD.encode(Sha256::digest(script)))
+            .replace("{{chat}}", &chat.to_string())
+            .replace("{{time}}", &at.to_string())
+            .replace("{{examined}}", &self.examined.to_string())
+            .replace("{{incomplete}}", &self.incomplete.to_string())
+            .replace("{{count}}", &self.candidates.to_string())
+            .replace("{{cards}}", &self.cards.len().to_string())
+            .replace("{{rows}}", &self.rows)
+    }
+
     fn messages(&self, chat: i64, destination: i64) -> impl Iterator<Item = (String, Option<InlineKeyboardMarkup>)> {
         let pages = self.cards.len().div_ceil(CARDS_PER_MESSAGE).max(1);
         (0..pages).map(move |page| {
@@ -57,7 +119,7 @@ impl Dispatcher {
                 tokio::time::sleep(CARD_INTERVAL).await;
             }
             if !self.sweep_scan_access(chat, actor, destination).await {
-                break;
+                return Ok(());
             }
             self.bot
                 .send_message(
@@ -69,6 +131,15 @@ impl Dispatcher {
                     },
                 )
                 .await?;
+        }
+        if !report.rows.is_empty() && self.sweep_scan_access(chat, actor, destination).await {
+            let html = report.html(chat, self.clock.unix_seconds());
+            if let Err(error) = self.bot.send_sweep_html(destination, html).await {
+                tracing::warn!(
+                    code = error.code,
+                    "sweep overview not confirmed, use Telegram card index"
+                );
+            }
         }
         Ok(())
     }
@@ -97,6 +168,7 @@ mod tests {
             examined: 50,
             candidates: 41,
             incomplete: 2,
+            ..Default::default()
         };
         let messages: Vec<_> = report.messages(SOURCE, ADMIN).collect();
         assert_eq!(messages.len(), 3);

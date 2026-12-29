@@ -3,6 +3,7 @@
 use std::fmt::Write as _;
 
 use crate::db::moderation::Case;
+use crate::db::name_history::NameMatch;
 use crate::locale::Locale;
 use crate::model::Authored;
 use crate::spam::Tenure;
@@ -12,6 +13,7 @@ pub(crate) use super::card_identity::CardIdentity;
 use super::card_identity::{clean_name, group_url};
 
 mod catalog;
+pub(crate) mod commands;
 mod duration;
 mod en;
 mod ja;
@@ -813,7 +815,7 @@ pub(super) fn admin_help(review_group: bool, teaching: bool, learner: bool, auto
             "\n\n<details><summary>共用清單 · 限審核群群主</summary>\n\n\
              | 指令 | 用途 |\n| --- | --- |\n\
              | `/teachall 素材` | 自動辨識網址、帳號、簡介或廣告文案 |\n\
-             | `/teachall list [頁碼] [關鍵字]` | 搜尋共用素材，每頁 8 筆，點「私訊查看」讀取原文 |\n\
+             | `/teachall list [頁碼] [關鍵字]` | 用 `/teachall_list` 列出全部，點「私訊查看」讀取原文 |\n\
              | `/teachall remove 編號` | 撤回整份素材 |\n\n\
              也可回覆素材或把指令放在媒體說明開頭。整段文案會比對全文，內含網址不會單獨加入黑名單。要單獨封鎖網址或帳號，請分開提交。\n\n\
              手動與自動收錄的文字、網址、簡介和媒體說明會保留到撤回。附件只存指紋，不保存檔案。僅限現任審核群群主私訊查看原文。\n\n\
@@ -823,7 +825,7 @@ pub(super) fn admin_help(review_group: bool, teaching: bool, learner: bool, auto
              | 指令 | 用途 |\n| --- | --- |\n\
              | `/teachstatus 使用者ID` | 指定目前的表情 |\n\
              | `/teachstatus emoji 表情ID` | 指定單顆表情 |\n\
-             | `/teachstatus list` | 查看規則 |\n\
+             | `/teachstatus list` | 用 `/teachstatus_list` 列出全部規則 |\n\
              | `/teachstatus remove 編號` | 撤回規則 |\n\n\
              單靠表情命中只會送審。\n\n</details>",
         );
@@ -832,9 +834,9 @@ pub(super) fn admin_help(review_group: bool, teaching: bool, learner: bool, auto
         text.push_str(
             "\n\n<details><summary>審核群管理員指令</summary>\n\n\
              | 指令 | 用途 |\n| --- | --- |\n\
-             | `/raid status` | 用本人帳號查看所有突襲中的群組 |\n\
-             | `/raid on 群組ID` | 開啟，須手動關閉 |\n\
-             | `/raid off 群組ID` | 關閉突襲 |\n\
+             | `/raid status` | 用本人帳號選 `/raid_status` 查看所有突襲中的群組 |\n\
+             | `/raid on 群組ID` | `/raid_on` 開啟，須手動關閉 |\n\
+             | `/raid off 群組ID` | `/raid_off` 關閉突襲 |\n\
              | `/unban 群組ID 使用者ID` | 跨群解封，限審核群群主 |\n\
              | `/help` | 查看指令 |",
         );
@@ -1084,7 +1086,7 @@ pub(super) const TEACH_ALL_HELP: &str = "<b>同時加入共用黑名單與教學
     • 整段文案含聯絡方式時，可比對貼文與入群簡介全文，不會把其中的網址或帳號單獨加入黑名單。\n\
     • 無連結的文字用於比對貼文。若辨識為廣告文案，入群簡介全文精確相符時只送管理員審核。\n\n\
     啟用 Gemini 評分時，會把選定的素材送交 Google。已有手動評分時會沿用，缺少的用途會補上。\n\n\
-    <code>/teachall list [頁碼] [關鍵字]</code> 搜尋共用清單，每頁 8 筆。只輸入關鍵字會從第 1 頁開始。搜尋純數字時請先填頁碼，例如 <code>/teachall list 1 123</code>。\n\
+    <code>/teachall list [頁碼] [關鍵字]</code> 或 <code>/teachall_list</code> 會列出全部結果，每 8 筆一則。指定頁碼只看該頁。搜尋純數字時請先填頁碼，例如 <code>/teachall list 1 123</code>。\n\
     點「私訊查看」可由現任審核群群主讀取原文。手動與自動收錄的文字、網址、簡介和媒體說明會保留到撤回。附件只存指紋，不保存檔案。舊素材可能僅有指紋，原指令連結也可能失效。\n\
     <code>/teachall remove 編號</code> 撤回整份素材。\n\
     已封鎖的帳號仍需另行解封。";
@@ -1119,6 +1121,7 @@ pub(super) fn status_list(
     pages: usize,
     icons: &std::collections::HashMap<String, String>,
     custom: bool,
+    show_next: bool,
 ) -> String {
     if pages == 0 {
         return "目前沒有共用表情符號狀態規則。".to_owned();
@@ -1147,7 +1150,7 @@ pub(super) fn status_list(
         }
         let _ = write!(text, "　#{} · {source} · 近 30 天 {} 個不同帳號", rule.id, rule.count);
     }
-    if page < pages {
+    if show_next && page < pages {
         let _ = write!(text, "\n\n下一頁 <code>/teachstatus list {}</code>", page + 1);
     }
     text.push_str("\n移除 <code>/teachstatus remove 編號</code>");
@@ -1245,6 +1248,7 @@ pub(super) fn teaching_pair_list(
     items: &[crate::db::TeachingListItem],
     page: usize,
     searching: bool,
+    show_next: bool,
 ) -> String {
     if total == 0 {
         return if searching {
@@ -1305,7 +1309,7 @@ pub(super) fn teaching_pair_list(
         }
     }
     text.push_str("\n\n自動來源依群組與帳號分開計算。手動重複次數從新版開始統計。");
-    if page < pages {
+    if show_next && page < pages {
         let suffix = if searching { " 關鍵字" } else { "" };
         let _ = write!(text, "\n下一頁 <code>/teachall list {}{suffix}</code>", page + 1);
     }
@@ -1380,14 +1384,14 @@ fn combined_teaching_page_has_bounded_original_links_and_direct_variants() {
         })
         .collect();
     let bot = "a".repeat(32);
-    let page = teaching_pair_list(-1001234567890, &bot, usize::MAX, &items, 1, true);
+    let page = teaching_pair_list(-1001234567890, &bot, usize::MAX, &items, 1, true, true);
     assert!(page.encode_utf16().count() <= 4096);
     assert!(!page.contains("黑名單 #") && !page.contains("教學 #"));
     assert_eq!(page.matches("/teachall remove ").count(), 1);
     assert_eq!(page.matches("私訊查看").count(), 8);
     assert!(page.contains(&format!("https://t.me/{bot}?start=material_{}", i64::MAX)));
     assert!(page.contains("/teachall list 2 關鍵字"));
-    let no_link = teaching_pair_list(-1001234567890, "", usize::MAX, &items, 1, false);
+    let no_link = teaching_pair_list(-1001234567890, "", usize::MAX, &items, 1, false, true);
     assert!(!no_link.contains("?start=material_") && no_link.contains("手動原指令"));
     assert!(page.contains(&format!(
         "<a href=\"https://t.me/c/1234567890/{}\">手動原指令</a>",
@@ -1647,6 +1651,7 @@ pub(super) fn rich_moderation_card(
 }
 
 pub(crate) enum ProfileSignal {
+    Name(NameMatch),
     Sale,
     Recruitment,
     ListedReference,
@@ -1669,6 +1674,42 @@ pub(crate) fn profile_review_card(
 ) -> String {
     let wait = minutes(seconds);
     let reason = match signal {
+        ProfileSignal::Name(hit) => {
+            let detail;
+            let reason = match hit {
+                NameMatch::Promo => "顯示名稱含有疑似招攬非法交易的詞組。",
+                NameMatch::Repeated => "過去 30 天內，管理員曾從本群移出至少兩個使用相同名稱的其他帳號。",
+                NameMatch::SameAvatar => "這個名稱和入群時的大頭貼，與過去 30 天內管理員從本群移出的另一個帳號相符。",
+                NameMatch::Pattern(pattern) => {
+                    let shape = if pattern.caps {
+                        "長串大寫英文字母"
+                    } else {
+                        "多個英文單字"
+                    };
+                    let handle = if pattern.username {
+                        "有使用者名稱"
+                    } else {
+                        "沒有使用者名稱"
+                    };
+                    let bio = match pattern.bio {
+                        0 => "沒有簡介",
+                        3 => "簡介含連結或帳號",
+                        5 => "簡介含廣告詞",
+                        7 => "簡介含廣告詞及連結或帳號",
+                        _ => "有一般簡介",
+                    };
+                    detail = format!(
+                        "過去 30 天內，本群管理員移出的 {} 個帳號也符合這組特徵。\n名稱為{shape}、{handle}、僅一張大頭貼、{bio}。\n只比對照片數量，未比對長相。",
+                        pattern.accounts
+                    );
+                    &detail
+                }
+            };
+            return format!(
+                "<b>入群名稱待審核</b>\n{}\n{reason}\n請核對帳號後再決定。永久封鎖會一併撤回訊息。\n成員目前已禁言，{wait}後若無人處理將改用一般驗證。",
+                identity.html()
+            );
+        }
         ProfileSignal::Sale => "簡介疑似含有商品推銷與聯絡方式。",
         ProfileSignal::Recruitment => "簡介疑似含有招攬交易或加入社群。",
         ProfileSignal::ListedReference => "簡介提及黑名單中的連結或帳號，但可能只是引用或防詐提醒。",
@@ -1708,11 +1749,31 @@ pub(crate) fn profile_decision_result(identity: &CardIdentity, result: &str) -> 
     format!("{}\n{result}", identity.html())
 }
 
-pub(crate) fn profile_decision_notice(identity: &CardIdentity, confirmed: bool, denied: bool) -> String {
-    let source = if denied {
-        "新成員的簡介全文、連結或帳號命中共用黑名單。"
-    } else {
-        "新成員的簡介同時命中廣告條件和 Gemini 判斷門檻。"
+pub(crate) enum ProfileBanSource {
+    Configured,
+    Shared { material: Option<i64>, rotated: bool },
+    Status(i64),
+    Offer,
+}
+
+pub(crate) fn profile_decision_notice(identity: &CardIdentity, confirmed: bool, source: ProfileBanSource) -> String {
+    let source = match source {
+        ProfileBanSource::Configured => {
+            "新成員的簡介命中系統設定的黑名單（<code>GATE_BIO_DENYLIST</code>）。".to_owned()
+        }
+        ProfileBanSource::Shared { material, rotated } => {
+            let number = material.map_or_else(|| "（編號暫時無法查詢）".to_owned(), |id| format!(" #{id}"));
+            let reason = if rotated {
+                "簡介文案相符但聯絡方式不同，且達到 Gemini 判斷門檻。"
+            } else {
+                "簡介全文、連結或帳號命中共用黑名單。"
+            };
+            format!("共用素材{number}（<code>/teachall list</code>）\n{reason}")
+        }
+        ProfileBanSource::Status(rule) => format!(
+            "表情符號狀態符合共用規則 #{rule}（<code>/teachstatus list</code>），且簡介符合廣告條件並達到 Gemini 判斷門檻。"
+        ),
+        ProfileBanSource::Offer => "新成員的簡介同時命中廣告條件和 Gemini 判斷門檻。".to_owned(),
     };
     let status = if confirmed {
         format!(
@@ -2214,10 +2275,20 @@ pub(crate) fn join_rule_appeal(id: i64, identity: &CardIdentity, labels: &str) -
     )
 }
 
-pub(crate) fn join_rule_ban_notice(id: i64, identity: &CardIdentity, labels: &str) -> String {
+pub(crate) fn join_rule_ban_notice(
+    id: i64,
+    identity: &CardIdentity,
+    rule: crate::join_rules::JoinRule,
+    evidence: Option<crate::join_rules::EvidenceGroup>,
+) -> String {
+    let source = evidence.map_or("不詳", |group| group.label());
     format!(
-        "🚫 入群規則 #{id} 已封鎖成員\n{}\n條件：{labels}\n若為誤判，請按下方按鈕解除封鎖；解除後這條規則會立即暫停。",
-        identity.html()
+        "🚫 入群規則 #{id} 已自動永久封鎖成員\n{}\n\
+         驗證前同時符合：{}\n規則學習來源：{source}\n\
+         若審核群已開放學習指令，輸入 /learned 可查閱「入群規則 #{id}」。\n\
+         若為誤判，請按「誤判解封」。解封後會立即暫停這條規則。",
+        identity.html(),
+        escape(&rule.label())
     )
 }
 
@@ -2498,7 +2569,7 @@ mod tests {
             duplicates: 0,
             has_original: false,
         };
-        let text = teaching_pair_list(-1001234567890, "gate_bot", 1, &[sample], 1, false);
+        let text = teaching_pair_list(-1001234567890, "gate_bot", 1, &[sample], 1, false, true);
         assert!(text.contains("教學 · 踢出後自動收錄"));
         assert!(text.contains("僅指紋"));
         assert_eq!(text.matches("#7").count(), 1);
@@ -3248,6 +3319,22 @@ mod tests {
         assert!(admin_ban_done_in(Locale::Ru, &target, 11).contains("удалено 11 сообщений."));
         assert!(admin_ban_done_in(Locale::Ru, &target, 21).contains("удалено 21 сообщение."));
         assert!(admin_ban_done_in(Locale::Ru, &target, 22).contains("удалено 22 сообщения."));
+    }
+
+    #[test]
+    fn profile_decision_notice_keeps_unavailable_material_numbers_distinct_from_system_rules() {
+        let identity = CardIdentity::new(-100111, "Example Group", 42, "Alice");
+        for rotated in [false, true] {
+            let source = ProfileBanSource::Shared {
+                material: None,
+                rotated,
+            };
+            let text = profile_decision_notice(&identity, true, source);
+            assert!(text.contains("共用素材（編號暫時無法查詢）"));
+            assert!(!text.contains("GATE_BIO_DENYLIST"));
+            assert_eq!(text.contains("Gemini"), rotated);
+            assert!(text.contains("/unban -100111 42"));
+        }
     }
 
     #[test]

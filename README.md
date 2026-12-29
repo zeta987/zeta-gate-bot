@@ -89,7 +89,15 @@ After a successful `/kick` ban, the bot tries to delete up to 200 indexed messag
 the source group over the last 48 hours, plus the original post if you replied to it. The sweep card's
 **Kick** button only removes a member for 60 seconds.
 
-Type the command if it is missing from Telegram's menu. Square brackets mark optional arguments.
+Telegram's slash menu depends on the chat, your role and the enabled features. You can still type the
+commands below with spaces. Square brackets mark optional arguments. Menu shortcuts use the same
+permissions and arguments as the corresponding commands.
+
+- Group admins can select `/raid_status`, `/raid_on` or `/raid_off`. In the review group, add the source
+  group ID when switching modes, for example `/raid_on -100111`.
+- With shared teaching configured, the review group menu includes `/teachall_list`, `/teachall_remove`,
+  `/teachall_help`, `/teachstatus_list`, `/teachstatus_remove` and `/teachstatus_emoji`. Only the current
+  review group owner can use them.
 
 ### Private review group
 
@@ -112,6 +120,12 @@ Type the command if it is missing from Telegram's menu. Square brackets mark opt
 | Run the learner | `/digest` | Review admin | Generates a digest and proposals when the learner is enabled. |
 | Manage rules | `/learned` | Review admin | Lists learned rules and controls when the learner is enabled. |
 | Show help | `/help` | Group members | Shows the management guide for the current configuration. |
+
+`/teachall list`, keyword searches, `/teachstatus list` and `/learned` send all results automatically,
+split across messages as needed. Specify a page on either teaching list to receive just that page.
+
+When a sweep finds candidates, the bot also tries to send a searchable, read-only `sweep.html`.
+Open it locally in a browser and use the original Telegram cards for decisions. **Do not forward the file.**
 
 Use `/teachall https://example.org/offer` to blacklist that URL. You can also submit a single handle or
 invite link. Paste a whole ad to match the full text and keep its links tied to that example.

@@ -6,8 +6,6 @@ use super::{Connection, Db, DbError, OptionalExtension, Scope, Signature};
 use crate::model::Authored;
 use crate::teaching::Format;
 
-const PAGE: usize = 8;
-
 #[derive(Debug, PartialEq)]
 pub(crate) struct TeachingListItem {
     pub(crate) id: i64,
@@ -22,6 +20,10 @@ pub(crate) struct TeachingListItem {
     pub(crate) variant_ids: Vec<i64>,
     pub(crate) duplicates: usize,
     pub(crate) has_original: bool,
+}
+
+impl TeachingListItem {
+    pub(crate) const PAGE_SIZE: usize = 8;
 }
 
 // Stream originals on the SQLite worker. Only sample ids and match flags leave
@@ -76,13 +78,13 @@ impl Db {
         scope: &Scope,
         page: usize,
     ) -> Result<(usize, Vec<TeachingListItem>), DbError> {
-        self.search_teaching(scope, page, "").await
+        self.search_teaching(scope, Some(page), "").await
     }
 
     pub(crate) async fn search_teaching(
         &self,
         scope: &Scope,
-        page: usize,
+        page: Option<usize>,
         query: &str,
     ) -> Result<(usize, Vec<TeachingListItem>), DbError> {
         // Keep the cached signatures and current provenance in the same generation.
@@ -131,7 +133,7 @@ impl Db {
             .await?;
         drop(guard);
 
-        // Only the requested page needs variant comparisons. Keep that CPU work
+        // Compare variants only for the requested results. Keep that CPU work
         // off both the SQLite worker and the current-thread runtime.
         let result = tokio::task::spawn_blocking(move || {
             let by_id: HashMap<_, _> = samples.iter().map(|s| (s.id, s)).collect();
@@ -161,21 +163,20 @@ impl Db {
                 })
                 .collect();
             let total = selected.len();
-            let Some(start) = page
-                .checked_sub(1)
-                .and_then(|p| p.checked_mul(PAGE))
-                .filter(|&i| i < total)
-            else {
-                return Ok((total, Vec::new()));
+            let selected = match page {
+                None => selected.as_slice(),
+                Some(page) => page
+                    .checked_sub(1)
+                    .and_then(|index| selected.chunks(TeachingListItem::PAGE_SIZE).nth(index))
+                    .unwrap_or_default(),
             };
             let original_command = |id: Option<i64>| {
                 id.and_then(|id| by_id.get(&id))
                     .map(|s| s.command_id)
                     .filter(|&command| command > 0)
             };
-            let mut items = Vec::with_capacity(PAGE);
-            for &(id, blacklist_id, teach_id, score, sources, duplicates) in selected.into_iter().skip(start).take(PAGE)
-            {
+            let mut items = Vec::with_capacity(selected.len());
+            for &&(id, blacklist_id, teach_id, score, sources, duplicates) in selected {
                 let signature = &by_id.get(&id).ok_or(rusqlite::Error::QueryReturnedNoRows)?.signature;
                 let mut variant_ids = Vec::new();
                 let mut variants = 0;
@@ -268,22 +269,24 @@ mod tests {
             ids.push(id);
         }
         for query in ["課", " eXampLe "] {
-            let (total, rows) = db.search_teaching(&scope, 1, query).await.unwrap();
+            let (total, rows) = db.search_teaching(&scope, None, query).await.unwrap();
+            assert_eq!((total, rows.len(), rows[0].id, rows[8].id), (9, 9, ids[8], ids[0]));
+            let (total, rows) = db.search_teaching(&scope, Some(1), query).await.unwrap();
             assert_eq!((total, rows.len(), rows[0].id), (9, 8, ids[8]));
-            let (total, rows) = db.search_teaching(&scope, 2, query).await.unwrap();
+            let (total, rows) = db.search_teaching(&scope, Some(2), query).await.unwrap();
             assert_eq!((total, rows.len(), rows[0].id), (9, 1, ids[0]));
             assert!(rows[0].has_original);
             assert_eq!(rows[0].format, Format::Image);
         }
         for query in ["hidden", "9%_", "%", "_", "1"] {
-            let (total, rows) = db.search_teaching(&scope, 1, query).await.unwrap();
+            let (total, rows) = db.search_teaching(&scope, Some(1), query).await.unwrap();
             assert_eq!((total, rows[0].id), (1, ids[0]), "{query}");
         }
-        assert_eq!(db.search_teaching(&scope, 1, "課%程").await.unwrap().0, 0);
-        assert_eq!(db.search_teaching(&scope, 1, "  ").await.unwrap().0, 10);
+        assert_eq!(db.search_teaching(&scope, Some(1), "課%程").await.unwrap().0, 0);
+        assert_eq!(db.search_teaching(&scope, Some(1), "  ").await.unwrap().0, 10);
         let mut other = scope.clone();
         other.chats.push(-100333);
-        assert_eq!(db.search_teaching(&other, 1, "課").await.unwrap(), (0, vec![]));
+        assert_eq!(db.search_teaching(&other, Some(1), "課").await.unwrap(), (0, vec![]));
         assert_eq!(
             db.call(
                 |conn| conn.query_row("SELECT count(*) FROM learner_feature_chat_keys", [], |r| r
@@ -319,10 +322,13 @@ mod tests {
             .unwrap()
             .unwrap();
         for query in [body, "@example_seller", "https://example.org/offer"] {
-            let (total, rows) = db.search_teaching(&scope, 1, query).await.unwrap();
+            let (total, rows) = db.search_teaching(&scope, Some(1), query).await.unwrap();
             assert_eq!((total, rows[0].id, rows[0].has_original), (1, id, false));
         }
-        assert_eq!(db.search_teaching(&scope, 1, "舊素材").await.unwrap(), (0, vec![]));
+        assert_eq!(
+            db.search_teaching(&scope, Some(1), "舊素材").await.unwrap(),
+            (0, vec![])
+        );
     }
 
     #[tokio::test]
@@ -552,7 +558,7 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(item().await.duplicates, 1);
-        let (total, found) = db.search_teaching(&scope, 1, "offer").await.unwrap();
+        let (total, found) = db.search_teaching(&scope, Some(1), "offer").await.unwrap();
         assert_eq!((total, found[0].sources, found[0].duplicates), (1, 1, 1));
         assert!(found[0].has_original);
         let settings = crate::config::Settings::from_pairs([
@@ -563,7 +569,7 @@ mod tests {
         .unwrap();
         crate::status::revoke(&db, &settings, chat, 42, 103).await.unwrap();
         assert_eq!(db.teaching_list(&scope, 1).await.unwrap(), (0, vec![]));
-        assert_eq!(db.search_teaching(&scope, 1, "offer").await.unwrap(), (0, vec![]));
+        assert_eq!(db.search_teaching(&scope, Some(1), "offer").await.unwrap(), (0, vec![]));
         let pending = db.begin_kick_teaching(&scope, chat, 43, 104).await.unwrap().unwrap();
         db.teaching_change()
             .await

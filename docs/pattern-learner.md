@@ -12,7 +12,7 @@ from eligible existing cases with retained flagged text.
 The learner asks OpenAI's `gpt-6-luna` for up to five literal rules. A rule is either a single word or a template of two or three ordered tokens. Each proposal must match confirmed ads from enough distinct senders, and it must pass both the local negative examples and the fixed corpus. A scheduled run skips the API call when there are no new positive examples since the last successful run.
 
 - `/digest` runs the learner once and replies with diagnostics. In the digest, tick the proposals you want or select all. Use **查看樣本** to page through matching excerpts one at a time in the same message, then apply or reject the selected proposals.
-- `/learned` lists five global rules per page. Each entry shows its state, shadow and active hit counts, review card count, confirmed-ad count and not-an-ad count. Administrators can disable individual rules, or pause and resume shadow matching and review submission.
+- `/learned` sends the entire list automatically, with up to five rules per message. Each message has its own controls. Global message rules show their state, shadow and active hit counts, review card count, confirmed-ad count and not-an-ad count. Administrators can disable individual rules, or pause and resume shadow matching and review submission.
 - Use these two commands as a named administrator or creator in `ADMIN_CHAT_ID`. If the admin chat is a group, include its ID in `ALLOWED_CHAT_IDS`.
 
 An applied rule starts in shadow mode, for 72 hours by default. Periodic pruning rechecks the local negative examples and the fixed-corpus hard negatives, and any hit suspends the rule. A rule is also suspended when a message it matched during shadow mode is cleared, undone, unbanned or marked not an ad. If at least three of its hits come from approved or veteran members and none of those was confirmed as an ad, the rule stays in shadow mode. In that case `/learned` shows "常見於一般成員，未自動啟用". Only a rule that passes all these checks becomes active. An active rule expires after 30 consecutive days without a hit confirmed as an ad.
@@ -132,9 +132,36 @@ other unreversed positive episodes in the same chat. These signals only contribu
 
 ## Join rules
 
-Join rules combine two or three traits from the time of the join. The eight modifiers are Premium, a Latin-only
-name, a styled name, no username, no avatar, a bio, a personal channel, and a Telegram user ID at or above the
-configured new-account cutoff. The five anchors are a bio destination, a confirmed bio destination, bio ad
+The **❎ 管理員移出** button on the group's verification prompt supplies evidence after the bot checks the
+moderator and current member and Telegram confirms the ban. A failed request or timeout does not count as a
+moderator decision. Rule ban notices identify the rule, the matching traits and the source of the evidence
+behind the proposal. Use `/learned` to inspect the rule.
+
+With `LEARNER_MODE=on`, `JOIN_RULES=auto`, a separate admin chat and Confirmed or Enforce mode, a direct join
+can also open a **name review** without a bio link. The card shows its reason. The following checks only
+request human review. If nobody responds, ordinary verification resumes.
+
+- A narrowly defined combination of promotion terms in the name can surface immediately, even when a seller
+  changes the surrounding letters or serial number.
+- The bot compares the normalized name against the latest 256 qualifying removals from the same group in the
+  preceding 30 days. Two different other accounts with that name suffice. One suffices when its recorded avatar
+  also matches the new join's Telegram file identifier. Existing bans must match the recorded decision and
+  still be in effect. Missing historical photos cannot be reconstructed.
+- Different names and photos can qualify through a repeated pattern. At least five distinct moderator removals
+  across two UTC dates in the last 30 days must match the same group, name format, username presence, single
+  profile photo and bio flags. At least 20 distinct known controls must be available, including five trusted
+  accounts. A matching trusted account or qualifying pass, including a moderator release, vetoes this signal.
+  The comparison uses the number of photos. It does not inspect faces or image contents.
+
+For a possible peer or pattern match, the gate can wait up to 1.5 seconds for the existing profile worker.
+Lookup limits still apply. A missing photo is never a match. The bot checks the evidence again before it acts
+on a ban button. New name classifications start with newly observed joins. Earlier rows remain unknown.
+
+Join rules combine two or three traits from the time of the join. Modifiers include Premium, a Latin-only
+name, a styled name, a multiword English name, a long uppercase English word, no username, no avatar, a bio,
+a personal channel, and a Telegram user ID at or above the configured new-account cutoff. The two new English
+formats require a shared avatar, a confirmed bio destination or bio ad words. A rule can count only one name
+trait. Anchors include a high-risk promotional name, a bio destination, a confirmed bio destination, bio ad
 words, a personal-channel destination, and an avatar shared with at least two other moderator-removed accounts
 in the same group. Each peer's removal must predate the direct join, and its matching avatar must already have been
 observed by the time of that join. The bot stores the shared-avatar result when the qualifying join-time lookup
@@ -271,14 +298,22 @@ or supply a cursor from an older sweep to start after that user ID. The bot scan
 ascending user ID order, up to the highest ID on the list when the sweep began. A restart interrupts
 the scan and it does not resume automatically.
 
-The bot reads up to 12 entries at a time and posts one review card per batch with candidates. It skips
-batches without candidates and never removes or bans anyone automatically during a sweep. Each card
-lists the evidence behind each score. Name and verification signals only supplement confirmed profile
-destinations or qualifying avatar matches.
+The bot reads up to 12 entries per batch and checks up to three members concurrently. It posts one
+review card for each batch with candidates. A sweep never removes or bans anyone automatically.
+Each card explains the scores. A clearly promotional, high-risk display name can qualify a member
+for manual review on its own, as can a confirmed profile destination or a qualifying shared avatar.
+Latin lettering, decorative text and repeated verification rejections only add to the score.
 
 The final report counts entries read, successfully bound cards, candidates on those cards and members
 with incomplete live lookups. Some candidates may also have incomplete lookups. In a private review
 supergroup, Telegram buttons open each original card. Other chats show card numbers.
+
+If there are candidates, the bot also tries to send one **`sweep.html`** file after the card index.
+Open it offline in a browser to search names, user IDs, reasons or card numbers and sort by score
+or original card order. This read-only snapshot includes each candidate's score and links to the
+original cards where Telegram supports them. Return to Telegram for current status and decisions.
+The cards and index remain available if the file exceeds 10 MiB or delivery fails.
+**Do not forward the file. It contains member information.**
 
 On ordinary sweeps and [A/B nomination cards](moderation.md#host-maintenance-and-manual-nominations),
 tap a name to open the profile. Telegram link offsets and lengths use UTF-16, so emoji in a name stay

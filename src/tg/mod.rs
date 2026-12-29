@@ -71,7 +71,18 @@ pub(crate) fn rich_format_rejected(error: &TgError) -> bool {
     }
 }
 
+pub(crate) const MAX_SWEEP_HTML_BYTES: usize = 10 * 1024 * 1024;
+
 pub trait TelegramApi: Send + Sync + 'static {
+    /// Upload a generated report once. Never fall back to sending the HTML as a JSON field.
+    fn upload_sweep_html(
+        &self,
+        _chat: i64,
+        _html: String,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, TgError>> + Send + '_>> {
+        Box::pin(async { Err(TgError::new(0, "sweep uploads unsupported")) })
+    }
+
     /// Read a Telegram file, or refuse if this transport does not support bounded downloads.
     fn download_file<'a>(&'a self, _path: &'a str) -> Pin<Box<dyn Future<Output = Option<Vec<u8>>> + Send + 'a>> {
         Box::pin(async { None })
@@ -229,6 +240,17 @@ impl Bot {
     async fn profile_call<T: DeserializeOwned>(&self, method: &str, body: Value) -> Result<T, TgError> {
         serde_json::from_value(self.api.call_once(method, body).await?)
             .map_err(|_| TgError::new(0, "invalid profile response"))
+    }
+
+    pub(crate) async fn send_sweep_html(&self, chat: i64, html: String) -> Result<(), TgError> {
+        if html.len() > MAX_SWEEP_HTML_BYTES {
+            return Err(TgError::new(0, "sweep report too large"));
+        }
+        let message = self.api.upload_sweep_html(chat, html).await?;
+        if message["chat"]["id"].as_i64() != Some(chat) {
+            return Err(TgError::new(0, "unexpected chat in sendDocument result"));
+        }
+        Ok(())
     }
 
     pub async fn send_message(

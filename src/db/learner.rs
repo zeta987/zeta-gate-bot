@@ -1259,11 +1259,19 @@ impl Db {
     }
 
     pub(crate) async fn learner_rule_page(&self, page: i64) -> Result<RulePage, DbError> {
+        Ok(self
+            .learner_rule_pages(Some(page))
+            .await?
+            .pop()
+            .expect("at least one page"))
+    }
+
+    pub(crate) async fn learner_rule_pages(&self, requested: Option<i64>) -> Result<Vec<RulePage>, DbError> {
         const PAGE_SIZE: usize = 5;
         let paused = self
             .call(|conn| conn.query_row("SELECT paused FROM learner_state WHERE id=1", [], |row| row.get(0)))
             .await?;
-        let requested = page.max(0);
+        let requested = requested.map(|page| page.max(0));
         let mut pages = 0;
         let mut before = i64::MAX;
         let mut ids = Vec::new();
@@ -1277,9 +1285,13 @@ impl Db {
             let Some(&last) = batch.last() else { break };
             before = last;
             let batch_pages = batch.len().div_ceil(PAGE_SIZE) as i64;
-            if requested >= pages {
-                let offset = (requested - pages).min(batch_pages - 1) as usize * PAGE_SIZE;
-                ids = batch[offset..].iter().copied().take(PAGE_SIZE).collect();
+            if let Some(page) = requested {
+                if page >= pages {
+                    let offset = (page - pages).min(batch_pages - 1) as usize * PAGE_SIZE;
+                    ids = batch[offset..].iter().copied().take(PAGE_SIZE).collect();
+                }
+            } else {
+                ids.extend_from_slice(&batch);
             }
             pages += batch_pages;
             if batch.len() < RULE_BATCH as usize {
@@ -1287,25 +1299,60 @@ impl Db {
             }
         }
         let phrase_pages = pages;
-        let feature_pages = (self.feature_rule_count().await? + PAGE_SIZE as i64 - 1) / PAGE_SIZE as i64;
+        // A command reads each family once. A callback only needs its own page.
+        let (mut features, mut joins, feature_pages, join_pages) = if requested.is_none() {
+            let features = self.feature_rule_page(0, i64::MAX).await?;
+            let joins = self.join_rule_page(0, i64::MAX).await?;
+            let feature_pages = features.len().div_ceil(PAGE_SIZE) as i64;
+            let join_pages = joins.len().div_ceil(PAGE_SIZE) as i64;
+            (features, joins, feature_pages, join_pages)
+        } else {
+            let feature_pages = (self.feature_rule_count().await? + PAGE_SIZE as i64 - 1) / PAGE_SIZE as i64;
+            let join_pages = (self.join_rule_count().await? + PAGE_SIZE as i64 - 1) / PAGE_SIZE as i64;
+            (Vec::new(), Vec::new(), feature_pages, join_pages)
+        };
         let join_start = phrase_pages + feature_pages;
-        let join_pages = (self.join_rule_count().await? + PAGE_SIZE as i64 - 1) / PAGE_SIZE as i64;
         let pages = (join_start + join_pages).max(1);
-        let page = requested.min(pages - 1);
-        let joins = if page >= join_start && join_pages > 0 {
-            ids.clear();
-            self.join_rule_page((page - join_start) * PAGE_SIZE as i64, PAGE_SIZE as i64)
-                .await?
-        } else {
-            Vec::new()
-        };
-        let features = if page >= phrase_pages && page < join_start {
-            ids.clear();
-            self.feature_rule_page((page - phrase_pages) * PAGE_SIZE as i64, PAGE_SIZE as i64)
-                .await?
-        } else {
-            Vec::new()
-        };
+        let requested = requested.map(|page| page.min(pages - 1));
+        if let Some(page) = requested {
+            if page >= join_start && join_pages > 0 {
+                joins = self
+                    .join_rule_page((page - join_start) * PAGE_SIZE as i64, PAGE_SIZE as i64)
+                    .await?;
+            } else if page >= phrase_pages && page < join_start {
+                features = self
+                    .feature_rule_page((page - phrase_pages) * PAGE_SIZE as i64, PAGE_SIZE as i64)
+                    .await?;
+            }
+        }
+        let mut features = features.into_iter();
+        let mut joins = joins.into_iter();
+        let mut ids = ids.into_iter();
+        let mut result = Vec::new();
+        for page in requested.unwrap_or(0)..=requested.unwrap_or(pages - 1) {
+            let mut part = RulePage {
+                paused,
+                page,
+                pages,
+                rules: vec![],
+                features: vec![],
+                joins: vec![],
+            };
+            if page < phrase_pages {
+                part.rules = self
+                    .learner_phrase_rules(ids.by_ref().take(PAGE_SIZE).collect())
+                    .await?;
+            } else if page < join_start {
+                part.features = features.by_ref().take(PAGE_SIZE).collect();
+            } else {
+                part.joins = joins.by_ref().take(PAGE_SIZE).collect();
+            }
+            result.push(part);
+        }
+        Ok(result)
+    }
+
+    async fn learner_phrase_rules(&self, ids: Vec<i64>) -> Result<Vec<Rule>, DbError> {
         let mut rules = self
             .call(move |conn| {
                 let mut stmt = conn.prepare("SELECT pattern,state,shadow_blocked FROM learner_rules WHERE id=?")?;
@@ -1374,14 +1421,7 @@ impl Db {
                 })
                 .await?;
         }
-        Ok(RulePage {
-            paused,
-            page,
-            pages,
-            rules,
-            features,
-            joins,
-        })
+        Ok(rules)
     }
 
     pub(crate) async fn learner_controls(&self, disable: Option<i64>, pause: Option<bool>) -> Result<(), DbError> {

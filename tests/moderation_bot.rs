@@ -114,6 +114,15 @@ struct FixtureTelegram {
 }
 
 impl TelegramApi for FixtureTelegram {
+    fn upload_sweep_html(
+        &self,
+        chat: i64,
+        html: String,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, TgError>> + Send + '_>> {
+        // Only this integration fixture keeps the synthetic document for assertions.
+        self.wire.call_raw("sendDocument", json!({"chat_id":chat,"html":html}))
+    }
+
     fn download_file<'a>(&'a self, path: &'a str) -> Pin<Box<dyn Future<Output = Option<Vec<u8>>> + Send + 'a>> {
         self.wire.download_file(path)
     }

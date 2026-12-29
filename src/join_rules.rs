@@ -42,6 +42,9 @@ enum Trait {
     Premium,
     SharedAvatar,
     StyledName,
+    LatinCaps,
+    LatinWords,
+    PromoName,
 }
 
 impl Trait {
@@ -51,28 +54,32 @@ impl Trait {
 }
 
 // The persisted key and the label use this order.
-const TRAITS: [(Trait, &str); 13] = [
+const TRAITS: [(Trait, &str); 16] = [
     (Trait::BioAd, "bio_ad"),
     (Trait::BioConfirmed, "bio_confirmed"),
     (Trait::BioDestination, "bio_destination"),
     (Trait::ChannelDestination, "channel_destination"),
     (Trait::HasBio, "has_bio"),
     (Trait::HasChannel, "has_channel"),
+    (Trait::LatinCaps, "latin_caps"),
     (Trait::LatinName, "latin_name"),
+    (Trait::LatinWords, "latin_words"),
     (Trait::NewAccount, "new_account"),
     (Trait::NoAvatar, "no_avatar"),
     (Trait::NoUsername, "no_username"),
     (Trait::Premium, "premium"),
+    (Trait::PromoName, "promo_name"),
     (Trait::SharedAvatar, "shared_avatar"),
     (Trait::StyledName, "styled_name"),
 ];
 
-const ANCHORS: u32 = Trait::BioAd.bit()
-    | Trait::BioConfirmed.bit()
-    | Trait::BioDestination.bit()
-    | Trait::ChannelDestination.bit()
-    | Trait::SharedAvatar.bit();
-const PROFILE_TRAITS: u32 = ANCHORS | Trait::HasBio.bit() | Trait::HasChannel.bit() | Trait::NoAvatar.bit();
+const LATIN_SHAPES: u32 = Trait::LatinCaps.bit() | Trait::LatinWords.bit();
+const NAME_KINDS: u32 = LATIN_SHAPES | Trait::PromoName.bit();
+const NAME_TRAITS: u32 = NAME_KINDS | Trait::LatinName.bit() | Trait::StyledName.bit();
+const LATIN_SUPPORT: u32 = Trait::BioAd.bit() | Trait::BioConfirmed.bit() | Trait::SharedAvatar.bit();
+const PROFILE_ANCHORS: u32 = LATIN_SUPPORT | Trait::BioDestination.bit() | Trait::ChannelDestination.bit();
+const ANCHORS: u32 = PROFILE_ANCHORS | Trait::PromoName.bit();
+const PROFILE_TRAITS: u32 = PROFILE_ANCHORS | Trait::HasBio.bit() | Trait::HasChannel.bit() | Trait::NoAvatar.bit();
 
 // Each entry includes any traits implied transitively.
 const IMPLICATIONS: [(Trait, u32); 4] = [
@@ -81,10 +88,7 @@ const IMPLICATIONS: [(Trait, u32); 4] = [
     (Trait::BioDestination, Trait::HasBio.bit()),
     (Trait::ChannelDestination, Trait::HasChannel.bit()),
 ];
-const CONTRADICTIONS: [u32; 2] = [
-    Trait::NoAvatar.bit() | Trait::SharedAvatar.bit(),
-    Trait::LatinName.bit() | Trait::StyledName.bit(),
-];
+const AVATAR_TRAITS: u32 = Trait::NoAvatar.bit() | Trait::SharedAvatar.bit();
 
 fn implied_traits(mask: u32) -> u32 {
     IMPLICATIONS
@@ -97,6 +101,7 @@ fn implied_traits(mask: u32) -> u32 {
 pub(crate) struct JoinIdentity<'a> {
     pub premium: Option<bool>,
     pub script: Option<&'a str>,
+    pub name_kind: Option<&'a str>,
     pub styled: Option<bool>,
     pub username: Option<bool>,
 }
@@ -121,6 +126,9 @@ pub(crate) fn derive_traits(
     cutoff: i64,
 ) -> JoinTraits {
     let profile = profile.unwrap_or_default();
+    let name_kind = identity
+        .name_kind
+        .filter(|&kind| matches!(kind, "promo" | "words" | "caps" | "other"));
     let values = [
         (Trait::Premium, identity.premium),
         (
@@ -131,6 +139,9 @@ pub(crate) fn derive_traits(
                 .map(|script| script == "latin_only"),
         ),
         (Trait::StyledName, identity.styled),
+        (Trait::PromoName, name_kind.map(|kind| kind == "promo")),
+        (Trait::LatinWords, name_kind.map(|kind| kind == "words")),
+        (Trait::LatinCaps, name_kind.map(|kind| kind == "caps")),
         (Trait::NoUsername, identity.username.map(|has| !has)),
         (Trait::NoAvatar, profile.photo_bucket.map(|bucket| bucket == "0")),
         (Trait::HasBio, profile.bio.map(|bio| bio & HAS_BIO != 0)),
@@ -167,8 +178,10 @@ impl JoinRule {
         let minimum = if independent & ANCHORS == 0 { 3 } else { 2 };
         (mask.count_ones() <= 3
             && independent.count_ones() >= minimum
-            && CONTRADICTIONS.iter().all(|&pair| mask & pair != pair))
-        .then_some(Self { mask, cutoff })
+            && mask & AVATAR_TRAITS != AVATAR_TRAITS
+            && (mask & NAME_TRAITS).count_ones() <= 1
+            && (mask & LATIN_SHAPES == 0 || mask & LATIN_SUPPORT != 0))
+            .then_some(Self { mask, cutoff })
     }
 
     pub(crate) fn parse(key: &str, cutoff: i64) -> Option<Self> {
@@ -192,12 +205,17 @@ impl JoinRule {
 
     pub(crate) fn label(self) -> String {
         self.keys()
-            .map(|key| {
-                PREDICATES
-                    .iter()
-                    .find(|predicate| predicate.id == key)
-                    .expect("feature predicate")
-                    .label
+            .map(|key| match key {
+                "promo_name" => "姓名含高風險廣告詞組",
+                "latin_words" => "姓名由多個英文單字組成",
+                "latin_caps" => "姓名為全大寫英文長單字",
+                _ => {
+                    PREDICATES
+                        .iter()
+                        .find(|predicate| predicate.id == key)
+                        .expect("feature predicate")
+                        .label
+                }
             })
             .collect::<Vec<_>>()
             .join("＋")
@@ -238,6 +256,10 @@ impl EvidenceGroup {
         Self::UnstartedTimeout,
         Self::RaidJoin,
     ];
+
+    pub(crate) fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|group| group.key() == key)
+    }
 
     pub(crate) fn key(self) -> &'static str {
         match self {

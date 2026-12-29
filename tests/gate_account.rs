@@ -1,5 +1,8 @@
 #![cfg(feature = "lab")]
 
+#[path = "gate_account/name_learning.rs"]
+mod name_learning;
+
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};

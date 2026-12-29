@@ -7,7 +7,7 @@ use crate::config::ModerationMode;
 use crate::db::DbError;
 use crate::db::join_rules::NativeHoldoutRelease;
 use crate::db::registry::RegistrySignal;
-use crate::gate::verifier::{DirectJoin, JoinObservation, normalize_language_code};
+use crate::gate::verifier::{DirectJoin, JoinObservation, ProfileChecks, normalize_language_code};
 use crate::learner_features::{self, Event};
 use crate::tg::types::{CallbackQuery, ChatJoinRequest, ChatMember, ChatMemberUpdated, Message, SendMessageOptions};
 
@@ -199,7 +199,7 @@ impl Dispatcher {
             .judge
             .as_deref()
             .filter(|_| self.settings.llm_bio_enabled_for(chat.id));
-        let profile_enabled = judge.is_some()
+        let bio = judge.is_some()
             || self.settings.bio_denylist_enabled_for(chat.id)
             || self.settings.llm_bio_enabled_for(chat.id) && self.settings.llm_ban_enabled_for(chat.id)
             || chat.kind == "supergroup"
@@ -210,8 +210,7 @@ impl Dispatcher {
                         .await
                         .unwrap_or(false));
 
-        let mut check_profile = profile_enabled
-            && verified_signal
+        let direct = verified_signal
             && event.date > 0
             && !event.via_join_request
             && event.raw.get("via_join_request").is_none_or(|value| value == false)
@@ -222,6 +221,38 @@ impl Dispatcher {
             && !event.from.is_bot
             && event.from.raw["is_bot"] == false
             && user.raw["is_bot"] == false;
+        let (promo, wait_for_avatar) =
+            if direct && !was_in && now_in && chat.kind == "supergroup" && self.verifier.name_review_enabled(chat.id) {
+                let name = targets::full_name(user);
+                let kind = learner_features::name::classify(&name);
+                let promo = kind == "promo";
+                let check = async {
+                    if self.db.has_name_peer(chat.id, user.id, event.date, &name).await? {
+                        return Ok(true);
+                    }
+                    let username = user.username.as_deref().is_some_and(|alias| !alias.is_empty());
+                    self.db
+                        .has_name_pattern(chat.id, user.id, event.date, kind, username)
+                        .await
+                };
+                (
+                    promo,
+                    !promo
+                        && check.await.unwrap_or_else(|error| {
+                            tracing::warn!(%error, "could not check prior name removals");
+                            false
+                        }),
+                )
+            } else {
+                (false, false)
+            };
+        let checks = ProfileChecks {
+            bio,
+            judge,
+            name: promo || wait_for_avatar,
+        };
+        let profile_enabled = bio || checks.name;
+        let mut check_profile = profile_enabled && direct;
         let previous = if profile_enabled && !was_in && now_in {
             self.db.get_member(chat.id, user.id).await?
         } else {
@@ -251,7 +282,7 @@ impl Dispatcher {
                     && self.db.active_raid(chat.id).await?.is_none()
                 {
                     self.verifier
-                        .apply_profile_gate(chat, user, *at, judge, gate.restore_perms.as_deref(), Some(&gate))
+                        .apply_profile_gate(chat, user, *at, checks, gate.restore_perms.as_deref(), Some(&gate))
                         .await?;
                 }
                 return Ok(());
@@ -675,8 +706,8 @@ impl Dispatcher {
         let observation = (event.date > 0).then_some(JoinObservation {
             at: event.date,
             update_id,
-            check_profile: check_profile && !from_service_message,
-            judge,
+            profile: (check_profile && !from_service_message).then_some(checks),
+            wait_for_avatar: check_profile && wait_for_avatar,
             queue: self.moderation.profile_queue.as_deref(),
             learner: self.learner.as_ref(),
         });

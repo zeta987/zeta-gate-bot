@@ -109,6 +109,9 @@ impl Dispatcher {
     }
 
     pub(super) async fn cmd_raid(&self, message: &Message, args: &str) -> HandlerResult {
+        if message.edit_date.is_some() {
+            return Ok(());
+        }
         let chat_id = message.chat.id;
         let admin_chat = self.settings.admin_chat_id == Some(chat_id);
         let mut authorized = false;
@@ -149,7 +152,7 @@ impl Dispatcher {
             }
             (true, false, [action @ ("on" | "off")]) => self.set_raid(chat_id, action).await?.into(),
             (true, true, [action @ ("on" | "off"), target]) => {
-                if let Some(target) = targets::numeric_id(target).filter(|id| *id < 0)
+                if let Some(target) = targets::numeric_id(target).filter(|id| *id < 0 && *id != chat_id)
                     && self.settings.chat_allowed(target)
                     && self
                         .bot

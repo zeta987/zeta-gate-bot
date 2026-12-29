@@ -41,6 +41,7 @@ fn identity(premium: bool) -> Identity {
     Identity {
         premium,
         script: "latin_only",
+        name_kind: "other",
         styled: false,
         username: true,
     }
@@ -154,12 +155,15 @@ fn migration_is_additive_and_idempotent() {
     super::super::learner::migrate(&mut conn).unwrap();
     super::super::learner::migrate(&mut conn).unwrap();
     assert_eq!(feature_schema(&conn), original);
-    let shared_avatar: Option<bool> = conn
-        .query_row("SELECT join_shared_avatar FROM learner_member_features", [], |row| {
-            row.get(0)
-        })
+    let missing: bool = conn
+        .query_row(
+            "SELECT join_shared_avatar IS NULL AND name_kind IS NULL AND join_name_kind IS NULL
+             FROM learner_member_features",
+            [],
+            |row| row.get(0),
+        )
         .unwrap();
-    assert_eq!(shared_avatar, None);
+    assert!(missing);
     let state = |table| {
         conn.query_row(&format!("SELECT state FROM {table} WHERE id=1"), [], |row| {
             row.get::<_, String>(0)
@@ -1079,6 +1083,89 @@ async fn join_profile_age_uses_direct_gate_time_for_runtime_and_mining() {
 }
 
 #[tokio::test]
+async fn join_and_trusted_name_kinds_survive_replays_and_later_identity_refreshes() {
+    let db = Db::open(":memory:").await.unwrap();
+    let joined = NOW - 2 * DAY;
+    let sampled = NOW - DAY;
+    join(&db, CHAT, 42, joined, Some(avatar_profile("example"))).await;
+    let promo = || Identity {
+        name_kind: "promo",
+        ..identity(true)
+    };
+    capture(
+        &db,
+        CHAT,
+        42,
+        joined,
+        Event::Join {
+            identity: promo(),
+            admin: false,
+        },
+    )
+    .await;
+    db.call(move |conn| {
+        conn.execute(
+            "INSERT INTO member_meta(chat_id,user_id,approved,last_clean_at) VALUES(?1,42,1,?2)",
+            params![CHAT, sampled],
+        )
+    })
+    .await
+    .unwrap();
+    let request = db.trusted_profile_sample(settings(), sampled, 1).await.unwrap()[0];
+    assert!(db.claim_profile(request, sampled, true).await.unwrap().is_some());
+    let profile = Profile {
+        identity: Some(promo()),
+        photo_bucket: Some("0"),
+        ..Profile::default()
+    };
+    db.store_join_rule_evidence_profile(request, sampled, sampled, profile, CUTOFF)
+        .await
+        .unwrap();
+    capture(
+        &db,
+        CHAT,
+        42,
+        NOW,
+        Event::Refresh {
+            identity: Identity {
+                name_kind: "caps",
+                ..identity(true)
+            },
+            profile: None,
+        },
+    )
+    .await;
+
+    let rule = JoinRule::parse("premium+promo_name", CUTOFF).unwrap();
+    let (live, _) = db.join_rule_profile(CHAT, 42, 1, NOW).await.unwrap().unwrap();
+    assert_eq!(rule.matches(&live.traits(42, CUTOFF)), Some(false));
+    let inputs = db.join_rule_inputs(settings(), NOW - 7 * DAY, NOW).await.unwrap();
+    assert_eq!(inputs.episodes.len(), 2);
+    for episode in &inputs.episodes {
+        assert!(episode.cohort == Cohort::Trusted);
+        assert_eq!(rule.matches(&episode.traits), Some(episode.at == sampled));
+    }
+
+    // A pre-upgrade lookup cannot borrow the name from a more recent observation.
+    let updated = db
+        .call(|conn| {
+            conn.execute(
+                "UPDATE learner_member_features SET
+                     join_control_profile=json_remove(join_control_profile,'$.name_kind')
+                 WHERE name_kind='caps' AND join_name_kind='other'",
+                [],
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(updated, 1);
+    let legacy = db.join_rule_inputs(settings(), NOW - 7 * DAY, NOW).await.unwrap();
+    assert_ne!(legacy.fingerprint, inputs.fingerprint);
+    let control = legacy.episodes.iter().find(|e| e.at == sampled).unwrap();
+    assert_eq!(rule.matches(&control.traits), None);
+}
+
+#[tokio::test]
 async fn legacy_identity_has_a_ten_minute_cutoff_and_profile_traits_stay_unknown() {
     let db = Db::open(":memory:").await.unwrap();
     let joined = NOW - 2 * DAY;
@@ -1090,6 +1177,7 @@ async fn legacy_identity_has_a_ten_minute_cutoff_and_profile_traits_stay_unknown
         conn.execute(
             "UPDATE learner_member_features SET
                join_is_premium=NULL,join_name_script=NULL,join_name_styled=NULL,join_has_username=NULL,
+               join_name_kind=NULL,name_kind='promo',
                identity_at=CASE user_id WHEN 1000001 THEN joined_at+600 ELSE joined_at+601 END,
                has_username=0,bio_flags=?1
              WHERE chat_id=?2",
@@ -1100,11 +1188,13 @@ async fn legacy_identity_has_a_ten_minute_cutoff_and_profile_traits_stay_unknown
     .unwrap();
     let inputs = db.join_rule_inputs(settings(), NOW - 7 * DAY, NOW).await.unwrap();
     let identity = JoinRule::parse("latin_name+no_username+premium", CUTOFF).unwrap();
+    let promo = JoinRule::parse("premium+promo_name", CUTOFF).unwrap();
     let profile = JoinRule::parse("bio_destination+premium", CUTOFF).unwrap();
     assert_eq!(inputs.episodes.len(), 2);
     for row in inputs.episodes {
         let expected = (row.user == 1000001).then_some(true);
         assert_eq!(identity.matches(&row.traits), expected);
+        assert_eq!(promo.matches(&row.traits), None);
         assert_eq!(profile.matches(&row.traits), None);
     }
 }

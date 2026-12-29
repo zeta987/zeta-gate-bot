@@ -3,13 +3,28 @@ use serde_json::{Value, json};
 use crate::bot::card_identity::clean_name;
 use crate::bot::texts;
 use crate::db::sweep_scoring::{
-    SWEEP_BIO_DEST, SWEEP_CHANNEL_DEST, SWEEP_CONFIRMED_DEST, SWEEP_NAME_LATIN, SWEEP_NAME_STYLED,
+    SWEEP_BIO_DEST, SWEEP_CHANNEL_DEST, SWEEP_CONFIRMED_DEST, SWEEP_NAME_LATIN, SWEEP_NAME_PROMO, SWEEP_NAME_STYLED,
     SWEEP_REPEAT_REJECTION, SWEEP_SHARED_AVATAR,
 };
 use crate::db::sweep_state::{SweepAction, SweepBatch, SweepSelection, SweepState, SweepTargetResult};
 use crate::tg::types::InlineKeyboardMarkup;
 
 use super::super::commands::callback_button;
+
+pub(super) fn reasons(flags: u8) -> impl Iterator<Item = &'static str> {
+    [
+        (SWEEP_NAME_LATIN, "拉丁文字名稱"),
+        (SWEEP_NAME_STYLED, "特殊字體名稱"),
+        (SWEEP_NAME_PROMO, "名稱含高風險宣傳詞組"),
+        (SWEEP_BIO_DEST, "簡介有目的地"),
+        (SWEEP_CHANNEL_DEST, "個人頻道有目的地"),
+        (SWEEP_CONFIRMED_DEST, "已確認的目的地"),
+        (SWEEP_SHARED_AVATAR, "頭像與既有處置紀錄相符"),
+        (SWEEP_REPEAT_REJECTION, "同群多次明確驗證拒絕"),
+    ]
+    .into_iter()
+    .filter_map(move |(flag, label)| (flags & flag != 0).then_some(label))
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum SweepChoice {
@@ -112,18 +127,7 @@ pub(super) fn render(
         }
         let label = format!("{display}（{}）", candidate.user_id);
         text.push_str(&label);
-        let reasons: Vec<_> = [
-            (SWEEP_NAME_LATIN, "拉丁文字名稱"),
-            (SWEEP_NAME_STYLED, "特殊字體名稱"),
-            (SWEEP_BIO_DEST, "簡介有目的地"),
-            (SWEEP_CHANNEL_DEST, "個人頻道有目的地"),
-            (SWEEP_CONFIRMED_DEST, "已確認的目的地"),
-            (SWEEP_SHARED_AVATAR, "頭像與既有處置紀錄相符"),
-            (SWEEP_REPEAT_REJECTION, "同群多次明確驗證拒絕"),
-        ]
-        .into_iter()
-        .filter_map(|(flag, label)| (candidate.reasons & flag != 0).then_some(label))
-        .collect();
+        let reasons: Vec<_> = reasons(candidate.reasons).collect();
         let status = match entry.result {
             Some(SweepTargetResult::Succeeded) => match entry.action {
                 Some(SweepAction::Kick) => "已處置（移出 60 秒）",

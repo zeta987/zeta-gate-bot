@@ -148,7 +148,23 @@ async fn join_rule_reobserve_requires_admin_and_excludes_same_second_hits_and_ea
     let _ = worker.await;
     let list_id = fixture.last_sent_id();
     let reobserve = format!("jr:s:{rule}");
-    assert_eq!(Fixture::callback_data(&fixture.card(), &reobserve), reobserve);
+    let list = fixture.card();
+    let rows = &list["reply_markup"]["inline_keyboard"];
+    assert_eq!(
+        rows[0],
+        json!([
+            {"callback_data":format!("jr:d:{other_rule}"),"text":format!("#{other_rule} ⛔ 停用")},
+            {"callback_data":format!("jb:{other_rule}"),"text":format!("#{other_rule} 🔓 解封近 24 小時的封鎖")},
+        ])
+    );
+    assert_eq!(
+        rows[1],
+        json!([
+            {"callback_data":reobserve,"text":format!("#{rule} 🔄 重新觀察")},
+            {"callback_data":format!("jr:d:{rule}"),"text":format!("#{rule} ⛔ 停用")},
+            {"callback_data":format!("jb:{rule}"),"text":format!("#{rule} 🔓 解封近 24 小時的封鎖")},
+        ])
+    );
     fixture
         .dispatch("callback_query", callback(&reobserve, ADMIN, CARD_CHAT, list_id))
         .await;

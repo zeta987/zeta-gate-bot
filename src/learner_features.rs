@@ -1,5 +1,7 @@
 //! Aggregate-only learner observations. Profile lookups use a separate, bounded worker.
 
+pub(crate) mod name;
+
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::future::Future;
@@ -43,6 +45,7 @@ const QUEUE_CAPACITY: usize = 256;
 
 pub(crate) struct Identity {
     pub script: &'static str,
+    pub name_kind: &'static str,
     pub styled: bool,
     pub username: bool,
     pub premium: bool,
@@ -53,6 +56,7 @@ impl Identity {
         crate::join_rules::JoinIdentity {
             premium: Some(self.premium),
             script: Some(self.script),
+            name_kind: Some(self.name_kind),
             styled: Some(self.styled),
             username: Some(self.username),
         }
@@ -103,6 +107,10 @@ impl From<&User> for Identity {
         };
         Self {
             script,
+            name_kind: match &user.last_name {
+                Some(last) => name::classify(&format!("{} {last}", user.first_name)),
+                None => name::classify(&user.first_name),
+            },
             styled,
             username: user.username.as_ref().is_some_and(|u| !u.is_empty()),
             premium: user.is_premium,

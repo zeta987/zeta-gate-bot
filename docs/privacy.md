@@ -150,6 +150,12 @@ mining time, input fingerprint, and aggregate gate diagnostics across restarts. 
 chat's server-side learner HMAC key from SQLite with a versioned holdout label and the group and account IDs.
 The bot computes the holdout digest in memory and stores the resulting hit when applicable.
 
+Name review compares existing same-group ban names in memory. The learner stores a name category with each
+observation and compares chat-keyed hashes of Telegram photo identifiers. It does not download avatar images
+or send the names to a model. A completed sweep may send the private review group a read-only HTML copy of
+the candidate names, user IDs, scores, reasons and links to the review cards. The report is generated in memory.
+Downloaded copies can outlive Telegram access and reflect the original scan. Keep them private.
+
 For review cards, the bot uses names from the current event when available. It can fill gaps from the same
 group's chat, member, ban or verification records, including a saved username. If a name is still missing,
 the bot may call Telegram's `getChat` or `getChatMember` with a 750 ms timeout per call. The bot does not add

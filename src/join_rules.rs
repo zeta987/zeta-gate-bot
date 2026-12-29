@@ -469,6 +469,11 @@ fn measure<'a>(rule: JoinRule, episodes: impl IntoIterator<Item = &'a Episode>) 
                     continue;
                 }
                 Cohort::Baseline => {
+                    // A wider reference population may improve the frequency
+                    // estimate, but cannot dilute even one exact counterexample.
+                    if hit {
+                        matching_controls.insert(episode.user);
+                    }
                     *baseline.entry(episode.user).or_insert(false) |= hit;
                     continue;
                 }

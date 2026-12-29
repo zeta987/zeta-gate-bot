@@ -795,6 +795,8 @@ async fn capture_snapshots_keep_posting_passers_and_exclude_join_bans_globally()
             identity: identity(false),
             behaviour: Behaviour {
                 post_at: at + 1800,
+                control_post: None,
+                credited: false,
                 edit_age: None,
                 flags: 0,
                 pointer: false,

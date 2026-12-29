@@ -125,6 +125,10 @@ impl From<&User> for Identity {
 
 pub(crate) struct Behaviour {
     pub post_at: i64,
+    /// Daily control activity only. None provides neither evidence nor a veto.
+    pub control_post: Option<bool>,
+    /// Whether this revision actually earned the existing clean-message credit.
+    pub credited: bool,
     pub edit_age: Option<i64>,
     pub flags: u8,
     pub pointer: bool,

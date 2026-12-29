@@ -159,6 +159,14 @@ chat-keyed name emoji and avatar HMACs, exact status rule number, photo count bu
 channel flags, and optional local avatar style and model SHA-256. The bot verifies current membership
 and role with Telegram. Each observation stands alone and never changes the join record.
 
+For activity checks, `learner_control_activity` stores one row per UTC day, group, account and membership
+episode. It records the first and last qualifying post times (`first_at`, `last_at`), the latest adverse
+observation (`blocked_at`) and the Telegram posting time of the latest qualifying message that earned
+clean-message credit (`credited_at`). Times are in seconds. The table stores no message text or links.
+The check looks back 30 days.
+Cleanup removes whole UTC days before the day containing the cutoff, so part of that boundary day
+can remain longer than 30 days. Deleting the membership record also removes its activity rows.
+
 For name-review controls, the bot keeps one additional observation per group and member for up to 30 days.
 It records the membership episode, time, name category, presence of a username, photo count bucket and
 bio flags. The bot checks the member's current role before collecting these details. The observation stays

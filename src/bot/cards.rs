@@ -163,7 +163,14 @@ impl Dispatcher {
         let now = self.clock.unix_seconds();
         if self.settings.moderation_mode_for(chat_id) == ModerationMode::Off {
             self.moderation
-                .observe_authored(message, authored, &self.bot.username, std::future::ready(None), now)
+                .observe_authored(
+                    message,
+                    authored,
+                    edited,
+                    &self.bot.username,
+                    std::future::ready(None),
+                    now,
+                )
                 .await?;
             return Ok(None);
         }
@@ -201,6 +208,7 @@ impl Dispatcher {
             .observe_authored(
                 message,
                 authored,
+                edited,
                 &self.bot.username,
                 contact_admin_status,
                 observation_time,

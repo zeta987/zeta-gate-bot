@@ -226,6 +226,43 @@ fn human_removals_without_links_support_both_keys_and_require_local_controls() {
 }
 
 #[test]
+fn a_single_baseline_match_cannot_be_diluted_by_more_clean_accounts() {
+    let mut data = rows();
+    let rule = status_rule();
+    // More than 50 known accounts would put one hit below the ordinary 2% cap.
+    for user in 100..200 {
+        data.push(Episode {
+            user,
+            at: AT,
+            chat: CHAT,
+            cohort: Cohort::Baseline,
+            veto_only_passer: false,
+            traits: data[5].traits.emoji_only(),
+        });
+    }
+    assert!(emoji_supported(rule, &data));
+    let current = data[5].traits;
+    data[5].traits = current.with_emoji(CHAT, Some([0; 16]), Some(42), false);
+    let old_user = data[5].user;
+    for cohort in [Cohort::Baseline, Cohort::Trusted] {
+        data.push(Episode {
+            user: old_user,
+            at: AT + DAY,
+            chat: CHAT,
+            cohort,
+            veto_only_passer: false,
+            traits: current.emoji_only(),
+        });
+    }
+    let observed = measure(rule, &data);
+    assert_eq!((observed.baseline_hits, observed.baseline_known), (1, 120));
+    assert_eq!(activation_support(rule, &data), (5, 1, 1));
+    assert!(!emoji_supported(rule, &data));
+    assert!(run(&data).0.iter().all(|p| p.rule != rule));
+    assert!(emoji_supported(name_rule(), &data));
+}
+
+#[test]
 fn only_the_whole_known_combination_in_this_group_counts_as_a_control() {
     let mut data = rows();
     let mut extra = rows().remove(0);

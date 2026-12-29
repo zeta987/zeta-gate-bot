@@ -183,6 +183,8 @@ impl Fixture {
                     identity: identity(user),
                     behaviour: Behaviour {
                         post_at: joined + 20,
+                        control_post: None,
+                        credited: false,
                         edit_age: None,
                         flags: 0,
                         pointer: false,
@@ -1104,6 +1106,8 @@ async fn trusted_sample_retains_its_veto_after_a_post_refreshes_identity() {
                 identity: identity(42),
                 behaviour: Behaviour {
                     post_at: NOW,
+                    control_post: None,
+                    credited: false,
                     edit_age: None,
                     flags: 0,
                     pointer: false,
@@ -1166,6 +1170,87 @@ async fn trusted_lookup_cannot_reuse_identity_outside_the_control_window() {
         ),
         "a later trusted profile lookup must not renew the age of the cached identity"
     );
+}
+
+#[tokio::test]
+async fn emoji_mining_uses_active_posters_and_still_waits_for_real_passers_and_shadow_hits() {
+    let mut f = Fixture::open("http://127.0.0.1:1", false).await;
+    Arc::make_mut(&mut f.service.settings).moderation_mode = crate::config::ModerationMode::Enforce;
+    // None of the 20 speakers has a recorded verification pass. Five are also
+    // trusted. The 30 passers below have never posted. No rule is pre-seeded.
+    f.sql
+        .execute(
+            "WITH RECURSIVE people(id) AS (VALUES(1) UNION ALL SELECT id+1 FROM people WHERE id<55),
+         events AS (SELECT id,?2-(2+id%2)*?3 AS at FROM people)
+         INSERT INTO learner_member_features(chat_id,user_id,episode,joined_at,direct_gate_at,is_admin,
+             join_has_username,join_name_emoji_hmac,first_post_at,last_post_at,updated_at,expires_at,
+             outcome,outcome_at,actioned_at,frozen_at)
+         SELECT ?1,id,1,at,at,0,0,
+             CASE WHEN id<=5 THEN 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' WHEN id>25 THEN '' END,
+             CASE WHEN id BETWEEN 6 AND 25 THEN at+60 END,CASE WHEN id BETWEEN 6 AND 25 THEN at+70 END,
+             at+80,?2+10*?3,CASE WHEN id<=5 THEN 'admin_kick' ELSE 'none' END,
+             CASE WHEN id<=5 THEN at+10 END,CASE WHEN id<=5 THEN at+10 END,CASE WHEN id<=5 THEN at+10 END
+         FROM events",
+            params![CHAT, NOW, DAY],
+        )
+        .unwrap();
+    f.sql.execute_batch(
+        "INSERT INTO learner_feature_removals SELECT chat_id,user_id,episode,outcome_at
+             FROM learner_member_features WHERE user_id<=5;
+         INSERT INTO bans(chat_id,user_id,banned_at,by_id)
+             SELECT chat_id,user_id,outcome_at,92 FROM learner_member_features WHERE user_id<=5;
+         INSERT INTO members(chat_id,user_id,source,joined_at,updated_at)
+             SELECT chat_id,user_id,'seen',joined_at,updated_at FROM learner_member_features WHERE user_id BETWEEN 6 AND 25;
+         INSERT INTO member_meta(chat_id,user_id,clean_msgs,last_clean_at)
+             SELECT chat_id,user_id,CASE WHEN user_id<=10 THEN 3 ELSE 1 END,last_post_at
+             FROM learner_member_features WHERE user_id BETWEEN 6 AND 25;
+         INSERT INTO learner_control_profiles(chat_id,user_id,episode,observed_at,name_emoji_hmac,has_username,
+             is_premium,name_kind,name_script,name_styled)
+             SELECT chat_id,user_id,1,updated_at,CASE WHEN user_id<25 THEN '' END,0,0,'other','cjk',0
+             FROM learner_member_features WHERE user_id BETWEEN 6 AND 25;
+         INSERT INTO sessions(sid,kind,chat_id,user_id,status,created_at,expires_at,decided_at,reason)
+             SELECT 'pass-'||user_id,'direct',chat_id,user_id,'passed',joined_at,joined_at+60,joined_at+10,'cap_ok'
+             FROM learner_member_features WHERE user_id BETWEEN 26 AND 54;"
+    ).unwrap();
+    assert!(f.service.mine_join_rules().await.unwrap().is_empty());
+    f.sql
+        .execute(
+            "UPDATE learner_control_profiles SET name_emoji_hmac='' WHERE user_id=25",
+            [],
+        )
+        .unwrap();
+    f.clock.advance(Duration::from_secs(JOIN_MINING_INTERVAL as u64));
+    let created = f.service.mine_join_rules().await.unwrap();
+    assert_eq!(created.len(), 1);
+    let rule = &created[0];
+    assert!(rule.proposal.rule.emoji.is_some());
+    assert_eq!(
+        (rule.proposal.counts.baseline_known, rule.proposal.counts.trusted_known),
+        (20, 5)
+    );
+    let db = &f.service.db;
+    let shadow = NOW + JOIN_MINING_INTERVAL;
+    let end = shadow + 3 * DAY;
+    for user in 100..110 {
+        db.record_join_rule_hits(vec![rule.id], CHAT, user, shadow + 60)
+            .await
+            .unwrap();
+    }
+    let check = |at| db.advance_join_rule_lifecycle(f.service.settings.clone(), at, true);
+    assert!(check(end).await.unwrap().activated.is_empty());
+    let evidence = db.join_rule_activation_status().await.unwrap().pop().unwrap();
+    assert_eq!(evidence.blocking_reasons().collect::<Vec<_>>(), ["mature_passers"]);
+    f.seed_pass(55, NOW - 3 * DAY, NOW - 3 * DAY + 10);
+    assert_eq!(check(end + 1).await.unwrap().activated.len(), 1);
+    f.sql
+        .execute(
+            "UPDATE learner_control_profiles SET name_emoji_hmac='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+                    WHERE user_id=25",
+            [],
+        )
+        .unwrap();
+    check(end + 2).await.unwrap();
+    assert_eq!(db.live_join_rules().await.unwrap()[0].state, LiveJoinRuleState::Shadow);
 }
 
 #[tokio::test]

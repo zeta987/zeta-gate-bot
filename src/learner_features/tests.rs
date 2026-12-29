@@ -1,4 +1,5 @@
 mod control;
+mod control_activity;
 mod name_controls;
 
 use std::collections::BTreeMap;
@@ -401,6 +402,7 @@ async fn c1_capture_is_private_and_differentially_invisible() {
             table.as_str(),
             "learner_feature_chat_keys"
                 | "learner_member_features"
+                | "learner_control_activity"
                 | "learner_profile_lookups"
                 | "learner_feature_removals"
         ) {
@@ -1239,6 +1241,8 @@ async fn post(db: &Db, user: i64, at: i64, flags: u8, edit_age: Option<i64>) -> 
             identity: identity(),
             behaviour: Behaviour {
                 post_at: at,
+                control_post: None,
+                credited: false,
                 edit_age,
                 flags,
                 pointer: flags & POINTER != 0,
@@ -2329,6 +2333,8 @@ async fn feature_digest_apply_shadow_trusted_later_outcomes_and_disable() {
             identity: identity(),
             behaviour: Behaviour {
                 post_at: future + 2,
+                control_post: None,
+                credited: false,
                 edit_age: None,
                 flags: POINTER,
                 pointer: true,

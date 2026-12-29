@@ -2197,7 +2197,7 @@ pub(super) fn append_emoji_progress(
         let _ = write!(
             row,
             "\n\n📊 表情符號學習進度（組合前，達標不代表啟用）\n\
-            近 {lookback} 天同圖案人工移出最多人數及一般樣本，近 30 天可信任及通過滿一天者。"
+            近 {lookback} 天同圖案最多移出人數。一般含同期驗證首發及近 30 天正常發言者。可信任及通過滿一天者採近 30 天。各欄按人去重，資格可重疊。"
         );
     }
     let _ = write!(row, "\n群組 {chat}");
@@ -3436,6 +3436,8 @@ mod tests {
         assert!(!text.contains("補查"));
         assert!(text.contains("組合前，達標不代表啟用"));
         assert!(text.contains("近 7 天"));
+        assert!(text.contains("近 30 天正常發言者"));
+        assert!(text.contains("資格可重疊"));
         assert!(text.contains("姓名序列 移出 4/5 人、2/2 天，一般 19/20、可信任 3/5、通過 27/30"));
         assert!(!text.contains("表情狀態"));
         let first = text.clone();

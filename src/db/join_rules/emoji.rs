@@ -3,7 +3,10 @@
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::lifecycle::{ActivationEvidence, MIN_MATURE_PASSERS, REMOVED_ACCOUNTS};
-use super::{CONTROL_WINDOW, Cohort, EpisodeSnapshot, JoinSnapshot, PASS_EPISODE, decode_rule, scoped_snapshots};
+use super::{
+    CONTROL_WINDOW, Cohort, EpisodeSnapshot, JoinSnapshot, PASS_EPISODE, decode_rule, frozen_profile_fields,
+    scoped_snapshots, trusted_profile_fields,
+};
 use crate::config::Settings;
 use crate::db::control_profiles::eligible_sql;
 use crate::join_rules::{EmojiKey, Episode, JoinRule, activation_support, emoji_supported};
@@ -42,34 +45,61 @@ pub(super) fn append_control_profiles(
         "?3 IS NULL"
     };
     let mut chats = conn.prepare_cached(&format!(
-        "SELECT DISTINCT chat_id FROM learner_control_profiles
+        "SELECT chat_id FROM learner_control_profiles
          WHERE {scope} AND observed_at>?1 AND observed_at<=?2
-           AND (name_emoji_hmac IS NOT NULL OR status_rule IS NOT NULL)"
+           AND (name_emoji_hmac IS NOT NULL OR status_rule IS NOT NULL)
+         UNION SELECT chat_id FROM learner_member_features
+         WHERE {scope} AND expires_at>?2 AND outcome='none' AND (
+             (joined_at>?1 AND joined_at<=?2 AND (join_name_emoji_hmac IS NOT NULL OR join_status_rule IS NOT NULL))
+             OR (profile_fetch_kind='sample' AND profile_fetched_at>?1 AND profile_fetched_at<=?2))"
     ))?;
-    // Start with sampled users before the eligibility query groups passes.
-    // Keep all of each user's episodes so a newer join or adverse event still wins.
+    // A recent post can qualify an older observation from the same membership,
+    // never an earlier membership. Select candidate users before grouping passes,
+    // retaining all their episodes for the shared risk and latest-episode checks.
     let mut profiles = conn.prepare_cached(&format!(
-        "WITH sampled AS MATERIALIZED (
-            SELECT * FROM learner_control_profiles WHERE chat_id=?3 AND observed_at>?1 AND observed_at<=?2
-              AND (name_emoji_hmac IS NOT NULL OR status_rule IS NOT NULL)
+        "WITH active_candidates AS NOT MATERIALIZED (
+            SELECT f.* FROM main.learner_member_features f LEFT JOIN member_meta m USING(chat_id,user_id)
+            WHERE f.chat_id=?3 AND f.expires_at>?2 AND f.outcome='none'
+              AND (m.last_clean_at BETWEEN ?1 AND ?2 OR f.last_post_at BETWEEN ?1 AND ?2)
+         ), sampled AS MATERIALIZED (
+            SELECT p.user_id,p.episode,p.observed_at,1 AS supplemental,
+                p.is_premium,p.name_script,p.name_styled,p.has_username,1,
+                p.photo_bucket,p.bio_flags,p.pchat_flags,p.bio_has_confirmed_destination,
+                CASE WHEN p.photo_bucket='0' THEN 0 END,p.name_kind,p.name_emoji_hmac,p.status_rule
+            FROM learner_control_profiles p WHERE p.chat_id=?3 AND p.observed_at>?1 AND p.observed_at<=?2
+              AND (p.name_emoji_hmac IS NOT NULL OR p.status_rule IS NOT NULL)
+            UNION ALL
+            SELECT f.user_id,f.episode,f.joined_at,0,
+                f.join_is_premium,f.join_name_script,f.join_name_styled,f.join_has_username,{frozen}
+            FROM active_candidates f
+            WHERE f.joined_at>?1 AND f.joined_at<=?2 AND (f.direct_gate_at IS NULL OR f.direct_gate_at=f.joined_at)
+              AND (f.join_name_emoji_hmac IS NOT NULL OR f.join_status_rule IS NOT NULL)
+            UNION ALL
+            SELECT f.user_id,f.episode,f.profile_fetched_at,0,{trusted}
+            FROM active_candidates f
+            WHERE f.profile_fetch_kind='sample' AND f.profile_sampled_at=f.profile_fetched_at
+              AND f.profile_fetched_at>?1 AND f.profile_fetched_at<=?2
+              AND json_extract(f.join_control_profile,'$.identity_at')=f.profile_fetched_at
+              AND (json_extract(f.join_control_profile,'$.name_emoji_hmac') IS NOT NULL
+                   OR json_type(f.join_control_profile,'$.status_rule')='integer')
          ), learner_member_features AS NOT MATERIALIZED (
             SELECT * FROM main.learner_member_features WHERE chat_id=?3 AND user_id IN (SELECT user_id FROM sampled)
          ), learner_passer_sessions AS NOT MATERIALIZED (
             SELECT * FROM main.learner_passer_sessions WHERE chat_id=?3 AND user_id IN (SELECT user_id FROM sampled)
-         ), eligible AS ({})
-         SELECT p.user_id,p.observed_at,e.trusted,
-            (e.mature AND e.pass_at BETWEEN ?1 AND min(?2-{DAY},p.observed_at)) IS TRUE,
-            (e.baseline AND e.first_post_at BETWEEN ?4 AND p.observed_at) IS TRUE,
-            e.active_clean,
-            p.is_premium,p.name_script,p.name_styled,p.has_username,1,
-            p.photo_bucket,p.bio_flags,p.pchat_flags,p.bio_has_confirmed_destination,
-            CASE WHEN p.photo_bucket='0' THEN 0 END,p.name_kind,p.name_emoji_hmac,p.status_rule
+         ), eligible AS ({eligible})
+         SELECT p.supplemental AND e.trusted,
+            (p.supplemental AND e.mature AND e.pass_at BETWEEN ?1 AND min(?2-{DAY},p.observed_at)) IS TRUE,
+            (p.supplemental AND e.baseline AND e.first_post_at BETWEEN ?4 AND p.observed_at) IS TRUE,
+            p.supplemental AND e.active_clean,e.multi_day,(e.activity_at BETWEEN ?1 AND ?2) IS TRUE,p.*
          FROM sampled p JOIN eligible e USING(user_id,episode)
-         JOIN learner_member_features f ON (f.chat_id,f.user_id,f.episode)=(p.chat_id,p.user_id,p.episode)
-         WHERE p.observed_at>=coalesce(f.joined_at,f.requested_at,f.first_post_at,p.observed_at)
+         JOIN learner_member_features f ON (f.chat_id,f.user_id,f.episode)=(?3,p.user_id,p.episode)
+         LEFT JOIN members member ON (member.chat_id,member.user_id)=(?3,p.user_id)
+         WHERE p.observed_at>=coalesce(f.joined_at,member.joined_at,f.requested_at,f.first_post_at,p.observed_at)
            AND NOT EXISTS (SELECT 1 FROM join_rule_hits h
-               WHERE (h.chat_id,h.user_id)=(p.chat_id,p.user_id) AND h.action='ban')",
-        eligible_sql()
+               WHERE (h.chat_id,h.user_id)=(?3,p.user_id) AND h.action='ban')",
+        frozen = frozen_profile_fields(),
+        trusted = trusted_profile_fields("?1"),
+        eligible = eligible_sql()
     ))?;
     for chat in chats.query_map(params![cutoff, now, only_chat], |row| row.get::<_, i64>(0))? {
         let chat = chat?;
@@ -82,24 +112,30 @@ pub(super) fn append_control_profiles(
         }
         let mut rows = profiles.query(params![cutoff, now, chat, since])?;
         while let Some(row) = rows.next()? {
-            let trusted: bool = row.get(2)?;
-            let mature: bool = row.get(3)?;
-            let baseline: bool = row.get(4)?;
-            let veto_only = row.get::<_, bool>(5)? && !trusted && !mature && !baseline;
+            let trusted: bool = row.get(0)?;
+            let mature: bool = row.get(1)?;
+            let baseline: bool = row.get(2)?;
+            let active_clean: bool = row.get(3)?;
+            let multi_day: bool = row.get(4)?;
+            let active: bool = row.get(5)?;
+            // A legacy span proves neither message content nor a pass. Any known
+            // match may veto, without increasing a floor based on the span alone.
+            // A later baseline qualification must not withdraw the active-clean veto.
+            let veto_only = (active_clean || (multi_day && !active)) && !trusted && !mature && !baseline;
             for (include, cohort) in [
                 (trusted, Cohort::Trusted),
                 (mature || veto_only, Cohort::Passer),
-                (baseline, Cohort::Baseline),
+                (baseline || active, Cohort::Baseline),
             ] {
                 if include {
-                    let mut snapshot = JoinSnapshot::from_row(row, 6, chat)?;
+                    let mut snapshot = JoinSnapshot::from_row(row, 10, chat)?;
                     snapshot.emoji_only = true;
                     episodes.push(EpisodeSnapshot {
                         chat,
-                        user: row.get(0)?,
-                        at: row.get(1)?,
+                        user: row.get(6)?,
+                        at: row.get(8)?,
                         cohort,
-                        veto_only_passer: veto_only,
+                        veto_only_passer: veto_only && cohort == Cohort::Passer,
                         snapshot,
                     });
                 }

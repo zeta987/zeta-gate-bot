@@ -70,7 +70,7 @@ fn support(
 pub(super) fn control_members_sql() -> String {
     format!(
         "WITH passers AS (
-             SELECT f.user_id,f.episode,max(s.has_session_risk) AS risk,
+             SELECT f.user_id,f.episode,max(s.has_session_risk) AS risk,max(s.decided_at) AS last_pass_at,
                  min(CASE WHEN s.has_session_risk=0 AND ({eligible}) THEN s.decided_at END) AS clean_at
              FROM learner_passer_sessions s JOIN learner_member_features f USING(chat_id,user_id)
              WHERE s.chat_id=?3 AND s.decided_at BETWEEN ?1 AND ?2 AND s.created_at<=s.decided_at
@@ -81,6 +81,8 @@ pub(super) fn control_members_sql() -> String {
                  ({TRUSTED} OR m.join_rule_veteran) AS trusted,p.user_id IS NOT NULL AS passed,
                  coalesce(f.joined_at,member.joined_at) AS current_join,
                  f.first_post_at,f.verified,f.profile_sampled_at,p.clean_at AS pass_at,f.reversed_at,f.native_actor_is_bot,
+                 member.user_id IS NOT NULL AS known_member,m.last_clean_at,p.last_pass_at,
+                 f.last_post_at,f.msg_flags,f.min_edit_age_bkt,f.edit_count_bkt,
                  (m.clean_msgs>0 AND m.last_clean_at BETWEEN ?1 AND ?2
                     AND m.last_clean_at>=coalesce(f.joined_at,member.joined_at,f.requested_at,f.first_post_at,m.last_clean_at)
                  ) AS credited,

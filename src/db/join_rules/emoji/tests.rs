@@ -320,9 +320,11 @@ async fn supplemental_controls_are_independent_emoji_only_observations() {
     let [Some(name), Some(status)] = crate::join_rules::emoji_progress(&rows, CHAT) else {
         panic!()
     };
+    // Trusted 26 and mature 31 also have independently credited posts.
+    // User 6 qualifies twice as a baseline member and counts once.
     assert_eq!(
         (name.accounts, name.baseline, name.trusted, name.mature),
-        (5, 20, 5, 31)
+        (5, 22, 5, 31)
     );
     assert_eq!(status, name);
     for (user, cohort) in [(6, Cohort::Baseline), (26, Cohort::Trusted), (31, Cohort::Passer)] {
@@ -337,7 +339,8 @@ async fn supplemental_controls_are_independent_emoji_only_observations() {
     assert_eq!(activation_support(ordinary, &rows), (0, 0, 0));
     assert!(promote(&db).await);
     assert!(eligible(&db, CHAT, 99).await);
-    assert!(!eligible(&db, CHAT, 6).await);
+    assert!(eligible(&db, CHAT, 6).await);
+    assert!(!eligible(&db, CHAT, 26).await);
     let frozen = db
         .call(|conn| {
             conn.query_row(
@@ -351,9 +354,9 @@ async fn supplemental_controls_are_independent_emoji_only_observations() {
         .await
         .unwrap();
     assert_eq!(frozen, 3);
-    // A later profile cannot turn an older first post into a new baseline member.
+    // Recent activity qualifies independently of the original first-post window.
     assert!(
-        !inputs(&db, NOW - DAY)
+        inputs(&db, NOW - DAY)
             .await
             .iter()
             .any(|r| r.user == 6 && r.cohort == Cohort::Baseline)
@@ -370,6 +373,7 @@ async fn supplemental_controls_are_independent_emoji_only_observations() {
     };
     assert_eq!(still_name, name);
     assert_eq!(partial.mature, 30);
+    assert_eq!(partial.baseline, 21);
     run(
         &db,
         "UPDATE learner_control_profiles SET observed_at=1408000 WHERE user_id=26",
@@ -428,7 +432,7 @@ async fn resampling_never_erases_a_veto_or_combines_two_profiles() {
 }
 
 #[tokio::test]
-async fn an_active_only_member_can_veto_known_traits_without_increasing_any_floor() {
+async fn recent_release_only_vetoes_while_a_credited_speaker_retains_the_veto_and_adds_a_baseline() {
     let db = control_fixture().await;
     run(&db,
         "INSERT INTO learner_member_features(chat_id,user_id,episode,joined_at,is_admin,first_post_at,last_post_at,updated_at,expires_at)
@@ -461,6 +465,20 @@ async fn an_active_only_member_can_veto_known_traits_without_increasing_any_floo
         .find(|r| r.user == 61 && r.chat == CHAT && r.at == 3999900)
         .unwrap();
     assert!(sampled.veto_only_passer);
+    assert!(
+        !rows
+            .iter()
+            .any(|r| r.chat == CHAT && r.user == 61 && r.at == 3999900 && r.cohort == Cohort::Baseline)
+    );
+    // The other group has normal credit and no fresh release. Both roles survive.
+    assert!(
+        rows.iter()
+            .any(|r| r.chat == OTHER && r.user == 61 && r.cohort == Cohort::Baseline)
+    );
+    assert!(
+        rows.iter()
+            .any(|r| r.chat == OTHER && r.user == 61 && r.veto_only_passer)
+    );
     let photo = JoinRule::parse(
         "emoji_v1:-100111:name:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa+no_avatar",
         1000000,
@@ -513,4 +531,228 @@ async fn supplemental_data_triggers_a_recheck_without_changing_ordinary_mining()
     let rule = JoinRule::parse("bio_destination+premium", 1000000).unwrap();
     assert_eq!(activation_support(rule, &sampled.episodes), (5, 31, 0));
     assert_eq!(activation_support(rule, &original.episodes), (5, 31, 0));
+}
+
+#[tokio::test]
+async fn trusted_upgrade_keeps_the_credited_entrant_in_the_emoji_baseline() {
+    let db = fixture().await;
+    let before = inputs(&db, NOW - CONTROL_WINDOW).await;
+    assert_eq!(
+        crate::join_rules::emoji_progress(&before, CHAT)[0].unwrap().baseline,
+        20
+    );
+    run(
+        &db,
+        "INSERT INTO members(chat_id,user_id,joined_at,source,updated_at)
+             SELECT chat_id,user_id,joined_at,'join',3999950 FROM learner_member_features WHERE user_id=6;
+         INSERT INTO member_meta(chat_id,user_id,clean_msgs,last_clean_at) VALUES(-100111,6,3,3999950);
+         UPDATE learner_member_features SET last_post_at=3999950,join_profile_fetched_at=joined_at+20,
+             join_is_premium=0,join_name_kind='other',join_name_script='cjk',join_name_styled=0,
+             join_bio_flags=0,join_bio_has_confirmed_destination=0,join_pchat_flags=0,join_photo_bucket='0'
+             WHERE user_id=6;",
+    )
+    .await;
+    let after = inputs(&db, NOW - CONTROL_WINDOW).await;
+    let name = crate::join_rules::emoji_progress(&after, CHAT)[0].unwrap();
+    assert_eq!((name.baseline, name.trusted, name.mature), (20, 6, 30));
+    assert!(promote(&db).await);
+    assert!(eligible(&db, CHAT, 99).await);
+    // The remaining five trusted accounts suffice, but there are only nineteen other speakers.
+    assert!(!eligible(&db, CHAT, 6).await);
+    run(
+        &db,
+        "UPDATE member_meta SET last_clean_at=NULL WHERE user_id=6;
+        UPDATE learner_member_features SET last_post_at=first_post_at WHERE user_id=6;",
+    )
+    .await;
+    assert!(!eligible(&db, CHAT, 99).await);
+    let silent = inputs(&db, NOW - CONTROL_WINDOW).await;
+    assert_eq!(
+        crate::join_rules::emoji_progress(&silent, CHAT)[0].unwrap().baseline,
+        19
+    );
+}
+
+#[tokio::test]
+async fn old_first_post_still_uses_the_mining_window_without_independent_activity() {
+    let db = control_fixture().await;
+    run(
+        &db,
+        "UPDATE member_meta SET clean_msgs=0,last_clean_at=NULL WHERE user_id=6;
+        UPDATE learner_member_features SET last_post_at=first_post_at WHERE user_id=6;",
+    )
+    .await;
+    for (age, credited) in [(DAY, false), (3 * DAY, true)] {
+        let rows = inputs(&db, NOW - age).await;
+        assert_eq!(
+            rows.iter().any(|r| r.user == 6 && r.cohort == Cohort::Baseline),
+            credited
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.user == 6 && r.cohort == Cohort::Passer && !r.veto_only_passer)
+        );
+    }
+}
+
+#[tokio::test]
+async fn one_speaker_can_have_three_separate_observations_but_never_mix_them_across_time_or_rejoins() {
+    let db = control_fixture().await;
+    run(&db,r#"UPDATE learner_member_features SET join_name_emoji_hmac='',join_status_rule=0,
+        join_profile_fetched_at=joined_at+5,join_bio_flags=0,
+        profile_fetch_kind='sample',profile_sampled_at=3999100,profile_fetched_at=3999100,
+        join_control_profile='{"identity_at":3999100,"has_username":1,"name_emoji_hmac":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","status_rule":null,"bio_flags":3}'
+        WHERE user_id=26;
+        UPDATE member_meta SET last_clean_at=3999950 WHERE user_id=26;"#).await;
+    let rows = inputs(&db, NOW - CONTROL_WINDOW).await;
+    let observations: Vec<_> = rows
+        .iter()
+        .filter(|r| r.user == 26 && r.cohort == Cohort::Baseline)
+        .collect();
+    assert_eq!(observations.len(), 3);
+    assert_eq!(crate::join_rules::emoji_progress(&rows, CHAT)[0].unwrap().baseline, 22);
+    let name = JoinRule::parse(NAME_RULE, 1000000).unwrap();
+    assert!(observations.iter().all(|r| name.matches(&r.traits) == Some(false)));
+    let status = JoinRule::parse("emoji_v1:-100111:status:1+no_username", 1000000).unwrap();
+    assert_eq!(
+        status.matches(&observations.iter().find(|r| r.at == 3999100).unwrap().traits),
+        None
+    );
+    assert_eq!(
+        status.matches(&observations.iter().find(|r| r.at == 3999900).unwrap().traits),
+        Some(false)
+    );
+    run(&db,"INSERT INTO learner_member_features(chat_id,user_id,episode,joined_at,is_admin,last_post_at,updated_at,expires_at)
+        VALUES(-100111,26,2,3999960,0,3999990,3999990,4086200);
+        UPDATE members SET joined_at=3999960 WHERE user_id=26;
+        UPDATE member_meta SET last_clean_at=3999990 WHERE user_id=26;").await;
+    assert!(
+        !inputs(&db, NOW - CONTROL_WINDOW)
+            .await
+            .iter()
+            .any(|r| r.user == 26 && r.cohort == Cohort::Baseline)
+    );
+}
+
+#[tokio::test]
+async fn a_legacy_two_day_span_only_vetoes_until_independent_credit_is_available() {
+    let db = fixture().await;
+    run(
+        &db,
+        "INSERT INTO learner_member_features(chat_id,user_id,episode,joined_at,direct_gate_at,is_admin,
+        join_name_emoji_hmac,join_has_username,updated_at,expires_at)
+        VALUES(-100111,61,1,3700000,3700000,0,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',0,3999990,4086200);
+        INSERT INTO members(chat_id,user_id,joined_at,source,updated_at) VALUES(-100111,61,3700000,'join',3999990);",
+    )
+    .await;
+    assert!(promote(&db).await);
+    assert!(eligible(&db, CHAT, 99).await);
+    run(
+        &db,
+        "UPDATE learner_member_features SET first_post_at=3800000,last_post_at=3972800 WHERE user_id=61",
+    )
+    .await;
+    let rows = inputs(&db, NOW - CONTROL_WINDOW).await;
+    assert!(rows.iter().any(|r| r.user == 61 && r.veto_only_passer));
+    assert!(
+        rows.iter()
+            .filter(|r| r.user == 61)
+            .all(|r| r.cohort == Cohort::Passer && r.veto_only_passer)
+    );
+    let counts = crate::join_rules::emoji_progress(&rows, CHAT)[0].unwrap();
+    assert_eq!((counts.baseline, counts.trusted, counts.mature), (20, 5, 30));
+    assert!(!eligible(&db, CHAT, 99).await);
+    run(
+        &db,
+        "UPDATE learner_member_features SET edit_count_bkt=1 WHERE user_id=61",
+    )
+    .await;
+    assert!(eligible(&db, CHAT, 99).await);
+    run(
+        &db,
+        "UPDATE learner_member_features SET edit_count_bkt=0,flagged_at=3999999 WHERE user_id=61",
+    )
+    .await;
+    assert!(eligible(&db, CHAT, 99).await);
+    run(
+        &db,
+        "UPDATE learner_member_features SET flagged_at=NULL WHERE user_id=61;
+        INSERT INTO learner_control_activity(chat_id,user_id,episode,day,first_at,last_at)
+        VALUES(-100111,61,1,3800000/86400,3800000,3800000),
+              (-100111,61,1,3972800/86400,3972800,3972800);",
+    )
+    .await;
+    let credited = inputs(&db, NOW - CONTROL_WINDOW).await;
+    assert!(credited.iter().any(|r| r.user == 61 && r.cohort == Cohort::Baseline));
+    assert_eq!(
+        crate::join_rules::emoji_progress(&credited, CHAT)[0].unwrap().baseline,
+        21
+    );
+    assert!(!eligible(&db, CHAT, 99).await);
+    run(
+        &db,
+        "INSERT INTO learner_control_activity(chat_id,user_id,episode,day,blocked_at)
+        VALUES(-100111,61,1,3886400/86400,3886400)",
+    )
+    .await;
+    let blocked = inputs(&db, NOW - CONTROL_WINDOW).await;
+    assert!(!blocked.iter().any(|r| r.user == 61 && r.cohort == Cohort::Baseline));
+    assert!(blocked.iter().any(|r| r.user == 61 && r.veto_only_passer));
+    assert!(!eligible(&db, CHAT, 99).await);
+    // Aging out of the added baseline also makes this recent speaker a
+    // veteran. The existing trusted cohort must still veto the exact match.
+    run(
+        &db,
+        "DELETE FROM learner_control_activity WHERE user_id=61 AND blocked_at IS NOT NULL;
+        UPDATE learner_member_features SET joined_at=1407999,direct_gate_at=1407999 WHERE user_id=61;
+        UPDATE members SET joined_at=1407999 WHERE user_id=61;",
+    )
+    .await;
+    let aged = inputs(&db, NOW - CONTROL_WINDOW).await;
+    let rule = JoinRule::parse(NAME_RULE, 1000000).unwrap();
+    assert!(!aged.iter().any(|r| r.user == 61 && r.cohort == Cohort::Baseline));
+    assert!(
+        aged.iter()
+            .any(|r| r.user == 61 && r.cohort == Cohort::Trusted && rule.matches(&r.traits) == Some(true))
+    );
+    assert_eq!(activation_support(rule, &aged), (5, 30, 1));
+    assert!(!eligible(&db, CHAT, 99).await);
+}
+
+#[tokio::test]
+async fn a_supplemental_legacy_veto_expires_when_the_original_join_has_no_known_emoji() {
+    let db = fixture().await;
+    run(&db,
+        "INSERT INTO learner_member_features(chat_id,user_id,episode,joined_at,is_admin,first_post_at,last_post_at,updated_at,expires_at)
+           VALUES(-100111,61,1,1407999,0,3800000,3972800,3999990,4086200);
+         INSERT INTO members(chat_id,user_id,joined_at,source,updated_at) VALUES(-100111,61,1407999,'join',3999990);"
+    ).await;
+    assert!(promote(&db).await);
+    run(
+        &db,
+        "INSERT INTO learner_control_profiles(chat_id,user_id,episode,observed_at,name_emoji_hmac,has_username,
+             is_premium,name_kind,name_script,name_styled)
+           VALUES(-100111,61,1,1408001,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',0,0,'other','cjk',0);",
+    )
+    .await;
+    assert!(!eligible(&db, CHAT, 99).await);
+    let current = inputs(&db, NOW - CONTROL_WINDOW).await;
+    assert!(
+        current
+            .iter()
+            .any(|r| r.user == 61 && r.cohort == Cohort::Passer && r.veto_only_passer)
+    );
+    assert!(!current.iter().any(|r| r.user == 61 && r.cohort == Cohort::Baseline));
+    run(
+        &db,
+        "UPDATE learner_control_profiles SET observed_at=1408000 WHERE user_id=61",
+    )
+    .await;
+    assert!(eligible(&db, CHAT, 99).await);
+    assert!(
+        !inputs(&db, NOW - CONTROL_WINDOW)
+            .await
+            .iter()
+            .any(|r| r.user == 61 && (r.cohort == Cohort::Baseline || r.veto_only_passer))
+    );
 }

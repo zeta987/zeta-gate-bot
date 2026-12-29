@@ -164,7 +164,7 @@ and `enforce` sources. Review the [48-hour history and data sent to Google](priv
 | Name | Default | Meaning |
 |---|---|---|
 | `LEARNER_PROFILE_LOOKUPS_PER_HOUR` | `180` | Shared hourly budget for join-time, ordinary and all sample profile lookups. `0` disables lookups. |
-| `LEARNER_TRUSTED_SAMPLE_PER_DAY` | `30` | Shared UTC-day limit across groups for trusted samples, name-review controls and [current-member controls](pattern-learner.md#current-member-controls). `0` disables all three. |
+| `LEARNER_TRUSTED_SAMPLE_PER_DAY` | `120` | Shared UTC-day limit across groups for trusted samples, name-review controls and [current-member controls](pattern-learner.md#current-member-controls). Explicit settings such as `30` override the default. `0` disables all three. |
 | `LEARNER_NEW_ACCOUNT_ID_CUTOFF` | `8000000000` | Positive integer. The learner derives the new-account feature at mining time for Telegram user IDs at or above the cutoff. |
 | `JOIN_RULES` | `auto` | `auto` enables activation. While the learner is running, an active rule can ban in an Enforce or Confirmed group whose `ADMIN_CHAT_ID` points to a different chat. Without that destination, matching rules only observe. `shadow` records would-be hits only and refuses activation. `off` disables join rules (no mining, hits or bans). Local mining, join-time profile collection and enforcement require `LEARNER_MODE=on`. Other values are startup errors. |
 | `JOIN_RULE_RAID_BAN_CEILING` | `50` | Positive integer. Suspend a rule when it has permanently banned this many distinct accounts during raids across all groups in the rolling last 60 minutes. |
@@ -172,7 +172,9 @@ and `enforce` sources. Review the [48-hour history and data sent to Google](priv
 Local learner capture and join-rule mining run without `OPENAI_API_KEY` when `LEARNER_MODE=on` and
 `JOIN_RULES` is `auto` or `shadow`. AI phrase and feature proposals require `ADMIN_CHAT_ID` and `OPENAI_API_KEY`.
 
-At an hourly rate of two or more, enabled sampling shares a reserve of at least one slot. See the
+The default 180 lookups per hour reserve 30 slots (one sixth) for sampling. Raising the daily limit
+leaves the hourly rate and Telegram rate-limit backoff unchanged. At hourly rates of two or more,
+enabled sampling reserves at least one slot. See the
 [pattern learner settings](pattern-learner.md) for the reserve formula and profile lookup priorities.
 
 ### Local avatar style

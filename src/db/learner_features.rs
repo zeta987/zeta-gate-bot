@@ -19,8 +19,51 @@ pub(super) const RETENTION: i64 = 30 * DAY;
 const CLAIM_COOLDOWN: i64 = 600;
 const SAMPLE_ACTIVITY: i64 = 14 * DAY;
 
+// Older msg_flags do not establish whether a post contained a destination.
+// Store per-day evidence without retaining any message or destination.
+pub(super) const CONTROL_ACTIVITY: &str = "
+CREATE TABLE IF NOT EXISTS learner_control_activity (
+    chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL, episode INTEGER NOT NULL, day INTEGER NOT NULL,
+    first_at INTEGER, last_at INTEGER, blocked_at INTEGER, credited_at INTEGER,
+    CHECK((first_at IS NULL AND last_at IS NULL AND blocked_at IS NOT NULL) OR
+          (first_at IS NOT NULL AND last_at IS NOT NULL AND first_at<=last_at)),
+    PRIMARY KEY(chat_id,user_id,episode,day),
+    FOREIGN KEY(chat_id,user_id,episode) REFERENCES learner_member_features(chat_id,user_id,episode) ON DELETE CASCADE
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS learner_control_activity_day ON learner_control_activity(day);
+";
+
 pub(crate) struct ProfileClaim {
     previous_sample_claim_at: Option<i64>,
+}
+
+fn record_activity(
+    conn: &Connection,
+    (chat, user, episode): (i64, i64, i64),
+    time: i64,
+    clean: bool,
+    credited: bool,
+) -> rusqlite::Result<()> {
+    conn.prepare_cached(
+        "INSERT INTO learner_control_activity
+         (chat_id,user_id,episode,day,first_at,last_at,blocked_at,credited_at)
+         VALUES(?1,?2,?3,?4,?5,?5,?6,?7)
+         ON CONFLICT(chat_id,user_id,episode,day) DO UPDATE SET
+            first_at=coalesce(min(first_at,?5),first_at,?5),
+            last_at=coalesce(max(last_at,?5),last_at,?5),
+            blocked_at=coalesce(max(blocked_at,?6),blocked_at,?6),
+            credited_at=coalesce(max(credited_at,?7),credited_at,?7)",
+    )?
+    .execute(params![
+        chat,
+        user,
+        episode,
+        time.div_euclid(DAY),
+        clean.then_some(time),
+        (!clean).then_some(time),
+        (clean && credited).then_some(time)
+    ])?;
+    Ok(())
 }
 
 pub(super) const V7: &str = "
@@ -389,6 +432,29 @@ fn record_reversal(conn: &Connection, chat: i64, user: i64, at: i64, min_age: i6
 }
 
 impl Db {
+    // A formatting-only edit may have the same digest. It invalidates the
+    // short-message evidence without creating a second moderation observation.
+    pub(crate) async fn block_control_edit(&self, chat: i64, user: i64, post_at: i64, at: i64) -> Result<(), DbError> {
+        self.call(move |conn| {
+            let tx = conn.transaction()?;
+            let episode = tx
+                .query_row(
+                    "SELECT episode FROM learner_member_features
+                 WHERE chat_id=?1 AND user_id=?2 AND first_post_at<=?3 AND coalesce(last_post_at,first_post_at)>=?3
+                   AND coalesce(joined_at,requested_at,first_post_at)<=?3 AND (left_at IS NULL OR left_at>=?3)
+                   AND expires_at>?4 AND frozen_at IS NULL ORDER BY episode DESC LIMIT 1",
+                    params![chat, user, post_at, at],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(episode) = episode {
+                record_activity(&tx, (chat, user, episode), at.max(post_at), false, false)?;
+            }
+            tx.commit()
+        })
+        .await
+    }
+
     pub(crate) async fn feature_key(&self, chat: i64, now: i64, proposed: [u8; 32]) -> Result<Vec<u8>, DbError> {
         self.call(move |conn| {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -529,7 +595,7 @@ impl Db {
                 Event::Verified => {
                     update("verified=1", &[&chat,&user,&episode])?;
                 }
-                Event::Post { identity, behaviour: Behaviour { post_at, edit_age, flags, pointer, flagged, silent } } => {
+                Event::Post { identity, behaviour: Behaviour { post_at, edit_age, flags, pointer, flagged, silent, control_post, credited } } => {
                     let first = tx.query_row(
                         &format!("SELECT first_post_at IS NULL FROM learner_member_features WHERE {ROW} AND frozen_at IS NULL"),
                         params![chat,user,episode], |r| r.get::<_, bool>(0),
@@ -547,6 +613,10 @@ impl Db {
                             params![chat,user,episode,post_at,edit_bucket,flags,flagged,at])?;
                         set_identity(&tx, (chat,user,episode), at, &identity, new_account_cutoff, at-600)?;
                         recalculate_buckets(&tx, chat, user, episode)?;
+                        if let Some(clean) = control_post {
+                            let time = if clean { post_at } else { at };
+                            record_activity(&tx, (chat,user,episode), time, clean, credited)?;
+                        }
                         kind = if first && silent {
                             Some(LookupKind::FirstPost)
                         } else {
@@ -1131,6 +1201,10 @@ impl Db {
             conn.execute(
                 "DELETE FROM learner_control_profiles WHERE observed_at<=?1",
                 [now - RETENTION],
+            )?;
+            conn.execute(
+                "DELETE FROM learner_control_activity WHERE day<?1",
+                [(now - RETENTION).div_euclid(DAY)],
             )?;
             conn.execute(
                 "DELETE FROM learner_avatar_styles WHERE classified_at<=?1",

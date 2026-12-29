@@ -36,7 +36,7 @@ Only the creator, or an administrator with ban permission, in the **source group
 | `LEARNER_DAILY_CALLS` | `8` | Learner calls per UTC day, including retries. `0` or less disables calls. |
 | `LEARNER_CARDS_PER_HOUR` | `10` | Hourly review card limit per source chat. Counts survive restarts. `0` or less stops new cards. |
 | `LEARNER_PROFILE_LOOKUPS_PER_HOUR` | `180` | Shared hourly limit for join-time and other background member profile lookups. `0` disables lookups. |
-| `LEARNER_TRUSTED_SAMPLE_PER_DAY` | `30` | Shared UTC-day limit across groups for trusted samples, name-review controls and [current-member controls](#current-member-controls). `0` disables all three. |
+| `LEARNER_TRUSTED_SAMPLE_PER_DAY` | `120` | Shared UTC-day limit across groups for trusted samples, name-review controls and [current-member controls](#current-member-controls). Explicit settings such as `30` override the default. `0` disables all three. |
 | `LEARNER_NEW_ACCOUNT_ID_CUTOFF` | `8000000000` | Positive integer cutoff used to derive the new-account feature at mining time. Telegram user IDs at or above the cutoff match. |
 | `JOIN_RULES` | `auto` | `auto` allows rules to activate. While the learner is running, an active rule can ban in an Enforce or Confirmed group whose configured admin chat differs from the source group. `shadow` records would-be hits and refuses activation. `off` disables join rules. Local mining, join-time profile collection and enforcement require `LEARNER_MODE=on`. |
 | `LEARNER_PROFILE_SIGNALS` | `on` | `on` records strong profile signals for the `/learned` counters. `off` stops recording new signals. |
@@ -145,11 +145,28 @@ other unreversed positive episodes in the same chat. These signals only contribu
 At startup and hourly, the worker looks for existing members with missing profile data in Confirmed or
 Enforce groups with `LEARNER_MODE=on`, `JOIN_RULES=auto` and a separate admin chat. It skips profile
 attribution test chats. A first-post lookup or an old verification record alone cannot establish that
-all traits are known. Members need clean history and either a credited clean message in the last 30 days
-or a risk-free eligible verification pass in that window at least 24 hours old. A passer need not post.
-Recent failed or pending verification, raids, removals and moderation concerns disqualify a member.
+all traits are known. Members need a history free of risk flags and adverse events. In the last
+30 days of the current membership episode, they must have at least one credited clean message,
+ordinary posting activity spanning at least 48 hours with no edits, or an eligible verification pass at least
+24 hours old. Replies are allowed. A silent passer can be sampled but cannot count toward the baseline.
 
-The worker interleaves groups and rotates the first cohort daily among verified posters and active
+**Which posts count toward the emoji baseline?** Older timestamps spanning 48 hours with no adverse
+signals can justify a lookup. A matching profile can veto a rule, but the timestamps alone add nobody
+to the baseline. To count through this route, the bot must have checked two low-scoring original
+messages from the member at least 48 hours apart during the same membership episode in the last
+30 days. The member's first-ever post may be older. Both qualifying messages must score below 2
+and be free of links and other destinations, with no disqualifying activity in the window.
+The bot stores only [daily activity times](privacy.md) for this check.
+
+An eligible first post after verification and an independently credited clean message remain separate
+ways to qualify. For clean-message credit, the bot also checks the Telegram post time against the
+same membership episode and 30-day window. After a rejoin, a delayed post from an earlier stay
+cannot qualify. Editing a message, even just its formatting, does not count as a new post.
+
+Each round offers one slot per group before any extra slots. A group can get up to two extra slots
+per round if at least three distinct accounts removed by human moderators in the last 30 days shared
+the same name emoji sequence or the same exact status rule at entry. The two kinds count separately.
+This affects scheduling only. The worker rotates the first cohort daily among verified posters and active
 trusted members, other eligible passers, and other clean contributors. Within a group, first checks
 precede retries. The first allocation reserves up to half the available slots (rounded up) for
 follow-ups. Trusted sampling and follow-ups can each fill unused slots. Queued requests count toward
@@ -166,12 +183,17 @@ Telegram role and identity, excluding bots, admins and departed members. It rech
 before saving within 180 seconds of the claim and on the same UTC day.
 
 - **Exact emoji rules** compare each observation separately. Missing fields stay unknown. A trusted
-  member needs recent clean activity. The pass must predate or coincide with the observation. A baseline
-  account also needs a verified first post after passing, within the lookback period, and cannot be
-  trusted or a trusted sample. Clean activity alone can veto a matching rule but adds no account
-  toward these thresholds. A later miss cannot cancel an earlier eligible veto. Each group counts
-  each account once per category.
-- **Avatar style** uses the latest eligible observation for a regular-member vote only. A missing or
+  member needs recent clean activity. A pass must predate or coincide with the observation. The baseline
+  retains eligible first posts after verification in the configured lookback window. It also includes
+  members with qualifying 30-day activity as described above, including trusted members. If a pass is
+  recorded, activity must follow the latest pass and the member needs an eligible mature pass.
+  Recent activity can qualify a separate join, trusted sample or follow-up observation from the same
+  membership episode within 30 days. Traits from different observations never combine. An account can
+  count once per category in its group, so the baseline can overlap with trusted members and passers.
+  Posting activity alone never establishes a verification pass. A full match in any eligible control
+  category vetoes the rule. A later miss cannot cancel an earlier eligible veto.
+- **Avatar style** uses the latest eligible observation for a regular-member vote only. Posting
+  48 hours apart alone earns no style vote. A missing or
   uncertain newer photo supersedes the earlier regular vote. It cannot replace a human removal or release.
 
 These checks never rewrite a join, increase join-time coverage, supply removal evidence or lower the
@@ -354,8 +376,9 @@ them with other traits. Meeting these counts alone cannot activate a rule.
 - **Removals** gives the account and UTC date counts for the single pattern shared by the most
   distinct accounts removed by human moderators in that group. Ties favor more dates.
 - **Baseline, trusted and passed** count distinct accounts with known observations, including known
-  absence. Removals and baseline use `LEARNER_LOOKBACK_DAYS` (14 by default). Trusted accounts and
-  eligible passers who passed at least 24 hours ago use the last 30 days.
+  absence. Removals and eligible first posts after verification use `LEARNER_LOOKBACK_DAYS`
+  (14 by default). The baseline also includes accounts meeting the [30-day posting conditions](#current-member-controls).
+  Trusted accounts and eligible passers who passed at least 24 hours ago use the last 30 days.
 
 **近 30 天補查** reports lookup coverage separately. It counts the latest saved follow-up per account
 in each group over the last 30 days, provided it still belongs to the current membership episode.
@@ -371,9 +394,11 @@ not erase a local counterexample. [Backfill](moderation.md#host-maintenance-and-
 can recover missing observations without creating removal evidence.
 
 - A proposal needs five matching removals across at least two UTC dates, smoothed lift of at least 3,
-  20 known baseline accounts with a hit rate below 2%, five known trusted accounts and no control matches.
+  20 known baseline accounts and five known trusted accounts. A full match by even one eligible
+  baseline account, trusted member or passer vetoes the proposal.
 - Activation requires the full 72 hours, ten distinct shadow hits and the 30-day checks above, including
-  30 eligible passers. Admins cannot bypass these thresholds. An active rule that loses support returns
+  30 distinct risk-free passers who passed at least 24 hours ago. More lookups do not guarantee
+  activation. Admins cannot bypass these thresholds. An active rule that loses support returns
   to shadow at the hourly check.
 - Only eligible gated direct joins in the source group can trigger enforcement. The usual exemptions,
   10% holdout and [pre-ban checks](moderation.md#learned-join-rules) apply.

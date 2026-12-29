@@ -175,6 +175,7 @@ pub(super) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
     tx.execute_batch(super::feature_rules::PASSER_INDEXES)?;
     super::join_rules::migrate(&tx)?;
     tx.execute_batch(super::name_controls::SCHEMA)?;
+    tx.execute_batch(super::learner_features::CONTROL_ACTIVITY)?;
     tx.execute_batch(super::control_profiles::SCHEMA)?;
     tx.execute_batch(super::avatar_styles::SCHEMA)?;
     if version < 10 {

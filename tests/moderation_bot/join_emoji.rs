@@ -108,6 +108,120 @@ async fn name_fixture() -> (tempfile::TempDir, Fixture, Connection, i64) {
     (dir, fixture, conn, rule)
 }
 
+async fn returning_posters(count: i64) -> (tempfile::TempDir, Fixture, Connection, i64) {
+    let (dir, fixture, conn, rule) = name_fixture().await;
+    // The learner checks active rules immediately on startup. Let that transaction
+    // finish before replacing the controls, so it never sees a half-built cohort.
+    learner::wait_for(|| {
+        conn.query_row(
+            "SELECT join_rule_lifecycle_at FROM learner_state WHERE id=1",
+            [],
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .unwrap()
+    })
+    .await;
+    assert_eq!(join_rule_actions::state(&conn, rule), "active");
+    // Keep the 30 mature, silent passers. Replace the original verified
+    // posters and sampled trusted members with actual messages from older members.
+    conn.execute(
+        "DELETE FROM learner_member_features WHERE chat_id=?1 AND user_id BETWEEN 300 AND 324",
+        [CHAT],
+    )
+    .unwrap();
+    for id in 400..400 + count {
+        fixture
+            .db
+            .record_join(CHAT, id, NOW - 10 * DAY, "join", None, "Test")
+            .await
+            .unwrap();
+        fixture
+            .seed_clean_credits(id, 10 * id, 2, if id < 405 { 3 } else { 1 })
+            .await;
+    }
+    let credited: (i64, i64) = conn
+        .query_row(
+            "SELECT count(*),count(*) FILTER (WHERE m.clean_msgs>=3)
+             FROM learner_member_features f JOIN member_meta m USING(chat_id,user_id)
+             JOIN members member USING(chat_id,user_id)
+             WHERE f.chat_id=?1 AND f.user_id>=400 AND f.verified=0 AND m.clean_msgs>0
+               AND f.first_post_at>=member.joined_at AND f.last_post_at>=f.first_post_at
+               AND m.last_clean_at=f.last_post_at AND f.flagged_at IS NULL AND f.actioned_at IS NULL",
+            [CHAT],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        credited,
+        (count, 5),
+        "expected current unflagged posters and five trusted members"
+    );
+    // Include a second observation for the same ordinary poster. It must never
+    // supply another person, but an older counterexample must still count.
+    let inserted = conn
+        .execute(
+            "INSERT INTO learner_control_profiles(chat_id,user_id,episode,observed_at,name_emoji_hmac,status_rule,
+                 has_username,is_premium,name_kind,name_script,name_styled,photo_bucket,bio_flags,pchat_flags,
+                 bio_has_confirmed_destination)
+             SELECT chat_id,user_id,episode,?2-age,'',0,0,0,'other','latin_only',0,'0',0,0,0
+             FROM learner_member_features CROSS JOIN (SELECT 0 AS age UNION ALL SELECT 60)
+             WHERE chat_id=?1 AND (age=0 OR user_id=405) AND (user_id BETWEEN 325 AND 354
+               OR (user_id>=400 AND verified=0 AND first_post_at IS NOT NULL))",
+            params![CHAT, NOW - 60],
+        )
+        .unwrap();
+    assert_eq!(inserted as i64, 30 + count + 1);
+    assert_eq!(join_rule_actions::state(&conn, rule), "active");
+    (dir, fixture, conn, rule)
+}
+
+#[tokio::test]
+async fn twenty_current_posters_including_five_trusted_members_support_a_link_free_name_ban() {
+    let (_dir, fixture, conn, rule) = returning_posters(20).await;
+    // The joiner's own same-second message must not turn the matching
+    // direct-join snapshot into a normal counterexample against itself.
+    fixture.seed_clean_credits(ACCOUNT, 5001, 0, 1).await;
+    let before = fixture.calls("sendMessage").len();
+    join(&fixture, CHAT, ACCOUNT, NAME, NAME).await;
+    assert_ban(&fixture, &conn, rule, before).await;
+}
+
+#[tokio::test]
+async fn repeated_observations_silent_passers_and_the_joiner_cannot_supply_a_twentieth_poster() {
+    for include_joiner in [false, true] {
+        let (_dir, fixture, conn, _) = returning_posters(19).await;
+        if include_joiner {
+            // The message and its snapshot arrived before the native join update
+            // for the same Telegram second. The account has no prior direct pass.
+            fixture.seed_clean_credits(ACCOUNT, 5001, 0, 1).await;
+            conn.execute(
+                "INSERT INTO learner_control_profiles(chat_id,user_id,episode,observed_at,name_emoji_hmac,
+                    has_username,is_premium,name_kind,name_script,name_styled)
+                 VALUES(?1,?2,1,?3,'',0,0,'other','latin_only',0)",
+                params![CHAT, ACCOUNT, NOW],
+            )
+            .unwrap();
+        }
+        join(&fixture, CHAT, ACCOUNT, NAME, NAME).await;
+        assert_verification(&fixture, &conn).await;
+    }
+}
+
+#[tokio::test]
+async fn one_ordinary_counterexample_vetoes_a_ban_even_below_two_percent_and_after_resampling() {
+    let (_dir, fixture, conn, _) = returning_posters(51).await;
+    let changed = conn
+        .execute(
+            "UPDATE learner_control_profiles SET name_emoji_hmac=?1
+             WHERE chat_id=?2 AND user_id=405 AND observed_at=?3",
+            params![DIGEST, CHAT, NOW - 120],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    join(&fixture, CHAT, ACCOUNT, NAME, NAME).await;
+    assert_verification(&fixture, &conn).await;
+}
+
 async fn join(fixture: &Fixture, chat: i64, id: i64, name: &str, current: &str) {
     let mut account = user(id);
     account["first_name"] = json!(name);

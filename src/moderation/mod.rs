@@ -271,7 +271,7 @@ impl Moderation {
     /// The dispatcher holds the sender lock and performs the administrative and gate checks.
     pub async fn observe(&self, message: &Message, bot_username: &str, now: i64) -> Result<Option<Observed>, DbError> {
         let authored = extract::authored(&message.raw);
-        self.observe_authored(message, &authored, bot_username, ready(Some(false)), now)
+        self.observe_authored(message, &authored, false, bot_username, ready(Some(false)), now)
             .await
             .map(|(observed, _)| observed)
     }
@@ -280,6 +280,7 @@ impl Moderation {
         &self,
         message: &Message,
         authored: &Authored,
+        edited_update: bool,
         bot_username: &str,
         contact_admin_status: impl Future<Output = Option<bool>>,
         now: i64,
@@ -406,13 +407,37 @@ impl Moderation {
         };
         let tag = attachment.as_ref().map(|media| media.tag.clone());
         let media_hmac = tag.as_deref();
-        if previous.as_ref().is_some_and(|old| {
-            message.edit_date.unwrap_or(message.date) < old.edit_date.unwrap_or(old.date)
+        if let Some(old) = &previous
+            && (message.edit_date.unwrap_or(message.date) < old.edit_date.unwrap_or(old.date)
                 || matcher.is_some() && message.edit_date.is_none()
                 || old.digest == head_digest
                     && (matcher.is_none() && !self.settings.llm_media_enabled_for(chat_id)
-                        || media::same_attachment(&old.snapshot, media_hmac))
-        }) {
+                        || media::same_attachment(&old.snapshot, media_hmac)))
+        {
+            // Formatting can change without producing a new scored revision.
+            if edited_update
+                && crate::learner_features::enabled(&self.settings, chat_id)
+                && old.digest == head_digest
+                && old.sender_chat_id.is_none()
+                && old.user_id == Some(sender)
+                && old.date == message.date
+                && message.date > 0
+                && message.sender_chat.is_none()
+                && message
+                    .from
+                    .as_ref()
+                    .is_some_and(|user| user.id > 0 && user.raw["is_bot"] == false)
+                && !message.is_service()
+                && !authored.forwarded
+                && message.raw["via_bot"].is_null()
+                && message.raw["sender_business_bot"].is_null()
+                && let Err(error) = self
+                    .db
+                    .block_control_edit(chat_id, sender, message.date, message.edit_date.unwrap_or(now))
+                    .await
+            {
+                tracing::warn!(%error, "could not record a formatting edit for control activity");
+            }
             return Ok((None, None));
         }
         let contact_admin_status = contact_admin_status.await;
@@ -1041,7 +1066,7 @@ impl Moderation {
         self.db
             .touch_observation_hits(chat_id, head_view, head_analysis, now, &head_shared_hits)
             .await?;
-        if message.edit_date.is_none()
+        let credited = if message.edit_date.is_none()
             && previous.is_none()
             && !media_only
             && manual.is_none()
@@ -1053,14 +1078,52 @@ impl Moderation {
         {
             self.db
                 .credit_clean_revision(chat_id, sender, message.message_id, &rev.digest, now)
-                .await?;
-        }
+                .await?
+        } else {
+            false
+        };
         if crate::learner_features::enabled(&self.settings, chat_id) {
+            // Short, original posts can establish activity across days without granting clean-message credit.
+            // A link can survive in Telegram metadata even when it has no canonical registry destination.
+            let control_post = if edited_update
+                || is_edit
+                || rev.revision != 1
+                || flagged
+                || action != Action::None
+                || review.is_some()
+                || ctx.account_scan_hit
+                || head_analysis.warning_context
+                || !head_analysis.categories.is_empty()
+                || head_analysis.score >= 2.0
+                || rev.score >= 2.0
+                || !rev.destinations.is_empty()
+                || !prepared.destinations.is_empty()
+                || !authored.button_urls.is_empty()
+                || authored.entities.iter().any(|entity| {
+                    matches!(
+                        entity.kind.as_str(),
+                        "url" | "text_link" | "mention" | "text_mention" | "email" | "phone_number"
+                    )
+                }) {
+                Some(false)
+            } else {
+                (own_post
+                    && !local_only
+                    && !media_only
+                    && head_view.dense_len > 0
+                    && head_analysis.score < 2.0
+                    && message.raw["via_bot"].is_null()
+                    && message.raw["sender_business_bot"].is_null()
+                    && message.from.as_ref().is_some_and(|user| user.raw["is_bot"] == false))
+                .then_some(true)
+            };
             self.capture_post(
                 message,
                 authored,
                 action != Action::None,
                 !member.approved && member.clean_msgs == 0,
+                control_post,
+                credited,
             )
             .await;
         }
@@ -1150,7 +1213,15 @@ impl Moderation {
             }))
     }
 
-    async fn capture_post(&self, message: &Message, authored: &Authored, flagged: bool, silent: bool) {
+    async fn capture_post(
+        &self,
+        message: &Message,
+        authored: &Authored,
+        flagged: bool,
+        silent: bool,
+        control_post: Option<bool>,
+        credited: bool,
+    ) {
         use crate::learner_features as features;
         let Some(user) = message.from.as_ref().filter(|user| {
             user.id > 0
@@ -1179,6 +1250,8 @@ impl Moderation {
         .into_iter()
         .filter(|(present, _)| *present)
         .fold(0, |flags, (_, flag)| flags | flag);
+        let adverse =
+            features::QUOTE | features::EXTERNAL_REPLY | features::CARRIER | features::POINTER | features::EMOJI_TAIL;
         features::capture(
             &self.settings,
             &self.db,
@@ -1190,6 +1263,12 @@ impl Moderation {
                 identity: user.into(),
                 behaviour: features::Behaviour {
                     post_at: message.date,
+                    control_post: if flags & adverse != 0 {
+                        Some(false)
+                    } else {
+                        control_post
+                    },
+                    credited,
                     edit_age: message
                         .edit_date
                         .and_then(|edit| edit.checked_sub(message.date))

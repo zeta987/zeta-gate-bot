@@ -729,7 +729,7 @@ impl Settings {
             learner_daily_calls: number("LEARNER_DAILY_CALLS", 8)?,
             learner_cards_per_hour: number("LEARNER_CARDS_PER_HOUR", 10)?,
             learner_profile_lookups_per_hour: number("LEARNER_PROFILE_LOOKUPS_PER_HOUR", 180)?.max(0) as u64,
-            learner_trusted_sample_per_day: number("LEARNER_TRUSTED_SAMPLE_PER_DAY", 30)?.max(0) as usize,
+            learner_trusted_sample_per_day: number("LEARNER_TRUSTED_SAMPLE_PER_DAY", 120)?.max(0) as usize,
             learner_new_account_id_cutoff: strict_positive(
                 "LEARNER_NEW_ACCOUNT_ID_CUTOFF",
                 crate::feature_rules::DEFAULT_NEW_ACCOUNT_ID_CUTOFF,
@@ -1904,7 +1904,13 @@ mod tests {
                 defaults.learner_trusted_sample_per_day,
                 defaults.learner_timeout_ms
             ),
-            (6, 72, 3, 14, 8, 10, 180, 30, 120_000)
+            (6, 72, 3, 14, 8, 10, 180, 120, 120_000)
+        );
+        assert_eq!(
+            load(&[("LEARNER_TRUSTED_SAMPLE_PER_DAY", "30")])
+                .unwrap()
+                .learner_trusted_sample_per_day,
+            30
         );
         assert_eq!(defaults.learner_new_account_id_cutoff, 8_000_000_000);
         let configured = load(&[

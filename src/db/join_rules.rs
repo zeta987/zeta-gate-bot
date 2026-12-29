@@ -334,16 +334,20 @@ fn snapshot_fields() -> String {
     let fields = ["is_premium", "name_script", "name_styled", "has_username"]
         .map(|name| format!("coalesce(f.join_{name},CASE WHEN {legacy_identity} THEN f.{name} END)"))
         .join(",");
+    format!("{fields},{}", frozen_profile_fields())
+}
+
+fn frozen_profile_fields() -> String {
     let usable_profile = format!("{} AND f.join_profile_fetched_at<=?2", timely_join_profile("f"));
     // Older joins never recorded the kind. A later identity refresh cannot supply it.
     format!(
-        "{fields},coalesce({usable_profile},0),
+        "coalesce({usable_profile},0),
             f.join_photo_bucket,f.join_bio_flags,f.join_pchat_flags,f.join_bio_has_confirmed_destination,
             f.join_shared_avatar,f.join_name_kind,f.join_name_emoji_hmac,f.join_status_rule"
     )
 }
 
-fn trusted_profile_fields() -> String {
+fn trusted_profile_fields(cutoff: &str) -> String {
     // Legacy rows still have aggregate profile flags. New lookups keep their own values, including NULLs.
     let observed = |name: &str, legacy: &str| {
         format!(
@@ -355,7 +359,7 @@ fn trusted_profile_fields() -> String {
     let identity = ["is_premium", "name_script", "name_styled", "has_username"]
         .map(|name| {
             let field = observed(name, &format!("f.{name}"));
-            format!("CASE WHEN {identity_at} BETWEEN ?6 AND f.profile_fetched_at THEN {field} END")
+            format!("CASE WHEN {identity_at} BETWEEN {cutoff} AND f.profile_fetched_at THEN {field} END")
         })
         .join(",");
     let profile = [
@@ -369,9 +373,9 @@ fn trusted_profile_fields() -> String {
     let shared_avatar = observed("shared_avatar", "CASE WHEN f.photo_bucket='0' THEN 0 END");
     format!(
         "{identity},1,{profile},{shared_avatar},
-         CASE WHEN {identity_at} BETWEEN ?6 AND f.profile_fetched_at
+         CASE WHEN {identity_at} BETWEEN {cutoff} AND f.profile_fetched_at
               THEN json_extract(f.join_control_profile,'$.name_kind') END,
-         CASE WHEN {identity_at} BETWEEN ?6 AND f.profile_fetched_at
+         CASE WHEN {identity_at} BETWEEN {cutoff} AND f.profile_fetched_at
               THEN json_extract(f.join_control_profile,'$.name_emoji_hmac') END,
          CASE WHEN json_type(f.join_control_profile,'$.status_rule')='integer'
               THEN json_extract(f.join_control_profile,'$.status_rule') END"
@@ -477,7 +481,7 @@ fn scoped_snapshots(
     let excluded_controls = excluded_control_accounts(conn, &evidence, control_since, now, only_chat)?;
     let excluded_users: HashSet<i64> = excluded_controls.iter().map(|&(_, user)| user).collect();
     let fields = snapshot_fields();
-    let trusted_fields = trusted_profile_fields();
+    let trusted_fields = trusted_profile_fields("?6");
     let mut query = conn.prepare_cached(&format!(
         "{evidence}, cohort_episodes AS (
             SELECT f.chat_id,f.user_id,f.episode,
@@ -734,7 +738,7 @@ fn inputs_fingerprint(episodes: &[Episode], cutoff: i64) -> u64 {
         .collect::<Vec<_>>();
     episode_hashes.sort_unstable();
     let mut hasher = DefaultHasher::new();
-    "join-rule-inputs/v5".hash(&mut hasher);
+    "join-rule-inputs/v6".hash(&mut hasher);
     cutoff.hash(&mut hasher);
     episode_hashes.hash(&mut hasher);
     hasher.finish()

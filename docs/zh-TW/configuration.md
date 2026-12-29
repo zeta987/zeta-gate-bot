@@ -154,15 +154,15 @@ Telegram 的 `/help` 回覆和私訊 `/start` 顯示的說明都採用 Rich Mark
 
 | 名稱 | 預設值 | 說明 |
 |---|---|---|
-| `LEARNER_PROFILE_LOOKUPS_PER_HOUR` | `180` | 入群時查詢、一般查詢與可信任成員抽樣共用的每小時個人檔案查詢額度。設為 `0` 時停用查詢。 |
-| `LEARNER_TRUSTED_SAMPLE_PER_DAY` | `30` | 可信任成員抽樣與姓名審核補抽共用的每日上限，跨群按 UTC 日計算。設為 `0` 時停用兩種抽樣。 |
+| `LEARNER_PROFILE_LOOKUPS_PER_HOUR` | `180` | 入群時查詢、一般查詢與各類抽樣共用的每小時個人檔案查詢額度。設為 `0` 時停用查詢。 |
+| `LEARNER_TRUSTED_SAMPLE_PER_DAY` | `30` | 可信任成員抽樣、姓名審核補抽與[現有成員對照補抽](pattern-learner.md#現有成員對照補抽)共用的每日上限，跨群按 UTC 日計算。設為 `0` 時停用三種抽樣。 |
 | `LEARNER_NEW_ACCOUNT_ID_CUTOFF` | `8000000000` | 正整數。學習器在挖掘時，會把 Telegram 使用者 ID 大於或等於此值的帳號視為「新帳號」特徵。 |
 | `JOIN_RULES` | `auto` | `auto` 允許啟用規則。學習器執行時，已啟用的規則可在 Enforce 或 Confirmed 群組執行封鎖，但 `ADMIN_CHAT_ID` 必須指向來源群組以外的聊天室。未設定這類管理員聊天室時，規則命中只供觀察。`shadow` 只記錄可能命中，且拒絕啟用規則。`off` 會停用入群規則（不挖掘、不記錄命中、不封鎖）。本機挖掘、入群時的個人檔案收集與封鎖都需要 `LEARNER_MODE=on`。其他值會導致啟動中止。 |
 | `JOIN_RULE_RAID_BAN_CEILING` | `50` | 正整數。一條規則在最近 60 分鐘內，跨群組於突襲期間永久封鎖的不同帳號數達到此值時，就會暫停。 |
 
 `LEARNER_MODE=on` 且 `JOIN_RULES` 為 `auto` 或 `shadow` 時，即使沒有 `OPENAI_API_KEY`，本機的學習擷取與入群規則挖掘仍會執行。AI 詞句與特徵提案則需要 `ADMIN_CHAT_ID` 和 `OPENAI_API_KEY`。
 
-每小時額度至少為 2 且啟用抽樣時，可信任成員抽樣至少保留一個名額。保留比例的計算方式與個人檔案查詢的優先順序，請見[廣告模式學習設定](pattern-learner.md)。
+每小時額度至少為 2 且啟用抽樣時，各類抽樣共用至少一個保留名額。保留比例的計算方式與個人檔案查詢的優先順序，請見[廣告模式學習設定](pattern-learner.md)。
 
 ### 本機頭貼風格辨識
 

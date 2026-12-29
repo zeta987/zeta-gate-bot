@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 use crate::avatar_model::Style;
@@ -457,8 +457,9 @@ impl Dispatcher {
         } else {
             Vec::new()
         };
-        let limit = 4096usize.saturating_sub(text.encode_utf16().count()).min(640);
+        let limit = 4096usize.saturating_sub(text.encode_utf16().count()).min(1280);
         let mut summary = String::new();
+        let mut shown = HashSet::new();
         for chat in chats {
             if !crate::avatar::enabled(&self.settings, chat) {
                 continue;
@@ -481,6 +482,10 @@ impl Dispatcher {
             if !texts::append_avatar_summary(&mut summary, limit, chat, anime, real) {
                 break;
             }
+            shown.insert(chat);
+            if shown.len() == 4 {
+                break;
+            }
         }
         text.push_str(&summary);
         let limit = limit.saturating_sub(summary.encode_utf16().count());
@@ -500,32 +505,41 @@ impl Dispatcher {
                 return text;
             }
         };
+        let coverage = self.db.control_coverage(now).await.unwrap_or_else(|error| {
+            tracing::warn!(%error, "could not read control profile coverage");
+            HashMap::new()
+        });
         summary.clear();
         for chat in scope.chats {
-            if self.settings.is_profile_attribution_test_chat(chat)
+            if (shown.len() == 4 && !shown.contains(&chat))
+                || self.settings.is_profile_attribution_test_chat(chat)
                 || !crate::learner_features::enabled(&self.settings, chat)
             {
                 continue;
             }
             let progress = crate::join_rules::emoji_progress(&inputs.episodes, chat);
-            if progress.iter().all(Option::is_none) {
+            let checked = coverage.get(&chat).copied();
+            if progress.iter().all(Option::is_none) && checked.is_none() {
                 continue;
             }
             let allowed = match access.get(&chat) {
                 Some(&allowed) => allowed,
                 None => self.learner_admin(chat, actor).await,
             };
-            if allowed
-                && !texts::append_emoji_progress(
-                    &mut summary,
-                    limit,
-                    chat,
-                    self.settings.learner_lookback_days,
-                    progress,
-                )
-            {
+            if !allowed {
+                continue;
+            }
+            if !texts::append_emoji_progress(
+                &mut summary,
+                limit,
+                chat,
+                self.settings.learner_lookback_days,
+                progress,
+                checked,
+            ) {
                 break;
             }
+            shown.insert(chat);
         }
         text.push_str(&summary);
         text

@@ -3,6 +3,72 @@ use crate::config::JoinRulesMode;
 
 const DISPLAY: &str = "Example Cloud";
 
+#[tokio::test]
+async fn overlapping_daily_and_supplemental_lists_share_real_slots_with_no_duplicates() {
+    let dir = tempfile::tempdir_in("target").unwrap();
+    let path = dir.path().join("shared.sqlite");
+    let mut f = Fixture::open(&path, true, "180").await;
+    let config = Arc::make_mut(&mut f.settings);
+    config.moderation_mode = ModerationMode::Enforce;
+    config.join_rules = JoinRulesMode::Auto;
+    config.learner_trusted_sample_per_day = 6;
+    let sql = Connection::open(&path).unwrap();
+    for user in 50..56 {
+        sql.execute(
+            "INSERT INTO members(chat_id,user_id,source,updated_at) VALUES(?1,?2,'seen',?3)",
+            [CHAT, user, NOW - 1],
+        )
+        .unwrap();
+        sql.execute(
+            "INSERT INTO member_meta(chat_id,user_id,clean_msgs,last_clean_at) VALUES(?1,?2,3,?3)",
+            [CHAT, user, NOW - 1],
+        )
+        .unwrap();
+        sql.execute(
+            "INSERT INTO learner_member_features(chat_id,user_id,episode,first_post_at,updated_at,expires_at)
+                     VALUES(?1,?2,1,?3,?4,?5)",
+            [CHAT, user, NOW - 2 * DAY, NOW - 1, NOW + DAY],
+        )
+        .unwrap();
+    }
+    let worker = f.worker(180);
+    worker.queue.sample(&f.db, f.settings.clone(), NOW).await.unwrap();
+    let requests: Vec<_> = std::iter::from_fn(|| worker.queue.pop()).collect();
+    assert_eq!(requests.len(), 6);
+    assert_eq!(requests.iter().map(|r| r.user).collect::<HashSet<_>>().len(), 6);
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| matches!(r.kind, LookupKind::Control(_)))
+            .count(),
+        3
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| matches!(r.kind, LookupKind::Sample(_)))
+            .count(),
+        3
+    );
+    // Only claimed requests consume capacity. A fresh worker must respect the
+    // shared persisted budget even if a different lookup family used it.
+    for r in requests {
+        match r.kind {
+            LookupKind::Control(_) => assert!(f.db.claim_control(r, NOW, 6).await.unwrap()),
+            LookupKind::Sample(_) => assert!(f.db.claim_profile(r, NOW, true).await.unwrap().is_some()),
+            _ => unreachable!(),
+        }
+    }
+    let restarted = f.worker(180);
+    restarted
+        .queue
+        .sample(&f.db, f.settings.clone(), NOW + 3600)
+        .await
+        .unwrap();
+    assert!(restarted.queue.pop().is_none());
+    assert_eq!(f.db.profile_lookup_counts(NOW + 3600).await.unwrap().1, 6);
+}
+
 async fn queued_control(path: &Path) -> (Fixture, Worker, Request) {
     let mut f = Fixture::open(path, true, "180").await;
     let settings = Arc::make_mut(&mut f.settings);
@@ -62,7 +128,8 @@ async fn queued_control(path: &Path) -> (Fixture, Worker, Request) {
         panic!("unused daily sampling budget should be available");
     };
     assert_eq!((request.chat, request.user, request.episode), (CHAT, USER, 1));
-    assert_eq!(request.kind, LookupKind::NameControl(NOW / DAY));
+    // This account qualifies for both paths. One live observation must serve both.
+    assert_eq!(request.kind, LookupKind::Control(NOW / DAY));
     (f, worker, request)
 }
 
@@ -114,6 +181,7 @@ async fn fills_unused_budget_once_without_changing_join_evidence_or_enforcing() 
         assert_eq!(before[table], after[table], "{table}");
     }
     assert_eq!(after["learner_name_controls"].len(), 1);
+    assert_eq!(after["learner_control_profiles"].len(), 1);
     let matched = Connection::open(path)
         .unwrap()
         .query_row(
@@ -124,6 +192,30 @@ async fn fills_unused_budget_once_without_changing_join_evidence_or_enforcing() 
         )
         .unwrap();
     assert_eq!(matched, 1);
+}
+
+#[tokio::test]
+async fn a_missing_photo_keeps_the_shared_status_but_cannot_fill_the_name_pattern() {
+    let temp = tempfile::tempdir_in("target").unwrap();
+    let path = temp.path().join("partial.sqlite");
+    let (f, mut worker, request) = queued_control(&path).await;
+    member_result(&f.api, "member");
+    f.api.push_result("getChat", Ok(private_chat()));
+    f.api
+        .push_result("getUserProfilePhotos", Err(TgError::new(403, "not available")));
+    worker.fetch(request).await;
+    assert!(dump(&path)["learner_name_controls"].is_empty());
+    assert!(
+        Connection::open(path)
+            .unwrap()
+            .query_row(
+                "SELECT status_rule=0 AND photo_bucket IS NULL AND avatar_hmac IS NULL
+         FROM learner_control_profiles WHERE chat_id=? AND user_id=?",
+                [CHAT, USER],
+                |r| r.get::<_, bool>(0)
+            )
+            .unwrap()
+    );
 }
 
 #[tokio::test]

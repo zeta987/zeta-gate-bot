@@ -96,6 +96,153 @@ fn subject(user: i64) -> Subject {
     }
 }
 
+async fn sample_controls(db: &Db) {
+    db.call(|conn| {
+        conn.execute(
+            "INSERT INTO learner_control_profiles(chat_id,user_id,episode,observed_at,photo_bucket,avatar_hmac,
+                style,model_sha256,has_username,is_premium,name_kind,name_script,name_styled,bio_flags,pchat_flags,
+                bio_has_confirmed_destination)
+             SELECT chat_id,user_id,episode,?1-age,'1','bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+                CASE WHEN age=10 THEN 'anime' ELSE 'real' END,?2,0,0,'other','latin_only',0,0,0,0
+             FROM learner_member_features CROSS JOIN (SELECT 20 AS age UNION ALL SELECT 10)
+             WHERE user_id IN (1,5,8,10,15)",
+            params![NOW, MODEL_SHA256],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn followups_only_replace_regular_votes_and_recheck_current_eligibility() {
+    let db = fixture().await;
+    sample_controls(&db).await;
+    assert_eq!(db.avatar_style_chats(NOW).await.unwrap(), [CHAT]);
+    for user in [1, 5, 8, 10] {
+        assert!(db.save_avatar_style(subject(user), Style::Real, NOW).await.unwrap());
+    }
+    let mut votes = db.avatar_votes(CHAT, NOW).await.unwrap();
+    votes.sort_by_key(|v| v.user);
+    assert_eq!(
+        votes.iter().map(|v| (v.user, v.label, v.style)).collect::<Vec<_>>(),
+        [
+            (1, Label::Removed, Style::Real),
+            (5, Label::Released, Style::Real),
+            (8, Label::Regular, Style::Anime),
+            (10, Label::Regular, Style::Anime),
+        ]
+    );
+    assert!(db.avatar_votes(-100222, NOW).await.unwrap().is_empty());
+    run(
+        &db,
+        "UPDATE permission_actions SET status='cancelled' WHERE user_id=5;
+              INSERT INTO learner_unbans VALUES(-100111,1,4000000,4000000);
+              INSERT INTO member_joins VALUES(-100111,8,4000000);
+              UPDATE learner_member_features SET is_admin=1 WHERE user_id=10;",
+    )
+    .await;
+    assert!(db.avatar_votes(CHAT, NOW).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn sparse_votes_keep_unsampled_episodes_and_archived_session_risk() {
+    let db = fixture().await;
+    run(
+        &db,
+        "WITH RECURSIVE users(id) AS (VALUES(16) UNION ALL SELECT id+1 FROM users WHERE id<2215)
+         INSERT INTO learner_member_features(chat_id,user_id,episode,joined_at,direct_gate_at,join_profile_fetched_at,
+            is_admin,join_photo_bucket,join_avatar_hmac,updated_at,expires_at)
+         SELECT -100111,id,1,3900000,3900000,3900001,0,'1','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',3999800,4001000 FROM users;
+         INSERT INTO sessions(sid,kind,chat_id,user_id,status,created_at,expires_at,decided_at,reason)
+         SELECT 'pass'||user_id,'direct',chat_id,user_id,'passed',joined_at,joined_at+60,joined_at+30,'cap_ok'
+         FROM learner_member_features WHERE user_id>=16;",
+    )
+    .await;
+    assert!(db.save_avatar_style(subject(2215), Style::Real, NOW).await.unwrap());
+    assert_eq!(db.avatar_votes(CHAT, NOW).await.unwrap().len(), 1);
+    sample_controls(&db).await;
+    let mut users: Vec<_> = db
+        .avatar_votes(CHAT, NOW)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|v| v.user)
+        .collect();
+    users.sort_unstable();
+    assert_eq!(users, [8, 10, 2215]);
+    run(
+        &db,
+        "INSERT INTO learner_passer_history(chat_id,user_id,created_at,decided_at,has_session_risk)
+         VALUES(-100111,8,3900000,3900031,1),(-100111,2215,3900000,3900031,1);
+         INSERT INTO learner_member_features(chat_id,user_id,episode,joined_at,updated_at,expires_at)
+         VALUES(-100111,10,2,3999991,3999991,4001000);",
+    )
+    .await;
+    assert!(db.avatar_votes(CHAT, NOW).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn one_clean_post_can_supply_a_current_control_without_historical_photo_or_pass() {
+    let db = fixture().await;
+    sample_controls(&db).await;
+    run(
+        &db,
+        "DELETE FROM learner_control_profiles WHERE user_id<>15;
+         UPDATE learner_member_features SET joined_at=NULL,direct_gate_at=NULL,join_profile_fetched_at=NULL,
+            join_photo_bucket=NULL,join_avatar_hmac=NULL,first_post_at=3999000 WHERE user_id=15;
+         INSERT INTO member_meta(chat_id,user_id,clean_msgs,last_clean_at) VALUES(-100111,15,1,3999000);",
+    )
+    .await;
+    let votes = db.avatar_votes(CHAT, NOW).await.unwrap();
+    assert_eq!(votes.len(), 1);
+    assert_eq!(
+        (votes[0].user, votes[0].label, votes[0].style),
+        (15, Label::Regular, Style::Anime)
+    );
+    assert!(!history(&db).await.contains(&15));
+    assert_eq!(db.avatar_style(CHAT, 15, AVATAR, NOW).await.unwrap(), None);
+    run(&db, "UPDATE member_meta SET clean_msgs=0 WHERE user_id=15").await;
+    assert!(db.avatar_votes(CHAT, NOW).await.unwrap().is_empty());
+    assert!(db.avatar_style_chats(NOW + RETENTION).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn missing_uncertain_and_superseded_controls_do_not_revive_an_old_avatar() {
+    let db = fixture().await;
+    sample_controls(&db).await;
+    for user in [8, 10] {
+        assert!(db.save_avatar_style(subject(user), Style::Real, NOW).await.unwrap());
+    }
+    run(
+        &db,
+        "UPDATE learner_control_profiles SET style=NULL,model_sha256=NULL WHERE user_id=8 AND observed_at=3999990;
+              UPDATE learner_control_profiles SET photo_bucket='0',avatar_hmac=NULL,style=NULL,model_sha256=NULL
+                WHERE user_id=10 AND observed_at=3999990;",
+    )
+    .await;
+    assert!(db.avatar_votes(CHAT, NOW).await.unwrap().is_empty());
+    let pending = history(&db).await;
+    assert!(!pending.contains(&8) && !pending.contains(&10));
+    run(
+        &db,
+        "UPDATE learner_control_profiles SET style='anime',model_sha256=lower(hex(zeroblob(32)))
+          WHERE user_id=8 AND observed_at=3999990;",
+    )
+    .await;
+    assert!(db.avatar_votes(CHAT, NOW).await.unwrap().is_empty());
+
+    let db = fixture().await;
+    sample_controls(&db).await;
+    run(
+        &db,
+        "UPDATE learner_member_features SET profile_fetched_at=4000000,photo_bucket='0' WHERE user_id=10;
+              UPDATE learner_member_features SET reversed_at=4000000 WHERE user_id=8;",
+    )
+    .await;
+    assert!(db.avatar_votes(CHAT, NOW).await.unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn history_prioritizes_controls_and_only_human_labels_or_eligible_controls_vote() {
     let db = fixture().await;

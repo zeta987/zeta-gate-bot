@@ -159,24 +159,19 @@ pub(crate) async fn launch(
     }))
 }
 
-/// The sweep calls this only after the member qualified independently.
-pub(crate) async fn sweep_hint(
-    db: &Db,
-    profiles: Option<&ProfileQueue>,
+/// A follow-up is a current observation, never a replacement for a historical episode.
+/// A group can collect its first control before there are any labelled votes.
+pub(crate) async fn control_style(
+    profiles: &ProfileQueue,
     chat: i64,
     user: i64,
-    now: i64,
-    photos: Option<&UserProfilePhotos>,
-) -> Option<(i16, String)> {
-    let queue = profiles?.avatar.get()?;
+    photos: &UserProfilePhotos,
+) -> Option<Style> {
+    let queue = profiles.avatar.get()?;
     if !enabled(&queue.settings, chat) {
         return None;
     }
-    let photo = AvatarRef::from_photos(photos?)?;
-    let votes = db.avatar_votes(chat, now).await.ok()?;
-    if votes.is_empty() {
-        return None;
-    }
+    let photo = AvatarRef::from_photos(photos)?;
     let (reply, result) = oneshot::channel();
     queue
         .sender
@@ -188,7 +183,28 @@ pub(crate) async fn sweep_hint(
             reply: Some(reply),
         })
         .ok()?;
-    let style = timeout(Duration::from_secs(2), result).await.ok()?.ok()??;
+    timeout(Duration::from_secs(2), result).await.ok()?.ok()?
+}
+
+/// The sweep calls this only after the member qualified independently.
+pub(crate) async fn sweep_hint(
+    db: &Db,
+    profiles: Option<&ProfileQueue>,
+    chat: i64,
+    user: i64,
+    now: i64,
+    photos: Option<&UserProfilePhotos>,
+) -> Option<(i16, String)> {
+    let profiles = profiles?;
+    let photos = photos?;
+    if !enabled(&profiles.avatar.get()?.settings, chat) || photos.total_count == 0 {
+        return None;
+    }
+    let votes = db.avatar_votes(chat, now).await.ok()?;
+    if votes.is_empty() {
+        return None;
+    }
+    let style = control_style(profiles, chat, user, photos).await?;
     let w = weight(&votes, user, style)?;
     Some((w.points, hint(style, w)))
 }

@@ -36,7 +36,7 @@ Only the creator, or an administrator with ban permission, in the **source group
 | `LEARNER_DAILY_CALLS` | `8` | Learner calls per UTC day, including retries. `0` or less disables calls. |
 | `LEARNER_CARDS_PER_HOUR` | `10` | Hourly review card limit per source chat. Counts survive restarts. `0` or less stops new cards. |
 | `LEARNER_PROFILE_LOOKUPS_PER_HOUR` | `180` | Shared hourly limit for join-time and other background member profile lookups. `0` disables lookups. |
-| `LEARNER_TRUSTED_SAMPLE_PER_DAY` | `30` | Daily limit shared by trusted samples and additional name-review controls across moderated chats (UTC). `0` disables both. |
+| `LEARNER_TRUSTED_SAMPLE_PER_DAY` | `30` | Shared UTC-day limit across groups for trusted samples, name-review controls and [current-member controls](#current-member-controls). `0` disables all three. |
 | `LEARNER_NEW_ACCOUNT_ID_CUTOFF` | `8000000000` | Positive integer cutoff used to derive the new-account feature at mining time. Telegram user IDs at or above the cutoff match. |
 | `JOIN_RULES` | `auto` | `auto` allows rules to activate. While the learner is running, an active rule can ban in an Enforce or Confirmed group whose configured admin chat differs from the source group. `shadow` records would-be hits and refuses activation. `off` disables join rules. Local mining, join-time profile collection and enforcement require `LEARNER_MODE=on`. |
 | `LEARNER_PROFILE_SIGNALS` | `on` | `on` records strong profile signals for the `/learned` counters. `off` stops recording new signals. |
@@ -53,7 +53,7 @@ The kicked-account section in the learner digest uses episode timestamps and out
 coarse buckets and chat-keyed HMACs for profile and message features. Episode data expires after 30 days,
 measured from the latest leave, outcome or reversal, or from the last activity for active episodes.
 Background `getChat` and `getUserProfilePhotos` (limit 1) lookups collect learner evidence in chats with moderation
-and the learner enabled. Admins and channel senders are excluded. Six events can trigger a lookup.
+and the learner enabled. Admins and channel senders are excluded. Seven events can trigger a lookup.
 
 - **Direct gated join.** The learner queues a lookup for the joiner's avatar, bio and personal channel. During a raid, ordinary background collection samples joiners whose Telegram user ID is divisible by five, up to 12 per chat in any 60-second period, including across restarts. A join that already matches the identity traits of an enforceable active rule can wait up to 1.5 seconds for its profile through the same lookup worker. Later results can record shadow hits.
 - **Recent observed join.** A first post or a profile pointer within seven days of an observed join can trigger a lookup for an unapproved member with fewer than three clean messages.
@@ -62,25 +62,28 @@ and the learner enabled. Admins and channel senders are excluded. Six events can
 - **Trusted daily sample.** Once per UTC day the learner samples approved members, Veterans, or members with at least three clean messages. They must have posted in the last 14 days and had no profile lookup in the last 30 days. The lookup records the same identity flags used for other members. The sample counts only in the trusted group.
 
 - **Additional name-review controls.** At startup and hourly, the worker checks for groups that already have
-  enough moderator removals for a name pattern but lack controls. It uses spare sampling slots after the
-  ordinary sample. A first-post lookup alone permits one follow-up after 24 hours. Other ordinary lookups and
+  enough moderator removals for a name pattern but lack controls.
+  A first-post lookup alone permits one follow-up after 24 hours. Other ordinary lookups and
   earlier follow-ups keep their 30-day cooldown. Telegram must confirm current membership and a non-admin,
   non-bot account. A partial profile never fills a slot in the control group.
 
-All six share the hourly limit, per-call timeout, 429 pause, and bounded queue. Join-time lookups have the highest
-priority, followed by ordinary jobs and then the trusted sample. When sampling is enabled at an hourly rate of two
+- **[Current-member controls](#current-member-controls).** A separate check looks for missing observations
+  even when no name pattern needs more controls.
+
+All seven share the hourly limit, per-call timeout, 429 pause, and bounded queue. Join-time lookups have the highest
+priority, followed by ordinary jobs, trusted samples and then both follow-ups. When sampling is enabled at an hourly rate of two
 or more, its reserve is one sixth of the hourly allowance rounded down and capped by the daily sample limit, with
-a minimum of one slot. Sample requests expire at UTC midnight. If a Telegram pause begins during the membership
-check or the profile requests, the member remains eligible for a later sample. The learner releases any claim
-already recorded for that interrupted sample.
+a minimum of one slot. Sample requests expire at UTC midnight. A sample interrupted by a Telegram pause
+without a usable observation releases its claim.
 
 At rates of three or more, first-post, profile-pointer, and outcome lookups have an exclusive floor of one sixth of
 the hourly rate, rounded down to a minimum of one slot. Join-time lookups can use only the remainder after this
-floor and the trusted reserve in each rolling hour. Ordinary lookups can also use any unused join capacity.
+floor and the sampling reserve in each rolling hour. Ordinary lookups can also use any unused join capacity.
 With sampling enabled, rates of 1, 2, 3, and 6 give join lookups 1, 1, 1, and 4 slots respectively. Rates below
 three have no exclusive learning floor. When the join share or the shared non-sample allowance is exhausted, the
 worker drops waiting join lookups and their profile traits remain unknown. If the queue fills with joins, new
-ordinary jobs and samples can replace them. The learner reports a separate cumulative join-drop count in debug logs.
+ordinary jobs and trusted samples can replace them. Neither follow-up displaces a join. The learner reports
+a separate cumulative join-drop count in debug logs.
 
 Join-time snapshots and attempts are stored separately from ordinary profile results and cooldowns. An outcome,
 first post, profile pointer, trusted sample, or verification-page refresh can still collect updated profile traits.
@@ -88,7 +91,8 @@ first post, profile pointer, trusted sample, or verification-page refresh can st
 and 30-day join-time profile coverage. Only a full join-time lookup contributes to the coverage numerator, and
 historical direct gates contribute to its denominator. Budget drops affect coverage and leave the queue-full count
 for actual queue overflows.
-The lookup keeps only flags, buckets, and chat-keyed HMACs for the profile data, with 30-day retention.
+The lookup keeps flags, buckets, classifications, status rule numbers and chat-keyed HMACs.
+See [privacy and retention](privacy.md) for expiry times.
 Raw profile text and identifiers are discarded, and individual lookup results are never sent to OpenAI.
 
 Feature rules combine two or three of 20 episode predicates. Every rule requires at least one anchor, such as a
@@ -136,6 +140,43 @@ The evidence table distinguishes a provider's explicit invalid-solution response
 bio or personal channel after applying member exemptions, or found the same avatar HMAC in at least two
 other unreversed positive episodes in the same chat. These signals only contribute to counters.
 
+## Current-member controls
+
+At startup and hourly, the worker looks for existing members with missing profile data in Confirmed or
+Enforce groups with `LEARNER_MODE=on`, `JOIN_RULES=auto` and a separate admin chat. It skips profile
+attribution test chats. A first-post lookup or an old verification record alone cannot establish that
+all traits are known. Members need clean history and either a credited clean message in the last 30 days
+or a risk-free eligible verification pass in that window at least 24 hours old. A passer need not post.
+Recent failed or pending verification, raids, removals and moderation concerns disqualify a member.
+
+The worker interleaves groups and rotates the first cohort daily among verified posters and active
+trusted members, other eligible passers, and other clean contributors. Within a group, first checks
+precede retries. The first allocation reserves up to half the available slots (rounded up) for
+follow-ups. Trusted sampling and follow-ups can each fill unused slots. Queued requests count toward
+the UTC-day budget, and recorded attempts survive restarts. The worker queues each group and account
+pair once, preferring the combined lookup. It saves a name-review record only if the separate
+name-review requirements also hold.
+
+The waiting periods run from the observation or attempt, independent of UTC midnight. Complete
+observations cover 30 days, partial observations delay another check for seven days, and recorded
+attempts without a saved observation delay it for three days. When the local classifier is unavailable,
+a known photo digest suffices for photo coverage. Missing style alone triggers no seven-day retry and
+contributes no style vote. The bot checks the current
+Telegram role and identity, excluding bots, admins and departed members. It rechecks eligibility
+before saving within 180 seconds of the claim and on the same UTC day.
+
+- **Exact emoji rules** compare each observation separately. Missing fields stay unknown. A trusted
+  member needs recent clean activity. The pass must predate or coincide with the observation. A baseline
+  account also needs a verified first post after passing, within the lookback period, and cannot be
+  trusted or a trusted sample. Clean activity alone can veto a matching rule but adds no account
+  toward these thresholds. A later miss cannot cancel an earlier eligible veto. Each group counts
+  each account once per category.
+- **Avatar style** uses the latest eligible observation for a regular-member vote only. A missing or
+  uncertain newer photo supersedes the earlier regular vote. It cannot replace a human removal or release.
+
+These checks never rewrite a join, increase join-time coverage, supply removal evidence or lower the
+activation thresholds. Ordinary join rules still use the original observations.
+
 ## Join rules
 
 The **❎ 管理員移出** button on the group's verification prompt supplies evidence after the bot checks the
@@ -165,7 +206,7 @@ messages. A member who passed verification at least 24 hours ago without risk an
 credit after that pass can also count as an ordinary control. Later observations require clean activity in
 the past 30 days, the same membership and no adverse evidence. Each observation is evaluated separately.
 A later miss cannot cancel an earlier veto. A matching pass can still veto a pattern even if it is too recent
-or flagged and therefore cannot contribute to the count. These additional samples cannot activate ban rules.
+or flagged and therefore cannot contribute to the count. Name-review records alone cannot activate ban rules.
 
 For a possible peer or pattern match, the gate can wait up to 1.5 seconds for the existing profile worker.
 Lookup limits still apply. A missing photo is never a match. The bot checks the evidence again before it acts
@@ -197,7 +238,7 @@ at least 3, at least 20 known baseline episodes with a hit rate below 2%, and fi
 known traits. A modifier-only candidate needs three traits, lift of at least 5, and ten distinct matching accounts
 over three days in one group.
 
-The miner pools 30 days of controls from groups where the learner is enabled and moderation is not Off. It excludes
+For ordinary rules, the miner pools 30 days of controls from groups where the learner is enabled and moderation is not Off. It excludes
 an account from controls in every group if, in the last 30 days, the account supplied moderator-removal, repeated
 verification-rejection, unstarted-timeout, or raid-join evidence in any group, or was removed by a human moderator.
 Each account counts once. Sampled and Veteran profiles can supply known traits for the five trusted accounts. The
@@ -218,7 +259,8 @@ Veteran status across repeated rejoins and retains the direct-pass marker when o
 On each hourly join-rule pass, a shadow rule can activate after 72 hours with at least ten distinct accounts first
 hit during shadow, five distinct matching moderator-removed accounts in the last 30 days, and at least 30 distinct
 accounts with an eligible verification pass at least 24 hours old, no session risk flags, and known values for every
-trait in the rule. Profile traits for those passes come from a qualifying join-time lookup. The evidence window is
+trait in the rule. Ordinary rules use a qualifying join-time lookup for those passes. Exact emoji rules
+can also use [current-member controls](#current-member-controls). The evidence window is
 fixed at 30 days. Repeated verification rejections, unstarted timeouts, and raid joins can support proposals. Only
 moderator removals count toward the five-account activation requirement. Join-rule bans are excluded from positive
 evidence. All eligible controls must have zero matches. Trusted members, recent passers and passers with risk flags
@@ -303,7 +345,8 @@ that custom emoji ID. A different design from the same set does not qualify. If 
 the bot can still match an exact status with identity traits. Other profile traits remain unknown.
 
 With join-rule learning enabled, the first page of `/learned` shows progress for groups in the shared
-review pool as space permits. The bot checks the requester's admin rights in each source group
+review pool as space permits. The avatar and emoji summaries cover up to four groups together.
+The bot checks the requester's admin rights in each source group
 and omits groups it cannot confirm. Everyone who can read the shared review chat can see the reply.
 It reports name sequences and statuses separately, before combining
 them with other traits. Meeting these counts alone cannot activate a rule.
@@ -313,6 +356,13 @@ them with other traits. Meeting these counts alone cannot activate a rule.
 - **Baseline, trusted and passed** count distinct accounts with known observations, including known
   absence. Removals and baseline use `LEARNER_LOOKBACK_DAYS` (14 by default). Trusted accounts and
   eligible passers who passed at least 24 hours ago use the last 30 days.
+
+**近 30 天補查** reports lookup coverage separately. It counts the latest saved follow-up per account
+in each group over the last 30 days, provided it still belongs to the current membership episode.
+**確無狀態** means the status was absent or expired. **狀態未知** includes unreadable statuses and
+those without an exact active rule. **頭貼分類** counts results from the pinned model and can overlap
+either status count. Coverage may appear even when no controls qualify. Only eligible controls with
+the required traits count toward a rule's thresholds.
 
 Unlike pooled rules, these rules count distinct accounts in the source group only. A human moderator's
 explicit rejection with confirmed removal or a verified kick can count. Withdrawn decisions, automatic
@@ -336,7 +386,7 @@ per side, up to 256 KiB). It skips unusable images and predictions below 90% con
 style only. Shared-avatar checks still compare Telegram identifiers.
 
 The bot counts each account once per group over the last 30 days. It rechecks evidence for human removals,
-explicit moderator releases and regular members (eligible verification passers or trusted active members).
+explicit moderator releases and regular members (eligible verification passers or members with recent clean activity).
 Reversed evidence drops out. [Historical backfill](moderation.md#host-maintenance-and-manual-nominations)
 requires a matching photo identifier. The first page of `/learned` shows separate counts and weights as
 space permits, only for groups where the requesting review admin also has administrator rights.

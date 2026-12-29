@@ -677,7 +677,7 @@ impl Db {
             episode,
             kind,
         } = request;
-        if matches!(kind, LookupKind::NameControl(_))
+        if matches!(kind, LookupKind::NameControl(_) | LookupKind::Control(_))
             || matches!(kind, LookupKind::Sample(day) if day != now.div_euclid(DAY))
         {
             return Ok(None);
@@ -817,6 +817,7 @@ impl Db {
                 AND (profile_sample_day IS NULL OR profile_sample_day<?1)", [day])? == 0 {
                 return Ok(Vec::new());
             }
+            let limit = limit.min(super::name_controls::remaining(&tx, now, settings.learner_trusted_sample_per_day)?);
             let mut selected = BTreeSet::new();
             let mut keys = HashMap::new();
             {
@@ -870,8 +871,8 @@ impl Db {
         self.call(move |conn| {
             conn.query_row(
                 "SELECT count(CASE WHEN kind='first_post' THEN 1 END), count(CASE WHEN kind='pointer' THEN 1 END),
-                count(CASE WHEN kind='outcome' THEN 1 END), count(CASE WHEN kind IN ('sample','name_control') THEN 1 END),
-                count(CASE WHEN kind IN ('sample','name_control') AND attempted_at>=?3 THEN 1 END)
+                count(CASE WHEN kind='outcome' THEN 1 END), count(CASE WHEN kind IN ('sample','name_control','control') THEN 1 END),
+                count(CASE WHEN kind IN ('sample','name_control','control') AND attempted_at>=?3 THEN 1 END)
             FROM learner_profile_lookups WHERE attempted_at>?1 AND attempted_at<=?2 AND kind<>'join'",
                 params![now - DAY, now, now.div_euclid(DAY) * DAY],
                 |r| Ok(([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?], r.get(4)?)),
@@ -1125,6 +1126,10 @@ impl Db {
             conn.execute("DELETE FROM learner_feature_reversals WHERE at<=?1", [now - RETENTION])?;
             conn.execute(
                 "DELETE FROM learner_name_controls WHERE observed_at<=?1",
+                [now - RETENTION],
+            )?;
+            conn.execute(
+                "DELETE FROM learner_control_profiles WHERE observed_at<=?1",
                 [now - RETENTION],
             )?;
             conn.execute(

@@ -4,6 +4,7 @@ use std::{cmp::Reverse, collections::BTreeSet, sync::Arc};
 
 use rusqlite::{OptionalExtension, params};
 
+use super::control_profiles::eligible_sql;
 use super::feature_rules::{PASS_EPISODE, TRUSTED, passer_eligibility};
 use super::join_rules::JOIN_PROFILE_MAX_AGE;
 use super::learner_features::{LATEST, RETENTION, chat_key};
@@ -190,7 +191,18 @@ fn labels_sql() -> String {
               ON (f.chat_id,f.user_id)=(s.chat_id,s.user_id) AND f.episode={PASS_EPISODE}
             WHERE s.chat_id=?3 AND s.decided_at>?1 AND s.decided_at<=?2 AND s.created_at<=s.decided_at
             GROUP BY f.user_id,f.episode
-        ), subjects AS ({subjects}), labelled AS (
+        ), subjects AS ({subjects}), followups AS (
+            -- Even a missing photo or an uncertain classification supersedes an older regular vote.
+            -- These observations can never replace the photo that a human removed or released.
+            SELECT p.user_id,p.episode,p.observed_at,p.avatar_hmac,p.photo_bucket,p.style,p.model_sha256
+            FROM learner_control_profiles p JOIN learner_member_features f USING(chat_id,user_id,episode)
+            WHERE p.chat_id=?3 AND p.observed_at>?1 AND p.observed_at<=?2
+              AND p.observed_at=(SELECT max(n.observed_at) FROM learner_control_profiles n
+                  WHERE (n.chat_id,n.user_id,n.episode)=(p.chat_id,p.user_id,p.episode) AND n.observed_at<=?2)
+              AND p.observed_at>=coalesce(f.joined_at,f.requested_at,f.first_post_at,p.observed_at)
+              AND p.observed_at>=max(coalesce(f.profile_fetched_at,0),coalesce(f.join_profile_fetched_at,0))
+              AND f.reversed_at IS NULL AND coalesce(f.native_actor_is_bot,0)=0
+        ), labelled AS (
             SELECT f.user_id,f.episode,f.updated_at,t.avatar,a.style,CASE
               WHEN {removal} THEN 2
               WHEN f.outcome='none' AND f.outcome_at IS NULL AND f.frozen_at IS NULL
@@ -211,6 +223,7 @@ fn labels_sql() -> String {
               THEN CASE
                 WHEN {release} THEN 0
                 WHEN f.direct_gate_raid=0 AND f.flagged_at IS NULL AND f.actioned_at IS NULL
+                  AND (f.user_id,f.episode) NOT IN (SELECT user_id,episode FROM followups)
                   AND (f.user_id,f.episode) NOT IN (SELECT user_id,episode FROM passers WHERE risk)
                   AND ((f.user_id,f.episode) IN (SELECT user_id,episode FROM passers WHERE mature)
                     OR (({TRUSTED} OR m.join_rule_veteran) AND m.clean_msgs>0 AND m.last_clean_at>?1
@@ -337,8 +350,11 @@ impl Db {
     pub(crate) async fn avatar_style_chats(&self, now: i64) -> Result<Vec<i64>, DbError> {
         self.call(move |conn| {
             conn.prepare_cached(
-                "SELECT DISTINCT chat_id FROM learner_avatar_styles
-                 WHERE classified_at>?1 AND classified_at<=?2 AND model_sha256=?3 ORDER BY chat_id",
+                "SELECT chat_id FROM learner_avatar_styles
+                 WHERE classified_at>?1 AND classified_at<=?2 AND model_sha256=?3
+                 UNION SELECT chat_id FROM learner_control_profiles
+                 WHERE observed_at>?1 AND observed_at<=?2 AND model_sha256=?3 AND style IN ('anime','real')
+                 ORDER BY chat_id",
             )?
             .query_map(params![now.saturating_sub(RETENTION), now, MODEL_SHA256], |r| r.get(0))?
             .collect()
@@ -409,9 +425,43 @@ impl Db {
 
     pub(crate) async fn avatar_votes(&self, chat: i64, now: i64) -> Result<Vec<Vote>, DbError> {
         self.call(move |conn| {
+            // Only classified users can vote. Keep *all* their episodes and sessions for risk checks.
+            // Scope the supplemental eligibility join separately so existing votes do not amplify it.
             conn.prepare_cached(&format!(
-                "{} SELECT user_id,label,style='anime' FROM labelled WHERE label IS NOT NULL AND style IS NOT NULL",
-                labels_sql()
+                "WITH voters AS MATERIALIZED (
+                    SELECT user_id FROM learner_avatar_styles
+                    WHERE chat_id=?3 AND classified_at>?1 AND classified_at<=?2 AND model_sha256=?4
+                    UNION SELECT user_id FROM learner_control_profiles
+                    WHERE chat_id=?3 AND observed_at>?1 AND observed_at<=?2 AND model_sha256=?4 AND style IS NOT NULL
+                 ), learner_member_features AS NOT MATERIALIZED (
+                    SELECT * FROM main.learner_member_features WHERE chat_id=?3 AND user_id IN (SELECT user_id FROM voters)
+                 ), learner_passer_sessions AS NOT MATERIALIZED (
+                    SELECT * FROM main.learner_passer_sessions WHERE chat_id=?3 AND user_id IN (SELECT user_id FROM voters)
+                 ), votes AS (
+                 {}, eligible AS (
+                    WITH learner_member_features AS NOT MATERIALIZED (
+                        SELECT * FROM main.learner_member_features WHERE chat_id=?3 AND user_id IN (SELECT user_id FROM followups)
+                    ), learner_passer_sessions AS NOT MATERIALIZED (
+                        SELECT * FROM main.learner_passer_sessions WHERE chat_id=?3 AND user_id IN (SELECT user_id FROM followups)
+                    )
+                    SELECT * FROM ({})
+                 )
+                 SELECT user_id,label,style='anime' FROM labelled WHERE label IS NOT NULL AND style IS NOT NULL
+                 UNION ALL
+                 SELECT p.user_id,1,p.style='anime' FROM followups p JOIN eligible e USING(user_id,episode)
+                 WHERE (e.active_clean OR (e.mature AND e.pass_at<=p.observed_at))
+                   AND p.photo_bucket IN ('1','2+') AND length(p.avatar_hmac)=32 AND p.avatar_hmac NOT GLOB '*[^0-9a-f]*'
+                   AND p.style IN ('anime','real') AND p.model_sha256=?4
+                   AND p.user_id NOT IN (SELECT user_id FROM labelled WHERE label IN (0,2))
+                   AND NOT EXISTS (SELECT 1 FROM sessions s WHERE (s.chat_id,s.user_id)=(?3,p.user_id)
+                       AND s.status='passed' AND s.reason GLOB 'admin*:*' AND s.decided_at>?1)
+                   AND NOT EXISTS (SELECT 1 FROM cases x WHERE (x.chat_id,x.user_id)=(?3,p.user_id)
+                       AND x.state IN ('legit','deleted_legit','undone') AND x.decided_at>?1)
+                   AND NOT EXISTS (SELECT 1 FROM join_rule_hits h WHERE (h.chat_id,h.user_id)=(?3,p.user_id)
+                       AND h.action='ban')
+                 ) SELECT * FROM votes",
+                labels_sql(),
+                eligible_sql()
             ))?
             .query_map(
                 params![

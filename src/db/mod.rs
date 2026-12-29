@@ -3,6 +3,8 @@
 mod account;
 pub(crate) mod avatar_styles;
 mod central_kick;
+pub(crate) mod control_coverage;
+mod control_profiles;
 pub(crate) mod feature_rules;
 mod gate;
 pub(crate) mod join_rules;

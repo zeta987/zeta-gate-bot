@@ -1,3 +1,4 @@
+mod control;
 mod name_controls;
 
 use std::collections::BTreeMap;

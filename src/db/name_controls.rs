@@ -23,11 +23,11 @@ CREATE TABLE IF NOT EXISTS learner_name_controls (
 CREATE INDEX IF NOT EXISTS learner_name_controls_age ON learner_name_controls(observed_at);
 ";
 
-fn remaining(conn: &Connection, now: i64, limit: usize) -> rusqlite::Result<usize> {
+pub(super) fn remaining(conn: &Connection, now: i64, limit: usize) -> rusqlite::Result<usize> {
     let start = now.div_euclid(DAY) * DAY;
     conn.prepare_cached(
         "SELECT count(*) FROM learner_profile_lookups WHERE attempted_at>=?1 AND attempted_at<?2
-           AND kind IN ('sample','name_control')",
+           AND kind IN ('sample','name_control','control')",
     )?
     .query_row(params![start, start + DAY], |row| {
         Ok(limit.saturating_sub(row.get::<_, i64>(0)? as usize))
@@ -41,7 +41,7 @@ pub(super) fn control_key(key: &[u8], user: i64) -> String {
 // A first-post lookup alone can be followed up after a full day. Other ordinary attempts
 // keep their 30-day cooldown, even if the episode that initiated one has already expired.
 // Return Some(true) for the first-post group so they get priority over unsampled accounts.
-fn available(
+pub(super) fn available(
     conn: &Connection,
     key: &[u8],
     chat: i64,
@@ -66,7 +66,7 @@ fn available(
            )
            AND NOT EXISTS (SELECT 1 FROM learner_name_controls WHERE chat_id=?4 AND user_id=?5 AND observed_at>?2)
            AND (SELECT max(attempted_at) FROM learner_profile_lookups
-                WHERE member_hmac=?6 AND kind='name_control' AND attempted_at>?2) IS ?7",
+                WHERE member_hmac=?6 AND kind IN ('name_control','control') AND attempted_at>?2) IS ?7",
     )?
     .query_row(
         params![

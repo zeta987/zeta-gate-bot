@@ -624,6 +624,7 @@ fn scoped_snapshots(
         !s.snapshot.emoji_only
             || (emoji_chats.contains(&s.chat) && (s.snapshot.name_emoji.is_some() || s.snapshot.status_rule.is_some()))
     });
+    emoji::append_control_profiles(conn, settings, since, now, only_chat, &mut episodes)?;
     Ok(episodes)
 }
 

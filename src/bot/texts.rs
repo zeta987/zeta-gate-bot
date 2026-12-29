@@ -2164,7 +2164,7 @@ pub(super) fn append_avatar_summary(
     if summary.is_empty() {
         row.push_str(
             "\n\n近 30 天頭貼風格（移除／放行／一般人數）\n\
-             每群每人一票，個案排除本人。樣本不足或方向不明時歸零，僅供排序，不自動處置。",
+             每群每人一票，排除本人。樣本不足或方向不明時歸零，僅供排序，不自動處置。",
         );
     }
     let _ = write!(row, "\n群組 {chat}");
@@ -2189,6 +2189,7 @@ pub(super) fn append_emoji_progress(
     chat: i64,
     lookback: i64,
     progress: [Option<crate::join_rules::EmojiProgress>; 2],
+    coverage: Option<crate::db::control_coverage::ControlCoverage>,
 ) -> bool {
     use crate::feature_rules::{MIN_ACCOUNTS, MIN_BASELINE, MIN_TRUSTED};
     let mut row = String::new();
@@ -2196,7 +2197,7 @@ pub(super) fn append_emoji_progress(
         let _ = write!(
             row,
             "\n\n📊 表情符號學習進度（組合前，達標不代表啟用）\n\
-            移出只列人工移出人數最多的同一圖案，其餘欄位列可判定樣本。移出與一般採近 {lookback} 天，可信任及通過滿一天者採近 30 天。"
+            近 {lookback} 天同圖案人工移出最多人數及一般樣本，近 30 天可信任及通過滿一天者。"
         );
     }
     let _ = write!(row, "\n群組 {chat}");
@@ -2208,6 +2209,13 @@ pub(super) fn append_emoji_progress(
                 c.accounts, c.days, c.baseline, c.trusted, c.mature
             );
         }
+    }
+    if let Some(c) = coverage {
+        let _ = write!(
+            row,
+            "\n　近 30 天補查 {} 人（非門檻人數），確無狀態 {}、狀態未知 {}、頭貼分類 {}",
+            c.checked, c.absent, c.unknown, c.classified
+        );
     }
     if summary.encode_utf16().count() + row.encode_utf16().count() > limit {
         return false;
@@ -3424,23 +3432,96 @@ mod tests {
         };
         let progress = [Some(counts), None];
         let mut text = String::new();
-        assert!(append_emoji_progress(&mut text, 640, -100111, 7, progress));
+        assert!(append_emoji_progress(&mut text, 640, -100111, 7, progress, None));
+        assert!(!text.contains("補查"));
         assert!(text.contains("組合前，達標不代表啟用"));
         assert!(text.contains("近 7 天"));
         assert!(text.contains("姓名序列 移出 4/5 人、2/2 天，一般 19/20、可信任 3/5、通過 27/30"));
         assert!(!text.contains("表情狀態"));
         let first = text.clone();
         let second = [None, Some(counts)];
-        assert!(append_emoji_progress(&mut text, 640, -100222, 7, second));
+        assert!(append_emoji_progress(&mut text, 640, -100222, 7, second, None));
         assert!(text.contains("表情狀態"));
         assert_eq!(text.matches("組合前").count(), 1);
         let units = text.encode_utf16().count();
         assert!(units > text.chars().count());
         let mut limited = first.clone();
-        assert!(!append_emoji_progress(&mut limited, units - 1, -100222, 7, second));
+        assert!(!append_emoji_progress(
+            &mut limited,
+            units - 1,
+            -100222,
+            7,
+            second,
+            None
+        ));
         assert_eq!(limited, first);
-        assert!(append_emoji_progress(&mut limited, units, -100222, 7, second));
+        assert!(append_emoji_progress(&mut limited, units, -100222, 7, second, None));
         assert_eq!(limited, text);
+    }
+
+    #[test]
+    fn control_coverage_is_separate_from_qualification_and_fits_four_groups() {
+        let coverage = crate::db::control_coverage::ControlCoverage {
+            checked: 123,
+            absent: 100,
+            unknown: 20,
+            classified: 87,
+        };
+        let mut only = String::new();
+        assert!(append_emoji_progress(
+            &mut only,
+            1280,
+            -100111,
+            14,
+            [None, None],
+            Some(coverage)
+        ));
+        assert!(only.contains("近 30 天補查 123 人（非門檻人數），確無狀態 100、狀態未知 20、頭貼分類 87"));
+        assert!(!only.contains("移出 0/5"));
+
+        let weight = crate::avatar_weights::Weight {
+            removed: 123,
+            released: 456,
+            regular: 789,
+            points: 100,
+            ..Default::default()
+        };
+        let progress = crate::join_rules::EmojiProgress {
+            accounts: 123,
+            days: 14,
+            baseline: 456,
+            trusted: 789,
+            mature: 987,
+        };
+        let chats = [-1001234567890, -1001234567891, -1002345678901, -1003456789012];
+        let mut avatars = String::new();
+        let mut emojis = String::new();
+        for chat in chats {
+            assert!(append_avatar_summary(&mut avatars, 1280, chat, weight, weight));
+        }
+        let limit = 1280 - avatars.encode_utf16().count();
+        for chat in chats {
+            assert!(append_emoji_progress(
+                &mut emojis,
+                limit,
+                chat,
+                14,
+                [Some(progress); 2],
+                Some(coverage)
+            ));
+        }
+        assert_eq!(emojis.matches("補查").count(), 4);
+        assert_eq!(emojis.matches("移出 123/5").count(), 8);
+        let before = emojis.clone();
+        assert!(!append_emoji_progress(
+            &mut emojis,
+            before.encode_utf16().count() + 1,
+            -100111,
+            14,
+            [None, None],
+            Some(coverage)
+        ));
+        assert_eq!(before, emojis);
     }
 
     #[test]

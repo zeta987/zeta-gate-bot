@@ -50,6 +50,48 @@ async fn no_operator_model_means_no_avatar_downloads() {
     assert!(api.calls().is_empty());
 }
 
+#[tokio::test(start_paused = true)]
+async fn controls_use_the_bounded_queue_without_votes_or_an_episode_write() {
+    let profiles = ProfileQueue::default();
+    let photos = UserProfilePhotos::from_raw(json!({"total_count":1,"photos":[[
+        {"file_id":"fixture","file_unique_id":"current","width":160,"height":160}
+    ]]}));
+    assert_eq!(control_style(&profiles, CHAT, 42, &photos).await, None);
+    let (sender, mut jobs) = mpsc::channel(1);
+    assert!(
+        profiles
+            .avatar
+            .set(Queue {
+                settings: settings(Path::new("db.sqlite")),
+                sender,
+            })
+            .is_ok()
+    );
+    assert_eq!(control_style(&profiles, -100999, 42, &photos).await, None);
+    assert_eq!(
+        control_style(&profiles, CHAT, 42, &UserProfilePhotos::default()).await,
+        None
+    );
+    assert!(jobs.is_empty());
+
+    let respond = async {
+        let job = timeout(Duration::from_secs(3), jobs.recv()).await.unwrap().unwrap();
+        assert_eq!((job.chat, job.user, job.episode), (CHAT, 42, None));
+        assert_eq!(job.photo.identity(), "current");
+        job.reply.unwrap().send(Some(Style::Anime)).unwrap();
+    };
+    let (style, ()) = tokio::join!(control_style(&profiles, CHAT, 42, &photos), respond);
+    assert_eq!(style, Some(Style::Anime));
+
+    // No worker reply. Timed-out jobs are discarded by the worker, and a full queue refuses more work.
+    assert_eq!(control_style(&profiles, CHAT, 42, &photos).await, None);
+    let start = Instant::now();
+    assert_eq!(control_style(&profiles, CHAT, 43, &photos).await, None);
+    assert_eq!(Instant::now(), start);
+    assert!(jobs.try_recv().unwrap().reply.unwrap().is_closed());
+    assert!(jobs.is_empty());
+}
+
 #[tokio::test]
 #[ignore = "requires the pinned public ONNX model at target/local-style-test/model.onnx"]
 async fn local_model_replays_only_the_original_photo_then_rechecks_labels() {

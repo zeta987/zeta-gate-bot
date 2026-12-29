@@ -1,5 +1,6 @@
 //! Aggregate-only learner observations. Profile lookups use a separate, bounded worker.
 
+mod control;
 pub(crate) mod emoji;
 pub(crate) mod name;
 
@@ -226,6 +227,7 @@ pub(crate) enum LookupKind {
     Outcome,
     Sample(i64),
     NameControl(i64),
+    Control(i64),
 }
 
 impl LookupKind {
@@ -237,11 +239,12 @@ impl LookupKind {
             Self::Outcome => "outcome",
             Self::Sample(_) => "sample",
             Self::NameControl(_) => "name_control",
+            Self::Control(_) => "control",
         }
     }
 
     fn is_sample(self) -> bool {
-        matches!(self, Self::Sample(_) | Self::NameControl(_))
+        matches!(self, Self::Sample(_) | Self::NameControl(_) | Self::Control(_))
     }
 
     fn priority(self) -> u8 {
@@ -249,7 +252,7 @@ impl LookupKind {
             Self::Join => 0,
             Self::FirstPost | Self::Pointer | Self::Outcome => 1,
             Self::Sample(_) => 2,
-            Self::NameControl(_) => 3,
+            Self::NameControl(_) | Self::Control(_) => 3,
         }
     }
 }
@@ -636,7 +639,7 @@ impl Pending {
 
     fn expire_samples(&mut self, day: i64) {
         self.requests
-            .retain(|request| !matches!(request.kind, LookupKind::Sample(queued) | LookupKind::NameControl(queued) if queued != day));
+            .retain(|request| !matches!(request.kind, LookupKind::Sample(queued) | LookupKind::NameControl(queued) | LookupKind::Control(queued) if queued != day));
     }
 }
 
@@ -667,7 +670,7 @@ impl ProfileQueue {
             let priority = request.kind.priority();
             if pending.requests.len() == QUEUE_CAPACITY {
                 pending.dropped = pending.dropped.saturating_add(1);
-                if matches!(request.kind, LookupKind::NameControl(_)) {
+                if matches!(request.kind, LookupKind::NameControl(_) | LookupKind::Control(_)) {
                     return;
                 }
                 // Join priority applies to service order. A full queue must still admit
@@ -722,33 +725,64 @@ impl ProfileQueue {
         if trusted_reserve(settings.learner_profile_lookups_per_hour, limit) == 0 {
             return Ok(());
         }
-        self.pending
-            .lock()
-            .expect("profile queue poisoned")
-            .expire_samples(now.div_euclid(DAY));
-        for request in db.trusted_profile_sample(settings.clone(), now, limit).await? {
-            self.push(request);
+        let hour = now.div_euclid(3600);
+        let mut queued = {
+            let mut pending = self.pending.lock().expect("profile queue poisoned");
+            pending.expire_samples(now.div_euclid(DAY));
+            if pending.last_control_hour == Some(hour) {
+                return Ok(());
+            }
+            pending
+                .requests
+                .iter()
+                .filter(|r| r.kind.is_sample())
+                .map(|r| (r.chat, r.user))
+                .collect::<HashSet<_>>()
+        };
+        // A process restart must not replenish the shared daily allowance.
+        let used = db.profile_lookup_counts(now).await?.1 as usize;
+        let remaining = settings
+            .learner_trusted_sample_per_day
+            .saturating_sub(used + queued.len())
+            .min(limit);
+        if remaining == 0 {
+            self.pending.lock().expect("profile queue poisoned").last_control_hour = Some(hour);
+            return Ok(());
         }
-        // Fill gaps after normal sampling. Boot and the hourly tick share the
-        // same persisted daily budget, even if today's normal pass already ran.
+        let mut followups = Vec::new();
         if settings.join_rule_learning() {
-            let remaining = {
-                let mut pending = self.pending.lock().expect("profile queue poisoned");
-                let hour = now.div_euclid(3600);
-                if pending.last_control_hour == Some(hour) {
-                    return Ok(());
-                }
-                pending.last_control_hour = Some(hour);
-                limit
-                    .saturating_sub(pending.requests.iter().filter(|r| r.kind.is_sample()).count())
-                    .min(QUEUE_CAPACITY - pending.requests.len())
-            };
-            if remaining > 0 {
-                for request in db.name_control_candidates(settings, now, remaining).await? {
-                    self.push(request);
+            // A complete control can also fill the older name review card.
+            // A photo failure must not discard an otherwise valid status.
+            followups = db
+                .control_candidates(settings.clone(), now, remaining, self.avatar.get().is_some())
+                .await?;
+            followups.extend(db.name_control_candidates(settings.clone(), now, remaining).await?);
+        }
+        let ordinary = db.trusted_profile_sample(settings, now, remaining).await?;
+        let mut followups = followups.into_iter();
+        let mut selected = Vec::with_capacity(remaining);
+        // Only an allocated slot can exclude a member from the other stream.
+        // With a full overlap each stream still gets its share, with no double queries.
+        for r in followups.by_ref() {
+            if queued.insert((r.chat, r.user)) {
+                selected.push(r);
+                if selected.len() >= remaining.div_ceil(2) {
+                    break;
                 }
             }
         }
+        for r in ordinary.into_iter().chain(followups) {
+            if selected.len() == remaining {
+                break;
+            }
+            if queued.insert((r.chat, r.user)) {
+                selected.push(r);
+            }
+        }
+        for request in selected {
+            self.push(request);
+        }
+        self.pending.lock().expect("profile queue poisoned").last_control_hour = Some(hour);
         Ok(())
     }
 }
@@ -977,6 +1011,12 @@ impl Worker {
             };
             drop(guard);
         }
+        if matches!(request.kind, LookupKind::Control(_)) {
+            if self.fetch_control(request).await.is_err() {
+                tracing::warn!("could not refresh a member control profile");
+            }
+            return;
+        }
         if matches!(request.kind, LookupKind::NameControl(_)) {
             if let Err(error) = self.fetch_name_control(request).await {
                 tracing::warn!(%error, "could not sample a name review control");
@@ -1116,8 +1156,7 @@ impl Worker {
         }
     }
 
-    // Later observations are only for the review card. Never replace a frozen
-    // join snapshot or contribute these results to automatic rule activation.
+    // Only used when the independent control sampler did not select this account.
     async fn fetch_name_control(&mut self, request: Request) -> Result<(), crate::db::DbError> {
         let claimed = self.clock.unix_seconds();
         if !self
@@ -1129,59 +1168,19 @@ impl Worker {
         }
         self.limit.consume(Instant::now(), request.kind);
         let pause = self.limit.pause;
-        let observation = self.read_name_control(request).await;
+        let observation = self.read_control_profile(request).await;
         if self.limit.pause > pause {
             self.db.release_name_control(request, claimed).await?;
-        } else if let Some((identity, photo, bio)) = observation {
+        } else if let Some((profile, _)) = observation
+            && let (Some(identity), Some(photo), Some(bio)) = (profile.identity, profile.photo_bucket, profile.bio)
+        {
             let _guard = self.verifier.user_lock(request.chat, request.user).await;
+            let now = self.clock.unix_seconds();
             self.db
-                .save_name_control(request, claimed, self.clock.unix_seconds(), identity, photo, bio)
+                .save_name_control(request, claimed, now, identity, photo, bio.flags)
                 .await?;
         }
         Ok(())
-    }
-
-    async fn read_name_control(&mut self, request: Request) -> Option<(Identity, &'static str, u8)> {
-        let bot = self.bot.clone();
-        let user = request.user;
-        let member = self
-            .call(request, false, bot.get_chat_member(request.chat, user))
-            .await?;
-        if member.user.id != user
-            || member.user.raw["is_bot"] != false
-            || member.user.first_name.trim().is_empty()
-            || !(member.status == "member" || member.status == "restricted" && member.is_member)
-            || self.limit.pause > Instant::now()
-        {
-            return None;
-        }
-        let profile = self.call(request, false, bot.profile_chat(user)).await?;
-        if profile.id != user
-            || profile.kind != "private"
-            || self.limit.pause > Instant::now()
-            || profile.raw["first_name"].as_str() != Some(member.user.first_name.as_str())
-            || profile.raw["last_name"].as_str() != member.user.last_name.as_deref()
-            || profile.username != member.user.username
-        {
-            return None;
-        }
-        let photos = self.call(request, false, bot.profile_photos(user)).await?;
-        let total = photos.raw["total_count"].as_u64()?;
-        if !photos.raw["photos"].is_array()
-            || (total == 0 && !photos.photos.is_empty())
-            || (total > 0 && photos.photos.first().is_none_or(Vec::is_empty))
-        {
-            return None;
-        }
-        let facts = ProfileSource {
-            db: &self.db,
-            chat: request.chat,
-            user,
-            at: self.clock.unix_seconds(),
-        }
-        .profile(Some(&profile), Some(&photos), None)
-        .await;
-        Some((Identity::from(&member.user), facts.photo_bucket?, facts.bio?.flags))
     }
 
     async fn record_join_profile_hits(&self, request: Request, at: i64) -> Result<(), crate::db::DbError> {
@@ -1213,7 +1212,11 @@ impl Worker {
         join_waiting: bool,
         future: impl Future<Output = Result<T, TgError>>,
     ) -> Option<T> {
-        if !join_waiting {
+        if matches!(request.kind, LookupKind::NameControl(_) | LookupKind::Control(_)) {
+            // Follow-ups share a worker with joins that can be waiting for
+            // a profile under this same member lock.
+            drop(self.verifier.try_user_lock(request.chat, request.user)?);
+        } else if !join_waiting {
             drop(self.verifier.user_lock(request.chat, request.user).await);
         }
         let start = Instant::now();

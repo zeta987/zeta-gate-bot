@@ -67,7 +67,7 @@ fn support(
 
 // Keep the pass row even when clean_at is NULL. A fresh or flagged pass (including a
 // moderator release without the verified feature) still vetoes a matching observation.
-fn control_members_sql() -> String {
+pub(super) fn control_members_sql() -> String {
     format!(
         "WITH passers AS (
              SELECT f.user_id,f.episode,max(s.has_session_risk) AS risk,
@@ -76,12 +76,15 @@ fn control_members_sql() -> String {
              WHERE s.chat_id=?3 AND s.decided_at BETWEEN ?1 AND ?2 AND s.created_at<=s.decided_at
                AND f.episode={PASS_EPISODE}
              GROUP BY f.user_id,f.episode
-         ), current_members AS (
+         ), observations AS (
              SELECT f.user_id,f.episode,coalesce(f.joined_at,member.joined_at,f.requested_at,f.first_post_at) AS start,
                  ({TRUSTED} OR m.join_rule_veteran) AS trusted,p.user_id IS NOT NULL AS passed,
+                 coalesce(f.joined_at,member.joined_at) AS current_join,
+                 f.first_post_at,f.verified,f.profile_sampled_at,p.clean_at AS pass_at,f.reversed_at,f.native_actor_is_bot,
                  (m.clean_msgs>0 AND m.last_clean_at BETWEEN ?1 AND ?2
                     AND m.last_clean_at>=coalesce(f.joined_at,member.joined_at,f.requested_at,f.first_post_at,m.last_clean_at)
-                    AND f.flagged_at IS NULL AND f.actioned_at IS NULL AND f.frozen_at IS NULL
+                 ) AS credited,
+                 (f.flagged_at IS NULL AND f.actioned_at IS NULL AND f.frozen_at IS NULL
                     AND f.direct_gate_raid=0 AND coalesce(p.risk,0)=0
                     AND NOT EXISTS (SELECT 1 FROM learner_feature_removals r
                         WHERE (r.chat_id,r.user_id)=(f.chat_id,f.user_id) AND r.at>=?1)
@@ -95,7 +98,7 @@ fn control_members_sql() -> String {
                         AND (v.created_at>=?1 OR v.last_hit_at>=?1 OR v.sent_at>=?1))
                     AND f.user_id NOT IN (SELECT user_id FROM learner_examples
                         WHERE chat_id=?3 AND created_at>=?1 AND label=1)
-                 ) AS active_clean,
+                 ) AS clean_history,
                  (f.direct_gate_at=f.joined_at AND m.last_clean_at>p.clean_at) AS posted_after_pass
              FROM learner_member_features f
              LEFT JOIN members member USING(chat_id,user_id)
@@ -113,6 +116,8 @@ fn control_members_sql() -> String {
                AND NOT EXISTS (SELECT 1 FROM bans b WHERE (b.chat_id,b.user_id)=(f.chat_id,f.user_id))
                AND NOT EXISTS (SELECT 1 FROM learner_member_features n
                    WHERE n.chat_id=f.chat_id AND n.user_id=f.user_id AND n.outcome<>'none' AND n.reversed_at IS NULL)
+         ), current_members AS (
+             SELECT *, credited AND clean_history AS active_clean FROM observations
          )",
         eligible = passer_eligibility(DAY),
     )

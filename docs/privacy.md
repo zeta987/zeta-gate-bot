@@ -145,11 +145,19 @@ Before enabling these checks, notify members and review [Google’s API data ter
 A member's Telegram `language_code` — including the `language_code` carried in signed Mini App `initData` — is used only in memory to pick display text for gate prompts, private replies and the initial Mini App language; it is never written to SQLite, logs or pattern-learner features. An in-memory counter tracks how many gated join updates carried a `language_code` out of total gated joins since process start and is shown to admins in `/digest`; it never records which language was reported. If a member changes language with the Mini App's in-page switch, the choice is kept only in browser `sessionStorage` for that verification session and sent in the `X-Gate-Lang` header without any server-side storage.
 
 Join-rule mining and shadow checks run locally. Mining uses captured flags and chat-keyed HMACs from the learner
-tables. The rule and hit tables store neither those HMACs nor names, bios or message text. The admin announcement
+tables. Exact name emoji rules keep the sequence HMAC in the rule key. Rule and hit tables omit raw names,
+bios and message text. The admin announcement
 contains trait labels and aggregate counts. The learner state keeps the last input check time, last successful
 mining time, input fingerprint, and aggregate gate diagnostics across restarts. Holdout selection reuses the admin
 chat's server-side learner HMAC key from SQLite with a versioned holdout label and the group and account IDs.
 The bot computes the holdout digest in memory and stores the resulting hit when applicable.
+
+[Current-member controls](pattern-learner.md#current-member-controls) are stored separately in
+`learner_control_profiles`. Each observation expires after 30 days or when its membership record is deleted,
+whichever comes first. It records group, account, episode, time, name categories, username and Premium flags,
+chat-keyed name emoji and avatar HMACs, exact status rule number, photo count bucket, bio and personal
+channel flags, and optional local avatar style and model SHA-256. The bot verifies current membership
+and role with Telegram. Each observation stands alone and never changes the join record.
 
 For name-review controls, the bot keeps one additional observation per group and member for up to 30 days.
 It records the membership episode, time, name category, presence of a username, photo count bucket and

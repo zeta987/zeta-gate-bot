@@ -66,6 +66,7 @@ impl Dispatcher {
                 // The required legacy columns carry no signals for a nomination.
                 score: 0,
                 reasons: 0,
+                avatar_hint: None,
                 nomination: Some((group, number)),
             });
         }

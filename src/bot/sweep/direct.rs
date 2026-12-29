@@ -233,6 +233,7 @@ mod tests {
                         generation: 0,
                         score: 1,
                         reasons: 0,
+                        avatar_hint: None,
                         nomination,
                     },
                     selected: false,

@@ -149,6 +149,15 @@ pub async fn run() -> Result<(), Error> {
     } else {
         dispatcher
     };
+    let avatar_task = crate::avatar::launch(
+        profile_queue.as_deref(),
+        settings.clone(),
+        db.clone(),
+        bot.clone(),
+        clock.clone(),
+        Arc::downgrade(&verifier),
+    )
+    .await;
     let (dispatcher, learner_task) = match crate::learner::launch(
         settings.clone(),
         db.clone(),
@@ -252,6 +261,10 @@ pub async fn run() -> Result<(), Error> {
     }
     if let Some(task) = &profile_task {
         task.abort();
+    }
+    if let Some(task) = avatar_task {
+        task.abort();
+        let _ = task.await;
     }
     if tokio::time::timeout(SHUTDOWN_LIMIT, async { while services.join_next().await.is_some() {} })
         .await

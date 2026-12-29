@@ -264,7 +264,7 @@ impl Dispatcher {
             return Ok((ALREADY_HANDLED, false, edits));
         };
         let banned = self.ban_member(chat, &target, Some(actor)).await;
-        if !matches!(banned, Ok(true)) {
+        if !matches!(banned, Ok(Some(_))) {
             if let Err(error) = banned {
                 tracing::warn!(%error, review_id=id, "could not record learner ban");
             }

@@ -118,7 +118,7 @@ permissions and arguments as the corresponding commands.
 | Manage samples | `/teachall list [page] [keyword]`, `/teachall remove <combined-id>` | Owner | Search without adding or scoring. Open **私訊查看** in your private chat. Removal deletes the whole sample and its saved original. |
 | Teach an emoji status | `/teachstatus 42`, `/teachstatus emoji <id>` | Owner | Uses the user's current status or a specific emoji. Manage with `/teachstatus list [page]` and `/teachstatus remove <id>`. |
 | Run the learner | `/digest` | Review admin | Generates a digest and proposals when the learner is enabled. |
-| Manage rules | `/learned` | Review admin | Lists learned rules and controls when the learner is enabled. |
+| Manage rules | `/learned` | Review admin | Lists learned rules and controls. Optional [avatar style counts](docs/pattern-learner.md#avatar-style) cover groups you also administer. |
 | Show help | `/help` | Group members | Shows the management guide for the current configuration. |
 
 `/teachall list`, keyword searches, `/teachstatus list` and `/learned` send all results automatically,

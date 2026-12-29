@@ -1095,6 +1095,10 @@ impl Db {
                 "DELETE FROM learner_name_controls WHERE observed_at<=?1",
                 [now - RETENTION],
             )?;
+            conn.execute(
+                "DELETE FROM learner_avatar_styles WHERE classified_at<=?1",
+                [now - RETENTION],
+            )?;
             Ok(())
         })
         .await

@@ -1,6 +1,7 @@
 //! SQLite access on one worker connection shared by all cloned handles.
 
 mod account;
+pub(crate) mod avatar_styles;
 mod central_kick;
 pub(crate) mod feature_rules;
 mod gate;

@@ -754,22 +754,26 @@ impl Dispatcher {
         actor_id: Option<i64>,
         admin_kick: bool,
     ) -> Result<bool, DbError> {
-        if !self.ban_member(chat_id, target, actor_id).await? {
+        let Some(banned_at) = self.ban_member(chat_id, target, actor_id).await? else {
             return Ok(false);
-        }
+        };
         if !target.is_bot {
             let event = if admin_kick {
                 Event::Outcome("admin_kick")
             } else {
                 Event::Action { freeze: true }
             };
-            self.capture_feature(chat_id, target.id, self.clock.unix_seconds(), event)
-                .await;
+            self.capture_feature(chat_id, target.id, banned_at, event).await;
         }
         Ok(true)
     }
 
-    pub(super) async fn ban_member(&self, chat_id: i64, target: &User, actor_id: Option<i64>) -> Result<bool, DbError> {
+    pub(super) async fn ban_member(
+        &self,
+        chat_id: i64,
+        target: &User,
+        actor_id: Option<i64>,
+    ) -> Result<Option<i64>, DbError> {
         let result = if actor_id == Some(self.bot.id) && self.settings.llm_ban_enabled_for(chat_id) {
             self.bot.ban_and_revoke(chat_id, target.id).await
         } else {
@@ -777,14 +781,15 @@ impl Dispatcher {
         };
         match result {
             Ok(true) => {}
-            Ok(false) => return Ok(false),
+            Ok(false) => return Ok(None),
             Err(error) => {
                 tracing::warn!(chat_id, user_id = target.id, code = error.code, "member ban failed");
-                return Ok(false);
+                return Ok(None);
             }
         }
-        self.record_member_ban(chat_id, target, actor_id).await?;
-        Ok(true)
+        let banned_at = self.clock.unix_seconds();
+        self.record_member_ban(chat_id, target, actor_id, banned_at).await?;
+        Ok(Some(banned_at))
     }
 
     pub(super) async fn record_member_ban(
@@ -792,6 +797,7 @@ impl Dispatcher {
         chat_id: i64,
         target: &User,
         actor_id: Option<i64>,
+        banned_at: i64,
     ) -> Result<(), DbError> {
         self.db
             .record_ban(
@@ -799,7 +805,7 @@ impl Dispatcher {
                 target.id,
                 &full_name(target),
                 target.username.as_deref(),
-                self.clock.unix_seconds(),
+                banned_at,
                 actor_id,
             )
             .await

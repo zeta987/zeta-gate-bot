@@ -199,6 +199,7 @@ pub struct Verifier {
     clock: Arc<dyn Clock>,
     join_language: Arc<JoinLanguageCounter>,
     profile_queue: OnceLock<Arc<ProfileQueue>>,
+    avatar_reviews: Mutex<HashMap<MemberKey, profile::AvatarReview>>,
     admin_cache: Mutex<HashMap<(MemberKey, AdminCheck), (Instant, bool)>>,
     chat_administrators: Mutex<HashMap<i64, (Instant, Vec<ChatAdministrator>)>>,
     locks: Mutex<HashMap<MemberKey, Arc<AsyncMutex<()>>>>,
@@ -221,6 +222,7 @@ impl Verifier {
             clock,
             join_language: Arc::default(),
             profile_queue: OnceLock::new(),
+            avatar_reviews: Mutex::default(),
             admin_cache: Mutex::default(),
             chat_administrators: Mutex::default(),
             locks: Mutex::default(),
@@ -2332,6 +2334,11 @@ impl Verifier {
     }
 
     pub async fn sweep_once(&self) -> Result<usize, DbError> {
+        let now = self.clock.unix_seconds();
+        self.avatar_reviews
+            .lock()
+            .expect("avatar reviews lock poisoned")
+            .retain(|_, card| card.fresh(now, self.settings.review_timeout));
         if let Err(error) = self.sweep_pending_join_rule_bans().await {
             tracing::warn!(%error, "could not sweep pending join rule bans");
         }

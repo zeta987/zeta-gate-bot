@@ -175,6 +175,21 @@ Local learner capture and join-rule mining run without `OPENAI_API_KEY` when `LE
 At an hourly rate of two or more, enabled trusted sampling reserves at least one slot. See the
 [pattern learner settings](pattern-learner.md) for the reserve formula and profile lookup priorities.
 
+### Local avatar style
+
+By default the bot downloads no avatar images. To enable [style hints](pattern-learner.md#avatar-style),
+review the OpenRAIL terms and download the pinned
+[deepghs/anime_real_cls model](https://huggingface.co/deepghs/anime_real_cls/blob/097a6c1e9e62866a435810c883a45a7cb2c7077d/mobilenetv3_v1.4_dist/model.onnx).
+The repository and container image omit the weights. Place a regular file named `avatar-style.onnx` beside
+the database at `DB_PATH` and restart. The bot checks SHA-256
+`c02d68cc7f56dbcbcd4f41a10df190385c1f963f22c4eefb8d162869800ed3b0` before loading.
+If loading fails, the bot skips thumbnails. On Linux it disables process core dumps before loading.
+Use a host without disk-backed swap to keep image data off disk.
+
+Set `LEARNER_MODE=on` and `LEARNER_PROFILE_SIGNALS=on`. Live hints require the profile worker
+(`LEARNER_PROFILE_LOOKUPS_PER_HOUR` above zero and either join rules enabled or valid learner credentials).
+Only allowed groups with moderation enabled qualify. The admin chat and profile attribution test chats are excluded.
+
 ## Storage and logging
 
 | Name | Default | Meaning |

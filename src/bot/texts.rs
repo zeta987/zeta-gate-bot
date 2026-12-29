@@ -2140,6 +2140,49 @@ pub(super) fn learner_rule_state(state: &str) -> &str {
     }
 }
 
+pub(crate) fn avatar_hint(style: crate::avatar_model::Style, w: crate::avatar_weights::Weight) -> String {
+    let label = match style {
+        crate::avatar_model::Style::Anime => "動漫",
+        crate::avatar_model::Style::Real => "非動漫",
+    };
+    let reason = match w.points.cmp(&0) {
+        std::cmp::Ordering::Greater => "本群移除組較常見",
+        std::cmp::Ordering::Less => "本群對照組較常見",
+        std::cmp::Ordering::Equal => return format!("{label}頭貼，樣本不足或差異不明，排序權重 0"),
+    };
+    format!("{label}頭貼，{reason}，排序權重 {:+}", w.points)
+}
+
+pub(super) fn append_avatar_summary(
+    summary: &mut String,
+    limit: usize,
+    chat: i64,
+    anime: crate::avatar_weights::Weight,
+    real: crate::avatar_weights::Weight,
+) -> bool {
+    let mut row = String::new();
+    if summary.is_empty() {
+        row.push_str(
+            "\n\n近 30 天頭貼風格（移除／放行／一般人數）\n\
+             每群每人一票，個案排除本人。樣本不足或方向不明時歸零，僅供排序，不自動處置。",
+        );
+    }
+    let _ = write!(row, "\n群組 {chat}");
+    for (label, w) in [("動漫", anime), ("非動漫", real)] {
+        let sign = if w.points > 0 { "+" } else { "" };
+        let _ = write!(
+            row,
+            "\n　{label} {}/{}/{}，權重 {sign}{}",
+            w.removed, w.released, w.regular, w.points
+        );
+    }
+    if summary.encode_utf16().count() + row.encode_utf16().count() > limit {
+        return false;
+    }
+    summary.push_str(&row);
+    true
+}
+
 pub(super) fn learner_rule_list(page: &crate::db::learner::RulePage) -> String {
     let mut text = format!(
         "📋 已學習的規則（第 {}／{} 頁）\n影子比對與送審：{}",
@@ -3334,6 +3377,53 @@ mod tests {
             assert!(!text.contains("GATE_BIO_DENYLIST"));
             assert_eq!(text.contains("Gemini"), rotated);
             assert!(text.contains("/unban -100111 42"));
+        }
+    }
+
+    #[test]
+    fn avatar_summary_keeps_whole_groups_and_card_hints_stay_short() {
+        use crate::avatar_model::Style;
+        use crate::avatar_weights::Weight;
+        let anime = Weight {
+            removed: 7,
+            released: 2,
+            regular: 1,
+            points: 76,
+            ..Weight::default()
+        };
+        let real = Weight {
+            removed: 3,
+            released: 4,
+            regular: 3,
+            points: -76,
+            ..Weight::default()
+        };
+        let mut summary = String::new();
+        assert!(!append_avatar_summary(&mut summary, 20, -100111, anime, real));
+        assert!(summary.is_empty());
+        assert!(append_avatar_summary(&mut summary, 640, -100111, anime, real));
+        assert!(summary.contains("動漫 7/2/1，權重 +76"));
+        assert!(summary.contains("非動漫 3/4/3，權重 -76"));
+        let first = summary.clone();
+        assert!(!append_avatar_summary(
+            &mut summary,
+            first.encode_utf16().count() + 1,
+            -100222,
+            anime,
+            real
+        ));
+        assert_eq!(summary, first);
+        assert!(append_avatar_summary(&mut summary, 640, -100222, anime, real));
+        assert_eq!(summary.matches("近 30 天").count(), 1);
+        for (style, w, points) in [
+            (Style::Anime, anime, "+76"),
+            (Style::Real, real, "-76"),
+            (Style::Real, Weight::default(), "0"),
+        ] {
+            let hint = avatar_hint(style, w);
+            assert!(hint.contains("頭貼") && hint.ends_with(points));
+            assert!(!hint.contains(['<', '>', '\n']));
+            assert!(hint.encode_utf16().count() <= 40);
         }
     }
 

@@ -24,6 +24,25 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(4);
 const RECHECK_SECS: i64 = 30;
 const DENIED: &str = "profile_denylist";
 const REVIEW: &str = "profile_review";
+const MAX_AVATAR_REVIEWS: usize = 128;
+
+// Keep only the already-sent card, and only during the join lookup window.
+pub(super) struct AvatarReview {
+    sid: String,
+    admin: i64,
+    message: i64,
+    joined: i64,
+    text: String,
+    markup: super::InlineKeyboardMarkup,
+}
+
+impl AvatarReview {
+    pub(super) fn fresh(&self, now: i64, review_timeout: i64) -> bool {
+        now < self
+            .joined
+            .saturating_add(review_timeout.min(crate::db::join_rules::JOIN_PROFILE_MAX_AGE))
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct ProfileChecks<'a> {
@@ -917,7 +936,7 @@ impl Verifier {
                 }
                 _ => REVIEW.to_owned(),
             };
-            let text = texts::profile_review_card(
+            let mut text = texts::profile_review_card(
                 identity,
                 signal,
                 matches!(
@@ -928,6 +947,12 @@ impl Verifier {
                 ),
                 self.settings.review_timeout,
             );
+            let profiles = self.profile_queue.get().map(AsRef::as_ref);
+            let hint = crate::avatar::review_hint(&self.db, profiles, chat, intent.user_id, intent.now, now).await;
+            if let Some(hint) = &hint {
+                text.push('\n');
+                text.push_str(&texts::escape(hint));
+            }
             let action = |key| super::ButtonAction::CallbackData(format!("g:{key}:bio:{sid}"));
             let markup = super::InlineKeyboardMarkup {
                 inline_keyboard: vec![vec![
@@ -961,6 +986,27 @@ impl Verifier {
                     )
                     .await?
                 {
+                    if hint.is_none()
+                        && profiles.is_some_and(|queue| queue.avatar.get().is_some())
+                        && crate::avatar::enabled(&self.settings, chat)
+                    {
+                        let pending = AvatarReview {
+                            sid: sid.to_owned(),
+                            admin,
+                            message: card.message_id,
+                            joined: intent.now,
+                            text,
+                            markup,
+                        };
+                        let mut cards = self.avatar_reviews.lock().expect("avatar reviews lock poisoned");
+                        let key = (chat, intent.user_id);
+                        cards.remove(&key);
+                        if cards.len() < MAX_AVATAR_REVIEWS
+                            && pending.fresh(self.clock.unix_seconds(), self.settings.review_timeout)
+                        {
+                            cards.insert(key, pending);
+                        }
+                    }
                     if let Some(gate) = gate {
                         self.delete_prompt(gate).await;
                     }
@@ -984,6 +1030,95 @@ impl Verifier {
                 .await?;
         }
         Ok(false)
+    }
+
+    pub(crate) async fn refresh_avatar_review(&self, chat: i64, user: i64) {
+        // The classifier can finish while sendMessage or its binding is still in flight.
+        let _guard = self.user_lock(chat, user).await;
+        let Some(card) = self
+            .avatar_reviews
+            .lock()
+            .expect("avatar reviews lock poisoned")
+            .remove(&(chat, user))
+        else {
+            return;
+        };
+        let now = self.clock.unix_seconds();
+        if !card.fresh(now, self.settings.review_timeout) {
+            return;
+        }
+        let profiles = self.profile_queue.get().map(AsRef::as_ref);
+        if let Some(hint) = crate::avatar::review_hint(&self.db, profiles, chat, user, card.joined, now).await
+            && let Err(error) = self.apply_avatar_hint(chat, user, card, &hint).await
+        {
+            tracing::warn!(%error, "could not check pending avatar review");
+        }
+    }
+
+    // Caller holds the member lock through the edit, just like the decision and expiry paths.
+    async fn apply_avatar_hint(&self, chat: i64, user: i64, mut card: AvatarReview, hint: &str) -> Result<(), DbError> {
+        let Some(session) = self.db.active_session(chat, user).await?.filter(|s| {
+            s.sid == card.sid
+                && s.profile_review()
+                && s.decided_at.is_none()
+                && s.expires_at > self.clock.unix_seconds()
+        }) else {
+            return Ok(());
+        };
+        let Some(binding) = review_binding(&session) else {
+            return Ok(());
+        };
+        let now = self.clock.unix_seconds();
+        if (binding.admin, binding.message, binding.joined) != (card.admin, card.message, card.joined)
+            || self.settings.admin_chat_id != Some(card.admin)
+            || !crate::avatar::enabled(&self.settings, chat)
+            || !self
+                .db
+                .get_member(chat, user)
+                .await?
+                .is_some_and(|m| m.joined_at == Some(card.joined) && m.source.as_deref() != Some("left"))
+            || self.db.card_names(chat, user).await?.1 != session.user_name.trim()
+            || self.db.join_rule_exempt(chat, user, card.joined).await?
+        {
+            return Ok(());
+        }
+        if let Some(tag) = binding.name_tag {
+            if !self.name_review_enabled(chat)
+                || self
+                    .db
+                    .join_name_match(chat, user, card.joined, now, &session.user_name)
+                    .await?
+                    .map(name_tag)
+                    != Some(tag)
+            {
+                return Ok(());
+            }
+        } else if binding.sample.is_none()
+            && binding.status_rule.is_none()
+            && !(self.settings.llm_bio_enabled_for(chat) && self.settings.llm_ban_enabled_for(chat))
+        {
+            return Ok(());
+        }
+        if let Some(sample) = binding.sample
+            && !teaching::still_active(&self.db, &self.settings, chat, sample).await
+        {
+            return Ok(());
+        }
+        if binding.status_rule.is_some() && !status::enabled(&self.db, &self.settings, chat, now).await? {
+            return Ok(());
+        }
+        if session.expires_at <= self.clock.unix_seconds().saturating_add(2) {
+            return Ok(());
+        }
+        card.text.push('\n');
+        card.text.push_str(&texts::escape(hint));
+        let _ = timeout(
+            Duration::from_secs(2),
+            self.bot
+                .edit_message_text(card.admin, card.message, &card.text, Some(&card.markup)),
+        )
+        .await;
+        Ok(())
     }
 
     pub(crate) async fn profile_review_action<F>(
@@ -1434,5 +1569,131 @@ impl Verifier {
         }
         self.send_direct_prompt(chat, user, &intent.user_name, sid, member.user.language_code.as_deref())
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::UNIX_EPOCH;
+
+    use super::*;
+    use crate::clock::TestClock;
+    use crate::config::Settings;
+    use crate::db::Db;
+    use crate::gate::capd::{CapClient, CapConfig};
+    use crate::gate::verifier::button;
+    use crate::tg::Bot;
+    use crate::tg::testing::FakeTelegram;
+    use crate::tg::types::{ButtonAction, InlineKeyboardMarkup};
+
+    #[tokio::test]
+    async fn late_avatar_hint_only_edits_the_original_open_review() {
+        let settings = Arc::new(
+            Settings::from_pairs([
+                ("BOT_TOKEN", "91:TEST"),
+                ("CAP_ADMIN_KEY", "test-admin-key"),
+                ("PUBLIC_BASE_URL", "https://gate.example.test"),
+                ("ADMIN_CHAT_ID", "-100999"),
+                ("MODERATION_MODE", "enforce"),
+                ("LEARNER_MODE", "on"),
+                ("JOIN_RULES", "auto"),
+            ])
+            .unwrap(),
+        );
+        let cap = CapClient::new(
+            reqwest::Client::new(),
+            CapConfig {
+                base_url: "http://127.0.0.1:1".to_owned(),
+                admin_key: settings.cap_admin_key.clone(),
+                key_name: settings.cap_site_key_name.clone(),
+                public_origin: settings.public_origin().to_owned(),
+                hashwx_difficulty: settings.cap_hashwx_difficulty,
+                block_agents: settings.cap_block_agents.clone(),
+                behavior: settings.cap_behavior.clone(),
+                detect_automated_interactions: settings.cap_detect_automated_interactions,
+            },
+        )
+        .unwrap();
+        let db = Db::open(":memory:").await.unwrap();
+        let wire = Arc::new(FakeTelegram::default());
+        let clock = Arc::new(TestClock::new(UNIX_EPOCH + Duration::from_secs(100)));
+        let bot = Bot::new(wire.clone(), 91, "fixture_gate_bot");
+        let verifier = Verifier::new(bot, db.clone(), Arc::new(cap), settings.clone(), clock.clone());
+        let (chat, user, joined) = (-100123, 42, 100);
+        let _guard = verifier.user_lock(chat, user).await;
+        let name = "77X 黑充渠道 89";
+        db.record_join(chat, user, joined, "join", None, name).await.unwrap();
+        let intent = NewSession {
+            sid: "review",
+            kind: "direct",
+            chat_id: chat,
+            chat_title: "Example Group",
+            user_id: user,
+            user_name: name,
+            now: joined,
+            expires_at: joined + 30,
+            query_id: None,
+            user_chat_id: None,
+            restore_perms: None,
+        };
+        let identity = texts::CardIdentity::new(chat, intent.chat_title, user, name);
+        assert!(
+            verifier
+                .request_profile_review(
+                    intent,
+                    None,
+                    texts::ProfileSignal::Name(NameMatch::Promo),
+                    ReviewContext::Bio,
+                    &identity,
+                )
+                .await
+                .unwrap()
+        );
+        assert!(verifier.avatar_reviews.lock().unwrap().is_empty());
+        let sent = &wire.calls()[0].1;
+        let card = |sid: &str, message| AvatarReview {
+            sid: sid.to_owned(),
+            admin: -100999,
+            message,
+            joined,
+            text: sent["text"].as_str().unwrap().to_owned(),
+            markup: InlineKeyboardMarkup {
+                inline_keyboard: vec![vec![
+                    button(
+                        texts::JOIN_REVIEW_RELEASE,
+                        ButtonAction::CallbackData("g:p:bio:review".into()),
+                    ),
+                    button(
+                        texts::JOIN_REVIEW_BAN,
+                        ButtonAction::CallbackData("g:k:bio:review".into()),
+                    ),
+                ]],
+            },
+        };
+        let edit = |sid, message| verifier.apply_avatar_hint(chat, user, card(sid, message), "<hint>");
+        edit("review", 1).await.unwrap();
+        let calls = wire.calls();
+        assert_eq!(calls.len(), 2);
+        let (method, body) = &calls[1];
+        assert_eq!(method, "editMessageText");
+        assert_eq!(body["chat_id"], sent["chat_id"]);
+        assert_eq!(body["message_id"], 1);
+        assert_eq!(body["reply_markup"], sent["reply_markup"]);
+        assert_eq!(
+            body["text"],
+            format!("{}\n&lt;hint&gt;", sent["text"].as_str().unwrap())
+        );
+        edit("old", 1).await.unwrap();
+        edit("review", 2).await.unwrap();
+        db.record_seen(chat, user, None, "alice", joined + 1).await.unwrap();
+        edit("review", 1).await.unwrap();
+        db.record_seen(chat, user, None, name, joined + 2).await.unwrap();
+        clock.advance(Duration::from_secs(settings.review_timeout as u64));
+        edit("review", 1).await.unwrap();
+        clock.set(UNIX_EPOCH + Duration::from_secs(103));
+        assert!(db.transition("review", Transition::to("passed")).await.unwrap());
+        edit("review", 1).await.unwrap();
+        assert_eq!(wire.calls().len(), 2);
     }
 }

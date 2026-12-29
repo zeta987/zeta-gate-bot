@@ -306,6 +306,7 @@ mod tests {
                 generation: 0,
                 score: 30,
                 reasons: 1,
+                avatar_hint: None,
                 nomination: None,
             });
         }

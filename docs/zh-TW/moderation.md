@@ -273,7 +273,9 @@ Telegram 原生踢人程序中的短時間解除封鎖仍視為踢人。若對�
 
 ### 主機維運與人工提名
 
-`zeta-gate maintain` 在主機上從標準輸入讀取一筆最多 1 MiB 的 JSON 請求，不會另啟 Telegram 輪詢，也不提供聊天指令或 HTTP 入口。除了 `join_names`，其他操作都須設定單一共用池。
+`zeta-gate maintain` 在主機上從標準輸入讀取一筆最多 1 MiB 的 JSON 請求，不會另啟 Telegram 輪詢，也不提供聊天指令或 HTTP 入口。除了 `join_names` 和 `avatar_backfill`，其他操作都須設定單一共用池。
+
+**補查歷史頭貼風格。** 安裝[本機模型](configuration.md#本機頭貼風格辨識)後，傳入 `{"operation":"avatar_backfill"}` 可預覽符合條件的筆數，最多 1,024 筆，不會連線到 Telegram。傳入 `{"operation":"avatar_backfill","apply":true}` 才會逐一查詢目前的頭貼。機器人會用該群專用金鑰計算頭貼識別碼的 HMAC，與舊紀錄相符才下載縮圖。已更換、缺少或無法核對的頭貼都不計入。遇到 Telegram 限速會停止，請依 `retry_after` 指示等待後再執行。
 
 **補建歷史入群名稱分類。** 升級後先傳入 `{"operation":"join_names"}` 唯讀盤點。機器人會從可學習群組近 30 天仍保留的直接入群紀錄中，找出能唯一對應到同次入群驗證的名稱。正常對照與未通過驗證的紀錄都會納入。報告只列彙總，各結果類別可能重疊。驗證失敗不會讓帳號被標成廣告。
 

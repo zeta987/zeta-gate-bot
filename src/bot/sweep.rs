@@ -6,6 +6,7 @@ mod nominated;
 mod report;
 mod source;
 
+use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
@@ -291,7 +292,20 @@ impl Dispatcher {
             signals.repeat_rejection = repeated.contains(&user);
             signals.apply_identity(&Identity::from(&member.user));
             signals.apply_profile(&facts, avatar_match);
-            let candidate = signals.score().map(|score| SweepCandidate {
+            let Some(score) = signals.score() else {
+                return Ok((None, partial));
+            };
+            // A style estimate can only order already eligible candidates with the same score.
+            let avatar_hint = crate::avatar::sweep_hint(
+                &self.db,
+                self.moderation.profile_queue.as_deref(),
+                chat,
+                user,
+                now,
+                photos.as_ref(),
+            )
+            .await;
+            let candidate = SweepCandidate {
                 user_id: user,
                 name: super::targets::full_name(&member.user),
                 username: None,
@@ -299,9 +313,10 @@ impl Dispatcher {
                 generation: row.generation,
                 score: score.score,
                 reasons: score.flags,
+                avatar_hint,
                 nomination: None,
-            });
-            Ok((candidate, partial))
+            };
+            Ok((Some(candidate), partial))
         };
         let mut candidates = Vec::new();
         for group in rows.chunks(3) {
@@ -318,7 +333,7 @@ impl Dispatcher {
                 candidates.extend(candidate);
             }
         }
-        candidates.sort_unstable_by_key(|candidate| (std::cmp::Reverse(candidate.score), candidate.user_id));
+        candidates.sort_unstable_by_key(sweep_order);
         Ok(candidates)
     }
 
@@ -629,6 +644,11 @@ impl Dispatcher {
             .await?;
         Ok(())
     }
+}
+
+fn sweep_order(candidate: &SweepCandidate) -> (Reverse<u8>, Reverse<i16>, i64) {
+    let weight = candidate.avatar_hint.as_ref().map_or(0, |hint| hint.0);
+    (Reverse(candidate.score), Reverse(weight), candidate.user_id)
 }
 
 fn sweep_moderator(member: &ChatMember, actor: i64) -> bool {

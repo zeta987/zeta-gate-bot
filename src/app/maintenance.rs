@@ -55,6 +55,10 @@ impl Original {
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    AvatarBackfill {
+        #[serde(default)]
+        apply: bool,
+    },
     JoinNames(join_names::Options),
     Originals {
         #[serde(default)]
@@ -104,6 +108,19 @@ fn request(input: impl Read) -> Result<Request, Error> {
 pub async fn maintain() -> Result<(), Error> {
     let request = request(io::stdin().lock())?;
     let settings = Arc::new(Settings::from_env()?);
+    if let Request::AvatarBackfill { apply } = request {
+        let db = Db::for_maintenance(Path::new(&settings.db_path)).await?;
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let bot = if apply {
+            Some(telegram_bot(&settings, http_client()?).await?)
+        } else {
+            None
+        };
+        let result = crate::avatar::backfill(settings, &db, bot.as_ref(), clock.as_ref()).await?;
+        db.close().await?;
+        println!("{result}");
+        return Ok(());
+    }
     if let Request::JoinNames(options) = request {
         let result = join_names::run(&settings, SystemClock.unix_seconds(), options)?;
         println!("{result}");
@@ -119,7 +136,7 @@ pub async fn maintain() -> Result<(), Error> {
     let db = Db::for_maintenance(Path::new(&settings.db_path)).await?;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let result = match request {
-        Request::JoinNames(_) | Request::Originals { .. } => unreachable!(),
+        Request::AvatarBackfill { .. } | Request::JoinNames(_) | Request::Originals { .. } => unreachable!(),
         Request::Templates { originals, apply } => {
             let originals = originals
                 .into_iter()

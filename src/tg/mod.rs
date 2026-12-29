@@ -73,6 +73,8 @@ pub(crate) fn rich_format_rejected(error: &TgError) -> bool {
 
 pub(crate) const MAX_SWEEP_HTML_BYTES: usize = 10 * 1024 * 1024;
 
+type AvatarDownload<'a> = Pin<Box<dyn Future<Output = Result<Vec<u8>, TgError>> + Send + 'a>>;
+
 pub trait TelegramApi: Send + Sync + 'static {
     /// Upload a generated report once. Never fall back to sending the HTML as a JSON field.
     fn upload_sweep_html(
@@ -86,6 +88,16 @@ pub trait TelegramApi: Send + Sync + 'static {
     /// Read a Telegram file, or refuse if this transport does not support bounded downloads.
     fn download_file<'a>(&'a self, _path: &'a str) -> Pin<Box<dyn Future<Output = Option<Vec<u8>>> + Send + 'a>> {
         Box::pin(async { None })
+    }
+
+    /// In-memory transports can reuse their file queue. HTTP enforces the smaller cap while streaming.
+    fn download_avatar<'a>(&'a self, path: &'a str) -> AvatarDownload<'a> {
+        Box::pin(async move {
+            self.download_file(path)
+                .await
+                .filter(|bytes| bytes.len() <= media::MAX_AVATAR_BYTES)
+                .ok_or_else(|| TgError::new(0, "Telegram avatar unavailable"))
+        })
     }
 
     fn call_raw<'a>(

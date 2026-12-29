@@ -435,24 +435,14 @@ impl ProfileSource<'_> {
         if let Some(photos) = photos
             && let Some(total) = photos.raw["total_count"].as_u64()
         {
-            let avatar = photos.photos.first().and_then(|sizes| {
-                sizes.iter().max_by_key(|size| {
-                    (
-                        u64::from(size.width) * u64::from(size.height),
-                        size.file_size.unwrap_or(0),
-                        &size.file_unique_id,
-                    )
-                })
-            });
             profile.photo_bucket = Some(match total {
                 0 => "0",
                 1 => "1",
                 _ => "2+",
             });
-            profile.avatar = avatar
-                .filter(|_| total > 0)
+            profile.avatar = crate::tg::media::avatar_identity(photos)
                 .zip(key.as_deref())
-                .map(|(a, key)| hashed(key, b"avatar", &a.file_unique_id));
+                .map(|(id, key)| hashed(key, b"avatar", id));
         }
         profile
     }
@@ -631,6 +621,7 @@ impl Pending {
 pub(crate) struct ProfileQueue {
     pending: Mutex<Pending>,
     ready: Notify,
+    pub(crate) avatar: std::sync::OnceLock<crate::avatar::Queue>,
 }
 
 impl ProfileQueue {
@@ -1068,6 +1059,11 @@ impl Worker {
                 )
                 .await
         };
+        if result.is_ok()
+            && let (Some(queue), Some(photos)) = (self.queue.avatar.get(), &photos)
+        {
+            queue.observe(request, photos);
+        }
         if result.is_err() {
             tracing::warn!(
                 chat_id = chat,

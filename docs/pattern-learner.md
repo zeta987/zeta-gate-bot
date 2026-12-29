@@ -291,6 +291,28 @@ observation. An account released from a rule ban gets
 a 24-hour exemption from all join rules in that group. A verification pass contributes to the passer controls. See
 [Moderation](moderation.md#learned-join-rules) for the ban notice, bulk unban, rejoin exemption and appeal controls.
 
+## Avatar style
+
+The optional [local classifier](configuration.md#local-avatar-style) labels thumbnails as anime or
+non-anime. It picks the JPEG closest to 320 × 320 pixels among eligible thumbnails (96–640 pixels
+per side, up to 256 KiB). It skips unusable images and predictions below 90% confidence. The label describes the image
+style only. Shared-avatar checks still compare Telegram identifiers.
+
+The bot counts each account once per group over the last 30 days. It rechecks evidence for human removals,
+explicit moderator releases and regular members (eligible verification passers or trusted active members).
+Reversed evidence drops out. [Historical backfill](moderation.md#host-maintenance-and-manual-nominations)
+requires a matching photo identifier. The first page of `/learned` shows separate counts and weights as
+space permits, only for groups where the requesting review admin also has administrator rights.
+
+For each candidate the bot excludes that account, then compares the style's share among removals with
+its share among releases and regular members combined. Either style can raise or lower priority
+(−100 to +100). Fewer than five accounts on either side, an inconclusive difference or conflicting
+control evidence gives zero weight. Missing classifications have no effect.
+
+The weight breaks ties within a sweep batch after candidates qualify. A profile review may also show a
+cached hint. Style never changes the score, opens a review or triggers a ban. Existing sweep cards keep
+their original hints and row numbers when the evidence changes.
+
 ## Member sweep
 
 In the configured private admin chat, a source-group moderator can run `/sweep` to see available groups

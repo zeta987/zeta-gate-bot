@@ -1,5 +1,7 @@
 use std::fmt::Write;
 
+use crate::avatar_model::Style;
+use crate::avatar_weights::weight;
 use crate::db::learner::{Digest, RulePage};
 use crate::learner::{self, Reply, Trigger};
 use crate::spam::learned::Pattern;
@@ -190,7 +192,7 @@ impl Dispatcher {
                     }
                 }
                 let markup = rule_markup(&page, false);
-                let text = texts::learner_rule_list(&page) + &footer;
+                let text = self.learner_list_text(&page, &footer, actor.id).await;
                 // A callback must wait for its own registration, never for the entire list.
                 let _edit = self.learner_edits.lock().await;
                 let sent = self
@@ -252,7 +254,7 @@ impl Dispatcher {
         let (run, toggle, action) = match parts.as_slice() {
             ["ls", id] if signed_id(id).is_some() => (None, signed_id(id), ""),
             ["la", id, action] if positive_id(id).is_some() => (positive_id(id), None, *action),
-            ["lw", ..] => return self.learner_list_button(message, &parts[1..]).await,
+            ["lw", ..] => return self.learner_list_button(message, &parts[1..], query.from.id).await,
             _ => return Ok(Some(texts::LEARNER_STALE)),
         };
         let _edit = self.learner_edits.lock().await;
@@ -406,6 +408,7 @@ impl Dispatcher {
         &self,
         message: &Message,
         parts: &[&str],
+        actor: i64,
     ) -> Result<Option<&'static str>, super::dispatch::HandlerError> {
         let (disable, pause, page) = match parts {
             ["d", id, page] if signed_id(id).is_some() => (signed_id(id), None, *page),
@@ -425,15 +428,55 @@ impl Dispatcher {
             self.db.learner_controls(disable, pause).await?;
         }
         let page = self.db.learner_rule_page(page).await?;
+        let footer = self.learner_list_footer().await;
+        let text = self.learner_list_text(&page, &footer, actor).await;
         self.bot
-            .edit_plain_message(
-                message.chat.id,
-                message.message_id,
-                &(texts::learner_rule_list(&page) + &self.learner_list_footer().await),
-                &rule_markup(&page, true),
-            )
+            .edit_plain_message(message.chat.id, message.message_id, &text, &rule_markup(&page, true))
             .await?;
         Ok(None)
+    }
+
+    async fn learner_list_text(&self, page: &RulePage, footer: &str, actor: i64) -> String {
+        let mut text = texts::learner_rule_list(page) + footer;
+        if page.page != 0
+            || self
+                .moderation
+                .profile_queue
+                .as_deref()
+                .is_none_or(|q| q.avatar.get().is_none())
+        {
+            return text;
+        }
+        let now = self.clock.unix_seconds();
+        let chats = match self.db.avatar_style_chats(now).await {
+            Ok(chats) => chats,
+            Err(error) => {
+                tracing::warn!(%error, "could not list avatar style samples");
+                return text;
+            }
+        };
+        let limit = 4096usize.saturating_sub(text.encode_utf16().count()).min(640);
+        let mut summary = String::new();
+        for chat in chats {
+            if !crate::avatar::enabled(&self.settings, chat) || !self.learner_admin(chat, actor).await {
+                continue;
+            }
+            let votes = match self.db.avatar_votes(chat, now).await {
+                Ok(votes) => votes,
+                Err(error) => {
+                    tracing::warn!(%error, "could not read avatar style samples");
+                    continue;
+                }
+            };
+            let (Some(anime), Some(real)) = (weight(&votes, 0, Style::Anime), weight(&votes, 0, Style::Real)) else {
+                continue;
+            };
+            if !texts::append_avatar_summary(&mut summary, limit, chat, anime, real) {
+                break;
+            }
+        }
+        text.push_str(&summary);
+        text
     }
 
     async fn learner_list_footer(&self) -> String {

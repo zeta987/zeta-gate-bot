@@ -91,7 +91,11 @@
   el("input").addEventListener("input", filter);
   el("select").addEventListener("change", event => {
     const order = rows.slice();
-    if (event.target.value === "score") order.sort((a,b) => b.cells[1].textContent - a.cells[1].textContent);
+    if (event.target.value === "score") order.sort((a,b) =>
+      b.cells[1].textContent - a.cells[1].textContent ||
+      b.cells[1].dataset.weight - a.cells[1].dataset.weight ||
+      a.cells[0].querySelector("small").textContent - b.cells[0].querySelector("small").textContent
+    );
     el("tbody").replaceChildren(...order);
   });
   filter();

@@ -2,6 +2,9 @@
 //! post-join spam analysis layer.
 
 pub mod app;
+mod avatar;
+mod avatar_model;
+mod avatar_weights;
 pub mod bot;
 pub mod clock;
 pub mod config;

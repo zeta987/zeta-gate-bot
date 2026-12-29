@@ -51,6 +51,8 @@ USER 10001:10001
 # Fewer glibc malloc arenas keep the resident set small on a mostly
 # single-threaded runtime (measured better than mimalloc for this bot).
 ENV MALLOC_ARENA_MAX=2
+# Bound local thumbnail inference independently of the host CPU count.
+ENV RTEN_NUM_THREADS=1
 VOLUME ["/data"]
 EXPOSE 8080
 # There is no shell or curl here: the binary's own subcommand GETs

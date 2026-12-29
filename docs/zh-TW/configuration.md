@@ -164,6 +164,12 @@ Telegram 的 `/help` 回覆和私訊 `/start` 顯示的說明都採用 Rich Mark
 
 每小時額度至少為 2 且啟用抽樣時，可信任成員抽樣至少保留一個名額。保留比例的計算方式與個人檔案查詢的優先順序，請見[廣告模式學習設定](pattern-learner.md)。
 
+### 本機頭貼風格辨識
+
+機器人預設不下載頭貼。要啟用[頭貼風格提示](pattern-learner.md#頭貼風格)，請先閱讀 OpenRAIL 授權條款，自行下載指定版本的 [deepghs/anime_real_cls 模型](https://huggingface.co/deepghs/anime_real_cls/blob/097a6c1e9e62866a435810c883a45a7cb2c7077d/mobilenetv3_v1.4_dist/model.onnx)。儲存庫與容器映像檔都不含模型權重。請將模型以一般檔案存為 `avatar-style.onnx`，放在 `DB_PATH` 指定的資料庫同一目錄，再重新啟動機器人。載入前會核對 SHA-256 `c02d68cc7f56dbcbcd4f41a10df190385c1f963f22c4eefb8d162869800ed3b0`。載入失敗就略過縮圖。Linux 版會在載入前停用程序的核心傾印。請使用未啟用磁碟交換空間的主機，避免影像寫入磁碟。
+
+請設定 `LEARNER_MODE=on` 和 `LEARNER_PROFILE_SIGNALS=on`。即時提示需要個人檔案查詢程序，須將 `LEARNER_PROFILE_LOOKUPS_PER_HOUR` 設為正數，並啟用入群規則或提供有效的學習器憑證。僅限允許服務且已啟用審核的群組，排除管理員聊天室與個人檔案歸因測試群。
+
 ## 儲存與記錄
 
 | 名稱 | 預設值 | 說明 |

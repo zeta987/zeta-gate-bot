@@ -6,7 +6,7 @@ use super::feature_rules::{PASS_EPISODE, TRUSTED, passer_eligibility};
 use super::{Db, DbError, join_rules::JOIN_PROFILE_MAX_AGE, learner_features::LATEST};
 use crate::learner_features::DAY;
 
-const GROUP_ANONYMOUS_BOT: i64 = 1_087_968_824;
+pub(super) const GROUP_ANONYMOUS_BOT: i64 = 1_087_968_824;
 const WINDOW: i64 = 30 * DAY;
 // HAS_BIO is required whenever BIO_DEST or BIO_AD is present. NULL is not an empty bio.
 const KNOWN_BIO: &str = "f.join_bio_flags IN (0,1,3,5,7)";

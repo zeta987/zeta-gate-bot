@@ -36,13 +36,17 @@ impl SweepReport {
             } else {
                 texts::escape(&name)
             };
+            let weight = c.avatar_hint.as_ref().map_or(0, |hint| hint.0);
             let _ = write!(
                 self.rows,
-                "<tr><td><bdi>{name}</bdi><small>{}</small></td><td><strong>{}</strong></td><td>",
+                "<tr><td><bdi>{name}</bdi><small>{}</small></td><td data-weight=\"{weight}\"><strong>{}</strong></td><td>",
                 c.user_id, c.score
             );
             for reason in card::reasons(c.reasons) {
                 let _ = write!(self.rows, "<span>{reason}</span>");
+            }
+            if let Some((_, hint)) = &c.avatar_hint {
+                let _ = write!(self.rows, "<small>{}</small>", texts::escape(hint));
             }
             let label = format!("#{} · 第 {} 位", batch.id, position + 1);
             self.rows.push_str("</td><td>");
@@ -151,6 +155,70 @@ mod tests {
 
     const SOURCE: i64 = -1001234567890;
     const ADMIN: i64 = -1009876543210;
+
+    #[tokio::test]
+    async fn style_only_breaks_ties_and_preserves_the_bound_card_order() {
+        use crate::db::Db;
+        use crate::db::sweep_state::{NewSweep, SweepCandidate};
+
+        let db = Db::open(":memory:").await.unwrap();
+        for (chat, weight, expected) in [
+            (SOURCE, Some(25_i16), [4, 2, 3, 1]),
+            (-1001234567891, Some(-25), [4, 1, 3, 2]),
+            (-1002345678901, None, [4, 1, 2, 3]),
+        ] {
+            let mut candidates = Vec::new();
+            for (user_id, score, direction) in [(3, 30, 0_i16), (2, 30, 1), (1, 30, -1), (4, 31, -1)] {
+                db.record_join(chat, user_id, 1, "join", None, "Alice").await.unwrap();
+                candidates.push(SweepCandidate {
+                    user_id,
+                    name: "Alice".into(),
+                    username: None,
+                    joined_at: Some(1),
+                    generation: 0,
+                    score,
+                    reasons: 1,
+                    avatar_hint: weight
+                        .filter(|_| direction != 0)
+                        .map(|w| (w * direction, "頭貼 <b>&".into())),
+                    nomination: None,
+                });
+            }
+            candidates.sort_unstable_by_key(super::super::sweep_order);
+            let batch = db
+                .create_sweep(NewSweep {
+                    source_chat_id: chat,
+                    actor_id: 9,
+                    card_chat_id: ADMIN,
+                    now: 1,
+                    candidates,
+                    nomination_snapshot: None,
+                })
+                .await
+                .unwrap();
+            assert!(db.anchor_sweep(batch.id, ADMIN, batch.id, 1).await.unwrap());
+            let loaded = db.sweep_status(batch.id, 9, ADMIN).await.unwrap().unwrap();
+            assert_eq!(loaded.entries, batch.entries);
+            assert!(loaded.entries.iter().all(|e| !e.selected));
+            let mut report = SweepReport::default();
+            report.add_card(&loaded, batch.id);
+            let html = report.html(chat, 1);
+            for (index, user) in expected.into_iter().enumerate() {
+                assert_eq!(loaded.entries[index].candidate.user_id, user);
+                let row = html
+                    .lines()
+                    .find(|line| line.contains(&format!("<small>{user}</small>")))
+                    .unwrap();
+                assert!(row.contains(&format!("#{} · 第 {} 位", batch.id, index + 1)));
+            }
+            if weight.is_some() {
+                assert!(html.contains("data-weight=\"-25\"") && html.contains("data-weight=\"25\""));
+                assert!(html.contains("頭貼 &lt;b&gt;&amp;") && !html.contains("頭貼 <b>"));
+            } else {
+                assert!(!html.contains("頭貼"));
+            }
+        }
+    }
 
     #[test]
     fn empty_sweep_has_one_summary_without_a_keyboard() {

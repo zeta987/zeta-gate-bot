@@ -57,7 +57,7 @@ impl Dispatcher {
         }
 
         let began = Instant::now();
-        let result = match action {
+        let (mut result, permanent_target) = match action {
             SweepAction::Kick => {
                 let Ok(Ok((member, date))) = timeout(LOOKUP_TIMEOUT, self.bot.probe_kick_member(chat, user)).await
                 else {
@@ -83,7 +83,9 @@ impl Dispatcher {
                 {
                     return SweepTargetResult::Skipped;
                 }
-                action_result(timeout(ACTION_TIMEOUT, self.bot.ban_chat_member(chat, user, Some(until))).await)
+                let result =
+                    action_result(timeout(ACTION_TIMEOUT, self.bot.ban_chat_member(chat, user, Some(until))).await);
+                (result, None)
             }
             SweepAction::Ban => {
                 let Ok(Ok(member)) = timeout(LOOKUP_TIMEOUT, self.bot.get_chat_member(chat, user)).await else {
@@ -97,23 +99,27 @@ impl Dispatcher {
                     return SweepTargetResult::Skipped;
                 }
                 let result = action_result(timeout(ACTION_TIMEOUT, self.bot.ban_chat_member(chat, user, None)).await);
-                if result == SweepTargetResult::Succeeded
-                    && let Err(error) = self.record_member_ban(chat, &member.user, Some(actor)).await
-                {
-                    tracing::warn!(%error, "could not record a confirmed sweep ban");
-                    SweepTargetResult::SucceededWithoutRecord
-                } else {
-                    result
-                }
+                (result, Some(member.user))
             }
         };
-        if matches!(
-            result,
-            SweepTargetResult::Succeeded | SweepTargetResult::SucceededWithoutRecord
-        ) {
-            self.capture_feature(chat, user, self.clock.unix_seconds(), Event::Outcome("admin_kick"))
-                .await;
+        if result != SweepTargetResult::Succeeded {
+            return result;
         }
+        // Exact attribution must survive the clock ticking while SQLite commits the record.
+        let at = self.clock.unix_seconds();
+        if let Some(target) = permanent_target {
+            if let Err(error) = self.record_member_ban(chat, &target, Some(actor), at).await {
+                tracing::warn!(%error, "could not record a confirmed sweep ban");
+                result = SweepTargetResult::SucceededWithoutRecord;
+            }
+        } else {
+            match self.db.record_sweep_kick_time(batch, user, at).await {
+                Ok(true) => {}
+                Ok(false) => tracing::warn!("no matching reservation for a confirmed sweep kick"),
+                Err(error) => tracing::warn!(%error, "could not record a confirmed sweep kick time"),
+            }
+        }
+        self.capture_feature(chat, user, at, Event::Outcome("admin_kick")).await;
         result
     }
 

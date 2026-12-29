@@ -20,6 +20,60 @@ fn telegram(server: &MockServer) -> HttpTelegram {
 }
 
 #[tokio::test]
+async fn avatar_stream_is_capped_without_content_length() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let limit = 256 * 1024;
+    for size in [limit, limit + 1] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = HttpTelegram::with_base_url(
+            reqwest::Client::new(),
+            "test",
+            &format!("http://{}", listener.local_addr().unwrap()),
+        );
+        let serve = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            assert!(stream.read(&mut [0; 1024]).await.unwrap() > 0);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            stream.write_all(&vec![0; size]).await.unwrap();
+            // join! keeps this socket open until the client rejects the first byte over the cap.
+            (size > limit).then_some(stream)
+        };
+        let request = async { tokio::join!(api.download_avatar("photos/example.jpg"), serve) };
+        let (body, _) = tokio::time::timeout(Duration::from_secs(10), request).await.unwrap();
+        assert_eq!(body.ok().map(|bytes| bytes.len()), (size == limit).then_some(limit));
+    }
+}
+
+#[tokio::test]
+async fn avatar_transport_refuses_redirects_and_preserves_rate_limits_without_echoing_errors() {
+    let redirect = ResponseTemplate::new(307).insert_header("Location", "/unexpected");
+    let limited = ResponseTemplate::new(429)
+        .insert_header("Retry-After", "7")
+        .set_body_string("bottest/example.jpg");
+    for (response, status, retry_after) in [(limited, 429, Some(7)), (redirect, 307, None)] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/file/bottest/photos/example.jpg"))
+            .respond_with(response)
+            .expect(1)
+            .mount(&server)
+            .await;
+        let http = telegram(&server);
+        assert!(http.download_avatar("../example.jpg").await.is_err());
+        let error = http.download_avatar("photos/example.jpg").await.unwrap_err();
+        assert_eq!((error.code, error.retry_after), (status, retry_after));
+        assert!(!error.to_string().contains("bottest"));
+        assert!(!error.to_string().contains("example.jpg"));
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
 async fn uploads_html_as_one_multipart_document() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))

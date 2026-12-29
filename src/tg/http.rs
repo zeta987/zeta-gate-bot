@@ -77,11 +77,7 @@ impl HttpTelegram {
         } else {
             None
         };
-        let retry_header = response
-            .headers()
-            .get(RETRY_AFTER)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse().ok());
+        let retry_header = retry_after(response.headers());
         match response.json::<Value>().await {
             Ok(mut envelope) => {
                 if status.is_success() && envelope["ok"].as_bool() == Some(true) {
@@ -120,6 +116,38 @@ impl HttpTelegram {
                 ..TgError::new(status_code(status), "non-JSON Telegram response")
             }),
         }
+    }
+
+    async fn download(&self, path: &str, limit: usize) -> Result<Vec<u8>, TgError> {
+        let invalid = || TgError::new(0, "invalid Telegram file");
+        if !media::valid_file_path(path) {
+            return Err(invalid());
+        }
+        let mut response = self
+            .file_client
+            .as_ref()
+            .ok_or_else(|| TgError::new(0, "file downloads unavailable"))?
+            .get(format!("{}/file/bot{}/{path}", self.base_url, self.token))
+            .send()
+            .await
+            .map_err(transport_error)?;
+        if response.status() != StatusCode::OK {
+            return Err(TgError {
+                retry_after: retry_after(response.headers()),
+                ..TgError::new(status_code(response.status()), "Telegram file unavailable")
+            });
+        }
+        if response.content_length().is_some_and(|size| size > limit as u64) {
+            return Err(invalid());
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
+            if chunk.len() > limit - bytes.len() {
+                return Err(invalid());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
     }
 }
 
@@ -160,33 +188,11 @@ impl TelegramApi for HttpTelegram {
     }
 
     fn download_file<'a>(&'a self, path: &'a str) -> Pin<Box<dyn Future<Output = Option<Vec<u8>>> + Send + 'a>> {
-        Box::pin(async move {
-            if !media::valid_file_path(path) {
-                return None;
-            }
-            let mut response = self
-                .file_client
-                .as_ref()?
-                .get(format!("{}/file/bot{}/{path}", self.base_url, self.token))
-                .send()
-                .await
-                .ok()?;
-            if response.status() != StatusCode::OK
-                || response
-                    .content_length()
-                    .is_some_and(|size| size > media::MAX_BYTES as u64)
-            {
-                return None;
-            }
-            let mut bytes = Vec::new();
-            while let Some(chunk) = response.chunk().await.ok()? {
-                if chunk.len() > media::MAX_BYTES - bytes.len() {
-                    return None;
-                }
-                bytes.extend_from_slice(&chunk);
-            }
-            Some(bytes)
-        })
+        Box::pin(async move { self.download(path, media::MAX_BYTES).await.ok() })
+    }
+
+    fn download_avatar<'a>(&'a self, path: &'a str) -> super::AvatarDownload<'a> {
+        Box::pin(self.download(path, media::MAX_AVATAR_BYTES))
     }
 
     fn call_once<'a>(
@@ -241,6 +247,13 @@ impl TelegramApi for HttpTelegram {
             }
         })
     }
+}
+
+fn retry_after(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse().ok())
 }
 
 fn official_response_date(url: &reqwest::Url, headers: &HeaderMap) -> Option<SystemTime> {

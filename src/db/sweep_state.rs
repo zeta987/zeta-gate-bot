@@ -40,6 +40,9 @@ CREATE TABLE IF NOT EXISTS member_sweep_entries (
     generation INTEGER NOT NULL,
     score INTEGER NOT NULL CHECK (score BETWEEN 0 AND 255),
     reasons INTEGER NOT NULL CHECK (reasons BETWEEN 0 AND 255),
+    avatar_weight INTEGER,
+    avatar_hint TEXT,
+    kicked_at INTEGER,
     selected INTEGER NOT NULL DEFAULT 0 CHECK (selected IN (0, 1)),
     attempted INTEGER NOT NULL DEFAULT 0 CHECK (attempted IN (0, 1)),
     action TEXT CHECK (action IN ('kick','ban')),
@@ -89,6 +92,8 @@ pub(crate) struct SweepCandidate {
     pub generation: i64,
     pub score: u8,
     pub reasons: u8,
+    /// Snapshot for tie-breaking and display only. Never used for eligibility or selection.
+    pub avatar_hint: Option<(i16, String)>,
     pub nomination: Option<(char, u8)>,
 }
 
@@ -262,6 +267,15 @@ pub(super) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             "ALTER TABLE member_sweep_entries ADD COLUMN action TEXT CHECK (action IN ('kick','ban'));",
         )?;
     }
+    if !super::migrate::has_column(conn, "member_sweep_entries", "avatar_weight")? {
+        conn.execute_batch("ALTER TABLE member_sweep_entries ADD COLUMN avatar_weight INTEGER;")?;
+    }
+    if !super::migrate::has_column(conn, "member_sweep_entries", "avatar_hint")? {
+        conn.execute_batch("ALTER TABLE member_sweep_entries ADD COLUMN avatar_hint TEXT;")?;
+    }
+    if !super::migrate::has_column(conn, "member_sweep_entries", "kicked_at")? {
+        conn.execute_batch("ALTER TABLE member_sweep_entries ADD COLUMN kicked_at INTEGER;")?;
+    }
     Ok(())
 }
 
@@ -328,7 +342,8 @@ pub(super) fn batch_from_row(row: &Row<'_>) -> rusqlite::Result<SweepBatch> {
 
 pub(super) fn load_entries(conn: &Connection, id: i64) -> rusqlite::Result<Vec<SweepEntry>> {
     conn.prepare(
-        "SELECT user_id,name,joined_at,generation,score,reasons,selected,attempted,result,tier,ordinal,username,action
+        "SELECT user_id,name,joined_at,generation,score,reasons,selected,attempted,result,tier,ordinal,username,action,
+                avatar_weight,avatar_hint
          FROM member_sweep_entries LEFT JOIN member_sweep_nominations USING(sweep_id,user_id)
          WHERE sweep_id=? ORDER BY position",
     )?
@@ -343,6 +358,7 @@ pub(super) fn load_entries(conn: &Connection, id: i64) -> rusqlite::Result<Vec<S
                 generation: row.get(3)?,
                 score: row.get(4)?,
                 reasons: row.get(5)?,
+                avatar_hint: row.get::<_, Option<i16>>(13)?.zip(row.get(14)?),
                 nomination: match row.get::<_, Option<String>>(9)?.as_deref() {
                     Some("A") => Some(('A', row.get(10)?)),
                     Some("B") => Some(('B', row.get(10)?)),
@@ -470,10 +486,11 @@ impl Db {
                     }
                 }
                 let inserted = tx.execute(
-                    "INSERT INTO member_sweep_entries (sweep_id,position,user_id,name,joined_at,generation,score,reasons,username)
-                     SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9 FROM members m
+                    "INSERT INTO member_sweep_entries (sweep_id,position,user_id,name,joined_at,generation,score,reasons,
+                                                      username,avatar_weight,avatar_hint)
+                     SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11 FROM members m
                      LEFT JOIN member_sweep_generations g ON g.chat_id=m.chat_id AND g.user_id=m.user_id
-                     WHERE m.chat_id=?10 AND m.user_id=?3 AND m.source IS NOT 'left'
+                     WHERE m.chat_id=?12 AND m.user_id=?3 AND m.source IS NOT 'left'
                        AND m.joined_at IS ?5 AND COALESCE(g.generation,0)=?6",
                     params![
                         batch.id,
@@ -485,6 +502,8 @@ impl Db {
                         candidate.score,
                         candidate.reasons,
                         candidate.username,
+                        candidate.avatar_hint.as_ref().map(|hint| hint.0),
+                        candidate.avatar_hint.as_ref().map(|hint| hint.1.as_str()),
                         new.source_chat_id
                     ],
                 )?;
@@ -757,6 +776,20 @@ impl Db {
         .await
     }
 
+    // Only the normal result writer can finalize the reservation. A timestamp alone
+    // cannot prove a successful timed kick if the worker stops before that write.
+    pub(crate) async fn record_sweep_kick_time(&self, id: i64, user: i64, at: i64) -> Result<bool, DbError> {
+        self.call(move |conn| {
+            Ok(conn.execute(
+                "UPDATE member_sweep_entries SET kicked_at=?1
+                 WHERE sweep_id=?2 AND user_id=?3 AND attempted=1 AND selected=0
+                   AND result IS NULL AND action='kick' AND kicked_at IS NULL",
+                [at, id, user],
+            )? == 1)
+        })
+        .await
+    }
+
     /// A button reservation starts with a NULL result. Central command reservations
     /// start as uncertain and can only be completed by their owning command.
     pub(crate) async fn record_sweep_result(
@@ -815,6 +848,7 @@ mod tests {
             generation,
             score: 30,
             reasons: 1,
+            avatar_hint: None,
             nomination: None,
         }
     }
@@ -864,6 +898,9 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         let legacy = SCHEMA
             .replace("    username TEXT,", "")
+            .replace("    avatar_weight INTEGER,", "")
+            .replace("    avatar_hint TEXT,", "")
+            .replace("    kicked_at INTEGER,", "")
             .replace("    action TEXT CHECK (action IN ('kick','ban')),", "");
         conn.execute_batch(&legacy).unwrap();
         assert!(!super::super::migrate::has_column(&conn, "member_sweep_entries", "action").unwrap());
@@ -877,7 +914,13 @@ mod tests {
         let old = load_entries(&conn, 1).unwrap();
         assert_eq!(old[0].candidate.name, "@example_user");
         assert!(old[0].candidate.username.is_none());
+        assert!(old[0].candidate.avatar_hint.is_none());
         assert_eq!(old[0].action, None);
+        assert!(
+            conn.query_row("SELECT kicked_at IS NULL FROM member_sweep_entries", [], |row| row
+                .get::<_, bool>(0))
+                .unwrap()
+        );
     }
 
     #[tokio::test]
@@ -902,6 +945,7 @@ mod tests {
                     generation: 0,
                     score: 0,
                     reasons: 0,
+                    avatar_hint: None,
                     nomination: Some(('A', number)),
                 })
                 .collect(),

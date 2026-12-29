@@ -156,8 +156,15 @@ bio flags. The bot checks the member's current role before collecting these deta
 separate from the original join and cannot become evidence for an automatic ban.
 
 Name review compares existing same-group ban names in memory. The learner stores a name category with each
-observation and compares chat-keyed hashes of Telegram photo identifiers. It does not download avatar images
-or send the names to a model. A completed sweep may send the private review group a read-only HTML copy of
+observation and compares chat-keyed hashes of Telegram photo identifiers. Names stay out of the model.
+
+With [local avatar style](configuration.md#local-avatar-style) enabled, the bot downloads thumbnails
+from Telegram and processes them in memory. It neither saves the images nor sends them to an external
+model. `learner_avatar_styles` stores the group, account, membership episode, photo identifier HMAC,
+style, model SHA-256 and classification time for up to 30 days. A sweep card keeps its original hint
+under the separate batch retention policy above.
+
+A completed sweep may send the private review group a read-only HTML copy of
 the candidate names, user IDs, scores, reasons and links to the review cards. The report is generated in memory.
 Downloaded copies can outlive Telegram access and reflect the original scan. Keep them private.
 

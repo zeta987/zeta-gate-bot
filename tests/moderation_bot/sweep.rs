@@ -1164,6 +1164,14 @@ async fn partial_sweep_buttons_survive_restart_and_mix_with_replies_on_the_origi
         let apply = Fixture::callback_data(&selected, action);
         let old = callback(&apply, ADMIN, CARD_CHAT, id);
         if action == ":kick" {
+            // Losing optional evidence must not reopen an accepted Telegram action on restart.
+            rusqlite::Connection::open(&path)
+                .unwrap()
+                .execute_batch(
+                    "CREATE TRIGGER fail_kick_time BEFORE UPDATE OF kicked_at ON member_sweep_entries
+                 BEGIN SELECT RAISE(ABORT,'fixture timestamp failure'); END;",
+                )
+                .unwrap();
             f.api
                 .dated_member_lookups
                 .lock()
@@ -1195,6 +1203,15 @@ async fn partial_sweep_buttons_survive_restart_and_mix_with_replies_on_the_origi
             ban["until_date"] = json!(NOW + 60);
         }
         assert_eq!(f.calls("banChatMember"), [ban]);
+        let recorded: (String, Option<i64>) = rusqlite::Connection::open(&path)
+            .unwrap()
+            .query_row(
+                "SELECT result,kicked_at FROM member_sweep_entries WHERE user_id=52",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(recorded, ("succeeded".into(), None));
         f.db.close().await.unwrap();
 
         // The fresh fake considers all three accounts present. A stale button
@@ -1314,10 +1331,67 @@ async fn partial_sweep_keeps_uncertain_rows_inert_and_skip_closes_the_remainder(
 }
 
 #[tokio::test]
+async fn sweep_and_command_bans_share_their_confirmation_time_with_the_learner() {
+    struct TickingClock(AtomicI64);
+    impl zeta_gate::clock::Clock for TickingClock {
+        fn now(&self) -> SystemTime {
+            UNIX_EPOCH + Duration::from_secs(self.0.fetch_add(1, Ordering::Relaxed) as u64)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sweep.db");
+    let mut f = Fixture::open_at("enforce", true, &[], &path).await;
+    let (card, id) = ready_sweep(&f, &path, &[51], None).await;
+    // Each wall-clock read advances one second, including reads across DB awaits.
+    let settings = Settings::from_pairs([
+        ("BOT_TOKEN", "42:TEST"),
+        ("CAP_ADMIN_KEY", "test-admin-key"),
+        ("PUBLIC_BASE_URL", "https://gate.example.test"),
+        ("ALLOWED_CHAT_IDS", "-100123"),
+        ("ADMIN_CHAT_ID", "-100999"),
+        ("MODERATION_MODE", "enforce"),
+        ("LEARNER_MODE", "on"),
+    ])
+    .unwrap();
+    f.bot = Dispatcher::new(
+        f.verifier.clone(),
+        Bot::new(f.api.clone(), BOT, "fixture_gate_bot"),
+        f.db.clone(),
+        Arc::new(settings),
+        Arc::new(TickingClock(AtomicI64::new(NOW))),
+    );
+    let all = Fixture::callback_data(&card, ":all");
+    queue_admin_chat(&f, false);
+    f.dispatch("callback_query", callback(&all, ADMIN, CARD_CHAT, id)).await;
+    let ban = Fixture::callback_data(&f.calls("editMessageText")[0], ":ban");
+    queue_admin_chat(&f, false);
+    queue_admin_chat(&f, false);
+    f.dispatch("callback_query", callback(&ban, ADMIN, CARD_CHAT, id)).await;
+    wait_for_call(&f, "editMessageText", |edit| {
+        edit["message_id"] == id && edit["text"].as_str().is_some_and(|s| s.contains("已處置"))
+    })
+    .await;
+    f.dispatch("message", message(203, ADMIN, "/kick 52")).await;
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    for user in [51, 52] {
+        let ban = f.db.ban_record(CHAT, user).await.unwrap().unwrap();
+        let at: i64 = conn
+            .query_row(
+                "SELECT outcome_at FROM learner_member_features WHERE chat_id=? AND user_id=? AND outcome='admin_kick'",
+                [CHAT, user],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(at, ban.banned_at);
+    }
+}
+
+#[tokio::test]
 async fn sweep_kick_needs_a_trusted_date_and_applies_only_a_sixty_second_ban() {
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("sweep.db");
-    let fixture = Fixture::open_at("enforce", true, &[], &database).await;
+    let fixture = Fixture::open_at("enforce", true, &[("LEARNER_MODE", "on")], &database).await;
     let dated_target = 51;
     let undated_target = 52;
     let (card, card_id) = ready_sweep(&fixture, &database, &[dated_target, undated_target], None).await;
@@ -1382,6 +1456,25 @@ async fn sweep_kick_needs_a_trusted_date_and_applies_only_a_sixty_second_ban() {
     for target in [dated_target, undated_target] {
         assert!(fixture.db.ban_record(CHAT, target).await.unwrap().is_none());
     }
+    let conn = rusqlite::Connection::open(&database).unwrap();
+    let times: (i64, i64) = conn
+        .query_row(
+            "SELECT e.kicked_at,f.outcome_at FROM member_sweep_entries e
+         JOIN learner_member_features f ON f.user_id=e.user_id AND f.chat_id=?
+         WHERE e.user_id=? AND e.action='kick' AND e.result='succeeded' AND f.outcome='admin_kick'",
+            [CHAT, dated_target],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(times, (NOW, NOW));
+    let skipped: Option<i64> = conn
+        .query_row(
+            "SELECT kicked_at FROM member_sweep_entries WHERE user_id=? AND result='skipped'",
+            [undated_target],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(skipped, None);
 }
 
 #[tokio::test]

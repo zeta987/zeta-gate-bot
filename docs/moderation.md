@@ -420,8 +420,14 @@ See [privacy and retention](privacy.md) for limits on available history.
 ### Host maintenance and manual nominations
 
 `zeta-gate maintain` reads one JSON request of at most 1 MiB from standard input on the host. It starts
-no poller. These operations have no chat command or HTTP endpoint. All except `join_names` require one
-configured review pool.
+no poller. These operations have no chat command or HTTP endpoint. All except `join_names` and
+`avatar_backfill` require one configured review pool.
+
+**Backfill avatar styles.** With the [local model](configuration.md#local-avatar-style) installed,
+send `{"operation":"avatar_backfill"}` to count up to 1,024 eligible records without contacting Telegram.
+Send `{"operation":"avatar_backfill","apply":true}` to check each current photo against the recorded
+identifier's group-specific HMAC before downloading a thumbnail. Changed, missing or unverifiable
+photos contribute nothing. A Telegram rate limit stops the run. Check `retry_after` before running again.
 
 **Historical join names.** After upgrading, send `{"operation":"join_names"}` for a read-only inventory.
 It considers up to 30 days of retained direct joins in eligible groups and matches a unique verification

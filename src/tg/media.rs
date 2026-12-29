@@ -1,10 +1,13 @@
-//! A single attachment from the current message. Never fetch previews, linked URLs or nested messages.
+//! Current message attachments and first profile photos. Never fetch previews, linked URLs or nested messages.
+
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::Bot;
+use super::{Bot, TgError, types::UserProfilePhotos};
 
 pub(super) const MAX_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const MAX_AVATAR_BYTES: usize = 256 * 1024;
 const MAX_SECONDS: u64 = 120;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,7 +38,7 @@ impl MediaRef {
                 .as_array()?
                 .iter()
                 .filter_map(|photo| {
-                    let media = Self::attachment("photo", photo)?;
+                    let media = Self::attachment("photo", photo, MAX_BYTES)?;
                     let area = photo["width"]
                         .as_u64()
                         .unwrap_or_default()
@@ -49,11 +52,13 @@ impl MediaRef {
         let kind = ["video", "video_note", "audio", "voice", "animation", "document"]
             .into_iter()
             .find(|key| raw.get(*key).is_some())?;
-        Self::attachment(kind, &raw[kind])
+        Self::attachment(kind, &raw[kind], MAX_BYTES)
     }
 
-    fn attachment(kind: &str, file: &Value) -> Option<Self> {
-        if !valid_size(file) || (!matches!(kind, "photo" | "document") && file["duration"].as_u64()? > MAX_SECONDS) {
+    fn attachment(kind: &str, file: &Value, limit: usize) -> Option<Self> {
+        if !valid_size(file, limit)
+            || (!matches!(kind, "photo" | "document") && file["duration"].as_u64()? > MAX_SECONDS)
+        {
             return None;
         }
         let mime = match file.get("mime_type") {
@@ -104,7 +109,7 @@ impl MediaRef {
             .call_once("getFile", json!({"file_id": self.file_id}))
             .await
             .map_err(|_| DownloadError::Unavailable)?;
-        if !valid_size(&file) || file["file_unique_id"].as_str() != Some(self.identity()) {
+        if !valid_size(&file, MAX_BYTES) || file["file_unique_id"].as_str() != Some(self.identity()) {
             return Err(DownloadError::Invalid);
         }
         let path = file["file_path"]
@@ -124,6 +129,101 @@ impl MediaRef {
     }
 }
 
+/// Keep the learner's original HMAC input independent of the available thumbnails.
+pub(crate) fn avatar_identity(photos: &UserProfilePhotos) -> Option<&str> {
+    if photos.raw["total_count"].as_u64()? == 0 {
+        return None;
+    }
+    photos
+        .photos
+        .first()?
+        .iter()
+        .max_by_key(|size| {
+            (
+                u64::from(size.width) * u64::from(size.height),
+                size.file_size.unwrap_or(0),
+                &size.file_unique_id,
+            )
+        })
+        .map(|size| size.file_unique_id.as_str())
+}
+
+/// Short-lived, RAM-only download reference. Do not log or serialize it.
+#[derive(Clone)]
+pub(crate) struct AvatarRef {
+    identity: String,
+    thumbnail: MediaRef,
+    size: Option<u64>,
+}
+
+impl AvatarRef {
+    pub(crate) fn from_photos(photos: &UserProfilePhotos) -> Option<Self> {
+        let identity = avatar_identity(photos)?;
+        // PhotoSize omits file_id and skips malformed entries, so never index raw by typed position.
+        let (_, thumbnail, size) = photos.raw["photos"]
+            .as_array()?
+            .first()?
+            .as_array()?
+            .iter()
+            .filter_map(|photo| {
+                let width = photo["width"].as_u64()?;
+                let height = photo["height"].as_u64()?;
+                if !(96..=640).contains(&width) || !(96..=640).contains(&height) {
+                    return None;
+                }
+                let thumbnail = MediaRef::attachment("photo", photo, MAX_AVATAR_BYTES)?;
+                let distance = width.abs_diff(320) + height.abs_diff(320);
+                (thumbnail.mime == "image/jpeg").then_some((distance, thumbnail, photo["file_size"].as_u64()))
+            })
+            .min_by_key(|(distance, _, size)| (*distance, *size))?;
+        Some(Self {
+            identity: identity.to_owned(),
+            thumbnail,
+            size,
+        })
+    }
+
+    pub(crate) fn identity(&self) -> &str {
+        &self.identity
+    }
+
+    pub(crate) async fn download(&self, bot: &Bot) -> Result<Vec<u8>, TgError> {
+        let invalid = || TgError::new(0, "invalid Telegram avatar");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let file = bot
+                .api
+                .call_once("getFile", json!({"file_id": self.thumbnail.file_id}))
+                .await?;
+            let size = file["file_size"].as_u64();
+            if !valid_size(&file, MAX_AVATAR_BYTES)
+                || file["file_unique_id"].as_str() != Some(self.thumbnail.identity())
+                || size.zip(self.size).is_some_and(|(a, b)| a != b)
+            {
+                return Err(invalid());
+            }
+            let path = file["file_path"]
+                .as_str()
+                .filter(|path| valid_file_path(path))
+                .ok_or_else(invalid)?;
+            let bytes = bot.api.download_avatar(path).await?;
+            if bytes.len() > MAX_AVATAR_BYTES
+                || size.or(self.size).is_some_and(|n| n != bytes.len() as u64)
+                || !matches_signature("image/jpeg", &bytes)
+            {
+                return Err(invalid());
+            }
+            Ok(bytes)
+        })
+        .await
+        .map_err(|_| TgError::new(0, "Telegram avatar timed out"))?
+        // Telegram error descriptions can include request data. Retain only rate-limit metadata.
+        .map_err(|error| TgError {
+            retry_after: error.retry_after,
+            ..TgError::new(error.code, "Telegram avatar unavailable")
+        })
+    }
+}
+
 fn identifier(value: &Value) -> Option<String> {
     let id = value.as_str()?;
     (!id.is_empty()
@@ -133,9 +233,9 @@ fn identifier(value: &Value) -> Option<String> {
     .then(|| id.to_owned())
 }
 
-fn valid_size(file: &Value) -> bool {
+fn valid_size(file: &Value, limit: usize) -> bool {
     file.get("file_size")
-        .is_none_or(|v| v.as_u64().is_some_and(|n| n > 0 && n <= MAX_BYTES as u64))
+        .is_none_or(|v| v.as_u64().is_some_and(|n| n > 0 && n <= limit as u64))
 }
 
 pub(super) fn valid_file_path(path: &str) -> bool {
@@ -147,7 +247,7 @@ pub(super) fn valid_file_path(path: &str) -> bool {
     })
 }
 
-// Container signatures only. No local decoding of untrusted media.
+// Container signatures only. The caller handles any further decoding.
 fn matches_signature(mime: &str, bytes: &[u8]) -> bool {
     match mime {
         "image/jpeg" => bytes.starts_with(b"\xff\xd8\xff"),
@@ -173,6 +273,129 @@ mod tests {
 
     use super::*;
     use crate::tg::testing::FakeTelegram;
+
+    fn avatar_photos() -> UserProfilePhotos {
+        UserProfilePhotos::from_raw(json!({"total_count": 2, "photos": [[
+            {"file_id":"invalid", "width":96, "height":96},
+            {"file_id":"tiny", "file_unique_id":"tiny", "width":96, "height":95},
+            {"file_id":"small", "file_unique_id":"small", "width":160, "height":160},
+            {"file_id":"download", "file_unique_id":"thumb", "width":320, "height":320, "file_size":4},
+            {"file_id":"larger", "file_unique_id":"large", "width":640, "height":640},
+            {"file_unique_id":"z", "width":800, "height":800, "file_size":40},
+            {"file_unique_id":"b", "width":800, "height":800, "file_size":41},
+            {"file_unique_id":"a", "width":800, "height":800, "file_size":41}
+        ], [{"file_id":"other", "file_unique_id":"older", "width":96, "height":96}]]}))
+    }
+
+    #[test]
+    fn avatar_uses_first_photo_largest_identity_and_preferred_thumbnail() {
+        let photos = avatar_photos();
+        let avatar = AvatarRef::from_photos(&photos).unwrap();
+        assert_eq!(avatar.identity(), "b");
+        assert_eq!(avatar.thumbnail.file_id, "download");
+        for (key, value) in [
+            ("width", json!(95)),
+            ("height", json!(641)),
+            ("file_size", json!(MAX_AVATAR_BYTES + 1)),
+            ("file_size", json!(0)),
+            ("file_size", json!("4")),
+            ("file_id", json!("bad/path")),
+            ("mime_type", json!("image/png")),
+        ] {
+            let mut raw = photos.raw.clone();
+            raw["photos"][0] = json!([raw["photos"][0][3]]);
+            raw["photos"][0][0][key] = value;
+            assert!(AvatarRef::from_photos(&UserProfilePhotos::from_raw(raw)).is_none());
+        }
+        let mut raw = photos.raw;
+        raw["total_count"] = json!(0);
+        assert!(AvatarRef::from_photos(&UserProfilePhotos::from_raw(raw)).is_none());
+    }
+
+    #[tokio::test]
+    async fn avatar_validates_both_sizes_and_thumbnail_identity_before_downloading() {
+        let fake = Arc::new(FakeTelegram::default());
+        let bot = Bot::new(fake.clone(), 1, "test");
+        let avatar = AvatarRef::from_photos(&avatar_photos()).unwrap();
+        let metadata = json!({"file_unique_id":"thumb","file_path":"photos/example.jpg"});
+        let jpeg = b"\xff\xd8\xff\xe0";
+        fake.push_download(Some(jpeg.to_vec()));
+        for (key, value) in [
+            ("file_unique_id", json!(avatar.identity())),
+            ("file_path", json!("photos/../other.jpg")),
+            ("file_path", json!("https://example.org/other.jpg")),
+            ("file_size", json!(MAX_AVATAR_BYTES + 1)),
+            ("file_size", json!(5)),
+            ("file_size", Value::Null),
+        ] {
+            let mut invalid = metadata.clone();
+            invalid[key] = value;
+            fake.push_result("getFile", Ok(invalid));
+            assert!(avatar.download(&bot).await.is_err());
+        }
+        fake.push_result("getFile", Ok(metadata.clone()));
+        assert_eq!(avatar.download(&bot).await.unwrap(), jpeg);
+        for data in [
+            None,
+            Some(b"fake".to_vec()),
+            Some(jpeg[..3].to_vec()),
+            Some(vec![0; MAX_AVATAR_BYTES + 1]),
+        ] {
+            fake.push_result("getFile", Ok(metadata.clone()));
+            fake.push_download(data);
+            assert!(avatar.download(&bot).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn avatar_never_retries_or_exposes_file_details() {
+        let fake = Arc::new(FakeTelegram::default());
+        let bot = Bot::new(fake.clone(), 1, "test");
+        let avatar = AvatarRef::from_photos(&avatar_photos()).unwrap();
+        fake.push_result(
+            "getFile",
+            Err(TgError {
+                retry_after: Some(3),
+                ..TgError::new(429, "download https://example.org/bottest/thumb")
+            }),
+        );
+        let error = avatar.download(&bot).await.unwrap_err();
+        assert_eq!((error.code, error.retry_after), (429, Some(3)));
+        assert_eq!(error.description, "Telegram avatar unavailable");
+        assert_eq!(fake.calls(), [("getFile".to_owned(), Value::Null)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn avatar_deadline_includes_metadata_and_body() {
+        use std::future::Future;
+        use std::pin::Pin;
+        struct Slow;
+        impl crate::tg::TelegramApi for Slow {
+            fn call_raw<'a>(
+                &'a self,
+                _: &'a str,
+                _: Value,
+            ) -> Pin<Box<dyn Future<Output = Result<Value, TgError>> + Send + 'a>> {
+                Box::pin(async {
+                    tokio::time::sleep(Duration::from_secs(6)).await;
+                    Ok(json!({"file_unique_id":"thumb","file_path":"photos/example.jpg"}))
+                })
+            }
+            fn download_file<'a>(&'a self, _: &'a str) -> Pin<Box<dyn Future<Output = Option<Vec<u8>>> + Send + 'a>> {
+                Box::pin(async {
+                    tokio::time::sleep(Duration::from_secs(6)).await;
+                    Some(b"\xff\xd8\xff\xe0".to_vec())
+                })
+            }
+        }
+        let bot = Bot::new(Arc::new(Slow), 1, "test");
+        let error = AvatarRef::from_photos(&avatar_photos())
+            .unwrap()
+            .download(&bot)
+            .await
+            .unwrap_err();
+        assert_eq!(error.description, "Telegram avatar timed out");
+    }
 
     #[test]
     fn only_selects_current_unprotected_media_in_bounds() {

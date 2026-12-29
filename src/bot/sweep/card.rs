@@ -156,6 +156,11 @@ pub(super) fn render(
                 status,
                 reasons.join("、")
             ));
+            if let Some((_, hint)) = &candidate.avatar_hint {
+                // Reserve space for all 12 rows, including astral names and every reason.
+                text.push('\n');
+                text.push_str(texts::utf16_prefix(hint, 64));
+            }
         }
         if live && !entry.attempted && entry.result.is_none() {
             let name = if name.is_empty() { &label } else { &name };
@@ -229,6 +234,7 @@ mod tests {
                     generation: 1,
                     score: 1,
                     reasons: SWEEP_NAME_LATIN,
+                    avatar_hint: None,
                     nomination: None,
                 },
                 selected: false,
@@ -263,6 +269,32 @@ mod tests {
             assert_eq!(
                 entity_text(&text, &entities[1]),
                 body_name.strip_suffix("（42）").unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn full_card_bounds_avatar_hints_and_keeps_numeric_links_and_buttons() {
+        let mut batch = batch();
+        let mut entry = batch.entries.pop().unwrap();
+        entry.candidate.name = "🦉".repeat(36);
+        entry.candidate.reasons = u8::MAX;
+        entry.candidate.score = u8::MAX;
+        entry.candidate.avatar_hint = Some((-20, format!("頭貼 🦉{}", "🦉".repeat(100))));
+        for index in 0..crate::db::sweep_state::MAX_SWEEP_CANDIDATES {
+            entry.candidate.user_id = i64::MAX - index as i64;
+            batch.entries.push(entry.clone());
+        }
+        let (text, keys, entities) = render(&batch, &"🦉".repeat(64), None, Some(1));
+        assert!(text.encode_utf16().count() <= 4096);
+        assert_eq!(text.matches("頭貼 🦉").count(), batch.entries.len());
+        for (index, entry) in batch.entries.iter().enumerate() {
+            let url = format!("tg://user?id={}", entry.candidate.user_id);
+            let entity = entities.iter().find(|e| e["url"] == url).unwrap();
+            assert_eq!(entity_text(&text, entity), entry.candidate.name);
+            assert_eq!(
+                json!(keys.inline_keyboard[index][0])["callback_data"],
+                format!("sw:1:0:t{index},1")
             );
         }
     }

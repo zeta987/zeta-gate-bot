@@ -2183,6 +2183,39 @@ pub(super) fn append_avatar_summary(
     true
 }
 
+pub(super) fn append_emoji_progress(
+    summary: &mut String,
+    limit: usize,
+    chat: i64,
+    lookback: i64,
+    progress: [Option<crate::join_rules::EmojiProgress>; 2],
+) -> bool {
+    use crate::feature_rules::{MIN_ACCOUNTS, MIN_BASELINE, MIN_TRUSTED};
+    let mut row = String::new();
+    if summary.is_empty() {
+        let _ = write!(
+            row,
+            "\n\n📊 表情符號學習進度（組合前，達標不代表啟用）\n\
+            移出只列人工移出人數最多的同一圖案，其餘欄位列可判定樣本。移出與一般採近 {lookback} 天，可信任及通過滿一天者採近 30 天。"
+        );
+    }
+    let _ = write!(row, "\n群組 {chat}");
+    for (label, counts) in ["姓名序列", "表情狀態"].into_iter().zip(progress) {
+        if let Some(c) = counts {
+            let _ = write!(
+                row,
+                "\n　{label} 移出 {}/{MIN_ACCOUNTS} 人、{}/2 天，一般 {}/{MIN_BASELINE}、可信任 {}/{MIN_TRUSTED}、通過 {}/30",
+                c.accounts, c.days, c.baseline, c.trusted, c.mature
+            );
+        }
+    }
+    if summary.encode_utf16().count() + row.encode_utf16().count() > limit {
+        return false;
+    }
+    summary.push_str(&row);
+    true
+}
+
 pub(super) fn learner_rule_list(page: &crate::db::learner::RulePage) -> String {
     let mut text = format!(
         "📋 已學習的規則（第 {}／{} 頁）\n影子比對與送審：{}",
@@ -3378,6 +3411,36 @@ mod tests {
             assert_eq!(text.contains("Gemini"), rotated);
             assert!(text.contains("/unban -100111 42"));
         }
+    }
+
+    #[test]
+    fn emoji_progress_shows_known_sources_and_fits_the_remaining_utf16_budget() {
+        let counts = crate::join_rules::EmojiProgress {
+            accounts: 4,
+            days: 2,
+            baseline: 19,
+            trusted: 3,
+            mature: 27,
+        };
+        let progress = [Some(counts), None];
+        let mut text = String::new();
+        assert!(append_emoji_progress(&mut text, 640, -100111, 7, progress));
+        assert!(text.contains("組合前，達標不代表啟用"));
+        assert!(text.contains("近 7 天"));
+        assert!(text.contains("姓名序列 移出 4/5 人、2/2 天，一般 19/20、可信任 3/5、通過 27/30"));
+        assert!(!text.contains("表情狀態"));
+        let first = text.clone();
+        let second = [None, Some(counts)];
+        assert!(append_emoji_progress(&mut text, 640, -100222, 7, second));
+        assert!(text.contains("表情狀態"));
+        assert_eq!(text.matches("組合前").count(), 1);
+        let units = text.encode_utf16().count();
+        assert!(units > text.chars().count());
+        let mut limited = first.clone();
+        assert!(!append_emoji_progress(&mut limited, units - 1, -100222, 7, second));
+        assert_eq!(limited, first);
+        assert!(append_emoji_progress(&mut limited, units, -100222, 7, second));
+        assert_eq!(limited, text);
     }
 
     #[test]

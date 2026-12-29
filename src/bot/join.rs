@@ -250,6 +250,7 @@ impl Dispatcher {
             bio,
             judge,
             name: promo || wait_for_avatar,
+            held_status: None,
         };
         let profile_enabled = bio || checks.name;
         let mut check_profile = profile_enabled && direct;

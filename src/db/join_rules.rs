@@ -1,10 +1,12 @@
 //! Evidence snapshots and storage for join rules.
 
+mod emoji;
 mod enforcement;
 mod lifecycle;
 mod pending;
 mod recovery;
 
+pub(super) use emoji::eligible_emoji_ban;
 pub(crate) use enforcement::RaidRuleBans;
 pub(crate) use lifecycle::ActivationResult;
 pub(super) use lifecycle::settle_pass_join_rules;
@@ -133,6 +135,9 @@ pub(super) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         // The legacy total included trusted accounts. A fresh assessment must supply the new count.
         conn.execute_batch("ALTER TABLE join_rule_activation_checks ADD COLUMN mature_passers INTEGER;")?;
     }
+    if !super::migrate::has_column(conn, "join_rule_activation_checks", "emoji_supported")? {
+        conn.execute_batch("ALTER TABLE join_rule_activation_checks ADD COLUMN emoji_supported INTEGER;")?;
+    }
     if !super::migrate::has_column(conn, "join_rule_hits", "holdout_sid")? {
         conn.execute_batch("ALTER TABLE join_rule_hits ADD COLUMN holdout_sid TEXT;")?;
     }
@@ -252,6 +257,11 @@ pub(crate) struct MiningState {
 
 #[derive(Default)]
 pub(crate) struct JoinSnapshot {
+    chat: i64,
+    name_emoji: Option<[u8; 16]>,
+    status_rule: Option<i64>,
+    human: bool,
+    emoji_only: bool,
     premium: Option<bool>,
     script: Option<String>,
     name_kind: Option<String>,
@@ -266,8 +276,13 @@ pub(crate) struct JoinSnapshot {
 }
 
 impl JoinSnapshot {
-    fn from_row(row: &Row<'_>, start: usize) -> rusqlite::Result<Self> {
+    fn from_row(row: &Row<'_>, start: usize, chat: i64) -> rusqlite::Result<Self> {
         Ok(Self {
+            chat,
+            name_emoji: row.get_ref(start + 11)?.as_str().ok().and_then(emoji::name),
+            status_rule: row.get_ref(start + 12)?.as_i64().ok().filter(|id| *id >= 0),
+            human: false,
+            emoji_only: false,
             premium: row.get(start)?,
             script: row.get(start + 1)?,
             styled: row.get(start + 2)?,
@@ -297,7 +312,13 @@ impl JoinSnapshot {
             bio_confirmed: self.bio_confirmed,
             shared_avatar: self.shared_avatar,
         });
-        derive_traits(identity, profile, user, cutoff)
+        let traits = derive_traits(identity, profile, user, cutoff).with_emoji(
+            self.chat,
+            self.name_emoji,
+            self.status_rule,
+            self.human,
+        );
+        if self.emoji_only { traits.emoji_only() } else { traits }
     }
 }
 
@@ -318,7 +339,7 @@ fn snapshot_fields() -> String {
     format!(
         "{fields},coalesce({usable_profile},0),
             f.join_photo_bucket,f.join_bio_flags,f.join_pchat_flags,f.join_bio_has_confirmed_destination,
-            f.join_shared_avatar,f.join_name_kind"
+            f.join_shared_avatar,f.join_name_kind,f.join_name_emoji_hmac,f.join_status_rule"
     )
 }
 
@@ -334,7 +355,7 @@ fn trusted_profile_fields() -> String {
     let identity = ["is_premium", "name_script", "name_styled", "has_username"]
         .map(|name| {
             let field = observed(name, &format!("f.{name}"));
-            format!("CASE WHEN {identity_at} BETWEEN ?3 AND f.profile_fetched_at THEN {field} END")
+            format!("CASE WHEN {identity_at} BETWEEN ?6 AND f.profile_fetched_at THEN {field} END")
         })
         .join(",");
     let profile = [
@@ -348,8 +369,12 @@ fn trusted_profile_fields() -> String {
     let shared_avatar = observed("shared_avatar", "CASE WHEN f.photo_bucket='0' THEN 0 END");
     format!(
         "{identity},1,{profile},{shared_avatar},
-         CASE WHEN {identity_at} BETWEEN ?3 AND f.profile_fetched_at
-              THEN json_extract(f.join_control_profile,'$.name_kind') END"
+         CASE WHEN {identity_at} BETWEEN ?6 AND f.profile_fetched_at
+              THEN json_extract(f.join_control_profile,'$.name_kind') END,
+         CASE WHEN {identity_at} BETWEEN ?6 AND f.profile_fetched_at
+              THEN json_extract(f.join_control_profile,'$.name_emoji_hmac') END,
+         CASE WHEN json_type(f.join_control_profile,'$.status_rule')='integer'
+              THEN json_extract(f.join_control_profile,'$.status_rule') END"
     )
 }
 
@@ -393,18 +418,20 @@ fn excluded_control_accounts(
     evidence: &str,
     since: i64,
     now: i64,
-) -> rusqlite::Result<HashSet<i64>> {
+    chat: Option<i64>,
+) -> rusqlite::Result<HashSet<(i64, i64)>> {
     conn.prepare_cached(&format!(
         "{evidence}
-         SELECT f.user_id FROM join_evidence e JOIN learner_member_features f USING(chat_id,user_id,episode)
+         SELECT f.chat_id,f.user_id FROM join_evidence e JOIN learner_member_features f USING(chat_id,user_id,episode)
          LEFT JOIN member_meta m USING(chat_id,user_id) LEFT JOIN members member USING(chat_id,user_id)
-         WHERE coalesce(f.is_admin,0)=0 AND f.expires_at>?2 AND (e.kind=0 OR NOT ({TRUSTED}))
-         UNION SELECT user_id FROM learner_feature_removals WHERE at BETWEEN ?1 AND ?2
-         UNION SELECT user_id FROM learner_member_features
+         WHERE (?3 IS NULL OR f.chat_id=?3) AND coalesce(f.is_admin,0)=0 AND f.expires_at>?2
+           AND (e.kind=0 OR NOT ({TRUSTED}))
+         UNION SELECT chat_id,user_id FROM learner_feature_removals WHERE at BETWEEN ?1 AND ?2
+         UNION SELECT chat_id,user_id FROM learner_member_features
          WHERE leave_kind='kicked' AND left_at BETWEEN ?1 AND ?2
            AND (leave_detail='admin_ban' OR (leave_detail='bot_ban' AND outcome='admin_kick' AND outcome_at=left_at))"
     ))?
-    .query_map(params![since, now], |row| row.get(0))?
+    .query_map(params![since, now, chat], |row| Ok((row.get(0)?, row.get(1)?)))?
     .collect()
 }
 
@@ -415,11 +442,40 @@ fn episode_snapshots(
     now: i64,
     activation_only: bool,
 ) -> rusqlite::Result<Vec<EpisodeSnapshot>> {
+    scoped_snapshots(conn, settings, since, now, activation_only, None)
+}
+
+fn scoped_snapshots(
+    conn: &Connection,
+    settings: &Settings,
+    since: i64,
+    now: i64,
+    activation_only: bool,
+    only_chat: Option<i64>,
+) -> rusqlite::Result<Vec<EpisodeSnapshot>> {
     // Both queries project four episode columns followed by the same join snapshot.
-    const AFTER_SNAPSHOT: usize = 4 + 11;
+    const WIDTH: usize = 13;
+    const AFTER_SNAPSHOT: usize = 4 + WIDTH;
+    const AFTER_TRUSTED: usize = AFTER_SNAPSHOT + 1 + WIDTH;
     let control_since = now.saturating_sub(CONTROL_WINDOW);
     let evidence = join_evidence_ctes();
-    let excluded_controls = excluded_control_accounts(conn, &evidence, control_since, now)?;
+    // Restrict the input tables before the gate evidence is materialized. The
+    // pooled miner keeps its original query and global account exclusions.
+    let evidence = if only_chat.is_some() {
+        format!(
+            "WITH
+            sessions AS NOT MATERIALIZED (SELECT * FROM main.sessions WHERE chat_id=?3),
+            gate_strikes AS NOT MATERIALIZED (SELECT * FROM main.gate_strikes WHERE chat_id=?3),
+            gate_raid_joiners AS NOT MATERIALIZED (SELECT * FROM main.gate_raid_joiners WHERE chat_id=?3),
+            learner_member_features AS NOT MATERIALIZED (SELECT * FROM main.learner_member_features WHERE chat_id=?3),
+            learner_feature_removals AS NOT MATERIALIZED (SELECT * FROM main.learner_feature_removals WHERE chat_id=?3),
+            join_evidence AS ({evidence} SELECT * FROM join_evidence)"
+        )
+    } else {
+        evidence
+    };
+    let excluded_controls = excluded_control_accounts(conn, &evidence, control_since, now, only_chat)?;
+    let excluded_users: HashSet<i64> = excluded_controls.iter().map(|&(_, user)| user).collect();
     let fields = snapshot_fields();
     let trusted_fields = trusted_profile_fields();
     let mut query = conn.prepare_cached(&format!(
@@ -428,39 +484,56 @@ fn episode_snapshots(
                 coalesce(f.joined_at,f.requested_at,f.profile_sampled_at,f.first_post_at) AS at,4 AS kind
             FROM learner_member_features f LEFT JOIN member_meta m USING(chat_id,user_id)
             LEFT JOIN members member USING(chat_id,user_id)
-            WHERE f.outcome='none' AND (f.profile_sampled_at BETWEEN ?3 AND ?2 OR (
+            WHERE f.outcome='none' AND (f.profile_sampled_at BETWEEN ?6 AND ?2 OR (
                 f.profile_sampled_at IS NULL AND ({TRUSTED}) AND (
-                    f.joined_at BETWEEN ?3 AND ?2 OR coalesce(f.last_post_at,f.first_post_at) BETWEEN ?3 AND ?2
-                    OR f.profile_fetched_at BETWEEN ?3 AND ?2
+                    f.joined_at BETWEEN ?6 AND ?2 OR coalesce(f.last_post_at,f.first_post_at) BETWEEN ?6 AND ?2
+                    OR f.profile_fetched_at BETWEEN ?6 AND ?2
                 )))
             UNION ALL
             SELECT f.chat_id,f.user_id,f.episode,f.first_post_at,5
             FROM learner_member_features f LEFT JOIN member_meta m USING(chat_id,user_id)
             LEFT JOIN members member USING(chat_id,user_id)
-            WHERE NOT ?4 AND f.profile_sampled_at IS NULL AND f.outcome='none' AND NOT ({TRUSTED})
+            WHERE f.profile_sampled_at IS NULL AND f.outcome='none' AND NOT ({TRUSTED})
                 AND f.first_post_at BETWEEN ?1 AND ?2 AND f.verified AND f.flagged_at IS NULL AND f.actioned_at IS NULL
             UNION ALL SELECT * FROM join_evidence WHERE NOT ?4 OR kind=0
          )
          SELECT f.chat_id,f.user_id,c.at,c.kind,{fields},
-            CASE WHEN c.kind=4 AND f.profile_fetched_at BETWEEN ?3 AND ?2 THEN f.profile_fetched_at END AS observed_at,
-            {trusted_fields}
+            CASE WHEN c.kind=4 AND f.profile_fetched_at BETWEEN ?6 AND ?2 THEN f.profile_fetched_at END AS observed_at,
+            {trusted_fields},
+            CASE WHEN c.kind=0 AND f.user_id>0 AND f.user_id<>?5 AND f.is_admin=0 AND f.direct_gate_raid=0
+              AND f.joined_at>?6 AND f.joined_at<=f.outcome_at AND coalesce(f.native_actor_is_bot,0)=0
+              AND f.episode=(SELECT episode FROM learner_member_features
+                  WHERE chat_id=f.chat_id AND user_id=f.user_id {latest})
+              THEN coalesce(({removal}),0) ELSE 0 END,
+            c.kind<4 AND EXISTS (SELECT 1 FROM join_rule_hits h WHERE h.user_id=f.user_id AND h.action='ban')
          FROM cohort_episodes c JOIN learner_member_features f USING(chat_id,user_id,episode)
          LEFT JOIN member_meta m USING(chat_id,user_id) LEFT JOIN members member USING(chat_id,user_id)
+         LEFT JOIN bans b USING(chat_id,user_id)
          WHERE coalesce(f.is_admin,0)=0 AND f.expires_at>?2
            AND (c.kind NOT BETWEEN 1 AND 3 OR NOT ({TRUSTED}))
            AND (c.kind>=4 OR NOT EXISTS (
-               SELECT 1 FROM join_rule_hits h WHERE h.user_id=f.user_id AND h.action='ban'
+               SELECT 1 FROM join_rule_hits h WHERE (h.chat_id,h.user_id)=(f.chat_id,f.user_id) AND h.action='ban'
            ))
-         ORDER BY f.chat_id,f.user_id,f.episode DESC"
+         ORDER BY f.chat_id,f.user_id,f.episode DESC",
+        latest = super::learner_features::LATEST,
+        removal = super::avatar_styles::removal_sql()
     ))?;
-    let mut rows = query.query(params![since, now, control_since, activation_only])?;
+    let mut rows = query.query(params![
+        since,
+        now,
+        only_chat,
+        activation_only,
+        super::name_pattern::GROUP_ANONYMOUS_BOT,
+        control_since
+    ])?;
     let mut episodes = Vec::new();
+    let mut emoji_chats = HashSet::new();
     while let Some(row) = rows.next()? {
         let chat = row.get(0)?;
         let kind = row.get::<_, i64>(3)?;
         let user = row.get(1)?;
         if kind == 4 {
-            if !enabled(settings, chat) || excluded_controls.contains(&user) {
+            if !enabled(settings, chat) || excluded_controls.contains(&(chat, user)) {
                 continue;
             }
         } else if !settings.chat_allowed(chat) || settings.moderation_mode_for(chat) == ModerationMode::Off {
@@ -475,51 +548,82 @@ fn episode_snapshots(
             4 => Cohort::Trusted,
             _ => Cohort::Baseline,
         };
+        // A ban or removal in another group disqualifies the user for ordinary
+        // pooled rules only. Never hide a local counterexample from an emoji rule.
+        let emoji_only = if kind == 4 {
+            excluded_users.contains(&user)
+        } else {
+            row.get(AFTER_TRUSTED + 1)?
+        };
+        let mut snapshot = JoinSnapshot::from_row(row, 4, chat)?;
+        snapshot.human = row.get(AFTER_TRUSTED)?;
+        snapshot.emoji_only = emoji_only;
+        if snapshot.human
+            && (snapshot.name_emoji.is_some_and(|value| value != [0; 16])
+                || snapshot.status_rule.is_some_and(|id| id > 0))
+        {
+            emoji_chats.insert(chat);
+        }
         episodes.push(EpisodeSnapshot {
             chat,
             user,
             at,
             cohort,
             veto_only_passer: false,
-            snapshot: JoinSnapshot::from_row(row, 4)?,
+            snapshot,
         });
         // A trusted member may have both a frozen join snapshot and a later profile observation.
         // Keep them separate so a rule never combines traits from the two observations.
         if let Some(at) = row.get(AFTER_SNAPSHOT)? {
+            let mut snapshot = JoinSnapshot::from_row(row, AFTER_SNAPSHOT + 1, chat)?;
+            snapshot.emoji_only = emoji_only;
             episodes.push(EpisodeSnapshot {
                 chat,
                 user,
                 at,
                 cohort,
                 veto_only_passer: false,
-                snapshot: JoinSnapshot::from_row(row, AFTER_SNAPSHOT + 1)?,
+                snapshot,
             });
         }
     }
+    let pass_scope = if only_chat.is_some() {
+        "s.chat_id=?3"
+    } else {
+        "?3 IS NULL"
+    };
     let mut passers = conn.prepare_cached(&format!(
         "SELECT s.chat_id,s.user_id,coalesce(f.joined_at,s.created_at),s.decided_at,{fields},s.has_session_risk
          FROM learner_passer_sessions s
          LEFT JOIN learner_member_features f ON (f.chat_id,f.user_id)=(s.chat_id,s.user_id) AND f.episode={PASS_EPISODE}
              AND f.expires_at>?2
-         WHERE {} ORDER BY s.created_at DESC",
+         WHERE {pass_scope} AND {} ORDER BY s.created_at DESC",
         passer_eligibility(if activation_only { 0 } else { DAY })
     ))?;
-    let mut rows = passers.query(params![control_since, now])?;
+    let mut rows = passers.query(params![control_since, now, only_chat])?;
     while let Some(row) = rows.next()? {
         let chat = row.get(0)?;
         let user = row.get(1)?;
-        if enabled(settings, chat) && !excluded_controls.contains(&user) {
+        if enabled(settings, chat) && !excluded_controls.contains(&(chat, user)) {
             let decided_at = row.get::<_, i64>(3)?;
+            let mut snapshot = JoinSnapshot::from_row(row, 4, chat)?;
+            snapshot.emoji_only = excluded_users.contains(&user);
             episodes.push(EpisodeSnapshot {
                 chat,
                 user,
                 at: row.get(2)?,
                 cohort: Cohort::Passer,
                 veto_only_passer: row.get::<_, bool>(AFTER_SNAPSHOT)? || decided_at > now.saturating_sub(DAY),
-                snapshot: JoinSnapshot::from_row(row, 4)?,
+                snapshot,
             });
         }
     }
+    // With no observed human anchor the ordinary miner should see exactly its
+    // original inputs, including the global account exclusions.
+    episodes.retain(|s| {
+        !s.snapshot.emoji_only
+            || (emoji_chats.contains(&s.chat) && (s.snapshot.name_emoji.is_some() || s.snapshot.status_rule.is_some()))
+    });
     Ok(episodes)
 }
 
@@ -582,7 +686,8 @@ fn record_join_rule_shadows(
     }
     let mut insert = conn.prepare_cached(
         "INSERT INTO join_rule_hits(rule_id,chat_id,user_id,action,first_at,last_at)
-         SELECT id,?2,?3,'shadow',?4,?4 FROM join_rules WHERE id=?1 AND (?5 OR (
+         SELECT id,?2,?3,'shadow',?4,?4 FROM join_rules WHERE id=?1
+             AND (traits NOT GLOB 'emoji_v1:*' OR traits GLOB 'emoji_v1:' || ?2 || ':*') AND (?5 OR (
              state IN ('shadow','active') AND (shadow_since<?4 OR (shadow_since=?4 AND NOT owner_reobserved))
          )) ON CONFLICT(rule_id,chat_id,user_id,action) DO UPDATE SET first_at=CASE
              WHEN (SELECT (?5 AND excluded.first_at<shadow_since) OR (owner_reobserved AND excluded.first_at<=shadow_since)
@@ -788,13 +893,15 @@ impl Db {
             let fields = snapshot_fields();
             conn.prepare_cached(&format!(
                 "SELECT f.direct_gate_at,{fields} FROM learner_member_features f WHERE f.chat_id=?1 AND f.user_id=?3 AND f.episode=?4
-                   AND f.direct_gate_at IS NOT NULL AND f.join_profile_fetched_at<=?2
+                   AND f.direct_gate_at IS NOT NULL AND (f.join_profile_fetched_at<=?2 OR (
+                       f.join_profile_fetched_at IS NULL AND f.join_status_rule>0
+                       AND ?2 BETWEEN f.direct_gate_at AND f.direct_gate_at+{JOIN_PROFILE_MAX_AGE}))
                    AND NOT coalesce(f.is_admin,0) AND f.expires_at>?2
                    AND f.episode=(SELECT episode FROM learner_member_features WHERE chat_id=?1 AND user_id=?3 {latest})",
                 latest = super::learner_features::LATEST,
             ))?
             .query_row(params![chat, at, user, episode], |row| {
-                Ok((JoinSnapshot::from_row(row, 1)?, row.get(0)?))
+                Ok((JoinSnapshot::from_row(row, 1, chat)?, row.get(0)?))
             })
             .optional()
         }).await
@@ -848,6 +955,7 @@ impl Db {
             let mut stmt = conn.prepare_cached(
                 "SELECT id,traits,cutoff,state,(
                     SELECT count(DISTINCT user_id) FROM join_rule_hits h WHERE h.rule_id=join_rules.id AND h.action='shadow'
+                      AND (traits NOT GLOB 'emoji_v1:*' OR traits GLOB 'emoji_v1:' || h.chat_id || ':*')
                  ), state='shadow' AND shadow_since=created_at AND NOT owner_reobserved AND NOT EXISTS (
                     SELECT 1 FROM join_rule_holdout_reviews q WHERE q.rule_id=join_rules.id
                  ), state='suspended' OR EXISTS (
@@ -868,7 +976,7 @@ impl Db {
                     rule,
                     state: state.to_owned(),
                     shadow_accounts: row.get(4)?,
-                    can_approve_early: row.get(5)?,
+                    can_approve_early: rule.emoji.is_none() && row.get(5)?,
                     can_reobserve: row.get(6)?,
                 });
             }

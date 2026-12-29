@@ -49,6 +49,7 @@ pub(crate) struct ProfileChecks<'a> {
     pub bio: bool,
     pub judge: Option<&'a dyn Judge>,
     pub name: bool,
+    pub held_status: Option<i64>,
 }
 
 enum Decision {
@@ -82,7 +83,7 @@ enum ReviewContext {
     },
 }
 
-fn muted(member: &ChatMember) -> bool {
+pub(super) fn muted(member: &ChatMember) -> bool {
     member.is_member && member.raw["can_send_messages"] == false && is_verification_mute(member)
 }
 
@@ -157,7 +158,7 @@ impl Verifier {
         checks: ProfileChecks<'_>,
     ) -> Result<Decision, DbError> {
         if checks.bio {
-            let decision = self.assess_bio_and_status(chat, user, at, checks.judge).await?;
+            let decision = self.assess_bio_and_status(chat, user, at, checks).await?;
             if !matches!(decision, Decision::Verify) {
                 return Ok(decision);
             }
@@ -181,8 +182,9 @@ impl Verifier {
         chat: &Chat,
         user: &User,
         at: i64,
-        judge: Option<&dyn Judge>,
+        checks: ProfileChecks<'_>,
     ) -> Result<Decision, DbError> {
+        let judge = checks.judge;
         // Reserve a second for live profile, rights and teaching checks.
         let deadline = Instant::now() + (CHECK_TIMEOUT - Duration::from_secs(1)).min(JUDGE_TIMEOUT);
         let (group, id) = (chat.id, user.id);
@@ -261,6 +263,11 @@ impl Verifier {
             }
             return Ok(bio);
         };
+        // A held status must not create a second review for the same signal.
+        // Keep independent bio decisions, including a listed reference.
+        if checks.held_status == Some(rule) {
+            return Ok(bio);
+        }
         let warning = match bio {
             Decision::Verify => false,
             Decision::Review(texts::ProfileSignal::ListedReference, _) => true,

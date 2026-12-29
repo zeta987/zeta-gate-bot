@@ -1,4 +1,6 @@
-//! Restore only the missing direct-join bucket from the name captured by the gate.
+//! Restore missing direct-join observations from the original gate session.
+
+mod emoji;
 
 use std::collections::BTreeMap;
 
@@ -36,9 +38,23 @@ pub(super) fn run(settings: &Settings, now: i64, options: Options) -> Result<Val
     })
 }
 
-fn inventory(settings: &Settings, now: i64, cutoff: i64, options: Options) -> rusqlite::Result<Value> {
-    let apply = options.apply;
-    let mut conn = Connection::open_with_flags(
+pub(super) fn emoji_observations(settings: &Settings, now: i64, options: Options) -> Result<Value, Error> {
+    let cutoff = options.cutoff.unwrap_or(now);
+    if cutoff <= now - 30 * DAY || cutoff > now {
+        return Err(invalid("emoji_observations cutoff must be within the last 30 days"));
+    }
+    if options.apply && (options.cutoff.is_none() || options.expected.is_none() || options.fingerprint.is_none()) {
+        return Err(invalid(
+            "emoji_observations apply requires the preview cutoff, expected and fingerprint",
+        ));
+    }
+    emoji::inventory(settings, now, cutoff, options).map_err(|_| {
+        invalid("cannot backfill join emoji, check database access and schema and repeat the preview if data changed")
+    })
+}
+
+fn open(settings: &Settings, apply: bool) -> rusqlite::Result<Connection> {
+    let conn = Connection::open_with_flags(
         &settings.db_path,
         if apply {
             OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -47,35 +63,19 @@ fn inventory(settings: &Settings, now: i64, cutoff: i64, options: Options) -> ru
         },
     )?;
     conn.pragma_update(None, "temp_store", "MEMORY")?;
-    let tx = if apply {
+    if apply {
         conn.pragma_update(None, "foreign_keys", true)?;
-        conn.transaction_with_behavior(TransactionBehavior::Immediate)?
     } else {
         conn.pragma_update(None, "query_only", true)?;
-        conn.transaction()?
-    };
+    }
+    Ok(conn)
+}
 
-    // Count sessions before checking names or status. A later observation cannot replace
-    // an empty or invalid first one. A delayed session can also belong to an earlier
-    // join, so check both histories from one full capture window before its creation
-    // through its decision. member_joins is shorter lived than the feature rows.
-    // Evidence labels describe the existing CTE only, never an additional positive.
-    let sql = format!(
-        "{}, evidence AS (
-            SELECT chat_id,user_id,episode,max(kind=0) AS positive,max(kind=1) AS rejected,
-                   max(kind=2) AS unstarted,max(kind=3) AS raid
-            FROM join_evidence GROUP BY chat_id,user_id,episode
-         )
-         SELECT f.chat_id,f.user_id,f.episode,f.join_name_kind IS NOT NULL,s.user_name,s.status,
-                coalesce(e.positive,0),coalesce(e.rejected,0),coalesce(e.unstarted,0),coalesce(e.raid,0),
-                coalesce(e.positive AND f.outcome IN ('admin_ban','admin_kick'),0),
-                json_array(f.chat_id,f.user_id,f.episode,f.joined_at,f.left_at,f.updated_at,f.expires_at,
-                    f.actioned_at,f.outcome,f.outcome_at,f.reversed_at,f.verified,f.join_name_kind,
-                    s.sid,s.created_at,s.expires_at,s.decided_at,s.status,s.reason,s.user_name,
-                    e.positive,e.rejected,e.unstarted,e.raid)
-         FROM learner_member_features f
-         LEFT JOIN evidence e USING(chat_id,user_id,episode)
-         LEFT JOIN sessions s ON f.join_name_kind IS NULL AND f.direct_gate_at=f.joined_at
+// Count sessions before checking names or status. A later observation cannot replace
+// an empty or invalid first one. A delayed session can also belong to an earlier
+// join, so check both histories from one full capture window before its creation
+// through its decision. member_joins is shorter lived than the feature rows.
+const DIRECT_SESSION: &str = "f.direct_gate_at=f.joined_at
              AND f.requested_at IS NULL AND s.sid=(
                  SELECT min(x.sid) FROM sessions x
                  WHERE x.chat_id=f.chat_id AND x.user_id=f.user_id AND x.kind='direct'
@@ -101,7 +101,33 @@ fn inventory(settings: &Settings, now: i64, cutoff: i64, options: Options) -> ru
              AND NOT EXISTS (
                  SELECT 1 FROM member_departures d WHERE d.chat_id=f.chat_id AND d.user_id=f.user_id
                    AND d.left_at BETWEEN f.joined_at AND s.created_at
-             )
+             )";
+
+fn inventory(settings: &Settings, now: i64, cutoff: i64, options: Options) -> rusqlite::Result<Value> {
+    let apply = options.apply;
+    let mut conn = open(settings, apply)?;
+    let tx = if apply {
+        conn.transaction_with_behavior(TransactionBehavior::Immediate)?
+    } else {
+        conn.transaction()?
+    };
+    // Evidence labels describe the existing CTE only, never an additional positive.
+    let sql = format!(
+        "{}, evidence AS (
+            SELECT chat_id,user_id,episode,max(kind=0) AS positive,max(kind=1) AS rejected,
+                   max(kind=2) AS unstarted,max(kind=3) AS raid
+            FROM join_evidence GROUP BY chat_id,user_id,episode
+         )
+         SELECT f.chat_id,f.user_id,f.episode,f.join_name_kind IS NOT NULL,s.user_name,s.status,
+                coalesce(e.positive,0),coalesce(e.rejected,0),coalesce(e.unstarted,0),coalesce(e.raid,0),
+                coalesce(e.positive AND f.outcome IN ('admin_ban','admin_kick'),0),
+                json_array(f.chat_id,f.user_id,f.episode,f.joined_at,f.left_at,f.updated_at,f.expires_at,
+                    f.actioned_at,f.outcome,f.outcome_at,f.reversed_at,f.verified,f.join_name_kind,
+                    s.sid,s.created_at,s.expires_at,s.decided_at,s.status,s.reason,s.user_name,
+                    e.positive,e.rejected,e.unstarted,e.raid)
+         FROM learner_member_features f
+         LEFT JOIN evidence e USING(chat_id,user_id,episode)
+         LEFT JOIN sessions s ON f.join_name_kind IS NULL AND {DIRECT_SESSION}
          WHERE f.chat_id<0 AND f.user_id>0 AND f.is_admin=0
            AND f.joined_at>?1 AND f.joined_at<=?2 AND f.expires_at>?3
          ORDER BY f.chat_id,f.user_id,f.episode",

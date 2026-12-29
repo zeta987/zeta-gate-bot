@@ -228,6 +228,7 @@ mod tests {
     const HANDLE: &str = "example_seller";
     const JOIN: Event = Event::Join {
         identity: Identity {
+            name_emoji: None,
             script: "latin",
             name_kind: "other",
             styled: false,

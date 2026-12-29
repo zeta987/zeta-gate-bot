@@ -1,6 +1,6 @@
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
-use super::enforcement::{SelectedJoinRuleBan, active_raid_at};
+use super::enforcement::{SelectedJoinRuleBan, active_raid_at, join_rule_exempt};
 use super::{Db, DbError, JoinRuleBan};
 
 const SWEEP_BATCH: i64 = 32;
@@ -169,8 +169,8 @@ impl Db {
     pub(crate) async fn begin_join_rule_ban(
         &self,
         selection: &SelectedJoinRuleBan,
-        chat: i64,
-        user: i64,
+        settings: std::sync::Arc<crate::config::Settings>,
+        (chat, user): (i64, i64),
         now: i64,
         join_event: (i64, i64),
         restore: Option<&str>,
@@ -184,8 +184,16 @@ impl Db {
             if !pending_ready(conn)? {
                 return Ok(None);
             }
-            let (raid_id, raid_key) = active_raid_at(conn, chat, now)?.unzip();
-            let inserted = conn.execute(
+            // Serialize the final veto and support checks with intent creation. A
+            // release or evidence reversal during the live lookup must win.
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            if join_rule_exempt(&tx, chat, user, now)?
+                || !super::eligible_emoji_ban(&tx, &settings, rule_id, chat, user, now)?
+            {
+                return Ok(None);
+            }
+            let (raid_id, raid_key) = active_raid_at(&tx, chat, now)?.unzip();
+            let inserted = tx.execute(
                 "INSERT INTO join_rule_pending_bans
                      (chat_id,user_id,rule_id,requested_at,observed_at,siblings,raid_id,raid_key,retry_at,gate_restore,
                       join_event_at,join_update_id)
@@ -206,6 +214,7 @@ impl Db {
                     join_update_id
                 ],
             )?;
+            tx.commit()?;
             Ok((inserted != 0).then_some(JoinRuleBan {
                 rule_id,
                 chat,

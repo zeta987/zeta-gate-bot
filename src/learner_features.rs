@@ -1,5 +1,6 @@
 //! Aggregate-only learner observations. Profile lookups use a separate, bounded worker.
 
+pub(crate) mod emoji;
 pub(crate) mod name;
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -46,6 +47,8 @@ const QUEUE_CAPACITY: usize = 256;
 pub(crate) struct Identity {
     pub script: &'static str,
     pub name_kind: &'static str,
+    /// Transient only. Empty means a known name without emoji, None an incomplete identity.
+    pub name_emoji: Option<String>,
     pub styled: bool,
     pub username: bool,
     pub premium: bool,
@@ -111,6 +114,7 @@ impl From<&User> for Identity {
                 Some(last) => name::classify(&format!("{} {last}", user.first_name)),
                 None => name::classify(&user.first_name),
             },
+            name_emoji: emoji::observed_name(user),
             styled,
             username: user.username.as_ref().is_some_and(|u| !u.is_empty()),
             premium: user.is_premium,
@@ -167,6 +171,7 @@ pub(crate) struct Bio {
 #[derive(Default)]
 pub(crate) struct Profile {
     pub identity: Option<Identity>,
+    pub status_rule: Option<i64>,
     pub bio: Option<Bio>,
     pub channel_flags: Option<u8>,
     pub confirmed: Option<bool>,
@@ -543,6 +548,24 @@ pub(crate) fn hashed(key: &[u8], domain: &[u8], value: &str) -> String {
     mac.update(b"\0");
     mac.update(value.as_bytes());
     hex::encode(&mac.finalize().into_bytes()[..16])
+}
+
+pub(crate) async fn name_emoji_digest(db: &Db, chat: i64, user: &User, at: i64) -> Option<[u8; 16]> {
+    let sequence = emoji::observed_name(user)?;
+    if sequence.is_empty() {
+        return Some([0; 16]);
+    }
+    let key = ProfileSource {
+        db,
+        chat,
+        user: user.id,
+        at,
+    }
+    .key()
+    .await?;
+    let mut digest = [0; 16];
+    hex::decode_to_slice(emoji::name_digest(&key, &sequence), &mut digest).ok()?;
+    Some(digest)
 }
 
 pub(crate) async fn request_bio(db: &Db, chat: i64, user: &User, at: i64, text: &str) -> Option<Bio> {
@@ -985,7 +1008,7 @@ impl Worker {
             if self.limit.pause > Instant::now() {
                 return;
             }
-            if sample {
+            if member.status == "member" || (member.status == "restricted" && member.is_member) {
                 identity = Some(Identity::from(&member.user));
             }
         }
@@ -1020,7 +1043,7 @@ impl Worker {
             }
             return;
         }
-        if profile.is_none() && photos.is_none() && identity.is_none() {
+        if profile.is_none() && photos.is_none() && !sample {
             return;
         }
         let at = self.clock.unix_seconds();
@@ -1033,8 +1056,15 @@ impl Worker {
         .profile(profile.as_ref(), photos.as_ref(), None)
         .await;
         values.identity = identity;
+        if (request.kind == LookupKind::Join || values.identity.is_some())
+            && let Some(profile) = &profile
+        {
+            values.status_rule = emoji::status_rule(&self.db, &self.settings, chat, user, profile, at).await;
+        }
         values.complete = profile.is_some() && photos.is_some();
-        let evaluate_join = values.complete
+        // An exact status plus identity is observable without a photograph.
+        // Other profile traits remain unknown until the whole lookup succeeds.
+        let evaluate_join = (values.complete || values.status_rule.is_some_and(|rule| rule > 0))
             && request.kind == LookupKind::Join
             && self.settings.join_rules != crate::config::JoinRulesMode::Off;
         let result = if self.settings.learner_credentials().is_some() {

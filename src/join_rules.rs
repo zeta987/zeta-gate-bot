@@ -116,8 +116,40 @@ pub(crate) struct JoinProfile<'a> {
     pub shared_avatar: Option<bool>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct JoinTraits(Cells);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum EmojiKey {
+    Name([u8; 16]),
+    Status(i64),
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub(crate) struct JoinTraits {
+    cells: Cells,
+    chat: i64,
+    name: Option<[u8; 16]>,
+    status: Option<i64>,
+    human: bool,
+    emoji_only: bool,
+}
+
+impl JoinTraits {
+    pub(crate) fn with_emoji(self, chat: i64, name: Option<[u8; 16]>, status: Option<i64>, human: bool) -> Self {
+        Self {
+            chat,
+            name,
+            status: status.filter(|&id| id >= 0),
+            human,
+            ..self
+        }
+    }
+
+    pub(crate) fn emoji_only(self) -> Self {
+        Self {
+            emoji_only: true,
+            ..self
+        }
+    }
+}
 
 pub(crate) fn derive_traits(
     identity: JoinIdentity<'_>,
@@ -163,33 +195,65 @@ pub(crate) fn derive_traits(
     for (member, value) in values {
         cells.set(member as usize, value);
     }
-    JoinTraits(cells)
+    JoinTraits {
+        cells,
+        ..Default::default()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct JoinRule {
     mask: u32,
     pub cutoff: i64,
+    pub(crate) emoji: Option<(i64, EmojiKey)>,
 }
 
 impl JoinRule {
-    fn new(mask: u32, cutoff: i64) -> Option<Self> {
+    fn new(mask: u32, cutoff: i64, emoji: Option<(i64, EmojiKey)>) -> Option<Self> {
+        if mask & AVATAR_TRAITS == AVATAR_TRAITS
+            || (mask & NAME_TRAITS).count_ones() > 1
+            || (mask & LATIN_SHAPES != 0 && mask & LATIN_SUPPORT == 0)
+        {
+            return None;
+        }
         let independent = mask & !implied_traits(mask);
-        let minimum = if independent & ANCHORS == 0 { 3 } else { 2 };
-        (mask.count_ones() <= 3
-            && independent.count_ones() >= minimum
-            && mask & AVATAR_TRAITS != AVATAR_TRAITS
-            && (mask & NAME_TRAITS).count_ones() <= 1
-            && (mask & LATIN_SHAPES == 0 || mask & LATIN_SUPPORT != 0))
-            .then_some(Self { mask, cutoff })
+        let valid = if let Some((chat, key)) = emoji {
+            let related = match key {
+                EmojiKey::Name(digest) if digest != [0; 16] => NAME_TRAITS,
+                EmojiKey::Status(id) if id > 0 => Trait::Premium.bit(),
+                _ => return None,
+            };
+            chat < 0 && mask & !related != 0 && mask.count_ones() <= 2 && mask == independent
+        } else {
+            let minimum = if independent & ANCHORS == 0 { 3 } else { 2 };
+            mask.count_ones() <= 3 && independent.count_ones() >= minimum
+        };
+        valid.then_some(Self { mask, cutoff, emoji })
     }
 
     pub(crate) fn parse(key: &str, cutoff: i64) -> Option<Self> {
-        let mask = key.split('+').try_fold(0, |mask, key| {
+        let (emoji, modifiers) = if let Some(rest) = key.strip_prefix("emoji_v1:") {
+            let (anchor, modifiers) = rest.split_once('+')?;
+            let (chat, value) = anchor.split_once(':')?;
+            let (kind, value) = value.split_once(':')?;
+            let emoji = match kind {
+                "name" => {
+                    let mut digest = [0; 16];
+                    hex::decode_to_slice(value, &mut digest).ok()?;
+                    EmojiKey::Name(digest)
+                }
+                "status" => EmojiKey::Status(value.parse().ok()?),
+                _ => return None,
+            };
+            (Some((chat.parse().ok()?, emoji)), modifiers)
+        } else {
+            (None, key)
+        };
+        let mask = modifiers.split('+').try_fold(0, |mask, key| {
             let bit = TRAITS.iter().find(|(_, id)| *id == key)?.0.bit();
             (mask & bit == 0).then_some(mask | bit)
         })?;
-        Self::new(mask, cutoff)
+        Self::new(mask, cutoff, emoji).filter(|rule| emoji.is_none() || rule.key() == key)
     }
 
     fn keys(self) -> impl Iterator<Item = &'static str> {
@@ -200,40 +264,71 @@ impl JoinRule {
     }
 
     pub(crate) fn key(self) -> String {
-        self.keys().collect::<Vec<_>>().join("+")
+        let modifiers = self.keys().collect::<Vec<_>>().join("+");
+        match self.emoji {
+            Some((chat, EmojiKey::Name(digest))) => format!("emoji_v1:{chat}:name:{}+{modifiers}", hex::encode(digest)),
+            Some((chat, EmojiKey::Status(id))) => format!("emoji_v1:{chat}:status:{id}+{modifiers}"),
+            None => modifiers,
+        }
     }
 
     pub(crate) fn label(self) -> String {
-        self.keys()
-            .map(|key| match key {
-                "promo_name" => "姓名含高風險廣告詞組",
-                "latin_words" => "姓名由多個英文單字組成",
-                "latin_caps" => "姓名為全大寫英文長單字",
-                _ => {
-                    PREDICATES
-                        .iter()
-                        .find(|predicate| predicate.id == key)
-                        .expect("feature predicate")
-                        .label
+        let anchor = self.emoji.map(|(_, key)| match key {
+            EmojiKey::Name(_) => "姓名含相同的表情符號組合",
+            EmojiKey::Status(_) => "使用相同的狀態表情符號",
+        });
+        anchor
+            .into_iter()
+            .chain(self.keys().map(|key| {
+                match key {
+                    "promo_name" => "姓名含高風險廣告詞組",
+                    "latin_words" => "姓名由多個英文單字組成",
+                    "latin_caps" => "姓名為全大寫英文長單字",
+                    _ => {
+                        PREDICATES
+                            .iter()
+                            .find(|predicate| predicate.id == key)
+                            .expect("feature predicate")
+                            .label
+                    }
                 }
-            })
+            }))
             .collect::<Vec<_>>()
             .join("＋")
     }
 
     pub(crate) fn needs_profile(self) -> bool {
-        self.mask & PROFILE_TRAITS != 0
+        self.mask & PROFILE_TRAITS != 0 || matches!(self.emoji, Some((_, EmojiKey::Status(_))))
     }
 
     pub(crate) fn identity_matches(&self, traits: &JoinTraits) -> bool {
-        traits.0.matches_mask(self.mask & !PROFILE_TRAITS) == Some(true)
+        let eligible = match self.emoji {
+            Some((chat, EmojiKey::Name(name))) => traits.chat == chat && traits.name == Some(name),
+            Some((chat, EmojiKey::Status(_))) => traits.chat == chat,
+            None => !traits.emoji_only,
+        };
+        eligible && traits.cells.matches_mask(self.mask & !PROFILE_TRAITS) == Some(true)
     }
 
     pub(crate) fn matches(&self, traits: &JoinTraits) -> Option<bool> {
-        traits.0.matches_mask(self.mask)
+        let modifiers = traits.cells.matches_mask(self.mask)?;
+        let Some((chat, emoji)) = self.emoji else {
+            return (!traits.emoji_only).then_some(modifiers);
+        };
+        if traits.chat != chat {
+            return None;
+        }
+        let exact = match emoji {
+            EmojiKey::Name(name) => traits.name? == name,
+            EmojiKey::Status(id) => traits.status? == id,
+        };
+        Some(exact && modifiers)
     }
 
     pub(crate) fn overlaps(self, other: Self) -> bool {
+        if self.emoji != other.emoji {
+            return false;
+        }
         let left = self.mask | implied_traits(self.mask);
         let right = other.mask | implied_traits(other.mask);
         let intersection = left & right;
@@ -354,10 +449,33 @@ fn measure<'a>(rule: JoinRule, episodes: impl IntoIterator<Item = &'a Episode>) 
     let mut mature_passers = HashSet::new();
     let mut trusted = HashSet::new();
     let mut matching_controls = HashSet::new();
+    let mut first_removals = HashMap::new();
+    let mut baseline = HashMap::new();
     for (episode, hit) in episodes
         .into_iter()
         .filter_map(|episode| rule.matches(&episode.traits).map(|hit| (episode, hit)))
     {
+        if let Some((chat, _)) = rule.emoji {
+            if episode.chat != chat {
+                continue;
+            }
+            match episode.cohort {
+                Cohort::Positive if episode.traits.human => {
+                    // Repeat joins must not manufacture another day of support.
+                    // On a tie prefer the miss, independent of input order.
+                    let record = (episode.at, hit);
+                    let first = first_removals.entry(episode.user).or_insert(record);
+                    *first = (*first).min(record);
+                    continue;
+                }
+                Cohort::Baseline => {
+                    *baseline.entry(episode.user).or_insert(false) |= hit;
+                    continue;
+                }
+                Cohort::Trusted | Cohort::Passer => {}
+                _ => continue,
+            }
+        }
         if let Some((group, at)) = EvidenceGroup::for_episode(episode) {
             let counts = &mut observations.evidence[group as usize];
             counts.known += 1;
@@ -382,6 +500,19 @@ fn measure<'a>(rule: JoinRule, episodes: impl IntoIterator<Item = &'a Episode>) 
             }
         }
     }
+    if rule.emoji.is_some() {
+        let counts = &mut observations.evidence[EvidenceGroup::Moderator as usize];
+        counts.known = first_removals.len();
+        for (user, (at, hit)) in first_removals {
+            if hit {
+                counts.accounts.insert(user);
+                counts.days.insert(at.div_euclid(DAY));
+            }
+        }
+        counts.hits = counts.accounts.len();
+        observations.baseline_known = baseline.len();
+        observations.baseline_hits = baseline.values().filter(|&&hit| hit).count();
+    }
     observations.controls = controls.len();
     observations.mature_passers = mature_passers.len();
     observations.trusted_known = trusted.len();
@@ -391,7 +522,7 @@ fn measure<'a>(rule: JoinRule, episodes: impl IntoIterator<Item = &'a Episode>) 
 
 impl Observations {
     fn qualify(self, rule: JoinRule, diagnostics: &mut Diagnostics) -> Option<Proposal> {
-        let (accounts, days, lift) = if rule.mask & ANCHORS == 0 {
+        let (accounts, days, lift) = if rule.emoji.is_none() && rule.mask & ANCHORS == 0 {
             (MODIFIER_ACCOUNTS, MODIFIER_DAYS, MODIFIER_LIFT)
         } else {
             (MIN_ACCOUNTS, 2, MIN_LIFT)
@@ -445,10 +576,95 @@ pub(crate) fn activation_support(rule: JoinRule, episodes: &[Episode]) -> (usize
     )
 }
 
+pub(crate) fn emoji_supported(rule: JoinRule, episodes: &[Episode]) -> bool {
+    rule.emoji.is_none()
+        || measure(rule, episodes)
+            .qualify(rule, &mut Diagnostics::default())
+            .is_some()
+}
+
+/// Per-anchor coverage before a modifier is chosen. Never use these figures
+/// to qualify a rule: the full conjunction has its own known denominators.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct EmojiProgress {
+    pub accounts: usize,
+    pub days: usize,
+    pub baseline: usize,
+    pub trusted: usize,
+    pub mature: usize,
+}
+
+pub(crate) fn emoji_progress(episodes: &[Episode], chat: i64) -> [Option<EmojiProgress>; 2] {
+    [true, false].map(|name| {
+        let mut first = HashMap::new();
+        let mut baseline = HashSet::new();
+        let mut trusted = HashSet::new();
+        let mut mature = HashSet::new();
+        for row in episodes
+            .iter()
+            .filter(|row| row.chat == chat && row.traits.chat == chat)
+        {
+            let key = if name {
+                row.traits.name.map(EmojiKey::Name)
+            } else {
+                row.traits.status.map(EmojiKey::Status)
+            };
+            let Some(key) = key else { continue };
+            match row.cohort {
+                Cohort::Positive if row.traits.human => {
+                    // Same earliest-known policy as measure(). If the earliest
+                    // snapshots disagree, no individual key has a reliable hit.
+                    let (at, value) = first.entry(row.user).or_insert((row.at, Some(key)));
+                    if row.at < *at {
+                        (*at, *value) = (row.at, Some(key));
+                    } else if row.at == *at && *value != Some(key) {
+                        *value = None;
+                    }
+                }
+                Cohort::Baseline => {
+                    baseline.insert(row.user);
+                }
+                Cohort::Trusted => {
+                    trusted.insert(row.user);
+                }
+                Cohort::Passer if !row.veto_only_passer => {
+                    mature.insert(row.user);
+                }
+                _ => {}
+            }
+        }
+        if first.is_empty() && baseline.is_empty() && trusted.is_empty() && mature.is_empty() {
+            return None;
+        }
+        let mut patterns = HashMap::<_, (usize, HashSet<i64>)>::new();
+        for (at, key) in first.into_values() {
+            let Some(key) = key else { continue };
+            if key == EmojiKey::Name([0; 16]) || key == EmojiKey::Status(0) {
+                continue;
+            }
+            let (accounts, days) = patterns.entry(key).or_default();
+            *accounts += 1;
+            days.insert(at.div_euclid(DAY));
+        }
+        let (accounts, days) = patterns
+            .into_values()
+            .map(|(n, days)| (n, days.len()))
+            .max()
+            .unwrap_or_default();
+        Some(EmojiProgress {
+            accounts,
+            days,
+            baseline: baseline.len(),
+            trusted: trusted.len(),
+            mature: mature.len(),
+        })
+    })
+}
+
 fn distinct_gate_episodes(episodes: &[Episode]) -> Vec<&Episode> {
     let mut latest = HashMap::new();
     let mut distinct = Vec::with_capacity(episodes.len());
-    for episode in episodes {
+    for episode in episodes.iter().filter(|episode| !episode.traits.emoji_only) {
         match EvidenceGroup::for_episode(episode) {
             None | Some((EvidenceGroup::Moderator, _)) => distinct.push(episode),
             Some((group, at)) => {
@@ -464,39 +680,91 @@ fn distinct_gate_episodes(episodes: &[Episode]) -> Vec<&Episode> {
     distinct
 }
 
+fn emoji_candidates(episodes: &[Episode], cutoff: i64) -> Vec<JoinRule> {
+    let mut anchors = HashMap::<_, Vec<&Episode>>::new();
+    for row in episodes {
+        let traits = row.traits;
+        if row.cohort != Cohort::Positive || !traits.human || traits.chat != row.chat || row.chat >= 0 {
+            continue;
+        }
+        if let Some(name) = traits.name.filter(|name| *name != [0; 16]) {
+            anchors.entry((row.chat, EmojiKey::Name(name))).or_default().push(row);
+        }
+        if let Some(status) = traits.status.filter(|&id| id > 0) {
+            anchors
+                .entry((row.chat, EmojiKey::Status(status)))
+                .or_default()
+                .push(row);
+        }
+    }
+
+    let mut rules = Vec::new();
+    for ((chat, key), rows) in anchors {
+        if rows.len() < MIN_ACCOUNTS || rows.iter().map(|r| r.user).collect::<HashSet<_>>().len() < MIN_ACCOUNTS {
+            continue;
+        }
+        for (idx, (first, _)) in TRAITS.iter().enumerate() {
+            let pairs = TRAITS[idx + 1..].iter().map(|(second, _)| first.bit() | second.bit());
+            for mask in std::iter::once(first.bit()).chain(pairs) {
+                if let Some(rule) = JoinRule::new(mask, cutoff, Some((chat, key)))
+                    && rows
+                        .iter()
+                        .filter(|row| row.traits.cells.matches_mask(mask) == Some(true))
+                        .take(MIN_ACCOUNTS)
+                        .count()
+                        == MIN_ACCOUNTS
+                {
+                    rules.push(rule);
+                }
+            }
+        }
+    }
+    rules
+}
+
 pub(crate) fn mine(
     episodes: &[Episode],
     cutoff: i64,
     existing: &HashSet<String>,
     stored: &[JoinRule],
 ) -> (Vec<Proposal>, Diagnostics) {
-    let episodes = distinct_gate_episodes(episodes);
+    let ordinary = distinct_gate_episodes(episodes);
     let mut diagnostics = Diagnostics::default();
     let mut candidates = Vec::new();
+    let mut consider = |rule: JoinRule, rows: &[&Episode]| {
+        diagnostics.candidates += 1;
+        if let Some(proposal) = measure(rule, rows.iter().copied()).qualify(rule, &mut diagnostics) {
+            let key = rule.key();
+            if !existing.contains(&key) && !stored.iter().any(|other| rule.overlaps(*other)) {
+                candidates.push((key, proposal));
+            }
+        }
+    };
     for (i, (first, _)) in TRAITS.iter().enumerate() {
         for (j, (second, _)) in TRAITS.iter().enumerate().skip(i + 1) {
             let pair = first.bit() | second.bit();
             for mask in std::iter::once(pair).chain(TRAITS[j + 1..].iter().map(|(third, _)| pair | third.bit())) {
                 // The simpler equivalent rule already represents candidates with an implied trait.
                 if mask & implied_traits(mask) == 0
-                    && let Some(rule) = JoinRule::new(mask, cutoff)
+                    && let Some(rule) = JoinRule::new(mask, cutoff, None)
                 {
-                    diagnostics.candidates += 1;
-                    if let Some(proposal) = measure(rule, episodes.iter().copied()).qualify(rule, &mut diagnostics) {
-                        let key = rule.key();
-                        if !existing.contains(&key) && !stored.iter().any(|other| rule.overlaps(*other)) {
-                            candidates.push((key, proposal));
-                        }
-                    }
+                    consider(rule, &ordinary);
                 }
             }
         }
     }
+    let mut by_chat = HashMap::<_, Vec<_>>::new();
+    for rule in emoji_candidates(episodes, cutoff) {
+        let (chat, _) = rule.emoji.expect("emoji candidate");
+        let rows = by_chat
+            .entry(chat)
+            .or_insert_with(|| episodes.iter().filter(|row| row.chat == chat).collect());
+        consider(rule, rows);
+    }
     candidates.sort_by(|(left_key, left), (right_key, right)| {
-        left.rule
-            .mask
-            .count_ones()
-            .cmp(&right.rule.mask.count_ones())
+        let size = |rule: JoinRule| rule.mask.count_ones() + u32::from(rule.emoji.is_some());
+        size(left.rule)
+            .cmp(&size(right.rule))
             .then_with(|| left.group.cmp(&right.group))
             .then_with(|| right.counts.lift.total_cmp(&left.counts.lift))
             .then_with(|| right.counts.accounts.cmp(&left.counts.accounts))

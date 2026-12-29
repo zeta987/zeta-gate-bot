@@ -1,4 +1,4 @@
-use super::{CONTROL_WINDOW, Db, DbError, EpisodeSnapshot, MINING_INTERVAL, decode_rule, episode_snapshots};
+use super::{CONTROL_WINDOW, Db, DbError, EpisodeSnapshot, MINING_INTERVAL, decode_rule, emoji, episode_snapshots};
 use crate::bot::texts;
 use crate::config::{JoinRulesMode, Settings};
 use crate::join_rules::{Episode, JoinRule, activation_support};
@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 const SHADOW_AGE: i64 = 3 * DAY;
 const SHADOW_ACCOUNTS: i64 = 10;
-const REMOVED_ACCOUNTS: i64 = 5;
-const MIN_MATURE_PASSERS: i64 = 30;
+pub(super) const REMOVED_ACCOUNTS: i64 = 5;
+pub(super) const MIN_MATURE_PASSERS: i64 = 30;
 const IDLE_AGE: i64 = 14 * DAY;
 
 #[derive(Clone, Debug)]
@@ -23,6 +23,7 @@ pub(crate) struct ActivationEvidence {
     pub mature_passers: i64,
     // Includes trusted members and passers who can veto without qualifying for the floor.
     pub matching_controls: i64,
+    emoji_supported: bool,
 }
 
 impl ActivationEvidence {
@@ -33,6 +34,7 @@ impl ActivationEvidence {
             (self.removed < REMOVED_ACCOUNTS, "moderator_removals"),
             (self.mature_passers < MIN_MATURE_PASSERS, "mature_passers"),
             (self.matching_controls != 0, "control_match"),
+            (!self.emoji_supported, "emoji_support"),
         ]
         .into_iter()
         .filter_map(|(blocked, reason)| blocked.then_some(reason))
@@ -207,6 +209,7 @@ fn shadow_candidates(conn: &Connection, only: Option<i64>) -> rusqlite::Result<V
 
 fn assess(
     conn: &Connection,
+    settings: &Settings,
     episodes: &[Episode],
     (id, rule, shadow_since): (i64, JoinRule, i64),
     now: i64,
@@ -221,13 +224,23 @@ fn assess(
         removed: removed as i64,
         mature_passers: mature_passers as i64,
         matching_controls: matching_controls as i64,
+        emoji_supported: emoji::supported(conn, settings, rule, episodes, None, now)?,
     };
     conn.execute(
-        "INSERT INTO join_rule_activation_checks(rule_id,shadow_age,hits,removed,controls,mature_passers,matching_controls)
-         VALUES(?1,?2,?3,?4,0,?5,?6) ON CONFLICT(rule_id) DO UPDATE SET shadow_age=excluded.shadow_age,
+        "INSERT INTO join_rule_activation_checks(rule_id,shadow_age,hits,removed,controls,mature_passers,
+             matching_controls,emoji_supported)
+         VALUES(?1,?2,?3,?4,0,?5,?6,?7) ON CONFLICT(rule_id) DO UPDATE SET shadow_age=excluded.shadow_age,
              hits=excluded.hits,removed=excluded.removed,controls=0,mature_passers=excluded.mature_passers,
-             matching_controls=excluded.matching_controls",
-        params![id, evidence.shadow_age, hits, evidence.removed, evidence.mature_passers, evidence.matching_controls],
+             matching_controls=excluded.matching_controls,emoji_supported=excluded.emoji_supported",
+        params![
+            id,
+            evidence.shadow_age,
+            hits,
+            evidence.removed,
+            evidence.mature_passers,
+            evidence.matching_controls,
+            rule.emoji.map(|_| evidence.emoji_supported)
+        ],
     )?;
     Ok(evidence)
 }
@@ -236,6 +249,7 @@ fn shadow_hits(conn: &Connection, id: i64, shadow_since: i64, end: i64) -> rusql
     conn.prepare_cached(
         "SELECT count(DISTINCT h.user_id) FROM join_rule_hits h JOIN join_rules r ON r.id=h.rule_id
          WHERE h.rule_id=?1 AND h.action='shadow' AND h.first_at BETWEEN ?2 AND ?3
+             AND (r.traits NOT GLOB 'emoji_v1:*' OR r.traits GLOB 'emoji_v1:' || h.chat_id || ':*')
              AND (NOT r.owner_reobserved OR h.first_at>?2)",
     )?
     .query_row(params![id, shadow_since, end], |row| row.get(0))
@@ -322,8 +336,9 @@ impl Db {
                 for candidate in candidates {
                     let episodes = by_cutoff.entry(candidate.1.cutoff)
                         .or_insert_with(|| derive_episodes(&snapshots, candidate.1.cutoff));
-                    let evidence = assess(&tx, episodes, candidate, now)?;
-                    if evidence.blocking_reasons().all(|reason| reason == "shadow_time") {
+                    let evidence = assess(&tx, &settings, episodes, candidate, now)?;
+                    if evidence.blocking_reasons().all(|reason| reason == "shadow_time" && evidence.rule.emoji.is_none())
+                        && emoji::confirmed_holdouts(&tx, &snapshots, &evidence)? {
                         tx.execute(
                             "UPDATE join_rules SET state='active',state_changed_at=?2,suspension_reason=NULL,
                                  holdout_active_since=(SELECT min(active_since) FROM join_rule_holdout_reviews WHERE rule_id=?1)
@@ -389,14 +404,29 @@ impl Db {
                 Vec::new()
             };
             let mut activated = Vec::new();
-            if !candidates.is_empty() {
+            let active_emoji = emoji::active(&tx)?;
+            if !candidates.is_empty() || !active_emoji.is_empty() {
                 let snapshots = episode_snapshots(&tx, &settings, now.saturating_sub(CONTROL_WINDOW), now, true)?;
                 let mut by_cutoff = HashMap::new();
+                for (id, rule) in active_emoji {
+                    let episodes = by_cutoff
+                        .entry(rule.cutoff)
+                        .or_insert_with(|| derive_episodes(&snapshots, rule.cutoff));
+                    if !emoji::still_eligible(&tx, &settings, rule, episodes, None, now)? {
+                        tx.execute(
+                            "UPDATE join_rules SET state='shadow',shadow_since=?2,state_changed_at=?2,
+                             shadow_hourly_rate=NULL,suspension_reason=NULL,holdout_active_since=NULL
+                             WHERE id=?1 AND state='active'",
+                            params![id, now],
+                        )?;
+                        tx.execute("DELETE FROM join_rule_activation_checks WHERE rule_id=?1", [id])?;
+                    }
+                }
                 for candidate in candidates {
                     let episodes = by_cutoff
                         .entry(candidate.1.cutoff)
                         .or_insert_with(|| derive_episodes(&snapshots, candidate.1.cutoff));
-                    let evidence = assess(&tx, episodes, candidate, now)?;
+                    let evidence = assess(&tx, &settings, episodes, candidate, now)?;
                     if settings.join_rules == JoinRulesMode::Auto && evidence.blocking_reasons().next().is_none() {
                         activate(&tx, &evidence, now)?;
                         activated.push(evidence);
@@ -423,6 +453,9 @@ impl Db {
             let Some(candidate) = shadow_candidates(&tx, Some(id))?.pop() else {
                 return Ok(ActivationResult::NotShadow);
             };
+            if candidate.1.emoji.is_some() {
+                return Ok(ActivationResult::Reobserve);
+            }
             let (owner_reobserved, recycled): (bool, bool) = tx.query_row(
                 "SELECT owner_reobserved,shadow_since>created_at FROM join_rules WHERE id=?1",
                 [id],
@@ -433,7 +466,7 @@ impl Db {
             }
             let snapshots = episode_snapshots(&tx, &settings, now.saturating_sub(CONTROL_WINDOW), now, true)?;
             let episodes = derive_episodes(&snapshots, candidate.1.cutoff);
-            let evidence = assess(&tx, &episodes, candidate, now)?;
+            let evidence = assess(&tx, &settings, &episodes, candidate, now)?;
             let result = if evidence.matching_controls != 0 {
                 ActivationResult::ControlMatched
             } else if recycled && evidence.blocking_reasons().next().is_some() {
@@ -451,7 +484,8 @@ impl Db {
     pub(crate) async fn join_rule_activation_status(&self) -> Result<Vec<ActivationEvidence>, DbError> {
         self.call(|conn| {
             let mut stmt = conn.prepare_cached(
-                "SELECT r.id,r.traits,r.cutoff,r.state,c.shadow_age,c.hits,c.removed,c.mature_passers,c.matching_controls
+                "SELECT r.id,r.traits,r.cutoff,r.state,c.shadow_age,c.hits,c.removed,c.mature_passers,c.matching_controls,
+                        c.emoji_supported
                  FROM join_rules r JOIN join_rule_activation_checks c ON c.rule_id=r.id
                  WHERE r.state='shadow' AND c.mature_passers IS NOT NULL ORDER BY r.id",
             )?;
@@ -467,6 +501,7 @@ impl Db {
                         removed: row.get(6)?,
                         mature_passers: row.get(7)?,
                         matching_controls: row.get(8)?,
+                        emoji_supported: rule.rule.emoji.is_none() || row.get::<_, Option<bool>>(9)?.unwrap_or(false),
                     });
                 }
             }

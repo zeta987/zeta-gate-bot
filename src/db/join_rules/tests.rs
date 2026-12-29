@@ -39,6 +39,7 @@ fn settings() -> Arc<Settings> {
 
 fn identity(premium: bool) -> Identity {
     Identity {
+        name_emoji: None,
         premium,
         script: "latin_only",
         name_kind: "other",

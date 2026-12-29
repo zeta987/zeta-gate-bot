@@ -390,6 +390,7 @@ mod tests {
     fn name_style_and_unconfirmed_destinations_are_supporting_signals() {
         let mut signals = SweepSignals::default();
         signals.apply_identity(&Identity {
+            name_emoji: None,
             script: "styled_latin",
             name_kind: "other",
             styled: true,

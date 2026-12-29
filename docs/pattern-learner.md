@@ -227,7 +227,8 @@ rule early.
 
 `/learned` lists join rules after feature rules and shows state and distinct shadow-hit accounts. `/digest` reports
 mining counts and the conditions holding each displayed shadow rule back. An administrator of the configured admin chat
-can approve a new shadow rule early if no current control matches, or disable a rule, from either command. With
+can disable a rule from either command. Early approval requires zero current control matches and is unavailable
+for exact emoji rules. With
 `JOIN_RULES=shadow`, all hits are observational and activation is refused. Local join-rule mining and activation
 run independently of the phrase learner's pause switch, proposal interval, LLM credentials and LLM call budget.
 
@@ -253,7 +254,8 @@ and pass. The verification sweep checks these reviews without waiting for new jo
 human moderator removal of the same account in the same group, after the pass and before its 24-hour deadline.
 A kick made by banning and unbanning within five seconds by the same moderator can confirm the review.
 A rule resumes when every open review is confirmed, activation support still holds, and no control matches. The
-rule keeps its earlier shadow evidence and skips the 72-hour waiting period for this check. Any unconfirmed review
+rule keeps its earlier shadow evidence. Ordinary rules can skip the 72-hour wait for this check. Exact emoji
+rules still need the full shadow thresholds and a matching human removal for each holdout. Any unconfirmed review
 that reaches its deadline suspends the rule. The rule is also suspended at the last deadline if it still cannot
 resume. The bot announces the suspension. A later human release, disable or other suspension clears the reviews.
 An administrator can use Re-observe to discard the reviews and start a fresh shadow period.
@@ -277,7 +279,7 @@ The hourly lifecycle pass returns an active rule to shadow after 14 days without
 For a rule with no hits since activation, the 14 days start at activation. The bot notifies the admin chat and
 starts a fresh shadow period. Admins can also return a suspended rule to shadow from `/learned` to observe it again.
 Reactivation requires another 72 hours, fresh shadow hits and the usual activation checks. Early approval remains
-available for new proposals. The bot also ages existing rules while the learner is off.
+available for new proposals except exact emoji rules. The bot also ages existing rules while the learner is off.
 
 A human decision that an account hit by a shadow or active rule is legitimate suspends the rule across all groups.
 Admin approval from the gate prompt or a native release by a human moderator, a legitimate or undo decision,
@@ -290,6 +292,41 @@ ban rights to suspend matching rules. A same-moderator kick grants no exemption 
 observation. An account released from a rule ban gets
 a 24-hour exemption from all join rules in that group. A verification pass contributes to the passer controls. See
 [Moderation](moderation.md#learned-join-rules) for the ban notice, bulk unban, rejoin exemption and appeal controls.
+
+### Exact emoji rules
+
+The learner can pair an exact emoji sequence in a display name or an exact Telegram status with one
+or two other traits. It needs no URL or predefined emoji list. At least one trait must be independent.
+A name pattern alone cannot corroborate name emoji, nor can Premium alone corroborate a status.
+Name matching preserves emoji order and repetitions. A status must match an existing active rule for
+that custom emoji ID. A different design from the same set does not qualify. If the photo lookup fails,
+the bot can still match an exact status with identity traits. Other profile traits remain unknown.
+
+With join-rule learning enabled, the first page of `/learned` shows progress for groups in the shared
+review pool as space permits. The bot checks the requester's admin rights in each source group
+and omits groups it cannot confirm. Everyone who can read the shared review chat can see the reply.
+It reports name sequences and statuses separately, before combining
+them with other traits. Meeting these counts alone cannot activate a rule.
+
+- **Removals** gives the account and UTC date counts for the single pattern shared by the most
+  distinct accounts removed by human moderators in that group. Ties favor more dates.
+- **Baseline, trusted and passed** count distinct accounts with known observations, including known
+  absence. Removals and baseline use `LEARNER_LOOKBACK_DAYS` (14 by default). Trusted accounts and
+  eligible passers who passed at least 24 hours ago use the last 30 days.
+
+Unlike pooled rules, these rules count distinct accounts in the source group only. A human moderator's
+explicit rejection with confirmed removal or a verified kick can count. Withdrawn decisions, automatic
+bans, failed challenges, timeouts and raid joins cannot supply support. A removal in another group does
+not erase a local counterexample. [Backfill](moderation.md#host-maintenance-and-manual-nominations)
+can recover missing observations without creating removal evidence.
+
+- A proposal needs five matching removals across at least two UTC dates, smoothed lift of at least 3,
+  20 known baseline accounts with a hit rate below 2%, five known trusted accounts and no control matches.
+- Activation requires the full 72 hours, ten distinct shadow hits and the 30-day checks above, including
+  30 eligible passers. Admins cannot bypass these thresholds. An active rule that loses support returns
+  to shadow at the hourly check.
+- Only eligible gated direct joins in the source group can trigger enforcement. The usual exemptions,
+  10% holdout and [pre-ban checks](moderation.md#learned-join-rules) apply.
 
 ## Avatar style
 

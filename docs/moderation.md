@@ -314,6 +314,7 @@ The lookup sees the current status. It cannot reconstruct an earlier one. The bo
 With `ACCOUNT_SCAN` on in `confirmed` or `enforce`, an exact match on a non-exempt gated direct join can open
 a review even with an empty bio. A missing, expired or unreadable status gives no signal. The bot does not
 monitor later status changes. An emoji alone cannot trigger an automatic ban. Independent bio rules still apply.
+An exact status can also form part of a [group-specific join rule](pattern-learner.md#exact-emoji-rules).
 When the owner teaches an emoji, the bot also asks Telegram for its set. If available, a snapshot of other
 designs in that set lets the bot add a note to an existing bio review. This note cannot trigger a review or ban.
 
@@ -420,8 +421,18 @@ See [privacy and retention](privacy.md) for limits on available history.
 ### Host maintenance and manual nominations
 
 `zeta-gate maintain` reads one JSON request of at most 1 MiB from standard input on the host. It starts
-no poller. These operations have no chat command or HTTP endpoint. All except `join_names` and
-`avatar_backfill` require one configured review pool.
+no poller. These operations have no chat command or HTTP endpoint. All except `join_names`,
+`emoji_observations` and `avatar_backfill` require one configured review pool.
+
+**Backfill join emoji observations.** Send `{"operation":"emoji_observations"}` for a read-only preview.
+It checks retained direct joins from the last 30 days against their original verification sessions.
+The saved name can establish the emoji sequence or its absence. A status requires an exact rule still
+active for the group and a matching review card decided by a human admin within the session deadline.
+A missing card leaves the status unknown. The bot never substitutes today's profile.
+
+To fill missing fields, repeat the operation with `"apply":true` and the preview's exact `cutoff`,
+`expected` and `fingerprint`. If the batch changes, preview again. This operation records observations
+only. It creates no decisions, rule hits or bans.
 
 **Backfill avatar styles.** With the [local model](configuration.md#local-avatar-style) installed,
 send `{"operation":"avatar_backfill"}` to count up to 1,024 eligible records without contacting Telegram.
@@ -503,6 +514,11 @@ group, hits are observational. The 10% holdout is assigned by group and account 
 joiners continue through the ordinary gate. Every matching active rule records the holdout against that session.
 Would-be matches in Shadow and Off groups continue through the ordinary gate.
 
+[Exact emoji rules](pattern-learner.md#exact-emoji-rules) use only their source group's evidence and
+cannot be approved early. Before a ban the bot excludes the joiner from the evidence and checks that
+the rule still qualifies. It verifies its ban rights, the member's mute and identity, and any required
+exact status with Telegram. If a check fails or times out, the bot skips that rule ban.
+
 A holdout that passes verification without human approval moves the matching rules back to shadow and alerts the
 admin chat. A rule can resume within the review window when a human moderator has removed each holdout in the same
 group within 24 hours of passing and the rule still passes its activation checks for support and zero control hits.
@@ -515,7 +531,8 @@ no session risk flags, and known values for all rule traits. Any matching contro
 early approval. The floor excludes trusted-member observations, passes less than 24 hours old, and passes with risk
 flags. Controls come from groups with learning enabled and moderation set to a mode other than Off. An account
 removed by a human moderator or used as positive join-rule evidence in any group during the last 30 days is excluded
-from controls across all groups.
+from controls across all groups for ordinary rules. A removal elsewhere cannot hide a local control
+match for an exact emoji rule.
 
 The bot mutes an ordinary joiner before applying join rules. During a raid it first mutes the joiner only when a
 rule needs a bounded profile lookup, which may take up to 1.5 seconds. The permanent rule ban takes precedence

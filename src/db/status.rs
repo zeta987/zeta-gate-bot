@@ -334,6 +334,46 @@ pub(crate) async fn active_rule(
         .map(|(id, _)| id))
 }
 
+/// Revalidate the exact rule captured with a profile. Never create a key from a historical read.
+pub(crate) fn rule_active_by_id(
+    conn: &Connection,
+    settings: &Settings,
+    chat: i64,
+    rule: i64,
+    exclude_user: Option<i64>,
+    now: i64,
+) -> rusqlite::Result<bool> {
+    let Some(scope) = scanning(settings, chat) else {
+        return Ok(false);
+    };
+    if rule <= 0 || exclude_user.is_some_and(|user| user <= 0) {
+        return Ok(false);
+    }
+    let Some(key) = super::learner_features::chat_key(conn, scope.admin)? else {
+        return Ok(false);
+    };
+    let pool = scope.key();
+    let account = exclude_user.map(|user| account_hash(&key, &pool, user));
+    let verified = conn
+        .prepare_cached(
+            "SELECT r.emoji,r.display_emoji_id FROM status_rules r
+         WHERE r.scope=?1 AND r.id=?2 AND (r.explicit=1 OR (SELECT count(*) FROM status_evidence
+             WHERE scope=?1 AND rule_id=r.id AND at>?3 AND at<=?4 AND account IS NOT ?5)>=?6)",
+        )?
+        .query_row(
+            params![pool, rule, now.saturating_sub(WINDOW), now, account, MIN_OTHERS],
+            |row| {
+                let digest = row.get_ref(0)?.as_str().ok();
+                let display = row.get_ref(1)?.as_str().ok();
+                Ok(display
+                    .zip(digest)
+                    .is_some_and(|(id, digest)| valid_id(id) && emoji_hash(&key, &pool, id) == digest))
+            },
+        )
+        .optional()?;
+    Ok(verified.unwrap_or(false))
+}
+
 /// The owner must have taught this exact status, even if it was also learned.
 pub(crate) async fn explicit_rule(
     db: &Db,
@@ -501,7 +541,22 @@ mod tests {
         assert_eq!(legacy.len(), 2);
         assert!(legacy.iter().all(|rule| rule.emoji_id.is_none()));
         assert_eq!(active_rule(&db, &settings, A, 42, ID, 100).await.unwrap(), Some(17));
+        db.call(|conn| {
+            assert!(!rule_active_by_id(conn, &self::settings(), A, 17, Some(42), 100)?);
+            Ok(())
+        })
+        .await
+        .unwrap();
         assert_eq!(teach(&db, &scope, 1, ID, &["321".into()], 101).await.unwrap(), 17);
+        db.call(|conn| {
+            let tx = conn.transaction()?;
+            assert!(rule_active_by_id(&tx, &self::settings(), A, 17, Some(42), 101)?);
+            tx.execute("UPDATE status_rules SET display_emoji_id='321' WHERE id=17", [])?;
+            assert!(!rule_active_by_id(&tx, &self::settings(), A, 17, Some(42), 101)?);
+            tx.rollback()
+        })
+        .await
+        .unwrap();
         let taught = list(&db, &scope, 101).await.unwrap();
         assert_eq!(taught[1].emoji_id.as_deref(), Some(ID));
         assert_eq!(taught[0].emoji_id, None);
@@ -643,6 +698,17 @@ mod tests {
         assert!(!enabled(&db, &s, A, 101).await.unwrap());
         assert!(enabled(&db, &s, B, 102).await.unwrap());
         let id = active_rule(&db, &s, A, 4, ID, 102).await.unwrap().unwrap();
+        db.call(move |conn| {
+            let s = settings();
+            assert!(rule_active_by_id(conn, &s, A, id, None, 102)?);
+            assert!(rule_active_by_id(conn, &s, B, id, Some(4), 102)?);
+            assert!(!rule_active_by_id(conn, &s, B, id, Some(3), 102)?);
+            assert!(!rule_active_by_id(conn, &s, OUTSIDE, id, None, 102)?);
+            assert!(!rule_active_by_id(conn, &s, A, id, None, WINDOW + 100)?);
+            Ok(())
+        })
+        .await
+        .unwrap();
         assert_eq!(
             list(&db, &scope, 102).await.unwrap(),
             vec![StatusRule {

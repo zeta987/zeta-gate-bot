@@ -1,0 +1,472 @@
+use rusqlite::{Connection, params};
+
+use super::join_rule_actions::{SECOND_SOURCE, native_change};
+use super::*;
+
+const DAY: i64 = 86_400;
+const ACCOUNT: i64 = 8_000_000_001;
+const HOLDOUT: i64 = 8_000_000_004; // Stable assignment with the fixture's admin-chat key.
+const NAME: &str = "Example 🧭🌙";
+// join-name-emoji-v1, sequence 🧭🌙, with the synthetic source-chat key [0x23; 32].
+const DIGEST: &str = "81b8e33e1d38acdb60141f5d06e33297";
+
+fn seed_active_rule(conn: &Connection, status: Option<i64>) -> i64 {
+    let tx = conn.unchecked_transaction().unwrap();
+    let anchor = status.map_or_else(|| format!("name:{DIGEST}"), |id| format!("status:{id}"));
+    tx.execute(
+        "INSERT INTO join_rules(traits,cutoff,evidence_group,state,created_at,shadow_since,state_changed_at,proposal)
+         VALUES(?1,?2,'moderator_removal','active',?3,?3,?4,'{}')",
+        params![
+            format!("emoji_v1:{CHAT}:{anchor}+no_username"),
+            ACCOUNT,
+            NOW - 4 * DAY,
+            NOW - 3600
+        ],
+    )
+    .unwrap();
+    let rule = tx.last_insert_rowid();
+    for id in 100..110 {
+        tx.execute(
+            "INSERT INTO join_rule_hits(rule_id,chat_id,user_id,action,first_at,last_at)
+             VALUES(?1,?2,?3,'shadow',?4,?4)",
+            params![rule, CHAT, id, NOW - DAY],
+        )
+        .unwrap();
+    }
+    for id in 200..205 {
+        let at = NOW - (5 + id % 2) * DAY;
+        tx.execute(
+            "INSERT INTO learner_member_features(chat_id,user_id,episode,joined_at,is_admin,join_has_username,
+                join_name_emoji_hmac,join_status_rule,direct_gate_at,join_profile_fetched_at,
+                actioned_at,outcome,outcome_at,updated_at,expires_at)
+             VALUES(?1,?2,1,?3-60,0,0,?4,?5,?3-60,?3-59,?3,'admin_kick',?3,?3,?6)",
+            params![
+                CHAT,
+                id,
+                at,
+                if status.is_some() { "" } else { DIGEST },
+                status.unwrap_or(0),
+                NOW + DAY
+            ],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO learner_feature_removals(chat_id,user_id,episode,at) VALUES(?1,?2,1,?3)",
+            params![CHAT, id, at],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO bans(chat_id,user_id,banned_at,by_id) VALUES(?1,?2,?3,?4)",
+            params![CHAT, id, at, ADMIN],
+        )
+        .unwrap();
+    }
+    // Separate cohorts of 20 ordinary posters, 5 trusted members and 30 mature passers.
+    for id in 300..355 {
+        let joined = NOW - 7 * DAY;
+        tx.execute(
+            "INSERT INTO learner_member_features(chat_id,user_id,episode,joined_at,is_admin,join_has_username,
+                join_name_emoji_hmac,join_status_rule,direct_gate_at,join_profile_fetched_at,verified,
+                first_post_at,profile_sampled_at,updated_at,expires_at)
+             VALUES(?1,?2,1,?3,0,0,'',0,?3,?3+1,1,?4,?5,?3+60,?6)",
+            params![
+                CHAT,
+                id,
+                joined,
+                (id < 320).then_some(joined + 60),
+                (320..325).contains(&id).then_some(joined + 60),
+                NOW + DAY
+            ],
+        )
+        .unwrap();
+        if id >= 325 {
+            tx.execute(
+                "INSERT INTO learner_passer_history(chat_id,user_id,created_at,decided_at,has_session_risk)
+                 VALUES(?1,?2,?3,?3+30,0)",
+                params![CHAT, id, joined],
+            )
+            .unwrap();
+        }
+    }
+    tx.commit().unwrap();
+    rule
+}
+
+async fn name_fixture() -> (tempfile::TempDir, Fixture, Connection, i64) {
+    let (dir, mut fixture, conn) = join_rule_actions::fixture("enforce", "auto").await;
+    // Even identical digests in two groups must not broaden the rule's scope.
+    for chat in [CHAT, SECOND_SOURCE] {
+        conn.execute(
+            "INSERT INTO learner_feature_chat_keys(chat_id,secret,created_at) VALUES(?1,?2,?3)",
+            params![chat, &[0x23_u8; 32][..], NOW - 10 * DAY],
+        )
+        .unwrap();
+        fixture.api.chat_admins.lock().unwrap().insert((chat, BOT));
+    }
+    let rule = seed_active_rule(&conn, None);
+    fixture.start_join_rule_learner();
+    (dir, fixture, conn, rule)
+}
+
+async fn join(fixture: &Fixture, chat: i64, id: i64, name: &str, current: &str) {
+    let mut account = user(id);
+    account["first_name"] = json!(name);
+    let mut live = account.clone();
+    live["first_name"] = json!(current);
+    fixture.api.member_overrides.lock().unwrap().insert(
+        (chat, id),
+        Ok(json!({"status":"restricted","user":live,"is_member":true,"until_date":0,"can_send_messages":false})),
+    );
+    fixture
+        .dispatch(
+            "chat_member",
+            json!({
+                "chat":group(chat),"from":account,"date":NOW,
+                "old_chat_member":{"status":"left","user":account},
+                "new_chat_member":{"status":"member","user":account}
+            }),
+        )
+        .await;
+}
+
+async fn assert_ban(fixture: &Fixture, conn: &Connection, rule: i64, before: usize) {
+    let bans = fixture.calls("banChatMember");
+    assert_eq!(bans.len(), 1);
+    assert_eq!(bans[0]["chat_id"], CHAT);
+    assert_eq!(bans[0]["user_id"], ACCOUNT);
+    assert!(bans[0].get("until_date").is_none());
+    assert!(fixture.db.last_session(CHAT, ACCOUNT).await.unwrap().is_none());
+    let recorded: i64 = conn
+        .query_row(
+            "SELECT b.join_rule_id FROM bans b JOIN join_rule_hits h
+             ON (h.rule_id,h.chat_id,h.user_id)=(b.join_rule_id,b.chat_id,b.user_id)
+             WHERE b.chat_id=?1 AND b.user_id=?2 AND h.action='ban'",
+            params![CHAT, ACCOUNT],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(recorded, rule);
+    let messages = fixture.calls("sendMessage");
+    let [notice] = &messages[before..] else {
+        panic!("expected only the join-rule notice, without a gate prompt or a review card");
+    };
+    assert_eq!(notice["chat_id"], CARD_CHAT);
+    assert!(
+        notice["text"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("入群規則 #{rule} 已自動永久封鎖成員"))
+    );
+    assert!(!notice["text"].as_str().unwrap().contains(DIGEST));
+    let buttons = &notice["reply_markup"]["inline_keyboard"][0];
+    assert_eq!(
+        buttons[0]["callback_data"],
+        Fixture::stamped_button(notice, "ju", [rule, CHAT, ACCOUNT])
+    );
+    assert_eq!(buttons[1]["callback_data"], format!("jb:{rule}"));
+}
+
+#[tokio::test]
+async fn exact_name_bans_without_a_link_until_one_human_removal_is_reversed() {
+    let (_dir, fixture, conn, rule) = name_fixture().await;
+    join(&fixture, CHAT, ACCOUNT, NAME, NAME).await;
+    assert_ban(&fixture, &conn, rule, 0).await;
+
+    native_change(&fixture, ADMIN, 200, "kicked", "left").await;
+    let reversed: i64 = conn
+        .query_row(
+            "SELECT reversed_at FROM learner_member_features WHERE chat_id=?1 AND user_id=200",
+            [CHAT],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(reversed, NOW);
+    join(&fixture, CHAT, ACCOUNT + 1, NAME, NAME).await;
+    assert_eq!(fixture.calls("banChatMember").len(), 1);
+    let session = fixture.db.active_session(CHAT, ACCOUNT + 1).await.unwrap().unwrap();
+    assert!(session.prompt_message_id.is_some());
+}
+
+#[tokio::test]
+async fn revoked_bot_rights_prevent_an_otherwise_eligible_name_ban() {
+    let (_dir, fixture, _conn, _) = name_fixture().await;
+    fixture.api.restrict_revoked.lock().unwrap().insert(BOT);
+    join(&fixture, CHAT, ACCOUNT, NAME, NAME).await;
+    assert!(
+        fixture
+            .calls("getChatMember")
+            .iter()
+            .any(|body| body["chat_id"] == CHAT && body["user_id"] == BOT)
+    );
+    assert!(fixture.calls("banChatMember").is_empty());
+    let session = fixture.db.active_session(CHAT, ACCOUNT).await.unwrap().unwrap();
+    assert!(session.prompt_message_id.is_some());
+}
+
+#[tokio::test]
+async fn name_match_is_local_ordered_and_rechecked_against_the_muted_member() {
+    let (_dir, fixture, conn, rule) = name_fixture().await;
+    let reversed = "Example 🌙🧭";
+    for (chat, id, name, live) in [
+        (SECOND_SOURCE, ACCOUNT, NAME, NAME),
+        (CHAT, ACCOUNT, reversed, reversed),
+        (CHAT, ACCOUNT + 1, NAME, reversed),
+        (CHAT, HOLDOUT, NAME, NAME),
+    ] {
+        join(&fixture, chat, id, name, live).await;
+        let session = fixture.db.active_session(chat, id).await.unwrap().unwrap();
+        assert!(session.prompt_message_id.is_some());
+        if id == HOLDOUT {
+            let sid: String = conn.query_row(
+                "SELECT holdout_sid FROM join_rule_hits WHERE rule_id=?1 AND chat_id=?2 AND user_id=?3 AND action='holdout'",
+                params![rule, CHAT, id], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(sid, session.sid);
+            assert!(fixture.verifier.finalize_pass(&session, None, None).await.unwrap());
+        }
+    }
+    assert!(fixture.calls("banChatMember").is_empty());
+    assert_eq!(join_rule_actions::state(&conn, rule), "shadow");
+}
+
+async fn status_fixture() -> (tempfile::TempDir, Fixture, Connection, i64) {
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let path = dir.path().join("join-emoji.db");
+    let fixture = Fixture::open_at(
+        "confirmed",
+        true,
+        &[
+            ("LEARNER_MODE", "on"),
+            ("JOIN_RULES", "auto"),
+            ("ALLOWED_CHAT_IDS", "-100123,-100456,-100999"),
+            ("SHARED_CONFIRMATION_GROUPS", "-100123,-100456"),
+        ],
+        &path,
+    )
+    .await;
+    fixture.enable_review_owner(CENTER_ADMIN);
+    fixture
+        .dispatch(
+            "message",
+            learner::admin_command(301, CENTER_ADMIN, "/teachstatus emoji 12345"),
+        )
+        .await;
+    let conn = Connection::open(path).unwrap();
+    let status: i64 = conn
+        .query_row(
+            "SELECT id FROM status_rules WHERE display_emoji_id='12345'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    (dir, fixture, conn, status)
+}
+
+fn start_status_worker(fixture: &mut Fixture) -> tokio::task::JoinHandle<()> {
+    fixture.start_join_rule_learner();
+    let (dispatcher, worker) = fixture.bot.clone().launch_profile_worker_for_lab();
+    fixture.bot = dispatcher;
+    worker.unwrap()
+}
+
+#[tokio::test]
+async fn learned_shows_pre_combination_emoji_counts_only_to_source_admins_without_a_model() {
+    let (_dir, mut fixture, conn, status) = status_fixture().await;
+    seed_active_rule(&conn, None);
+    // All five share the name sequence. Four share a status, and one has a
+    // username, so these counts cannot be inferred from the active rule's hits.
+    conn.execute(
+        "UPDATE learner_member_features SET join_status_rule=?1,join_has_username=(user_id=200)
+         WHERE chat_id=?2 AND user_id BETWEEN 200 AND 203",
+        params![status, CHAT],
+    )
+    .unwrap();
+    fixture.api.chat_admins.lock().unwrap().insert((CARD_CHAT, ADMIN));
+    fixture.start_join_rule_learner();
+    for (command, actor) in [(302, ADMIN), (303, CENTER_ADMIN)] {
+        fixture
+            .dispatch("message", learner::admin_command(command, actor, "/learned"))
+            .await;
+        let reply = fixture
+            .calls("sendMessage")
+            .into_iter()
+            .find(|body| body["chat_id"] == CARD_CHAT && body["reply_parameters"]["message_id"] == command)
+            .expect("both review-group admins must receive their own list");
+        let text = reply["text"].as_str().unwrap();
+        assert!(text.contains("已學習的規則"), "{text}");
+        assert!(!text.contains(DIGEST) && !text.contains("emoji_v1:") && !text.contains("12345"));
+        if actor == ADMIN {
+            assert!(text.contains("表情符號學習進度（組合前，達標不代表啟用）"), "{text}");
+            assert!(text.contains(&format!("群組 {CHAT}")));
+            assert!(
+                text.contains("姓名序列 移出 5/5 人、2/2 天，一般 20/20、可信任 5/5、通過 30/30"),
+                "{text}"
+            );
+            assert!(
+                text.contains("表情狀態 移出 4/5 人、2/2 天，一般 20/20、可信任 5/5、通過 30/30"),
+                "{text}"
+            );
+        } else {
+            for private in [
+                "表情符號學習進度",
+                "姓名序列 移出",
+                "表情狀態 移出",
+                &format!("群組 {CHAT}"),
+            ] {
+                assert!(!text.contains(private), "{text}");
+            }
+        }
+    }
+}
+
+fn status_profile(emoji: &str) -> Value {
+    json!({"id":ACCOUNT,"type":"private","first_name":"Test","emoji_status_custom_emoji_id":emoji})
+}
+
+fn status_lookups(fixture: &Fixture) -> usize {
+    fixture
+        .calls("getChat")
+        .iter()
+        .filter(|body| body["chat_id"] == ACCOUNT)
+        .count()
+}
+
+async fn assert_verification(fixture: &Fixture, conn: &Connection) {
+    assert!(fixture.calls("banChatMember").is_empty());
+    assert!(fixture.db.ban_record(CHAT, ACCOUNT).await.unwrap().is_none());
+    let pending: i64 = conn
+        .query_row("SELECT count(*) FROM join_rule_pending_bans", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(pending, 0);
+    let session = fixture.db.active_session(CHAT, ACCOUNT).await.unwrap().unwrap();
+    assert_eq!(session.status, "pending");
+    assert!(session.prompt_message_id.is_some());
+}
+
+#[tokio::test]
+async fn exact_status_bans_after_a_second_lookup_without_a_bio_or_a_review_card() {
+    for photo_error in [false, true] {
+        let (_dir, mut fixture, conn, status) = status_fixture().await;
+        let rule = seed_active_rule(&conn, Some(status));
+        let worker = start_status_worker(&mut fixture);
+        fixture
+            .api
+            .chat_overrides
+            .lock()
+            .unwrap()
+            .insert(ACCOUNT, status_profile("12345"));
+        if photo_error {
+            fixture.api.wire.push_result(
+                "getUserProfilePhotos",
+                Err(TgError::new(403, "fixture photos unavailable")),
+            );
+        }
+        let before = fixture.calls("sendMessage").len();
+        join(&fixture, CHAT, ACCOUNT, "Test", "Test").await;
+        worker.abort();
+        assert_ban(&fixture, &conn, rule, before).await;
+        assert!(status_lookups(&fixture) >= 2);
+        if photo_error {
+            assert_eq!(fixture.calls("getUserProfilePhotos").len(), 1);
+            let partial: bool = conn
+                .query_row(
+                    "SELECT join_profile_fetched_at IS NULL AND join_status_rule=?3
+                     FROM learner_member_features WHERE chat_id=?1 AND user_id=?2",
+                    params![CHAT, ACCOUNT, status],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(
+                partial,
+                "the known status must not mark an incomplete profile as complete"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn status_expiring_while_member_check_is_pending_keeps_the_verification_gate() {
+    let (_dir, mut fixture, conn, status) = status_fixture().await;
+    seed_active_rule(&conn, Some(status));
+    let worker = start_status_worker(&mut fixture);
+    let mut profile = status_profile("12345");
+    profile["emoji_status_expiration_date"] = json!(NOW + 1);
+    fixture.api.chat_overrides.lock().unwrap().insert(ACCOUNT, profile);
+    let (entered, waiting) = tokio::sync::oneshot::channel();
+    let (release, paused) = tokio::sync::oneshot::channel();
+    *fixture.api.pause_member_check.lock().unwrap() = Some((entered, paused));
+    let expire = async {
+        tokio::time::timeout(Duration::from_secs(3), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status_lookups(&fixture), 2);
+        // Poll the join first and queue a read behind each of the two SQLite
+        // reads for the live status (teaching key, then exact rule).
+        for _ in 0..2 {
+            fixture.db.member_meta(CHAT, ACCOUNT).await.unwrap();
+        }
+        fixture.clock.advance(Duration::from_secs(1));
+        release.send(()).unwrap();
+    };
+    tokio::join!(biased; join(&fixture, CHAT, ACCOUNT, "Test", "Test"), expire);
+    worker.abort();
+    assert_verification(&fixture, &conn).await;
+}
+
+#[tokio::test]
+async fn a_different_live_status_cannot_enforce_the_join_snapshot() {
+    let (_dir, mut fixture, conn, status) = status_fixture().await;
+    seed_active_rule(&conn, Some(status));
+    let worker = start_status_worker(&mut fixture);
+    for emoji in ["12345", "67890", "67890"] {
+        fixture.api.wire.push_result("getChat", Ok(status_profile(emoji)));
+    }
+    join(&fixture, CHAT, ACCOUNT, "Test", "Test").await;
+    worker.abort();
+    assert!(status_lookups(&fixture) >= 2);
+    let observed: i64 = conn
+        .query_row(
+            "SELECT join_status_rule FROM learner_member_features WHERE chat_id=?1 AND user_id=?2",
+            params![CHAT, ACCOUNT],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(observed, status);
+    assert_verification(&fixture, &conn).await;
+}
+
+#[tokio::test]
+async fn a_shadow_join_rule_leaves_the_single_status_review_in_place() {
+    let (_dir, mut fixture, conn, status) = status_fixture().await;
+    let rule = seed_active_rule(&conn, Some(status));
+    conn.execute(
+        "UPDATE join_rules SET state='shadow',shadow_since=?1,state_changed_at=?1 WHERE id=?2",
+        params![NOW, rule],
+    )
+    .unwrap();
+    let worker = start_status_worker(&mut fixture);
+    fixture
+        .api
+        .chat_overrides
+        .lock()
+        .unwrap()
+        .insert(ACCOUNT, status_profile("12345"));
+    let before = fixture.calls("sendMessage").len();
+    join(&fixture, CHAT, ACCOUNT, "Test", "Test").await;
+    worker.abort();
+    assert!(fixture.calls("banChatMember").is_empty());
+    let session = fixture.db.active_session(CHAT, ACCOUNT).await.unwrap().unwrap();
+    assert_eq!(session.status, "review");
+    let messages = fixture.calls("sendMessage");
+    let [card] = &messages[before..] else {
+        panic!("expected one status review");
+    };
+    assert_eq!(card["chat_id"], CARD_CHAT);
+    assert!(
+        card["text"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("表情符號狀態符合共用規則 #{status}"))
+    );
+}

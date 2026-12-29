@@ -97,7 +97,7 @@ fn subjects_sql() -> String {
 // Before per-target success timestamps, a timed sweep needs the exact departure,
 // membership and a successful button action inside the card plus execution windows.
 // Never infer a human kick from a temporary ban or a probe alone.
-fn removal_sql() -> String {
+pub(super) fn removal_sql() -> String {
     format!("
     f.outcome IN ('admin_kick','admin_ban') AND f.outcome_at>?1 AND f.outcome_at<=?2
     AND f.actioned_at<=f.outcome_at AND coalesce(f.joined_at,f.first_post_at,f.outcome_at)<=f.outcome_at

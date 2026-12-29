@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fmt::Write;
 
 use crate::avatar_model::Style;
@@ -438,27 +439,33 @@ impl Dispatcher {
 
     async fn learner_list_text(&self, page: &RulePage, footer: &str, actor: i64) -> String {
         let mut text = texts::learner_rule_list(page) + footer;
-        if page.page != 0
-            || self
-                .moderation
-                .profile_queue
-                .as_deref()
-                .is_none_or(|q| q.avatar.get().is_none())
-        {
+        if page.page != 0 {
             return text;
         }
         let now = self.clock.unix_seconds();
-        let chats = match self.db.avatar_style_chats(now).await {
-            Ok(chats) => chats,
-            Err(error) => {
+        let mut access = HashMap::new();
+        let chats = if self
+            .moderation
+            .profile_queue
+            .as_deref()
+            .is_some_and(|q| q.avatar.get().is_some())
+        {
+            self.db.avatar_style_chats(now).await.unwrap_or_else(|error| {
                 tracing::warn!(%error, "could not list avatar style samples");
-                return text;
-            }
+                Vec::new()
+            })
+        } else {
+            Vec::new()
         };
         let limit = 4096usize.saturating_sub(text.encode_utf16().count()).min(640);
         let mut summary = String::new();
         for chat in chats {
-            if !crate::avatar::enabled(&self.settings, chat) || !self.learner_admin(chat, actor).await {
+            if !crate::avatar::enabled(&self.settings, chat) {
+                continue;
+            }
+            let allowed = self.learner_admin(chat, actor).await;
+            access.insert(chat, allowed);
+            if !allowed {
                 continue;
             }
             let votes = match self.db.avatar_votes(chat, now).await {
@@ -472,6 +479,51 @@ impl Dispatcher {
                 continue;
             };
             if !texts::append_avatar_summary(&mut summary, limit, chat, anime, real) {
+                break;
+            }
+        }
+        text.push_str(&summary);
+        let limit = limit.saturating_sub(summary.encode_utf16().count());
+        let Some(scope) = crate::teaching::Scope::configured(&self.settings)
+            .filter(|_| self.settings.join_rule_learning() && limit > 0)
+        else {
+            return text;
+        };
+        let inputs = match self
+            .db
+            .join_rule_inputs(self.settings.clone(), learner::since(&self.settings, now), now)
+            .await
+        {
+            Ok(inputs) => inputs,
+            Err(error) => {
+                tracing::warn!(%error, "could not read emoji learning progress");
+                return text;
+            }
+        };
+        summary.clear();
+        for chat in scope.chats {
+            if self.settings.is_profile_attribution_test_chat(chat)
+                || !crate::learner_features::enabled(&self.settings, chat)
+            {
+                continue;
+            }
+            let progress = crate::join_rules::emoji_progress(&inputs.episodes, chat);
+            if progress.iter().all(Option::is_none) {
+                continue;
+            }
+            let allowed = match access.get(&chat) {
+                Some(&allowed) => allowed,
+                None => self.learner_admin(chat, actor).await,
+            };
+            if allowed
+                && !texts::append_emoji_progress(
+                    &mut summary,
+                    limit,
+                    chat,
+                    self.settings.learner_lookback_days,
+                    progress,
+                )
+            {
                 break;
             }
         }

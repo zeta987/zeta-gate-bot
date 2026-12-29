@@ -1,5 +1,7 @@
 use super::*;
 
+mod emoji;
+
 #[test]
 fn holdout_assignment_depends_on_group_and_account() {
     let key = [0x42; 32];
@@ -294,7 +296,7 @@ fn derives_every_trait_and_uses_the_rule_cutoff_inclusive() {
     let at_cutoff = derive_traits(identity, Some(profile), 8_000_000_001, rule.cutoff);
     for (member, _) in TRAITS {
         assert_eq!(
-            at_cutoff.0.matches_mask(member.bit()),
+            at_cutoff.cells.matches_mask(member.bit()),
             Some(!matches!(
                 member,
                 Trait::LatinName | Trait::NoAvatar | Trait::LatinCaps | Trait::LatinWords | Trait::PromoName
@@ -333,7 +335,7 @@ fn derives_every_trait_and_uses_the_rule_cutoff_inclusive() {
         rule.cutoff,
     );
     assert_eq!(rule.matches(&unknown), None);
-    assert_eq!(unknown.0.matches_mask(Trait::LatinName.bit()), Some(true));
+    assert_eq!(unknown.cells.matches_mask(Trait::LatinName.bit()), Some(true));
     let unknown_name = derive_traits(
         JoinIdentity {
             script: Some("unknown"),
@@ -343,7 +345,7 @@ fn derives_every_trait_and_uses_the_rule_cutoff_inclusive() {
         CUTOFF,
         rule.cutoff,
     );
-    assert_eq!(unknown_name.0.matches_mask(Trait::LatinName.bit()), None);
+    assert_eq!(unknown_name.cells.matches_mask(Trait::LatinName.bit()), None);
 }
 
 #[test]

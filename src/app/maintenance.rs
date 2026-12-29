@@ -60,6 +60,7 @@ enum Request {
         apply: bool,
     },
     JoinNames(join_names::Options),
+    EmojiObservations(join_names::Options),
     Originals {
         #[serde(default)]
         originals: Vec<Original>,
@@ -126,6 +127,11 @@ pub async fn maintain() -> Result<(), Error> {
         println!("{result}");
         return Ok(());
     }
+    if let Request::EmojiObservations(options) = request {
+        let result = join_names::emoji_observations(&settings, SystemClock.unix_seconds(), options)?;
+        println!("{result}");
+        return Ok(());
+    }
     let scope = Scope::configured(&settings).ok_or_else(|| invalid("no shared review pool"))?;
     // Preview must never open the ordinary read/write maintenance connection.
     if let Request::Originals { originals, apply } = request {
@@ -136,7 +142,10 @@ pub async fn maintain() -> Result<(), Error> {
     let db = Db::for_maintenance(Path::new(&settings.db_path)).await?;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let result = match request {
-        Request::AvatarBackfill { .. } | Request::JoinNames(_) | Request::Originals { .. } => unreachable!(),
+        Request::AvatarBackfill { .. }
+        | Request::JoinNames(_)
+        | Request::EmojiObservations(_)
+        | Request::Originals { .. } => unreachable!(),
         Request::Templates { originals, apply } => {
             let originals = originals
                 .into_iter()

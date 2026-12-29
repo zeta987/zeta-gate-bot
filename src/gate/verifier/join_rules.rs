@@ -3,7 +3,7 @@ use std::sync::Arc;
 use crate::config::JoinRulesMode;
 use crate::db::join_rules::{JoinRuleBan, JoinSnapshot, LiveJoinRule, LiveJoinRuleState, PendingJoinRuleBan};
 use crate::db::{PermissionAction, PermissionActionResult, Raid};
-use crate::join_rules::{derive_traits, is_holdout};
+use crate::join_rules::{EmojiKey, derive_traits, is_holdout};
 use crate::learner::Trigger;
 use crate::learner_features::{self, Identity};
 use crate::tg::TgError;
@@ -27,7 +27,7 @@ pub(crate) struct JoinObservation<'a> {
 
 pub(super) enum JoinRuleOutcome {
     Continue,
-    Holdout,
+    Holdout(Option<i64>),
     Banned(i64),
     RolledBack,
     RollbackFailed(i64),
@@ -42,6 +42,56 @@ pub(super) struct JoinRuleGate<'a> {
 }
 
 impl Verifier {
+    // Identity-only rules do not require a profile lookup. Only compute a
+    // keyed name observation if this chat actually has a rule using it.
+    async fn join_name_emoji(&self, rules: &[LiveJoinRule], chat: i64, user: &User, at: i64) -> Option<[u8; 16]> {
+        if rules
+            .iter()
+            .any(|r| matches!(r.rule.emoji, Some((source, EmojiKey::Name(_))) if source == chat))
+        {
+            learner_features::name_emoji_digest(&self.db, chat, user, at).await
+        } else {
+            None
+        }
+    }
+
+    // A successful recheck returns the exclusive deadline for the Telegram call.
+    async fn emoji_ban_deadline(&self, chat: i64, user: &User, key: EmojiKey) -> Option<i64> {
+        let status = async {
+            let EmojiKey::Status(expected) = key else {
+                return Some(i64::MAX);
+            };
+            let profile = self.bot.profile_chat(user.id).await.ok()?;
+            let now = self.clock.unix_seconds();
+            let id = crate::status::emoji(&profile, user.id, now)?;
+            let actual = crate::status::active_rule(&self.db, &self.settings, chat, user.id, id, now)
+                .await
+                .ok()??;
+            (actual == expected).then(|| profile.raw["emoji_status_expiration_date"].as_i64().unwrap_or(i64::MAX))
+        };
+        let (rights, live, deadline) = tokio::join!(
+            self.bot.get_chat_member(chat, self.bot.id),
+            self.bot.get_chat_member(chat, user.id),
+            status
+        );
+        let deadline = deadline?;
+        (self.clock.unix_seconds() < deadline
+            && rights
+                .is_ok_and(|me| me.user.id == self.bot.id && me.status == "administrator" && me.can_restrict_members)
+            && live.is_ok_and(|member| {
+                member.status == "restricted"
+                    && super::profile::muted(&member)
+                    && member.user.id == user.id
+                    && member.user.raw["is_bot"] == false
+                    && !member.user.is_bot
+                    && member.user.first_name == user.first_name
+                    && member.user.last_name == user.last_name
+                    && member.user.username == user.username
+                    && member.user.is_premium == user.is_premium
+            }))
+        .then_some(deadline)
+    }
+
     async fn eligible_join_rules(&self, chat: i64, user: i64, at: i64) -> Result<Arc<[LiveJoinRule]>, DbError> {
         if self.settings.join_rules == JoinRulesMode::Off {
             return Ok(Arc::from([]));
@@ -73,14 +123,15 @@ impl Verifier {
             return Ok(false);
         }
         let rules = self.eligible_join_rules(chat, user.id, observation.at).await?;
+        let name = self.join_name_emoji(&rules, chat, user, observation.at).await;
         let identity = Identity::from(user).join_snapshot();
         let candidates: Vec<_> = rules
             .iter()
             .filter(|rule| {
                 rule.state == LiveJoinRuleState::Active
-                    && rule
-                        .rule
-                        .identity_matches(&derive_traits(identity, None, user.id, rule.rule.cutoff))
+                    && rule.rule.identity_matches(
+                        &derive_traits(identity, None, user.id, rule.rule.cutoff).with_emoji(chat, name, None, false),
+                    )
             })
             .collect();
         if !candidates.iter().any(|rule| rule.rule.needs_profile()) {
@@ -132,10 +183,12 @@ impl Verifier {
                 .await;
             return JoinRuleOutcome::Continue;
         }
+        let name = self.join_name_emoji(&rules, chat, user, observation.at).await;
         let identity = Identity::from(user).join_snapshot();
         let identity_matches = |rule: &LiveJoinRule| {
-            rule.rule
-                .identity_matches(&derive_traits(identity, None, user.id, rule.rule.cutoff))
+            rule.rule.identity_matches(
+                &derive_traits(identity, None, user.id, rule.rule.cutoff).with_emoji(chat, name, None, false),
+            )
         };
         let wait_for_profile = gate.wait_for_profile && self.join_rule_enforcement_admin(chat, observation).is_some();
         let profile = self
@@ -153,6 +206,9 @@ impl Verifier {
         };
         let admin_chat = self.join_rule_enforcement_admin(chat, observation);
         for rule in rules.iter() {
+            if rule.rule.emoji.is_some() && !identity_matches(rule) {
+                continue;
+            }
             let needs_profile = rule.rule.needs_profile();
             let (matches, timely) = if needs_profile {
                 profile.as_ref().map_or((None, false), |(snapshot, timely)| {
@@ -192,7 +248,15 @@ impl Verifier {
         };
         let mut selected = match select().await {
             // Any holdout hits written by selection must keep gate.sid through verification.
-            Ok(None) if is_holdout(&key, chat, user.id) => return JoinRuleOutcome::Holdout,
+            Ok(None) if is_holdout(&key, chat, user.id) => {
+                let held = rules.iter().find_map(|r| match r.rule.emoji {
+                    Some((source, EmojiKey::Status(status))) if source == chat && matching.contains(&r.id) => {
+                        Some(status)
+                    }
+                    _ => None,
+                });
+                return JoinRuleOutcome::Holdout(held);
+            }
             Ok(id) => id,
             Err(error) => {
                 tracing::warn!(chat_id = chat, user_id = user.id, %error, "could not select an active join rule");
@@ -257,12 +321,38 @@ impl Verifier {
                 }
                 *gate.restricted = Some(result);
             }
+            let Some(live) = rules.iter().find(|rule| rule.id == id) else {
+                return JoinRuleOutcome::Continue;
+            };
+            // Keep a withdrawal from racing the final exact status check.
+            let mut teaching = None;
+            let mut deadline = i64::MAX;
+            if let Some((source, emoji)) = live.rule.emoji {
+                if source != chat {
+                    return JoinRuleOutcome::Continue;
+                }
+                if matches!(emoji, EmojiKey::Status(_)) {
+                    teaching = Some(self.db.teaching_guard.clone().read_owned().await);
+                }
+                let Ok(Some(until)) = tokio::time::timeout(
+                    std::time::Duration::from_secs(4),
+                    self.emoji_ban_deadline(chat, user, emoji),
+                )
+                .await
+                else {
+                    return JoinRuleOutcome::Continue;
+                };
+                deadline = until;
+                if self.join_rule_enforcement_admin(chat, observation).is_none() {
+                    return JoinRuleOutcome::Continue;
+                }
+            }
             let intent = match self
                 .db
                 .begin_join_rule_ban(
                     &selection,
-                    chat,
-                    user.id,
+                    self.settings.clone(),
+                    (chat, user.id),
                     self.clock.unix_seconds(),
                     (observation.at, update_id),
                     gate.restore,
@@ -281,7 +371,12 @@ impl Verifier {
                     return JoinRuleOutcome::Continue;
                 }
             };
-            match self.bot.ban_chat_member(chat, user.id, None).await {
+            if live.rule.emoji.is_some() && self.clock.unix_seconds() >= deadline {
+                return self.refused_join_rule_ban(intent, JoinRuleOutcome::Continue).await;
+            }
+            let reply = self.bot.ban_chat_member(chat, user.id, None).await;
+            drop(teaching);
+            match reply {
                 Ok(true) => {}
                 Ok(false) | Err(TgError { code: 400 | 403, .. }) => {
                     return self.refused_join_rule_ban(intent, JoinRuleOutcome::Continue).await;

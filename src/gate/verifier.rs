@@ -585,13 +585,14 @@ impl Verifier {
                     )
                     .await;
                 match outcome {
-                    JoinRuleOutcome::Continue | JoinRuleOutcome::Holdout => {
+                    JoinRuleOutcome::Continue | JoinRuleOutcome::Holdout(_) => {
                         if let Some(mut checks) = observation.profile
                             && raid.is_none()
                             && matches!(restricted, Some(Ok(true)))
                         {
-                            if matches!(outcome, JoinRuleOutcome::Holdout) {
+                            if let JoinRuleOutcome::Holdout(status) = outcome {
                                 checks.name = false;
+                                checks.held_status = status;
                             }
                             self.attach_new_raid(&mut raid, chat.id, user.id).await?;
                             if raid.is_none()

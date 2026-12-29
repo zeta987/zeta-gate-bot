@@ -282,6 +282,7 @@ mod tests {
 
     fn identity() -> Identity {
         Identity {
+            name_emoji: None,
             script: "latin_only",
             name_kind: "other",
             styled: false,

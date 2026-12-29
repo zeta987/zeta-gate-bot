@@ -210,6 +210,22 @@ fn recalculate_buckets(conn: &Connection, chat: i64, user: i64, episode: i64) ->
     Ok(())
 }
 
+fn name_emoji_hmac(
+    conn: &Connection,
+    chat: i64,
+    at: i64,
+    identity: Option<&Identity>,
+) -> rusqlite::Result<Option<String>> {
+    match identity.and_then(|i| i.name_emoji.as_deref()) {
+        None => Ok(None),
+        Some("") => Ok(Some(String::new())),
+        Some(sequence) => {
+            let key = ensure_chat_key(conn, chat, at)?;
+            Ok(Some(crate::learner_features::emoji::name_digest(&key, sequence)))
+        }
+    }
+}
+
 fn set_identity(
     conn: &Connection,
     (chat, user, episode): (i64, i64, i64),
@@ -463,6 +479,7 @@ impl Db {
             let mut kind = None;
             match event {
                 Event::Join { identity, admin } => {
+                    let emoji = name_emoji_hmac(&tx, chat, at, Some(&identity))?;
                     let trigger: bool = tx.query_row(&format!("SELECT joined_at IS NULL AND
                         first_post_at IS NOT NULL AND frozen_at IS NULL
                         FROM learner_member_features WHERE {ROW}"), params![chat,user,episode], |r| r.get(0))?;
@@ -470,9 +487,10 @@ impl Db {
                     update("joined_at=min(coalesce(joined_at,?4),?4), is_admin=?5,
                         join_is_premium=coalesce(join_is_premium,?6), join_name_script=coalesce(join_name_script,?7),
                         join_name_styled=coalesce(join_name_styled,?8), join_has_username=coalesce(join_has_username,?9),
-                        join_name_kind=CASE WHEN joined_at IS NULL THEN ?10 ELSE join_name_kind END",
+                        join_name_kind=CASE WHEN joined_at IS NULL THEN ?10 ELSE join_name_kind END,
+                        join_name_emoji_hmac=CASE WHEN joined_at IS NULL THEN ?11 ELSE join_name_emoji_hmac END",
                         &[&chat,&user,&episode,&at,&admin,&identity.premium,&identity.script,&identity.styled,
-                            &identity.username,&identity.name_kind])?;
+                            &identity.username,&identity.name_kind,&emoji])?;
                     set_identity(&tx, (chat,user,episode), at, &identity, new_account_cutoff, at-600)?;
                     recalculate_buckets(&tx, chat, user, episode)?;
                 }
@@ -933,6 +951,12 @@ impl Db {
                 // Freeze the classification with the first usable profile, before its peer evidence can expire.
                 conn.execute(&format!("UPDATE learner_member_features AS f SET
                     join_profile_fetched_at=CASE WHEN ?6 THEN coalesce(join_profile_fetched_at,?5) ELSE join_profile_fetched_at END,
+                    join_status_rule=CASE WHEN f.join_status_rule IS NULL AND f.join_profile_fetched_at IS NULL
+                         AND f.join_bio_flags IS NULL AND f.is_admin=0
+                         AND (f.identity_at IS NULL OR f.identity_at<=?4)
+                         AND f.joined_at=f.direct_gate_at AND f.left_at IS NULL AND f.frozen_at IS NULL
+                         AND ?4 BETWEEN f.direct_gate_at AND ?5 AND ?5<=f.direct_gate_at+{JOIN_PROFILE_MAX_AGE}
+                         THEN ?12 ELSE f.join_status_rule END,
                     join_avatar_hmac={avatar},
                     join_photo_bucket=coalesce(join_photo_bucket,?8),
                     join_bio_has_confirmed_destination=CASE WHEN join_bio_flags IS NULL THEN ?9 ELSE join_bio_has_confirmed_destination END,
@@ -959,11 +983,16 @@ impl Db {
                     WHERE {ROW} AND join_profile_claimed_at=?4 AND expires_at>?5
                       AND episode=(SELECT episode FROM learner_member_features WHERE chat_id=?1 AND user_id=?2 {LATEST})"),
                     params![chat,user,episode,claimed,at,profile.complete,profile.avatar,profile.photo_bucket,
-                        profile.confirmed,profile.bio.map(|bio| bio.flags),profile.channel_flags])?;
+                        profile.confirmed,profile.bio.map(|bio| bio.flags),profile.channel_flags,profile.status_rule])?;
                 return Ok(());
             }
             let tx = conn.transaction()?;
             let identity = profile.identity.as_ref();
+            let emoji = name_emoji_hmac(&tx, chat, at, identity)?;
+            let fresh_control = format!("?14 IS NOT NULL AND ?5 BETWEEN ?4 AND ?4+{JOIN_PROFILE_MAX_AGE}
+                AND coalesce(is_admin,0)=0
+                AND (identity_at IS NULL OR identity_at<=?4) AND frozen_at IS NULL AND left_at IS NULL
+                AND episode=(SELECT episode FROM learner_member_features WHERE chat_id=?1 AND user_id=?2 {LATEST})");
             // The join-rule control describes this lookup. The general feature columns below retain older
             // values after partial lookups and can also receive a later identity refresh.
             let changed = tx.execute(&format!("UPDATE learner_member_features SET
@@ -982,6 +1011,8 @@ impl Db {
                     'is_premium',coalesce(?14,is_premium),'name_script',coalesce(?15,name_script),
                     'name_styled',coalesce(?16,name_styled),'has_username',coalesce(?17,has_username),
                     'name_kind',coalesce(?18,name_kind),
+                    'name_emoji_hmac',CASE WHEN {fresh_control} THEN ?19 END,
+                    'status_rule',CASE WHEN {fresh_control} THEN ?20 END,
                     'photo_bucket',?10,'bio_flags',?6,'pchat_flags',?9,'bio_has_confirmed_destination',?8,
                     'shared_avatar',CASE WHEN ?10='0' THEN 0 END
                 )
@@ -990,9 +1021,10 @@ impl Db {
                     profile.bio.and_then(|bio| bio.hmac),profile.confirmed,profile.channel_flags,profile.photo_bucket,
                     profile.avatar,profile.destinations,request.kind.name(),identity.map(|i| i.premium),
                     identity.map(|i| i.script),identity.map(|i| i.styled),identity.map(|i| i.username),
-                    identity.map(|i| i.name_kind)])?;
+                    identity.map(|i| i.name_kind),emoji,profile.status_rule])?;
             let change = if changed > 0 {
-                if let Some(identity) = profile.identity {
+                // A first-post role check supplies control evidence only. Keep the post's original identity.
+                if request.kind != LookupKind::FirstPost && let Some(identity) = profile.identity {
                     set_identity(&tx, (chat,user,episode), at, &identity, new_account_cutoff, claimed)?;
                 }
                 signals.map(|signals| Change {
@@ -1102,5 +1134,96 @@ impl Db {
             Ok(())
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod emoji_tests {
+    use super::*;
+    use crate::learner_features::name_emoji_digest;
+    use crate::tg::types::User;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn join_emoji_is_chat_keyed_and_frozen_before_later_observations() {
+        let db = Db::open(":memory:").await.unwrap();
+        let member = |name: &str| User::from_raw(json!({"id":42,"first_name":name,"is_bot":false}));
+        let alice = member("Alice 🚀");
+        let chat = -100111;
+        for name in [&alice, &member("Alice 🦉")] {
+            db.capture_join_rule_event(
+                chat,
+                42,
+                100,
+                Event::Join {
+                    identity: Identity::from(name),
+                    admin: false,
+                },
+                0,
+            )
+            .await
+            .unwrap();
+        }
+        let expected = name_emoji_digest(&db, chat, &alice, 100).await.unwrap();
+        assert_ne!(name_emoji_digest(&db, -100222, &alice, 100).await, Some(expected));
+        assert_eq!(name_emoji_digest(&db, chat, &member("Alice"), 100).await, Some([0; 16]));
+        assert_eq!(name_emoji_digest(&db, chat, &member(""), 100).await, None);
+        let join = db
+            .record_direct_gate(chat, 42, 100, false, Some(101))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(db.claim_profile(join, 101, true).await.unwrap().is_some());
+        for rule in [17, 18] {
+            let profile = Profile {
+                complete: true,
+                status_rule: Some(rule),
+                ..Profile::default()
+            };
+            db.store_join_rule_evidence_profile(join, 101, 102, profile, 0)
+                .await
+                .unwrap();
+        }
+        db.call(move |conn| {
+            let row: (String, i64) = conn.query_row(
+                "SELECT join_name_emoji_hmac,join_status_rule FROM learner_member_features WHERE user_id=42",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert_eq!(row, (hex::encode(expected), 17));
+            conn.execute(
+                "UPDATE learner_member_features SET first_post_at=103 WHERE user_id=42",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let post = Request {
+            kind: LookupKind::FirstPost,
+            ..join
+        };
+        assert!(db.claim_profile(post, 103, true).await.unwrap().is_some());
+        let profile = Profile {
+            identity: Some(Identity::from(&member("Alice"))),
+            status_rule: Some(0),
+            ..Profile::default()
+        };
+        db.store_join_rule_evidence_profile(post, 103, 104, profile, 0)
+            .await
+            .unwrap();
+        db.call(move |conn| {
+            assert!(conn.query_row(
+                "SELECT join_status_rule=17 AND join_name_emoji_hmac=?1
+                    AND json_extract(join_control_profile,'$.name_emoji_hmac')=''
+                    AND json_extract(join_control_profile,'$.status_rule')=0
+                 FROM learner_member_features WHERE user_id=42",
+                [hex::encode(expected)],
+                |r| r.get::<_, bool>(0),
+            )?);
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 }

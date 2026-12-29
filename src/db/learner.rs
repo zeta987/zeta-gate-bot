@@ -155,6 +155,18 @@ pub(super) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
     if !super::migrate::has_column(&tx, "learner_member_features", "join_destination_hmac")? {
         tx.execute_batch("ALTER TABLE learner_member_features ADD COLUMN join_destination_hmac TEXT")?;
     }
+    if !super::migrate::has_column(&tx, "learner_member_features", "join_name_emoji_hmac")? {
+        tx.execute_batch(
+            "ALTER TABLE learner_member_features ADD COLUMN join_name_emoji_hmac TEXT
+             CHECK(join_name_emoji_hmac='' OR (length(join_name_emoji_hmac)=32 AND join_name_emoji_hmac NOT GLOB '*[^0-9a-f]*'))",
+        )?;
+    }
+    if !super::migrate::has_column(&tx, "learner_member_features", "join_status_rule")? {
+        tx.execute_batch(
+            "ALTER TABLE learner_member_features ADD COLUMN join_status_rule INTEGER
+             CHECK(join_status_rule IS NULL OR (typeof(join_status_rule)='integer' AND join_status_rule>=0))",
+        )?;
+    }
     tx.execute_batch(
         "CREATE INDEX IF NOT EXISTS learner_features_join_destination
          ON learner_member_features(chat_id,join_destination_hmac) WHERE join_destination_hmac IS NOT NULL",
@@ -1770,6 +1782,11 @@ mod tests {
                         conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
                         10
                     );
+                    assert!(conn.query_row(
+                        "SELECT join_name_emoji_hmac IS NULL AND join_status_rule IS NULL FROM learner_member_features",
+                        [],
+                        |row| row.get::<_, bool>(0),
+                    )?);
                     assert_eq!(
                         conn.query_row(
                             "SELECT is_premium,profile_fetch_kind,join_profile_fetched_at,raid_profile_queued_at,

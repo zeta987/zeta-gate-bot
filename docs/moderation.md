@@ -526,8 +526,10 @@ The bot suspends the rule when an unconfirmed review expires or when the last de
 A later human release, suspension or disable ends the review. An administrator can also start a fresh shadow period
 from `/learned`.
 
-Automatic activation requires at least 30 distinct accounts with an eligible verification pass at least 24 hours old,
-no session risk flags, and known values for all rule traits. Any matching control vetoes activation, including
+Automatic activation requires 30 distinct mature passers for pooled rules and the
+[group-specific minimum](pattern-learner.md#activity-based-thresholds) for exact emoji rules. Each qualifying
+pass must be at least 24 hours old, with no session risk flags and known values for all rule traits.
+Any matching control vetoes activation, including
 early approval. The floor excludes trusted-member observations, passes less than 24 hours old, and passes with risk
 flags. Controls come from groups with learning enabled and moderation set to a mode other than Off. An account
 removed by a human moderator or used as positive join-rule evidence in any group during the last 30 days is excluded

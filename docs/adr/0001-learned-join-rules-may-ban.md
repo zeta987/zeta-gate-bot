@@ -45,3 +45,14 @@ and leaves any verification mute in place. A source-group administrator can choo
 admin review chat. Ban is attributed to that administrator. Release restores permissions the bot still owns, lifts
 an applicable permanent ban, suspends matching rules for the current observation period, and grants the existing
 24-hour exemption.
+
+## Amendment for group-specific emoji rules
+
+The fixed 20 baseline and 30 mature passer minimums still apply to pooled rules. Exact name emoji
+and status rules draw controls from one group, where the entire 30-day population can be smaller
+than those minimums. After 72 continuous hours of observations, these rules use
+[activity-based thresholds](../pattern-learner.md#activity-based-thresholds) of 10–20 baseline
+accounts and 8–30 mature passers. Gaps restore the fixed minimums. The smaller samples provide
+less evidence, so every full baseline match vetoes the rule, early approval is unavailable, and
+the bot rechecks eligibility before each ban. The five trusted controls, human removals, shadow
+requirements, holdout and release protections remain in force.

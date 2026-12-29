@@ -71,13 +71,14 @@ fn seed(group: impl Fn(i64) -> Cohort) -> Vec<Episode> {
 }
 
 fn run(rows: &[Episode]) -> (Vec<Proposal>, Diagnostics) {
-    mine(rows, CUTOFF, &HashSet::new(), &[])
+    mine(rows, CUTOFF, &HashSet::new(), &[], &BTreeMap::new())
 }
 
 fn inspect(rows: &[Episode], key: &str) -> (Option<Proposal>, Diagnostics) {
     let mut diagnostics = Diagnostics::default();
     let rule = JoinRule::parse(key, CUTOFF).unwrap();
-    let proposal = measure(rule, distinct_gate_episodes(rows)).qualify(rule, &mut diagnostics);
+    let proposal =
+        measure(rule, distinct_gate_episodes(rows)).qualify(rule, ControlFloors::default(), &mut diagnostics);
     (proposal, diagnostics)
 }
 
@@ -600,12 +601,16 @@ fn pair_beats_qualifying_supersets_and_existing_rule_keys_cannot_be_recreated() 
 
     let existing = HashSet::from([created[0].rule.key()]);
     let live = [created[0].rule];
-    assert!(mine(&rows, CUTOFF, &existing, &live).0.is_empty());
+    assert!(mine(&rows, CUTOFF, &existing, &live, &BTreeMap::new()).0.is_empty());
     let existing_triple = [JoinRule::parse("premium+shared_avatar+styled_name", CUTOFF).unwrap()];
-    assert!(mine(&rows, CUTOFF, &HashSet::new(), &existing_triple).0.is_empty());
+    assert!(
+        mine(&rows, CUTOFF, &HashSet::new(), &existing_triple, &BTreeMap::new())
+            .0
+            .is_empty()
+    );
 
     // An old disabled pair cannot be recreated, but it does not reserve its supersets.
-    let (remaining, _) = mine(&rows, CUTOFF, &existing, &[]);
+    let (remaining, _) = mine(&rows, CUTOFF, &existing, &[], &BTreeMap::new());
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].rule.key(), "premium+shared_avatar+styled_name");
 }
@@ -709,7 +714,7 @@ fn selects_at_most_three_rules_in_evidence_priority_order() {
     assert_eq!(diagnostics.passed, 5);
 
     let live = [JoinRule::parse("bio_confirmed+bio_destination+no_username", CUTOFF).unwrap()];
-    let (proposals, _) = mine(&rows, CUTOFF, &HashSet::new(), &live);
+    let (proposals, _) = mine(&rows, CUTOFF, &HashSet::new(), &live, &BTreeMap::new());
     let groups: Vec<_> = proposals.iter().map(|proposal| proposal.group).collect();
     assert_eq!(
         groups,

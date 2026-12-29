@@ -2,6 +2,10 @@ use super::*;
 
 const NAME: [u8; 16] = [0xab; 16];
 
+fn emoji_supported(rule: JoinRule, episodes: &[Episode]) -> bool {
+    emoji_supported_at(rule, episodes, ControlFloors::default())
+}
+
 fn name_rule() -> JoinRule {
     JoinRule::parse(
         &format!("emoji_v1:{CHAT}:name:{}+no_username", hex::encode(NAME)),
@@ -35,6 +39,58 @@ fn rows() -> Vec<Episode> {
         );
     }
     rows
+}
+
+#[test]
+fn scoped_targets_can_start_shadow_without_lowering_pooled_or_enforcement_floors() {
+    let small = ControlFloors {
+        baseline: 13,
+        mature: 9,
+    };
+    let mut activity = BTreeMap::from([(
+        CHAT,
+        ChatActivity {
+            speakers: 51,
+            passers: 51,
+            target: small,
+            enforced: ControlFloors::default(),
+            hours: 3,
+        },
+    )]);
+    let mut data = rows();
+    data.retain(|row| row.cohort != Cohort::Baseline || row.user < 24);
+    let proposals =
+        |data: &[Episode], activity: &BTreeMap<i64, ChatActivity>| mine(data, CUTOFF, &HashSet::new(), &[], activity).0;
+    assert!(run(&data).0.is_empty());
+    assert_eq!(proposals(&data, &activity).len(), 2);
+    assert!(!emoji_supported_at(
+        name_rule(),
+        &data,
+        ControlFloors::for_rule(name_rule(), &activity)
+    ));
+    activity.get_mut(&CHAT).unwrap().enforced = small;
+    assert!(emoji_supported_at(
+        name_rule(),
+        &data,
+        ControlFloors::for_rule(name_rule(), &activity)
+    ));
+    let mut pooled = seed(|_| Cohort::Positive);
+    pooled.retain(|row| row.cohort != Cohort::Baseline || row.user < 24);
+    assert!(proposals(&pooled, &activity).is_empty());
+    assert_eq!(
+        ControlFloors::for_rule(JoinRule::parse(PAIR, CUTOFF).unwrap(), &activity),
+        ControlFloors::default()
+    );
+    let other = BTreeMap::from([(OTHER_CHAT, activity[&CHAT])]);
+    assert!(proposals(&data, &other).is_empty());
+    data.retain(|row| row.user != 23);
+    assert!(proposals(&data, &activity).is_empty());
+    // A single matching baseline or trusted release must veto even the smallest group.
+    for i in [5, 25] {
+        let mut counter = rows();
+        counter[i].traits = counter[i].traits.with_emoji(CHAT, Some(NAME), Some(42), false);
+        assert!(proposals(&counter, &activity).is_empty());
+    }
 }
 
 #[test]

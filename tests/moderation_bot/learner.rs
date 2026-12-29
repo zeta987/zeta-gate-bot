@@ -986,6 +986,7 @@ pub(super) fn table_snapshot(db: &Connection) -> BTreeMap<String, Vec<Vec<SqlVal
                 ""
             };
             let order = match name.as_str() {
+                "join_rule_activity" => "chat_id, hour",
                 "join_rule_holdout_reviews" => "rule_id, session_id",
                 "teaching_commands" => "admin, command_id",
                 "teaching_duplicates" => "scope, identity",

@@ -1,6 +1,6 @@
 //! Join-time conjunctions and local proposal selection.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
@@ -15,6 +15,42 @@ use crate::learner_features::{BIO_AD, BIO_DEST, CHANNEL_DEST, DAY, HAS_BIO, HAS_
 const MODIFIER_ACCOUNTS: usize = 10;
 const MODIFIER_DAYS: usize = 3;
 const MODIFIER_LIFT: f64 = 5.0;
+
+/// Pooled rules and unobserved chats retain the original requirements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ControlFloors {
+    pub baseline: usize,
+    pub mature: usize,
+}
+
+impl Default for ControlFloors {
+    fn default() -> Self {
+        Self {
+            baseline: MIN_BASELINE,
+            mature: 30,
+        }
+    }
+}
+
+impl ControlFloors {
+    pub(crate) fn for_rule(rule: JoinRule, activity: &BTreeMap<i64, ChatActivity>) -> Self {
+        rule.emoji
+            .and_then(|(chat, _)| activity.get(&chat))
+            .map(|a| a.enforced)
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ChatActivity {
+    pub speakers: usize,
+    pub passers: usize,
+    /// New shadow candidates can begin observation at the current target.
+    pub target: ControlFloors,
+    /// Enforcement can require more evidence during initial observation or a gap.
+    pub enforced: ControlFloors,
+    pub hours: usize,
+}
 
 /// The persisted admin-chat key keeps each group/account assignment stable across rules and restarts.
 pub(crate) fn is_holdout(key: &[u8; 32], chat: i64, user: i64) -> bool {
@@ -526,7 +562,7 @@ fn measure<'a>(rule: JoinRule, episodes: impl IntoIterator<Item = &'a Episode>) 
 }
 
 impl Observations {
-    fn qualify(self, rule: JoinRule, diagnostics: &mut Diagnostics) -> Option<Proposal> {
+    fn qualify(self, rule: JoinRule, floors: ControlFloors, diagnostics: &mut Diagnostics) -> Option<Proposal> {
         let (accounts, days, lift) = if rule.emoji.is_none() && rule.mask & ANCHORS == 0 {
             (MODIFIER_ACCOUNTS, MODIFIER_DAYS, MODIFIER_LIFT)
         } else {
@@ -542,7 +578,7 @@ impl Observations {
             let measured = smoothed_frequency(counts.hits, counts.known) / baseline_frequency;
             (measured >= lift).then_some((group, counts, measured))
         });
-        let baseline_ok = self.baseline_known >= MIN_BASELINE
+        let baseline_ok = self.baseline_known >= floors.baseline
             && (self.baseline_hits as f64) < MAX_BASELINE_RATE * self.baseline_known as f64;
         let trusted_ok = self.trusted_known >= MIN_TRUSTED;
         diagnostics.g_control += usize::from(self.matching_controls != 0);
@@ -581,10 +617,10 @@ pub(crate) fn activation_support(rule: JoinRule, episodes: &[Episode]) -> (usize
     )
 }
 
-pub(crate) fn emoji_supported(rule: JoinRule, episodes: &[Episode]) -> bool {
+pub(crate) fn emoji_supported_at(rule: JoinRule, episodes: &[Episode], floors: ControlFloors) -> bool {
     rule.emoji.is_none()
         || measure(rule, episodes)
-            .qualify(rule, &mut Diagnostics::default())
+            .qualify(rule, floors, &mut Diagnostics::default())
             .is_some()
 }
 
@@ -732,13 +768,19 @@ pub(crate) fn mine(
     cutoff: i64,
     existing: &HashSet<String>,
     stored: &[JoinRule],
+    activity: &BTreeMap<i64, ChatActivity>,
 ) -> (Vec<Proposal>, Diagnostics) {
     let ordinary = distinct_gate_episodes(episodes);
     let mut diagnostics = Diagnostics::default();
     let mut candidates = Vec::new();
     let mut consider = |rule: JoinRule, rows: &[&Episode]| {
         diagnostics.candidates += 1;
-        if let Some(proposal) = measure(rule, rows.iter().copied()).qualify(rule, &mut diagnostics) {
+        let floors = rule
+            .emoji
+            .and_then(|(chat, _)| activity.get(&chat))
+            .map(|a| a.target)
+            .unwrap_or_default();
+        if let Some(proposal) = measure(rule, rows.iter().copied()).qualify(rule, floors, &mut diagnostics) {
             let key = rule.key();
             if !existing.contains(&key) && !stored.iter().any(|other| rule.overlaps(*other)) {
                 candidates.push((key, proposal));

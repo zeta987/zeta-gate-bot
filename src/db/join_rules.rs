@@ -1,5 +1,6 @@
 //! Evidence snapshots and storage for join rules.
 
+mod activity;
 mod emoji;
 mod enforcement;
 mod lifecycle;
@@ -14,7 +15,7 @@ pub(crate) use pending::PendingJoinRuleBan;
 pub(super) use pending::remove_member_pending_bans;
 pub(crate) use recovery::{JoinRuleBan, JoinRuleBanSource};
 
-use std::collections::{HashSet, hash_map::DefaultHasher};
+use std::collections::{BTreeMap, HashSet, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -24,6 +25,7 @@ use super::feature_rules::{PASS_EPISODE, POSITIVE, TRUSTED, VERIFICATION_EPISODE
 use super::{Db, DbError};
 use crate::config::{ModerationMode, Settings};
 use crate::feature_rules::Cohort;
+use crate::join_rules::ChatActivity;
 use crate::join_rules::{
     Diagnostics, Episode, JoinIdentity, JoinProfile, JoinRule, JoinTraits, Proposal, derive_traits,
 };
@@ -81,6 +83,14 @@ END;
 
 pub(super) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(TABLES)?;
+    conn.execute_batch(activity::SCHEMA)?;
+    for column in ["required_baseline", "required_mature"] {
+        if !super::migrate::has_column(conn, "join_rule_activation_checks", column)? {
+            conn.execute_batch(&format!(
+                "ALTER TABLE join_rule_activation_checks ADD COLUMN {column} INTEGER;"
+            ))?;
+        }
+    }
     pending::migrate(conn)?;
     for column in ["name_kind", "join_name_kind"] {
         if !super::migrate::has_column(conn, "learner_member_features", column)? {
@@ -245,6 +255,7 @@ pub(crate) struct NativeHoldoutRelease {
 
 pub(crate) struct Inputs {
     pub episodes: Vec<Episode>,
+    pub activity: BTreeMap<i64, ChatActivity>,
     pub existing: HashSet<String>,
     pub stored: Vec<JoinRule>,
     pub fingerprint: u64,
@@ -727,7 +738,7 @@ fn stored_rules(conn: &Connection) -> rusqlite::Result<(HashSet<String>, Vec<Joi
     Ok((keys, rules))
 }
 
-fn inputs_fingerprint(episodes: &[Episode], cutoff: i64) -> u64 {
+fn inputs_fingerprint(episodes: &[Episode], cutoff: i64, activity: &BTreeMap<i64, ChatActivity>) -> u64 {
     let mut episode_hashes = episodes
         .iter()
         .map(|episode| {
@@ -738,7 +749,13 @@ fn inputs_fingerprint(episodes: &[Episode], cutoff: i64) -> u64 {
         .collect::<Vec<_>>();
     episode_hashes.sort_unstable();
     let mut hasher = DefaultHasher::new();
-    "join-rule-inputs/v6".hash(&mut hasher);
+    "join-rule-inputs/v7".hash(&mut hasher);
+    // Only the proposal floor affects mining. Elapsed hours and the mature
+    // threshold are checked by the lifecycle, not by the candidate selector.
+    for (chat, population) in activity {
+        chat.hash(&mut hasher);
+        population.target.baseline.hash(&mut hasher);
+    }
     cutoff.hash(&mut hasher);
     episode_hashes.hash(&mut hasher);
     hasher.finish()
@@ -755,10 +772,12 @@ pub(crate) fn read_join_rule_inputs(
         .iter()
         .map(|episode| episode.episode(cutoff))
         .collect();
-    let fingerprint = inputs_fingerprint(&episodes, cutoff);
+    let activity = activity::load(conn, settings, now, None)?;
+    let fingerprint = inputs_fingerprint(&episodes, cutoff, &activity);
     let (existing, stored) = stored_rules(conn)?;
     Ok(Inputs {
         episodes,
+        activity,
         existing,
         stored,
         fingerprint,

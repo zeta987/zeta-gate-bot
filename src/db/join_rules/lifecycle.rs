@@ -1,7 +1,7 @@
 use super::{CONTROL_WINDOW, Db, DbError, EpisodeSnapshot, MINING_INTERVAL, decode_rule, emoji, episode_snapshots};
 use crate::bot::texts;
 use crate::config::{JoinRulesMode, Settings};
-use crate::join_rules::{Episode, JoinRule, activation_support};
+use crate::join_rules::{ControlFloors, Episode, JoinRule, activation_support};
 use crate::learner_features::DAY;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::collections::HashMap;
@@ -10,7 +10,6 @@ use std::sync::Arc;
 const SHADOW_AGE: i64 = 3 * DAY;
 const SHADOW_ACCOUNTS: i64 = 10;
 pub(super) const REMOVED_ACCOUNTS: i64 = 5;
-pub(super) const MIN_MATURE_PASSERS: i64 = 30;
 const IDLE_AGE: i64 = 14 * DAY;
 
 #[derive(Clone, Debug)]
@@ -21,6 +20,7 @@ pub(crate) struct ActivationEvidence {
     pub hits: i64,
     pub removed: i64,
     pub mature_passers: i64,
+    pub floors: ControlFloors,
     // Includes trusted members and passers who can veto without qualifying for the floor.
     pub matching_controls: i64,
     emoji_supported: bool,
@@ -32,7 +32,7 @@ impl ActivationEvidence {
             (self.shadow_age < SHADOW_AGE, "shadow_time"),
             (self.hits < SHADOW_ACCOUNTS, "shadow_hits"),
             (self.removed < REMOVED_ACCOUNTS, "moderator_removals"),
-            (self.mature_passers < MIN_MATURE_PASSERS, "mature_passers"),
+            (self.mature_passers < self.floors.mature as i64, "mature_passers"),
             (self.matching_controls != 0, "control_match"),
             (!self.emoji_supported, "emoji_support"),
         ]
@@ -212,6 +212,7 @@ fn assess(
     settings: &Settings,
     episodes: &[Episode],
     (id, rule, shadow_since): (i64, JoinRule, i64),
+    floors: ControlFloors,
     now: i64,
 ) -> rusqlite::Result<ActivationEvidence> {
     let hits = shadow_hits(conn, id, shadow_since, now)?;
@@ -223,15 +224,17 @@ fn assess(
         hits,
         removed: removed as i64,
         mature_passers: mature_passers as i64,
+        floors,
         matching_controls: matching_controls as i64,
-        emoji_supported: emoji::supported(conn, settings, rule, episodes, None, now)?,
+        emoji_supported: emoji::supported(conn, settings, rule, episodes, floors, None, now)?,
     };
     conn.execute(
         "INSERT INTO join_rule_activation_checks(rule_id,shadow_age,hits,removed,controls,mature_passers,
-             matching_controls,emoji_supported)
-         VALUES(?1,?2,?3,?4,0,?5,?6,?7) ON CONFLICT(rule_id) DO UPDATE SET shadow_age=excluded.shadow_age,
+             matching_controls,emoji_supported,required_baseline,required_mature)
+         VALUES(?1,?2,?3,?4,0,?5,?6,?7,?8,?9) ON CONFLICT(rule_id) DO UPDATE SET shadow_age=excluded.shadow_age,
              hits=excluded.hits,removed=excluded.removed,controls=0,mature_passers=excluded.mature_passers,
-             matching_controls=excluded.matching_controls,emoji_supported=excluded.emoji_supported",
+             matching_controls=excluded.matching_controls,emoji_supported=excluded.emoji_supported,
+             required_baseline=excluded.required_baseline,required_mature=excluded.required_mature",
         params![
             id,
             evidence.shadow_age,
@@ -239,7 +242,9 @@ fn assess(
             evidence.removed,
             evidence.mature_passers,
             evidence.matching_controls,
-            rule.emoji.map(|_| evidence.emoji_supported)
+            rule.emoji.map(|_| evidence.emoji_supported),
+            floors.baseline as i64,
+            floors.mature as i64,
         ],
     )?;
     Ok(evidence)
@@ -331,12 +336,18 @@ impl Db {
                 }
             }
             if !candidates.is_empty() {
+                let activity = if candidates.iter().any(|(_, rule, _)| rule.emoji.is_some()) {
+                    super::activity::load(&tx, &settings, now, None)?
+                } else {
+                    Default::default()
+                };
                 let snapshots = episode_snapshots(&tx, &settings, now.saturating_sub(CONTROL_WINDOW), now, true)?;
                 let mut by_cutoff = HashMap::new();
                 for candidate in candidates {
                     let episodes = by_cutoff.entry(candidate.1.cutoff)
                         .or_insert_with(|| derive_episodes(&snapshots, candidate.1.cutoff));
-                    let evidence = assess(&tx, &settings, episodes, candidate, now)?;
+                    let floors = ControlFloors::for_rule(candidate.1, &activity);
+                    let evidence = assess(&tx, &settings, episodes, candidate, floors, now)?;
                     if evidence.blocking_reasons().all(|reason| reason == "shadow_time" && evidence.rule.emoji.is_none())
                         && emoji::confirmed_holdouts(&tx, &snapshots, &evidence)? {
                         tx.execute(
@@ -406,13 +417,20 @@ impl Db {
             let mut activated = Vec::new();
             let active_emoji = emoji::active(&tx)?;
             if !candidates.is_empty() || !active_emoji.is_empty() {
+                let activity = if !active_emoji.is_empty() || candidates.iter().any(|(_, rule, _)| rule.emoji.is_some())
+                {
+                    super::activity::load(&tx, &settings, now, None)?
+                } else {
+                    Default::default()
+                };
                 let snapshots = episode_snapshots(&tx, &settings, now.saturating_sub(CONTROL_WINDOW), now, true)?;
                 let mut by_cutoff = HashMap::new();
                 for (id, rule) in active_emoji {
                     let episodes = by_cutoff
                         .entry(rule.cutoff)
                         .or_insert_with(|| derive_episodes(&snapshots, rule.cutoff));
-                    if !emoji::still_eligible(&tx, &settings, rule, episodes, None, now)? {
+                    let floors = ControlFloors::for_rule(rule, &activity);
+                    if !emoji::still_eligible(&tx, &settings, rule, episodes, floors, None, now)? {
                         tx.execute(
                             "UPDATE join_rules SET state='shadow',shadow_since=?2,state_changed_at=?2,
                              shadow_hourly_rate=NULL,suspension_reason=NULL,holdout_active_since=NULL
@@ -426,7 +444,8 @@ impl Db {
                     let episodes = by_cutoff
                         .entry(candidate.1.cutoff)
                         .or_insert_with(|| derive_episodes(&snapshots, candidate.1.cutoff));
-                    let evidence = assess(&tx, &settings, episodes, candidate, now)?;
+                    let floors = ControlFloors::for_rule(candidate.1, &activity);
+                    let evidence = assess(&tx, &settings, episodes, candidate, floors, now)?;
                     if settings.join_rules == JoinRulesMode::Auto && evidence.blocking_reasons().next().is_none() {
                         activate(&tx, &evidence, now)?;
                         activated.push(evidence);
@@ -466,7 +485,7 @@ impl Db {
             }
             let snapshots = episode_snapshots(&tx, &settings, now.saturating_sub(CONTROL_WINDOW), now, true)?;
             let episodes = derive_episodes(&snapshots, candidate.1.cutoff);
-            let evidence = assess(&tx, &settings, &episodes, candidate, now)?;
+            let evidence = assess(&tx, &settings, &episodes, candidate, ControlFloors::default(), now)?;
             let result = if evidence.matching_controls != 0 {
                 ActivationResult::ControlMatched
             } else if recycled && evidence.blocking_reasons().next().is_some() {
@@ -485,7 +504,7 @@ impl Db {
         self.call(|conn| {
             let mut stmt = conn.prepare_cached(
                 "SELECT r.id,r.traits,r.cutoff,r.state,c.shadow_age,c.hits,c.removed,c.mature_passers,c.matching_controls,
-                        c.emoji_supported
+                        c.emoji_supported,c.required_baseline,c.required_mature
                  FROM join_rules r JOIN join_rule_activation_checks c ON c.rule_id=r.id
                  WHERE r.state='shadow' AND c.mature_passers IS NOT NULL ORDER BY r.id",
             )?;
@@ -493,6 +512,13 @@ impl Db {
             let mut assessments = Vec::new();
             while let Some(row) = rows.next()? {
                 if let Some(rule) = decode_rule(row).1 {
+                    // A legacy or partial check has no reliable dynamic thresholds.
+                    let floors = match (row.get::<_, Option<i64>>(10)?, row.get::<_, Option<i64>>(11)?) {
+                        (Some(baseline), Some(mature)) if rule.rule.emoji.is_some() && baseline > 0 && mature > 0 => {
+                            ControlFloors { baseline: baseline as usize, mature: mature as usize }
+                        }
+                        _ => ControlFloors::default(),
+                    };
                     assessments.push(ActivationEvidence {
                         id: rule.id,
                         rule: rule.rule,
@@ -500,6 +526,7 @@ impl Db {
                         hits: row.get(5)?,
                         removed: row.get(6)?,
                         mature_passers: row.get(7)?,
+                        floors,
                         matching_controls: row.get(8)?,
                         emoji_supported: rule.rule.emoji.is_none() || row.get::<_, Option<bool>>(9)?.unwrap_or(false),
                     });

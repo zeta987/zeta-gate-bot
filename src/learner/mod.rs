@@ -146,8 +146,14 @@ pub(crate) async fn check_join_rule_lifecycle(settings: &Arc<Settings>, db: &Db,
                 }
                 for rule in changes.activated {
                     let label = rule.rule.label();
-                    let text =
-                        texts::join_rule_activated(rule.id, &label, rule.hits, rule.removed, rule.mature_passers);
+                    let text = texts::join_rule_activated(
+                        rule.id,
+                        &label,
+                        rule.hits,
+                        rule.removed,
+                        rule.mature_passers,
+                        rule.floors,
+                    );
                     if let Err(error) = bot.send_plain_message(chat, &text, Default::default()).await {
                         tracing::warn!(
                             rule_id = rule.id,
@@ -187,6 +193,14 @@ impl Service {
         let mut reported_join_drops = 0;
         loop {
             tick.tick().await;
+            if self.settings.join_rule_learning()
+                && let Err(error) = self
+                    .db
+                    .sample_join_activity(self.settings.clone(), self.clock.unix_seconds())
+                    .await
+            {
+                tracing::warn!(%error, "could not sample join activity");
+            }
             self.try_mine_join_rules(mining).await;
             if let Some(queue) = &self.profile_queue {
                 let join_dropped = queue.join_dropped();
@@ -279,7 +293,13 @@ impl Service {
         let fingerprint = inputs.fingerprint;
         let cutoff = self.settings.learner_new_account_id_cutoff;
         let (proposals, diagnostics) = tokio::task::spawn_blocking(move || {
-            join_rules::mine(&inputs.episodes, cutoff, &inputs.existing, &inputs.stored)
+            join_rules::mine(
+                &inputs.episodes,
+                cutoff,
+                &inputs.existing,
+                &inputs.stored,
+                &inputs.activity,
+            )
         })
         .await?;
         self.db
@@ -728,6 +748,13 @@ async fn append_diagnostics_stats(
                     "\nshadow_age={}s | hits={} | removed={} | mature_passers={} | matching_controls={} | blocked=[{blockers}]",
                     status.shadow_age, status.hits, status.removed, status.mature_passers, status.matching_controls,
                 );
+                if status.rule.emoji.is_some() {
+                    let _ = write!(
+                        entry,
+                        " | required_baseline={} | required_mature={}",
+                        status.floors.baseline, status.floors.mature
+                    );
+                }
             }
             if text.encode_utf16().count() + entry.encode_utf16().count() > 4096 {
                 break;

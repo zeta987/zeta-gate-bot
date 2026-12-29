@@ -446,7 +446,13 @@ async fn mining_suppresses_overlaps_with_suspended_and_disabled_rules() {
             .join_rule_inputs(service.settings.clone(), since(&service.settings, NOW), NOW)
             .await
             .unwrap();
-        let (without_stored, _) = join_rules::mine(&inputs.episodes, CUTOFF, &inputs.existing, &inputs.stored);
+        let (without_stored, _) = join_rules::mine(
+            &inputs.episodes,
+            CUTOFF,
+            &inputs.existing,
+            &inputs.stored,
+            &inputs.activity,
+        );
         let stored = join_rules::JoinRule::parse(key, CUTOFF).unwrap();
         assert!(without_stored.iter().any(|proposal| proposal.rule.overlaps(stored)));
         fixture
@@ -1421,7 +1427,7 @@ async fn join_rule_activation_uses_fixed_windows_frozen_traits_and_all_automatic
     assert_eq!(calls[0].1["chat_id"], ADMIN_CHAT);
     assert_eq!(
         calls[0].1["text"],
-        texts::join_rule_activated(1, &rule.rule.label(), 10, 5, 30)
+        texts::join_rule_activated(1, &rule.rule.label(), 10, 5, 30, Default::default())
     );
 }
 

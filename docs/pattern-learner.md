@@ -255,7 +255,7 @@ implied traits or contradictory pairs such as no avatar and a shared avatar.
 The scheduled miner and `/digest` share an hourly check. The miner compares the current inputs' fingerprint with
 the last recorded one and runs only when it changes. It counts moderator removals, repeated verification rejections,
 unstarted timeouts, and raid joiners separately. It excludes accounts with a join-rule ban from every evidence group.
-Each candidate needs five distinct matching accounts over at least two days from one group, Laplace-smoothed lift of
+Each pooled candidate needs five distinct matching accounts over at least two days from one group, Laplace-smoothed lift of
 at least 3, at least 20 known baseline episodes with a hit rate below 2%, and five distinct trusted accounts with
 known traits. A modifier-only candidate needs three traits, lift of at least 5, and ten distinct matching accounts
 over three days in one group.
@@ -279,14 +279,16 @@ messages, or previously passed direct verification in the same group. The exempt
 Veteran status across repeated rejoins and retains the direct-pass marker when old sessions are pruned.
 
 On each hourly join-rule pass, a shadow rule can activate after 72 hours with at least ten distinct accounts first
-hit during shadow, five distinct matching moderator-removed accounts in the last 30 days, and at least 30 distinct
-accounts with an eligible verification pass at least 24 hours old, no session risk flags, and known values for every
-trait in the rule. Ordinary rules use a qualifying join-time lookup for those passes. Exact emoji rules
+hit during shadow, five distinct matching moderator-removed accounts in the last 30 days, and enough eligible
+passers. Pooled rules require 30, while [exact emoji rules](#activity-based-thresholds) use group-specific
+thresholds. Each passer must have passed at least 24 hours ago with no session risk flags and known values for
+every trait in the rule. Ordinary rules use a qualifying join-time lookup for those passes. Exact emoji rules
 can also use [current-member controls](#current-member-controls). The evidence window is
 fixed at 30 days. Repeated verification rejections, unstarted timeouts, and raid joins can support proposals. Only
 moderator removals count toward the five-account activation requirement. Join-rule bans are excluded from positive
 evidence. All eligible controls must have zero matches. Trusted members, recent passers and passers with risk flags
-can veto activation and do not count toward the 30-account floor. The same veto applies when an admin approves a new
+can veto activation. Trust alone, recent passes and flagged passes never count toward the passer minimum.
+The same veto applies when an admin approves a new
 rule early.
 
 `/learned` lists join rules after feature rules and shows state and distinct shadow-hit accounts. `/digest` reports
@@ -394,14 +396,52 @@ not erase a local counterexample. [Backfill](moderation.md#host-maintenance-and-
 can recover missing observations without creating removal evidence.
 
 - A proposal needs five matching removals across at least two UTC dates, smoothed lift of at least 3,
-  20 known baseline accounts and five known trusted accounts. A full match by even one eligible
+  the group's baseline target and five known trusted accounts. A full match by even one eligible
   baseline account, trusted member or passer vetoes the proposal.
-- Activation requires the full 72 hours, ten distinct shadow hits and the 30-day checks above, including
-  30 distinct risk-free passers who passed at least 24 hours ago. More lookups do not guarantee
-  activation. Admins cannot bypass these thresholds. An active rule that loses support returns
-  to shadow at the hourly check.
+- Activation requires the full 72 hours, ten distinct new shadow-hit accounts and the 30-day checks
+  above, including both effective thresholds below. Admins cannot activate an exact emoji rule early.
 - Only eligible gated direct joins in the source group can trigger enforcement. The usual exemptions,
   10% holdout and [pre-ban checks](moderation.md#learned-join-rules) apply.
+
+#### Activity-based thresholds
+
+Only exact name emoji and exact status rules use group activity. Pooled rules keep the minimums
+of 20 baseline accounts and 30 eligible mature passers. Every hour the learner counts distinct
+accounts in each group over the preceding 30 days.
+
+| Population | Who counts |
+|---|---|
+| A | Current non-admin members observed posting during this membership episode |
+| R | Accounts that passed direct verification at least 24 hours ago, before filtering by role, session risk or known traits |
+
+For each population independently, use the larger of its current count and its highest hourly count
+in the past 72 hours. Round each division up, then apply the limits.
+
+| Target | Calculation | Range |
+|---|---|---|
+| Baseline | `ceil(A / 4)` | 10–20 |
+| Mature passers | `min(ceil(A / 6), ceil(2 × R / 3))` | 8–30 |
+
+These populations set targets only. For example, with peaks of 60 speakers and 15 passers, the
+targets are 15 and 10. If only nine passers qualify for the full combination, activation is blocked.
+Extra baseline or trusted accounts cannot make up the difference.
+
+The miner can start shadow observation at the baseline target while the group builds up 72 continuous
+hours of activity history. The rule's own 72-hour clock and ten new shadow hits can accumulate in
+parallel. Until the history is complete, or after a gap, enforcement requires 20 baseline accounts
+and 30 mature passers. An hour with both populations at zero breaks continuity. Missing or stale data
+cannot lower the requirements. For the first two minutes of an hour, the previous hour's sample is
+still fresh while the worker records the new one.
+
+`/learned` shows current populations and uses the targets as denominators. When targets differ from
+effective thresholds it also shows continuous hours and the requirements currently in force.
+`/digest` shows the last recorded check for listed shadow emoji rules, when available. Compare
+`mature_passers` with `required_mature` and check `required_baseline`, `matching_controls` and `blocked`.
+
+The bot checks the effective thresholds at activation, hourly while active and again before a ban,
+excluding the joiner from the evidence for that ban. An active rule that loses support returns to
+shadow at the hourly check. Human releases, unbans, evidence withdrawals and holdouts keep their
+existing effects.
 
 ## Avatar style
 

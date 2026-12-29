@@ -509,7 +509,8 @@ async fn supplemental_data_triggers_a_recheck_without_changing_ordinary_mining()
     )
     .await;
     let mine = |data: &crate::db::join_rules::Inputs| {
-        let (proposals, diagnostics) = crate::join_rules::mine(&data.episodes, 1000000, &data.existing, &data.stored);
+        let (proposals, diagnostics) =
+            crate::join_rules::mine(&data.episodes, 1000000, &data.existing, &data.stored, &data.activity);
         let results: Vec<_> = proposals
             .into_iter()
             .map(|p| (p.rule.key(), serde_json::to_value(p.counts).unwrap()))
@@ -755,4 +756,273 @@ async fn a_supplemental_legacy_veto_expires_when_the_original_join_has_no_known_
             .iter()
             .any(|r| r.user == 61 && (r.cohort == Cohort::Baseline || r.veto_only_passer))
     );
+}
+
+async fn activity_history(db: &Db, chat: i64, population: i64) {
+    db.call(move |conn| {
+        conn.execute(
+            "WITH RECURSIVE samples(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM samples WHERE n<72)
+             INSERT INTO join_rule_activity(chat_id,hour,sampled_at,speakers,passers)
+             SELECT ?1,?2/3600-n,?2-3600*n,?3,?3 FROM samples",
+            params![chat, NOW, population],
+        )
+    })
+    .await
+    .unwrap();
+}
+
+// Keep the population independent of the fraction with an observed emoji field.
+// A 72-hour peak of 51 speakers and passers requires 13 and 9 known controls.
+async fn small_group() -> Db {
+    let db = fixture().await;
+    run(
+        &db,
+        "UPDATE learner_member_features SET join_name_emoji_hmac=NULL
+                WHERE user_id BETWEEN 19 AND 25 OR user_id>39;",
+    )
+    .await;
+    activity_history(&db, CHAT, 51).await;
+    db
+}
+
+#[tokio::test]
+async fn enforced_floors_are_local_and_persist_without_relaxing_ordinary_or_legacy_checks() {
+    let db = small_group().await;
+    activity_history(&db, OTHER, 500).await;
+    run(&db,"UPDATE learner_member_features SET join_has_username=NULL WHERE user_id=39;
+        INSERT INTO learner_member_features(chat_id,user_id,episode,is_admin,joined_at,first_post_at,updated_at,expires_at)
+        VALUES(-100222,99,1,0,3999000,3999100,3999100,4100000);
+        INSERT INTO members(chat_id,user_id,joined_at,source,updated_at) VALUES(-100222,99,3999000,'join',3999100);
+        INSERT INTO join_rules(id,traits,cutoff,evidence_group,state,created_at,shadow_since,state_changed_at,proposal)
+        SELECT 2,'bio_destination+premium',cutoff,evidence_group,state,created_at,shadow_since,state_changed_at,proposal
+        FROM join_rules WHERE id=1;
+        INSERT INTO join_rules(id,traits,cutoff,evidence_group,state,created_at,shadow_since,state_changed_at,proposal)
+        SELECT 3,replace(traits,'-100111','-100222'),cutoff,evidence_group,state,created_at,shadow_since,state_changed_at,proposal
+        FROM join_rules WHERE id=1;").await;
+    assert!(!promote(&db).await);
+    let checks = db.join_rule_activation_status().await.unwrap();
+    assert_eq!(checks.len(), 3);
+    assert_eq!(
+        (
+            checks[0].floors.baseline,
+            checks[0].floors.mature,
+            checks[0].mature_passers
+        ),
+        (13, 9, 8)
+    );
+    assert!(checks[0].blocking_reasons().any(|reason| reason == "mature_passers"));
+    assert_eq!((checks[1].floors.baseline, checks[1].floors.mature), (20, 30));
+    assert_eq!((checks[2].floors.baseline, checks[2].floors.mature), (20, 30));
+    run(
+        &db,
+        "UPDATE join_rule_activation_checks SET required_baseline=NULL,required_mature=NULL WHERE rule_id=1",
+    )
+    .await;
+    let old = db.join_rule_activation_status().await.unwrap();
+    assert_eq!((old[0].floors.baseline, old[0].floors.mature), (20, 30));
+    run(
+        &db,
+        "UPDATE learner_member_features SET join_has_username=0 WHERE user_id=39;
+        UPDATE learner_member_features SET join_has_username=NULL WHERE user_id=18",
+    )
+    .await;
+    assert!(!promote(&db).await);
+    let checks = db.join_rule_activation_status().await.unwrap();
+    assert_eq!(
+        (
+            checks[0].floors.baseline,
+            checks[0].floors.mature,
+            checks[0].mature_passers
+        ),
+        (13, 9, 9)
+    );
+    assert!(checks[0].blocking_reasons().any(|reason| reason == "emoji_support"));
+    run(
+        &db,
+        "UPDATE learner_member_features SET join_has_username=0 WHERE user_id=18;
+        UPDATE learner_member_features SET join_has_username=NULL WHERE user_id=30",
+    )
+    .await;
+    assert!(!promote(&db).await);
+    run(
+        &db,
+        "UPDATE learner_member_features SET join_has_username=0 WHERE user_id=30",
+    )
+    .await;
+    assert!(matches!(
+        db.early_activate_join_rule(settings(), 1, NOW).await.unwrap(),
+        ActivationResult::Reobserve
+    ));
+    let ready = db.advance_join_rule_lifecycle(settings(), NOW, true).await.unwrap();
+    assert_eq!(ready.activated.len(), 1);
+    assert_eq!(
+        (ready.activated[0].floors.baseline, ready.activated[0].floors.mature),
+        (13, 9)
+    );
+    assert!(eligible(&db, CHAT, 99).await);
+    assert!(!eligible(&db, OTHER, 99).await);
+    for user in [5, 18, 30, 39] {
+        assert!(!eligible(&db, CHAT, user).await);
+    }
+    // A manual release remains a veto even when the account is too recent to count.
+    run(&db,"UPDATE learner_member_features SET join_name_emoji_hmac='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+             joined_at=3999920,direct_gate_at=3999920,updated_at=3999999,verified=1 WHERE user_id=40;
+        UPDATE sessions SET reason='admin:81',created_at=3999920,expires_at=4000060,decided_at=3999999 WHERE user_id=40;").await;
+    assert!(!eligible(&db, CHAT, 99).await);
+    assert!(!promote(&db).await);
+    assert_eq!(
+        db.join_rule_page(0, 3)
+            .await
+            .unwrap()
+            .iter()
+            .find(|r| r.id == 1)
+            .unwrap()
+            .state,
+        "shadow"
+    );
+}
+
+#[tokio::test]
+async fn an_active_rule_rechecks_missing_evidence_and_incomplete_activity_history() {
+    let db = small_group().await;
+    assert!(promote(&db).await);
+    assert!(eligible(&db, CHAT, 99).await);
+    run(
+        &db,
+        "UPDATE learner_member_features SET join_name_emoji_hmac=NULL WHERE user_id=39",
+    )
+    .await;
+    assert!(!eligible(&db, CHAT, 99).await);
+    run(
+        &db,
+        "UPDATE learner_member_features SET join_name_emoji_hmac='' WHERE user_id=39",
+    )
+    .await;
+    assert!(eligible(&db, CHAT, 99).await);
+    run(
+        &db,
+        "DELETE FROM join_rule_activity WHERE chat_id=-100111 AND hour=4000000/3600-36",
+    )
+    .await;
+    assert!(!eligible(&db, CHAT, 99).await);
+    assert!(!promote(&db).await);
+    assert_eq!(db.join_rule_page(0, 1).await.unwrap()[0].state, "shadow");
+    assert!(!promote(&db).await);
+    let checks = db.join_rule_activation_status().await.unwrap();
+    assert_eq!((checks[0].floors.baseline, checks[0].floors.mature), (20, 30));
+}
+
+#[tokio::test]
+async fn holdout_resume_requires_the_enforced_high_water_mark() {
+    let db = small_group().await;
+    run(
+        &db,
+        "INSERT INTO sessions(sid,kind,chat_id,user_id,status,created_at,expires_at,decided_at,reason)
+        VALUES('holdout','direct',-100111,5,'passed',3999340,3999400,3999380,'cap_ok');
+        INSERT INTO join_rule_holdout_reviews(rule_id,session_id,chat_id,user_id,passed_at,active_since)
+        VALUES(1,'holdout',-100111,5,3999380,3999300);
+        UPDATE learner_member_features SET join_name_emoji_hmac=NULL WHERE user_id=39;",
+    )
+    .await;
+    assert!(
+        db.advance_holdout_reviews(settings(), NOW)
+            .await
+            .unwrap()
+            .resumed
+            .is_empty()
+    );
+    let checks = db.join_rule_activation_status().await.unwrap();
+    assert_eq!((checks[0].floors.mature, checks[0].mature_passers), (9, 8));
+    run(
+        &db,
+        "UPDATE learner_member_features SET join_name_emoji_hmac='' WHERE user_id=39",
+    )
+    .await;
+    assert_eq!(db.advance_holdout_reviews(settings(), NOW).await.unwrap().resumed, [1]);
+    assert!(eligible(&db, CHAT, 99).await);
+    // A larger recent population applies immediately even if the live count has since fallen.
+    run(
+        &db,
+        "UPDATE join_rule_activity SET speakers=500,passers=500
+             WHERE chat_id=-100111 AND hour=4000000/3600-1;",
+    )
+    .await;
+    assert!(!eligible(&db, CHAT, 99).await);
+    assert!(!promote(&db).await);
+    assert_eq!(db.join_rule_page(0, 1).await.unwrap()[0].state, "shadow");
+}
+
+#[tokio::test]
+async fn pending_ban_uses_the_live_population_before_excluding_the_subject() {
+    use crate::db::join_rules::enforcement::SelectedJoinRuleBan;
+    let db = fixture().await;
+    activity_history(&db, CHAT, 48).await;
+    // The 49th speaker raises the live baseline requirement from 12 to 13.
+    // Only thirteen of those speakers have known name emoji, including user 18.
+    run(&db,"UPDATE learner_member_features SET join_name_emoji_hmac=NULL
+             WHERE user_id BETWEEN 19 AND 25 OR user_id>39;
+        WITH RECURSIVE speakers(id) AS (VALUES(200) UNION ALL SELECT id+1 FROM speakers WHERE id<228)
+        INSERT INTO learner_member_features(chat_id,user_id,episode,is_admin,joined_at,first_post_at,updated_at,expires_at)
+            SELECT -100111,id,1,0,3999000,3999100,3999100,4100000 FROM speakers;
+        INSERT INTO members(chat_id,user_id,joined_at,source,updated_at)
+            SELECT chat_id,user_id,joined_at,'join',updated_at FROM learner_member_features WHERE first_post_at IS NOT NULL;").await;
+    let changes = db.advance_join_rule_lifecycle(settings(), NOW, true).await.unwrap();
+    assert_eq!(changes.activated[0].floors.baseline, 13);
+    let selection = SelectedJoinRuleBan {
+        rule_id: 1,
+        siblings: vec![],
+        observed_at: NOW,
+    };
+    let begin = |user| db.begin_join_rule_ban(&selection, settings(), (CHAT, user), NOW, (NOW, 1), None);
+    assert!(begin(18).await.unwrap().is_none());
+    assert!(!db.has_pending_join_rule_ban(CHAT, 18).await.unwrap());
+    assert!(begin(99).await.unwrap().is_some());
+    run(
+        &db,
+        "ALTER TABLE join_rule_activity RENAME COLUMN speakers TO missing_speakers",
+    )
+    .await;
+    // A missing activity column cannot make 13/9 sufficient. The same
+    // pending-ban path still works with all of the original evidence.
+    assert!(begin(98).await.unwrap().is_none());
+    assert!(!db.has_pending_join_rule_ban(CHAT, 98).await.unwrap());
+    run(
+        &db,
+        "UPDATE learner_member_features SET join_name_emoji_hmac='' WHERE join_name_emoji_hmac IS NULL",
+    )
+    .await;
+    assert!(begin(97).await.unwrap().is_some());
+    assert!(db.has_pending_join_rule_ban(CHAT, 97).await.unwrap());
+}
+
+#[tokio::test]
+async fn minimum_dynamic_baseline_still_requires_ten_known_accounts() {
+    let db = fixture().await;
+    activity_history(&db, CHAT, 30).await;
+    run(
+        &db,
+        "UPDATE learner_member_features SET join_name_emoji_hmac=NULL
+             WHERE user_id BETWEEN 15 AND 25 OR user_id>38",
+    )
+    .await;
+    assert!(!promote(&db).await);
+    let checks = db.join_rule_activation_status().await.unwrap();
+    assert_eq!(
+        (
+            checks[0].floors.baseline,
+            checks[0].floors.mature,
+            checks[0].mature_passers
+        ),
+        (10, 8, 8)
+    );
+    assert!(checks[0].blocking_reasons().any(|reason| reason == "emoji_support"));
+    run(
+        &db,
+        "UPDATE learner_member_features SET join_name_emoji_hmac='' WHERE user_id=15",
+    )
+    .await;
+    assert!(promote(&db).await);
+    assert!(eligible(&db, CHAT, 99).await);
+    assert!(!eligible(&db, CHAT, 38).await);
+    assert!(!eligible(&db, CHAT, 15).await);
 }

@@ -215,6 +215,7 @@ fn inventory(settings: &Settings, now: i64, cutoff: i64, options: Options) -> ru
             settings.learner_new_account_id_cutoff,
             &data.existing,
             &data.stored,
+            &data.activity,
         );
         json!({"days":settings.learner_lookback_days, "diagnostics":diagnostics,
                "new_proposals":proposals.len()})

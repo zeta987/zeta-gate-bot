@@ -2,14 +2,14 @@
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::lifecycle::{ActivationEvidence, MIN_MATURE_PASSERS, REMOVED_ACCOUNTS};
+use super::lifecycle::{ActivationEvidence, REMOVED_ACCOUNTS};
 use super::{
     CONTROL_WINDOW, Cohort, EpisodeSnapshot, JoinSnapshot, PASS_EPISODE, decode_rule, frozen_profile_fields,
     scoped_snapshots, trusted_profile_fields,
 };
 use crate::config::Settings;
 use crate::db::control_profiles::eligible_sql;
-use crate::join_rules::{EmojiKey, Episode, JoinRule, activation_support, emoji_supported};
+use crate::join_rules::{ControlFloors, EmojiKey, Episode, JoinRule, activation_support, emoji_supported_at};
 use crate::learner_features::DAY;
 
 pub(super) fn name(value: &str) -> Option<[u8; 16]> {
@@ -150,6 +150,7 @@ pub(super) fn supported(
     settings: &Settings,
     rule: JoinRule,
     episodes: &[Episode],
+    floors: ControlFloors,
     exclude_user: Option<i64>,
     now: i64,
 ) -> rusqlite::Result<bool> {
@@ -158,7 +159,7 @@ pub(super) fn supported(
     };
     if settings.join_rule_enforcement_destination(chat).is_none()
         || settings.is_profile_attribution_test_chat(chat)
-        || !emoji_supported(rule, episodes)
+        || !emoji_supported_at(rule, episodes, floors)
     {
         return Ok(false);
     }
@@ -175,14 +176,15 @@ pub(super) fn still_eligible(
     settings: &Settings,
     rule: JoinRule,
     episodes: &[Episode],
+    floors: ControlFloors,
     exclude_user: Option<i64>,
     now: i64,
 ) -> rusqlite::Result<bool> {
     let (removed, mature, matches) = activation_support(rule, episodes);
     Ok(removed >= REMOVED_ACCOUNTS as usize
-        && mature >= MIN_MATURE_PASSERS as usize
+        && mature >= floors.mature
         && matches == 0
-        && supported(conn, settings, rule, episodes, exclude_user, now)?)
+        && supported(conn, settings, rule, episodes, floors, exclude_user, now)?)
 }
 
 pub(super) fn active(conn: &Connection) -> rusqlite::Result<Vec<(i64, JoinRule)>> {
@@ -267,6 +269,10 @@ pub(in crate::db) fn eligible_emoji_ban(
     if source != chat || user <= 0 {
         return Ok(false);
     }
+    // The target cannot reduce the group's required sample size by being
+    // excluded from the evidence against which it is evaluated.
+    let activity = super::activity::load(conn, settings, now, Some(chat))?;
+    let floors = ControlFloors::for_rule(rule, &activity);
     let episodes: Vec<_> = scoped_snapshots(
         conn,
         settings,
@@ -279,7 +285,7 @@ pub(in crate::db) fn eligible_emoji_ban(
     .filter(|s| s.user != user)
     .map(|s| s.episode(rule.cutoff))
     .collect();
-    still_eligible(conn, settings, rule, &episodes, Some(user), now)
+    still_eligible(conn, settings, rule, &episodes, floors, Some(user), now)
 }
 
 #[cfg(test)]

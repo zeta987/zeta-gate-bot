@@ -2190,8 +2190,9 @@ pub(super) fn append_emoji_progress(
     lookback: i64,
     progress: [Option<crate::join_rules::EmojiProgress>; 2],
     coverage: Option<crate::db::control_coverage::ControlCoverage>,
+    activity: Option<crate::join_rules::ChatActivity>,
 ) -> bool {
-    use crate::feature_rules::{MIN_ACCOUNTS, MIN_BASELINE, MIN_TRUSTED};
+    use crate::feature_rules::{MIN_ACCOUNTS, MIN_TRUSTED};
     let mut row = String::new();
     if summary.is_empty() {
         let _ = write!(
@@ -2201,12 +2202,33 @@ pub(super) fn append_emoji_progress(
         );
     }
     let _ = write!(row, "\n群組 {chat}");
+    let target = activity.map(|a| a.target).unwrap_or_default();
+    if let Some(a) = activity {
+        let _ = write!(
+            row,
+            "\n　近 30 天發言 {} 人、通過滿一天 {} 人（篩除風險前）",
+            a.speakers, a.passers
+        );
+        if target.baseline != a.enforced.baseline || target.mature != a.enforced.mature {
+            let _ = write!(
+                row,
+                "\n　連續觀測 {}/72 小時，滿 72 小時才採用目標（一般 {}、成熟通過 {}）。\n　自動封鎖目前仍需一般 {}、成熟通過 {} 人。",
+                a.hours, target.baseline, target.mature, a.enforced.baseline, a.enforced.mature
+            );
+        } else {
+            let _ = write!(
+                row,
+                "\n　現行門檻為一般 {}、成熟通過 {} 人。",
+                target.baseline, target.mature
+            );
+        }
+    }
     for (label, counts) in ["姓名序列", "表情狀態"].into_iter().zip(progress) {
         if let Some(c) = counts {
             let _ = write!(
                 row,
-                "\n　{label} 移出 {}/{MIN_ACCOUNTS} 人、{}/2 天，一般 {}/{MIN_BASELINE}、可信任 {}/{MIN_TRUSTED}、通過 {}/30",
-                c.accounts, c.days, c.baseline, c.trusted, c.mature
+                "\n　{label} 移出 {}/{MIN_ACCOUNTS} 人、{}/2 天，一般 {}/{}、可信任 {}/{MIN_TRUSTED}、通過 {}/{}",
+                c.accounts, c.days, c.baseline, target.baseline, c.trusted, c.mature, target.mature
             );
         }
     }
@@ -2380,9 +2402,17 @@ pub(crate) fn join_rule_notice_unbanned(id: i64, identity: &CardIdentity) -> Str
     format!("🔓 已解除封鎖，入群規則 #{id} 已暫停。\n{}", identity.html())
 }
 
-pub(crate) fn join_rule_activated(id: i64, labels: &str, hits: i64, removed: i64, mature_passers: i64) -> String {
+pub(crate) fn join_rule_activated(
+    id: i64,
+    labels: &str,
+    hits: i64,
+    removed: i64,
+    mature_passers: i64,
+    floors: crate::join_rules::ControlFloors,
+) -> String {
     format!(
-        "✅ 入群規則 #{id} 已啟用\n條件：{labels}\n影子期間命中 {hits} 個帳號｜相符的管理員移出 {removed} 個｜通過驗證滿 24 小時、無風險旗標且特徵已知 {mature_passers} 人｜所有對照命中 0\n符合條件的新成員會在驗證前直接被永久封鎖。"
+        "✅ 入群規則 #{id} 已啟用\n條件：{labels}\n影子期間命中 {hits} 個帳號｜相符的管理員移出 {removed} 個｜通過驗證滿 24 小時、無風險旗標且特徵已知 {mature_passers}/{} 人｜所有對照命中 0\n符合條件的新成員會在驗證前直接被永久封鎖。",
+        floors.mature
     )
 }
 
@@ -3432,7 +3462,7 @@ mod tests {
         };
         let progress = [Some(counts), None];
         let mut text = String::new();
-        assert!(append_emoji_progress(&mut text, 640, -100111, 7, progress, None));
+        assert!(append_emoji_progress(&mut text, 640, -100111, 7, progress, None, None));
         assert!(!text.contains("補查"));
         assert!(text.contains("組合前，達標不代表啟用"));
         assert!(text.contains("近 7 天"));
@@ -3442,7 +3472,7 @@ mod tests {
         assert!(!text.contains("表情狀態"));
         let first = text.clone();
         let second = [None, Some(counts)];
-        assert!(append_emoji_progress(&mut text, 640, -100222, 7, second, None));
+        assert!(append_emoji_progress(&mut text, 640, -100222, 7, second, None, None));
         assert!(text.contains("表情狀態"));
         assert_eq!(text.matches("組合前").count(), 1);
         let units = text.encode_utf16().count();
@@ -3454,10 +3484,19 @@ mod tests {
             -100222,
             7,
             second,
+            None,
             None
         ));
         assert_eq!(limited, first);
-        assert!(append_emoji_progress(&mut limited, units, -100222, 7, second, None));
+        assert!(append_emoji_progress(
+            &mut limited,
+            units,
+            -100222,
+            7,
+            second,
+            None,
+            None
+        ));
         assert_eq!(limited, text);
     }
 
@@ -3476,7 +3515,8 @@ mod tests {
             -100111,
             14,
             [None, None],
-            Some(coverage)
+            Some(coverage),
+            None
         ));
         assert!(only.contains("近 30 天補查 123 人（非門檻人數），確無狀態 100、狀態未知 20、頭貼分類 87"));
         assert!(!only.contains("移出 0/5"));
@@ -3509,7 +3549,8 @@ mod tests {
                 chat,
                 14,
                 [Some(progress); 2],
-                Some(coverage)
+                Some(coverage),
+                None
             ));
         }
         assert_eq!(emojis.matches("補查").count(), 4);
@@ -3521,9 +3562,78 @@ mod tests {
             -100111,
             14,
             [None, None],
-            Some(coverage)
+            Some(coverage),
+            None
         ));
         assert_eq!(before, emojis);
+
+        let activity = crate::join_rules::ChatActivity {
+            speakers: 1234,
+            passers: 2345,
+            target: crate::join_rules::ControlFloors {
+                baseline: 12,
+                mature: 18,
+            },
+            enforced: Default::default(),
+            hours: 71,
+        };
+        let original = "📋".repeat(1200);
+        let remaining = 4096 - original.encode_utf16().count() - avatars.encode_utf16().count();
+        emojis.clear();
+        for chat in chats {
+            assert!(append_emoji_progress(
+                &mut emojis,
+                remaining,
+                chat,
+                14,
+                [Some(progress); 2],
+                Some(coverage),
+                Some(activity)
+            ));
+        }
+        assert_eq!(
+            emojis
+                .matches("近 30 天發言 1234 人、通過滿一天 2345 人（篩除風險前）")
+                .count(),
+            4
+        );
+        assert_eq!(emojis.matches("連續觀測 71/72 小時，滿 72 小時才採用目標").count(), 4);
+        assert_eq!(emojis.matches("自動封鎖目前仍需一般 20、成熟通過 30 人").count(), 4);
+        assert_eq!(emojis.matches("一般 456/12、可信任 789/5、通過 987/18").count(), 8);
+        assert_eq!(emojis.matches("補查").count(), 4);
+        assert!((original + &avatars + &emojis).encode_utf16().count() <= 4096);
+    }
+
+    #[test]
+    fn current_emoji_thresholds_and_activation_show_the_effective_floor() {
+        use crate::join_rules::{ChatActivity, ControlFloors};
+        let floors = ControlFloors {
+            baseline: 12,
+            mature: 18,
+        };
+        let activity = ChatActivity {
+            speakers: 68,
+            passers: 47,
+            target: floors,
+            enforced: floors,
+            hours: 72,
+        };
+        let mut text = String::new();
+        assert!(append_emoji_progress(
+            &mut text,
+            640,
+            -100111,
+            7,
+            [None, None],
+            None,
+            Some(activity)
+        ));
+        assert!(text.contains("現行門檻為一般 12、成熟通過 18 人"));
+        assert!(!text.contains("仍需") && !text.contains("連續觀測"));
+        let notice = join_rule_activated(7, "同一圖案", 12, 8, 23, floors);
+        assert!(notice.contains("通過驗證滿 24 小時、無風險旗標且特徵已知 23/18 人"));
+        assert!(notice.contains("所有對照命中 0"));
+        assert!(notice.contains("驗證前直接被永久封鎖"));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use super::join_rule_actions::{SECOND_SOURCE, native_change};
 use super::*;
@@ -222,6 +222,163 @@ async fn one_ordinary_counterexample_vetoes_a_ban_even_below_two_percent_and_aft
     assert_verification(&fixture, &conn).await;
 }
 
+async fn small_group() -> (tempfile::TempDir, Fixture, Connection, i64) {
+    let (dir, fixture, conn, rule) = returning_posters(13).await;
+    // The 30 mature passes count towards the population. Only nine are risk-free.
+    let tx = conn.unchecked_transaction().unwrap();
+    let risky = tx
+        .execute(
+            "UPDATE learner_passer_history SET has_session_risk=1 WHERE chat_id=?1 AND user_id>=334",
+            [CHAT],
+        )
+        .unwrap();
+    assert_eq!(risky, 21);
+    // A prior peak of 51 speakers and 51 passers requires 13 ordinary and
+    // nine mature controls, even though today's population is smaller.
+    let sampled = tx
+        .execute(
+            "WITH RECURSIVE hours(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM hours WHERE n<72)
+             INSERT OR REPLACE INTO join_rule_activity(chat_id,hour,sampled_at,speakers,passers)
+             SELECT ?1,?2/3600-n,?2-3600*n,CASE WHEN n=0 THEN 13 ELSE 51 END,
+                    CASE WHEN n=0 THEN 30 ELSE 51 END FROM hours",
+            params![CHAT, NOW],
+        )
+        .unwrap();
+    assert_eq!(sampled, 73);
+    tx.commit().unwrap();
+    (dir, fixture, conn, rule)
+}
+
+#[tokio::test]
+async fn dynamic_floors_allow_a_name_ban_but_preserve_a_prior_local_pass_after_restart() {
+    let (dir, fixture, conn, rule) = small_group().await;
+    let passer = ACCOUNT + 1;
+    join(&fixture, CHAT, passer, "Test", "Test").await;
+    let gate = fixture.db.active_session(CHAT, passer).await.unwrap().unwrap();
+    assert!(fixture.verifier.finalize_pass(&gate, None, None).await.unwrap());
+    fixture.db.record_leave(CHAT, passer).await.unwrap();
+    drop(fixture);
+
+    let mut restarted = Fixture::open_at(
+        "enforce",
+        true,
+        &[
+            ("LEARNER_MODE", "on"),
+            ("JOIN_RULES", "auto"),
+            ("ALLOWED_CHAT_IDS", "-100123,-100456,-100999"),
+        ],
+        &dir.path().join("join-rule-actions.db"),
+    )
+    .await;
+    restarted.api.chat_admins.lock().unwrap().insert((CHAT, BOT));
+    restarted.start_join_rule_learner();
+    join(&restarted, CHAT, passer, NAME, NAME).await;
+    assert!(restarted.calls("banChatMember").is_empty());
+    let session = restarted.db.active_session(CHAT, passer).await.unwrap().unwrap();
+    assert!(session.prompt_message_id.is_some());
+    assert_eq!(join_rule_actions::state(&conn, rule), "active");
+
+    let before = restarted.calls("sendMessage").len();
+    join(&restarted, CHAT, ACCOUNT, NAME, NAME).await;
+    assert_ban(&restarted, &conn, rule, before).await;
+}
+
+#[tokio::test]
+async fn dynamic_floors_recheck_both_cohorts_and_continuity_before_banning() {
+    for sql in [
+        "DELETE FROM learner_control_profiles WHERE chat_id=?1 AND user_id=412",
+        "UPDATE learner_passer_history SET has_session_risk=1 WHERE chat_id=?1 AND user_id=333",
+        "DELETE FROM join_rule_activity WHERE chat_id=?1 AND hour=(SELECT max(hour)-36 FROM join_rule_activity)",
+    ] {
+        let (_dir, fixture, conn, rule) = small_group().await;
+        assert_eq!(conn.execute(sql, [CHAT]).unwrap(), 1);
+        let before = fixture.calls("getChatMember").len();
+        join(&fixture, CHAT, ACCOUNT, NAME, NAME).await;
+        assert!(
+            fixture.calls("getChatMember")[before..]
+                .iter()
+                .any(|body| body["user_id"] == ACCOUNT),
+            "{sql}"
+        );
+        assert_verification(&fixture, &conn).await;
+        assert_eq!(join_rule_actions::state(&conn, rule), "active");
+    }
+}
+
+#[tokio::test]
+async fn dynamic_floors_never_count_the_joiner_as_the_thirteenth_poster() {
+    let (_dir, fixture, conn, _) = small_group().await;
+    conn.execute(
+        "DELETE FROM learner_control_profiles WHERE chat_id=?1 AND user_id=412",
+        [CHAT],
+    )
+    .unwrap();
+    fixture.seed_clean_credits(ACCOUNT, 5001, 0, 1).await;
+    conn.execute(
+        "INSERT INTO learner_control_profiles(chat_id,user_id,episode,observed_at,name_emoji_hmac,
+             has_username,is_premium,name_kind,name_script,name_styled)
+         VALUES(?1,?2,1,?3,'',0,0,'other','latin_only',0)",
+        params![CHAT, ACCOUNT, NOW],
+    )
+    .unwrap();
+    join(&fixture, CHAT, ACCOUNT, NAME, NAME).await;
+    assert_verification(&fixture, &conn).await;
+}
+
+#[tokio::test]
+async fn dynamic_floors_keep_ordinary_trusted_mature_and_risk_only_counterexamples() {
+    for id in [410, 400, 325, 334] {
+        let (_dir, fixture, conn, _) = small_group().await;
+        let sql = if id >= 400 {
+            "UPDATE learner_control_profiles SET name_emoji_hmac=?1 WHERE chat_id=?2 AND user_id=?3"
+        } else {
+            "UPDATE learner_member_features SET join_name_emoji_hmac=?1 WHERE chat_id=?2 AND user_id=?3"
+        };
+        let changed = conn.execute(sql, params![DIGEST, CHAT, id]).unwrap();
+        assert_eq!(changed, 1);
+        join(&fixture, CHAT, ACCOUNT, NAME, NAME).await;
+        assert_verification(&fixture, &conn).await;
+    }
+}
+
+#[tokio::test]
+async fn dynamic_floors_do_not_enforce_a_shadow_rule_or_override_an_approval() {
+    for approved in [false, true] {
+        let (_dir, fixture, conn, rule) = small_group().await;
+        if approved {
+            fixture.db.approve_member(CHAT, ACCOUNT).await.unwrap();
+        } else {
+            conn.execute(
+                "UPDATE join_rules SET state='shadow',shadow_since=?1,state_changed_at=?1 WHERE id=?2",
+                params![NOW - 3600, rule],
+            )
+            .unwrap();
+        }
+        join(&fixture, CHAT, ACCOUNT, NAME, NAME).await;
+        assert_verification(&fixture, &conn).await;
+    }
+}
+
+#[tokio::test]
+async fn a_dynamic_rule_returns_to_shadow_when_a_holdout_passes() {
+    let (_dir, fixture, conn, rule) = small_group().await;
+    join(&fixture, CHAT, HOLDOUT, NAME, NAME).await;
+    let held = fixture.db.active_session(CHAT, HOLDOUT).await.unwrap().unwrap();
+    assert!(held.prompt_message_id.is_some());
+    assert!(fixture.verifier.finalize_pass(&held, None, None).await.unwrap());
+    assert_eq!(join_rule_actions::state(&conn, rule), "shadow");
+    let reviews: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM join_rule_holdout_reviews WHERE rule_id=?1 AND session_id=?2",
+            params![rule, held.sid],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(reviews, 1);
+    join(&fixture, CHAT, ACCOUNT, NAME, NAME).await;
+    assert_verification(&fixture, &conn).await;
+}
+
 async fn join(fixture: &Fixture, chat: i64, id: i64, name: &str, current: &str) {
     let mut account = user(id);
     account["first_name"] = json!(name);
@@ -395,8 +552,28 @@ async fn learned_shows_pre_combination_emoji_counts_only_to_source_admins_withou
         params![status, CHAT],
     )
     .unwrap();
+    // Link the 20 posters to current memberships. Silent passers remain a
+    // separate population, and the first sample cannot relax enforcement.
+    conn.execute(
+        "INSERT INTO members(chat_id,user_id,joined_at,source,updated_at)
+         SELECT chat_id,user_id,joined_at,'join',first_post_at FROM learner_member_features
+         WHERE chat_id=?1 AND first_post_at IS NOT NULL",
+        [CHAT],
+    )
+    .unwrap();
     fixture.api.chat_admins.lock().unwrap().insert((CARD_CHAT, ADMIN));
     fixture.start_join_rule_learner();
+    let population = learner::wait_for(|| {
+        conn.query_row(
+            "SELECT speakers,passers FROM join_rule_activity WHERE chat_id=?1 AND sampled_at=?2",
+            params![CHAT, NOW],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .optional()
+        .unwrap()
+    })
+    .await;
+    assert_eq!(population, (20, 30));
     for (command, actor) in [(302, ADMIN), (303, CENTER_ADMIN)] {
         fixture
             .dispatch("message", learner::admin_command(command, actor, "/learned"))
@@ -413,16 +590,28 @@ async fn learned_shows_pre_combination_emoji_counts_only_to_source_admins_withou
             assert!(text.contains("表情符號學習進度（組合前，達標不代表啟用）"), "{text}");
             assert!(text.contains(&format!("群組 {CHAT}")));
             assert!(
-                text.contains("姓名序列 移出 5/5 人、2/2 天，一般 20/20、可信任 5/5、通過 30/30"),
+                text.contains("近 30 天發言 20 人、通過滿一天 30 人（篩除風險前）"),
                 "{text}"
             );
             assert!(
-                text.contains("表情狀態 移出 4/5 人、2/2 天，一般 20/20、可信任 5/5、通過 30/30"),
+                text.contains("連續觀測 0/72 小時，滿 72 小時才採用目標（一般 10、成熟通過 8）"),
+                "{text}"
+            );
+            assert!(text.contains("自動封鎖目前仍需一般 20、成熟通過 30 人"), "{text}");
+            assert!(
+                text.contains("姓名序列 移出 5/5 人、2/2 天，一般 20/10、可信任 5/5、通過 30/8"),
+                "{text}"
+            );
+            assert!(
+                text.contains("表情狀態 移出 4/5 人、2/2 天，一般 20/10、可信任 5/5、通過 30/8"),
                 "{text}"
             );
         } else {
             for private in [
                 "表情符號學習進度",
+                "近 30 天發言",
+                "連續觀測",
+                "自動封鎖目前仍需",
                 "姓名序列 移出",
                 "表情狀態 移出",
                 &format!("群組 {CHAT}"),

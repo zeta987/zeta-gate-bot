@@ -1017,7 +1017,13 @@ async fn shared_avatar_passer_veto_survives_pruning_its_older_peers() {
         .find(|episode| episode.user == passer && episode.cohort == Cohort::Passer)
         .expect("pruning preserves the newer passer episode");
     assert_eq!(rule.matches(&episode.traits), Some(true));
-    let (_, diagnostics) = crate::join_rules::mine(&inputs.episodes, CUTOFF, &inputs.existing, &inputs.stored);
+    let (_, diagnostics) = crate::join_rules::mine(
+        &inputs.episodes,
+        CUTOFF,
+        &inputs.existing,
+        &inputs.stored,
+        &inputs.activity,
+    );
     assert!(diagnostics.g_control > 0);
 
     let id = db

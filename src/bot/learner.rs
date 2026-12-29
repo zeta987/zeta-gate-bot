@@ -457,7 +457,7 @@ impl Dispatcher {
         } else {
             Vec::new()
         };
-        let limit = 4096usize.saturating_sub(text.encode_utf16().count()).min(1280);
+        let limit = 4096usize.saturating_sub(text.encode_utf16().count());
         let mut summary = String::new();
         let mut shown = HashSet::new();
         for chat in chats {
@@ -519,7 +519,8 @@ impl Dispatcher {
             }
             let progress = crate::join_rules::emoji_progress(&inputs.episodes, chat);
             let checked = coverage.get(&chat).copied();
-            if progress.iter().all(Option::is_none) && checked.is_none() {
+            let activity = inputs.activity.get(&chat).copied();
+            if progress.iter().all(Option::is_none) && checked.is_none() && activity.is_none() {
                 continue;
             }
             let allowed = match access.get(&chat) {
@@ -536,6 +537,7 @@ impl Dispatcher {
                 self.settings.learner_lookback_days,
                 progress,
                 checked,
+                activity,
             ) {
                 break;
             }

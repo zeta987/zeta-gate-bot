@@ -751,8 +751,10 @@ async fn append_diagnostics_stats(
                 if status.rule.emoji.is_some() {
                     let _ = write!(
                         entry,
-                        " | required_baseline={} | required_mature={}",
-                        status.floors.baseline, status.floors.mature
+                        " | required_baseline={} | required_mature={} | required_shadow_hits={}",
+                        status.floors.baseline,
+                        status.floors.mature,
+                        status.floors.shadow_accounts()
                     );
                 }
             }

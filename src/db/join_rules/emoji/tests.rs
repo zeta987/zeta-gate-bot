@@ -246,20 +246,89 @@ async fn historic_status_needs_its_exact_live_source_even_after_reteaching() {
     assert!(!eligible(&db, CHAT, 99).await);
 }
 
+// Start with a real promotion. The active sibling write uses the same path as
+// record_join_rule_ban, and the session transition must open the holdout review.
+async fn enter_holdout(db: &Db, hits: i64, raise_floor: bool) {
+    use crate::db::Transition;
+    use crate::learner_features::Event;
+    db.call(move |c| c.execute("DELETE FROM join_rule_hits WHERE user_id>100+?1", [hits]))
+        .await
+        .unwrap();
+    assert!(promote(db).await);
+    db.call(|c| crate::db::join_rules::record_join_rule_shadows(c, vec![1], CHAT, 199, NOW + 1, true))
+        .await
+        .unwrap();
+    let page = db.join_rule_page(0, 1).await.unwrap();
+    assert_eq!(page[0].state, "active");
+    assert_eq!(page[0].shadow_accounts, hits);
+    if raise_floor {
+        // A high-water mark of sixty requires ten mature passers and four hits.
+        run(
+            db,
+            "UPDATE join_rule_activity SET speakers=60,passers=60 WHERE hour=4000000/3600-1",
+        )
+        .await;
+    }
+    let key = [42; 32];
+    let user = (300..1000)
+        .find(|&id| crate::join_rules::is_holdout(&key, CHAT, id))
+        .unwrap();
+    db.call(move |c| {
+        c.execute(
+            "INSERT INTO learner_member_features(chat_id,user_id,episode,is_admin,joined_at,direct_gate_at,
+            join_has_username,join_name_emoji_hmac,updated_at,expires_at)
+            VALUES(?1,?2,1,0,?3,?3,0,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',?3,?3+2592000)",
+            params![CHAT, user, NOW + 10],
+        )?;
+        c.execute(
+            "INSERT INTO sessions(sid,kind,chat_id,user_id,status,created_at,expires_at)
+            VALUES('holdout','direct',?1,?2,'pending',?3,?3+120)",
+            params![CHAT, user, NOW + 10],
+        )
+    })
+    .await
+    .unwrap();
+    assert!(
+        db.select_join_rule_ban(key, &[1], "holdout", CHAT, user, NOW + 11)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let passed = Transition {
+        now: Some(NOW + 20),
+        reason: Some("cap_ok"),
+        ..Transition::to("passed")
+    };
+    assert_eq!(
+        db.transition_with_holdouts("holdout", passed, None).await.unwrap(),
+        (true, vec![1])
+    );
+    db.capture_join_rule_event(CHAT, user, NOW + 20, Event::Verified, 1000000)
+        .await
+        .unwrap();
+    db.record_join_rule_hits(vec![1], CHAT, 198, NOW + 21).await.unwrap();
+    let page = db.join_rule_page(0, 1).await.unwrap();
+    assert_eq!(page[0].state, "shadow");
+    assert_eq!(page[0].shadow_accounts, hits);
+    db.record_ban(CHAT, user, "alice", None, NOW + 30, Some(81))
+        .await
+        .unwrap();
+    db.capture_join_rule_event(CHAT, user, NOW + 30, Event::Outcome("admin_kick"), 1000000)
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn holdouts_require_strict_removals_and_fresh_baseline_support() {
     let db = fixture().await;
+    enter_holdout(&db, 10, false).await;
     run(
         &db,
-        "INSERT INTO sessions(sid,kind,chat_id,user_id,status,created_at,expires_at,decided_at,reason)
-        VALUES('holdout','direct',-100111,5,'passed',3999340,3999400,3999380,'cap_ok');
-        INSERT INTO join_rule_holdout_reviews(rule_id,session_id,chat_id,user_id,passed_at,active_since)
-        VALUES(1,'holdout',-100111,5,3999380,3999300);
-        UPDATE learner_member_features SET join_name_emoji_hmac=NULL WHERE user_id=6;",
+        "UPDATE learner_member_features SET join_name_emoji_hmac=NULL WHERE user_id=6",
     )
     .await;
     assert!(
-        db.advance_holdout_reviews(settings(), NOW)
+        db.advance_holdout_reviews(settings(), NOW + 40)
             .await
             .unwrap()
             .resumed
@@ -268,18 +337,21 @@ async fn holdouts_require_strict_removals_and_fresh_baseline_support() {
     run(
         &db,
         "UPDATE learner_member_features SET join_name_emoji_hmac='' WHERE user_id=6;
-         UPDATE sessions SET created_at=3999339 WHERE sid='holdout'",
+         UPDATE sessions SET created_at=4000009 WHERE sid='holdout'",
     )
     .await;
     assert!(
-        db.advance_holdout_reviews(settings(), NOW)
+        db.advance_holdout_reviews(settings(), NOW + 41)
             .await
             .unwrap()
             .resumed
             .is_empty()
     );
-    run(&db, "UPDATE sessions SET created_at=3999340 WHERE sid='holdout'").await;
-    assert_eq!(db.advance_holdout_reviews(settings(), NOW).await.unwrap().resumed, [1]);
+    run(&db, "UPDATE sessions SET created_at=4000010 WHERE sid='holdout'").await;
+    assert_eq!(
+        db.advance_holdout_reviews(settings(), NOW + 42).await.unwrap().resumed,
+        [1]
+    );
 }
 
 async fn control_fixture() -> Db {
@@ -789,7 +861,8 @@ async fn small_group() -> Db {
 async fn enforced_floors_are_local_and_persist_without_relaxing_ordinary_or_legacy_checks() {
     let db = small_group().await;
     activity_history(&db, OTHER, 500).await;
-    run(&db,"UPDATE learner_member_features SET join_has_username=NULL WHERE user_id=39;
+    run(&db,"DELETE FROM join_rule_hits WHERE user_id>103;
+        UPDATE learner_member_features SET join_has_username=NULL WHERE user_id=39;
         INSERT INTO learner_member_features(chat_id,user_id,episode,is_admin,joined_at,first_post_at,updated_at,expires_at)
         VALUES(-100222,99,1,0,3999000,3999100,3999100,4100000);
         INSERT INTO members(chat_id,user_id,joined_at,source,updated_at) VALUES(-100222,99,3999000,'join',3999100);
@@ -855,6 +928,7 @@ async fn enforced_floors_are_local_and_persist_without_relaxing_ordinary_or_lega
     ));
     let ready = db.advance_join_rule_lifecycle(settings(), NOW, true).await.unwrap();
     assert_eq!(ready.activated.len(), 1);
+    assert_eq!(ready.activated[0].hits, 3);
     assert_eq!(
         (ready.activated[0].floors.baseline, ready.activated[0].floors.mature),
         (13, 9)
@@ -915,17 +989,14 @@ async fn an_active_rule_rechecks_missing_evidence_and_incomplete_activity_histor
 #[tokio::test]
 async fn holdout_resume_requires_the_enforced_high_water_mark() {
     let db = small_group().await;
+    enter_holdout(&db, 3, false).await;
     run(
         &db,
-        "INSERT INTO sessions(sid,kind,chat_id,user_id,status,created_at,expires_at,decided_at,reason)
-        VALUES('holdout','direct',-100111,5,'passed',3999340,3999400,3999380,'cap_ok');
-        INSERT INTO join_rule_holdout_reviews(rule_id,session_id,chat_id,user_id,passed_at,active_since)
-        VALUES(1,'holdout',-100111,5,3999380,3999300);
-        UPDATE learner_member_features SET join_name_emoji_hmac=NULL WHERE user_id=39;",
+        "UPDATE learner_member_features SET join_name_emoji_hmac=NULL WHERE user_id=39",
     )
     .await;
     assert!(
-        db.advance_holdout_reviews(settings(), NOW)
+        db.advance_holdout_reviews(settings(), NOW + 40)
             .await
             .unwrap()
             .resumed
@@ -933,13 +1004,21 @@ async fn holdout_resume_requires_the_enforced_high_water_mark() {
     );
     let checks = db.join_rule_activation_status().await.unwrap();
     assert_eq!((checks[0].floors.mature, checks[0].mature_passers), (9, 8));
+    assert_eq!((checks[0].shadow_age, checks[0].hits), (4 * DAY, 3));
     run(
         &db,
         "UPDATE learner_member_features SET join_name_emoji_hmac='' WHERE user_id=39",
     )
     .await;
-    assert_eq!(db.advance_holdout_reviews(settings(), NOW).await.unwrap().resumed, [1]);
-    assert!(eligible(&db, CHAT, 99).await);
+    assert_eq!(
+        db.advance_holdout_reviews(settings(), NOW + 41).await.unwrap().resumed,
+        [1]
+    );
+    assert!(
+        db.call(|c| eligible_emoji_ban(c, &settings(), 1, CHAT, 99, NOW + 42))
+            .await
+            .unwrap()
+    );
     // A larger recent population applies immediately even if the live count has since fallen.
     run(
         &db,
@@ -947,9 +1026,120 @@ async fn holdout_resume_requires_the_enforced_high_water_mark() {
              WHERE chat_id=-100111 AND hour=4000000/3600-1;",
     )
     .await;
-    assert!(!eligible(&db, CHAT, 99).await);
-    assert!(!promote(&db).await);
+    assert!(
+        !db.call(|c| eligible_emoji_ban(c, &settings(), 1, CHAT, 99, NOW + 43))
+            .await
+            .unwrap()
+    );
+    assert!(
+        db.advance_join_rule_lifecycle(settings(), NOW + 44, true)
+            .await
+            .unwrap()
+            .activated
+            .is_empty()
+    );
     assert_eq!(db.join_rule_page(0, 1).await.unwrap()[0].state, "shadow");
+}
+
+#[tokio::test]
+async fn holdout_does_not_reclassify_active_or_paused_hits_as_original_observations() {
+    for (hits, raise, can_resume) in [(3, false, true), (3, true, false), (4, true, true)] {
+        let db = fixture().await;
+        activity_history(&db, CHAT, 51).await;
+        enter_holdout(&db, hits, raise).await;
+        let changes = db.advance_holdout_reviews(settings(), NOW + 40).await.unwrap();
+        assert_eq!(changes.resumed.contains(&1), can_resume);
+        let page = db.join_rule_page(0, 1).await.unwrap();
+        assert_eq!(page[0].shadow_accounts, hits);
+        assert_eq!(page[0].state, if can_resume { "active" } else { "shadow" });
+        let saved = db
+            .call(|c| crate::db::join_rules::lifecycle::promotion_observation(c, 1))
+            .await
+            .unwrap();
+        assert_eq!(saved, Some((4 * DAY, hits)));
+        assert_eq!(
+            db.call(|c| eligible_emoji_ban(c, &settings(), 1, CHAT, 99, NOW + 41))
+                .await
+                .unwrap(),
+            can_resume
+        );
+        if !can_resume {
+            let checks = db.join_rule_activation_status().await.unwrap();
+            assert_eq!(checks[0].floors.shadow_accounts(), 4);
+            assert_eq!(checks[0].blocking_reasons().collect::<Vec<_>>(), ["shadow_hits"]);
+            assert_eq!(
+                db.advance_holdout_reviews(settings(), NOW + 20 + DAY)
+                    .await
+                    .unwrap()
+                    .suspended,
+                [1]
+            );
+            assert!(db.reobserve_join_rule(1, NOW + 21 + DAY).await.unwrap());
+            assert_eq!(db.join_rule_page(0, 1).await.unwrap()[0].shadow_accounts, 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_legacy_holdout_without_its_promotion_assessment_cannot_resume() {
+    let db = small_group().await;
+    enter_holdout(&db, 3, false).await;
+    run(&db, "DELETE FROM join_rule_activation_checks WHERE rule_id=1").await;
+    assert!(
+        db.advance_holdout_reviews(settings(), NOW + 40)
+            .await
+            .unwrap()
+            .resumed
+            .is_empty()
+    );
+    assert_eq!(db.join_rule_page(0, 1).await.unwrap()[0].state, "shadow");
+    assert_eq!(
+        db.advance_holdout_reviews(settings(), NOW + 20 + DAY)
+            .await
+            .unwrap()
+            .suspended,
+        [1]
+    );
+}
+
+#[tokio::test]
+async fn a_previous_resume_cannot_replace_the_initial_observation_and_idle_resets_its_origin() {
+    for legacy in [false, true] {
+        let db = small_group().await;
+        enter_holdout(&db, 3, false).await;
+        assert_eq!(
+            db.advance_holdout_reviews(settings(), NOW + 40).await.unwrap().resumed,
+            [1]
+        );
+        let at = if legacy {
+            // Older versions re-counted hits right up to the resumption timestamp.
+            run(
+                &db,
+                "UPDATE join_rule_activation_checks SET shadow_age=shadow_age+40,hits=5",
+            )
+            .await;
+            assert!(
+                !db.call(|c| eligible_emoji_ban(c, &settings(), 1, CHAT, 99, NOW + 41))
+                    .await
+                    .unwrap()
+            );
+            NOW + 41
+        } else {
+            NOW + 15 * DAY
+        };
+        let changes = db.advance_join_rule_lifecycle(settings(), at, true).await.unwrap();
+        assert_eq!(changes.idle.contains(&1), !legacy);
+        assert_eq!(db.join_rule_page(0, 1).await.unwrap()[0].state, "shadow");
+        assert!(
+            db.call(|conn| conn.query_row(
+                "SELECT holdout_active_since IS NULL FROM join_rules WHERE id=1",
+                [],
+                |r| r.get::<_, bool>(0)
+            ))
+            .await
+            .unwrap()
+        );
+    }
 }
 
 #[tokio::test]
@@ -1025,4 +1215,199 @@ async fn minimum_dynamic_baseline_still_requires_ten_known_accounts() {
     assert!(eligible(&db, CHAT, 99).await);
     assert!(!eligible(&db, CHAT, 38).await);
     assert!(!eligible(&db, CHAT, 15).await);
+}
+
+#[tokio::test]
+async fn dynamic_reobservation_needs_three_distinct_local_hits_after_the_boundary_and_72_hours() {
+    let db = small_group().await;
+    let start = NOW - 3 * DAY + 1;
+    run(
+        &db,
+        "UPDATE join_rule_hits SET first_at=3740800,last_at=3740800;
+        UPDATE join_rules SET state='suspended',state_changed_at=3740800 WHERE id=1;",
+    )
+    .await;
+    assert!(db.reobserve_join_rule(1, start).await.unwrap());
+    db.record_join_rule_hits(vec![1], CHAT, 103, start).await.unwrap();
+    for (chat, user) in [(CHAT, 101), (CHAT, 101), (OTHER, 103), (CHAT, 102)] {
+        db.record_join_rule_hits(vec![1], chat, user, start + 1).await.unwrap();
+    }
+    assert!(!promote(&db).await);
+    let checks = db.join_rule_activation_status().await.unwrap();
+    assert_eq!((checks[0].hits, checks[0].floors.shadow_accounts()), (2, 3));
+    assert_eq!(
+        checks[0].blocking_reasons().collect::<Vec<_>>(),
+        ["shadow_time", "shadow_hits"]
+    );
+    db.record_join_rule_hits(vec![1], CHAT, 103, start + 2).await.unwrap();
+    assert!(!promote(&db).await);
+    let checks = db.join_rule_activation_status().await.unwrap();
+    assert_eq!(checks[0].blocking_reasons().collect::<Vec<_>>(), ["shadow_time"]);
+    let changes = db.advance_join_rule_lifecycle(settings(), NOW + 1, true).await.unwrap();
+    assert_eq!(changes.activated.len(), 1);
+    let evidence = &changes.activated[0];
+    assert_eq!((evidence.hits, evidence.shadow_age), (3, 3 * DAY));
+    let rate = db
+        .call(|c| {
+            c.query_row("SELECT shadow_hourly_rate FROM join_rules WHERE id=1", [], |r| {
+                r.get::<_, f64>(0)
+            })
+        })
+        .await
+        .unwrap();
+    assert!((rate - 3.0 / 72.0).abs() < f64::EPSILON);
+}
+
+#[tokio::test]
+async fn ordinary_rules_still_require_ten_shadow_accounts_in_a_small_group() {
+    let db = fixture().await;
+    activity_history(&db, CHAT, 51).await;
+    run(
+        &db,
+        "UPDATE join_rules SET traits='bio_destination+premium' WHERE id=1;
+        UPDATE learner_member_features SET join_profile_fetched_at=joined_at+1,join_is_premium=1,
+            join_bio_flags=CASE WHEN user_id<=5 THEN 3 ELSE 0 END;
+        DELETE FROM join_rule_hits WHERE user_id=110;",
+    )
+    .await;
+    assert!(!promote(&db).await);
+    let checks = db.join_rule_activation_status().await.unwrap();
+    assert_eq!((checks[0].hits, checks[0].floors.shadow_accounts()), (9, 10));
+    assert_eq!(checks[0].blocking_reasons().collect::<Vec<_>>(), ["shadow_hits"]);
+    db.record_join_rule_hits(vec![1], CHAT, 110, NOW).await.unwrap();
+    assert!(promote(&db).await);
+}
+
+#[tokio::test]
+async fn rising_shadow_floor_blocks_pending_bans_before_the_next_lifecycle_check() {
+    use crate::db::join_rules::enforcement::SelectedJoinRuleBan;
+    // All 20 baseline accounts and all 30 mature passers remain available.
+    let db = fixture().await;
+    activity_history(&db, CHAT, 51).await;
+    run(&db, "DELETE FROM join_rule_hits WHERE user_id>103").await;
+    assert!(promote(&db).await);
+    run(&db, "DELETE FROM join_rule_hits WHERE action='shadow'").await;
+    assert!(eligible(&db, CHAT, 99).await);
+    // Sibling observations during enforcement cannot be used to change the
+    // number of accounts actually observed when this rule was promoted.
+    for user in 200..210 {
+        db.record_join_rule_hits(vec![1], CHAT, user, NOW + 1).await.unwrap();
+    }
+    run(
+        &db,
+        "UPDATE join_rule_activity SET speakers=500,passers=500 WHERE chat_id=-100111",
+    )
+    .await;
+    let selection = SelectedJoinRuleBan {
+        rule_id: 1,
+        siblings: vec![],
+        observed_at: NOW + 2,
+    };
+    assert!(
+        db.begin_join_rule_ban(&selection, settings(), (CHAT, 99), NOW + 2, (NOW + 2, 1), None)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(!db.has_pending_join_rule_ban(CHAT, 99).await.unwrap());
+    assert_eq!(db.join_rule_page(0, 1).await.unwrap()[0].state, "active");
+    db.advance_join_rule_lifecycle(settings(), NOW + 2, true).await.unwrap();
+    assert_eq!(db.join_rule_page(0, 1).await.unwrap()[0].state, "shadow");
+    db.advance_join_rule_lifecycle(settings(), NOW + 3, true).await.unwrap();
+    let checks = db.join_rule_activation_status().await.unwrap();
+    assert_eq!((checks[0].hits, checks[0].floors.shadow_accounts()), (0, 10));
+}
+
+#[tokio::test]
+async fn missing_or_stale_promotion_evidence_cannot_be_replaced_by_the_hit_log() {
+    for update in [
+        "DELETE FROM join_rule_activation_checks",
+        "UPDATE join_rule_activation_checks SET shadow_age=shadow_age-1",
+    ] {
+        let db = fixture().await;
+        assert!(promote(&db).await);
+        run(&db, update).await;
+        assert!(!eligible(&db, CHAT, 99).await);
+        assert!(!promote(&db).await);
+        assert_eq!(db.join_rule_page(0, 1).await.unwrap()[0].state, "shadow");
+    }
+}
+
+#[tokio::test]
+async fn seeded_goals_are_only_for_new_shadow_progress_and_never_authorize_promotion() {
+    const FIRST: i64 = NOW - 4 * 3600;
+    let db = fixture().await;
+    // Existing posts and passes date back five days. Exactly ten baseline and
+    // eight mature users have a known name observation. Only four hours are live.
+    run(&db,
+        "UPDATE learner_member_features SET expires_at=4604800;
+         UPDATE learner_member_features SET joined_at=3568000,direct_gate_at=3568000 WHERE user_id IN (6,31);
+         UPDATE learner_member_features SET first_post_at=3568060 WHERE user_id=6;
+         UPDATE sessions SET created_at=3568000,decided_at=3568030,expires_at=3568120 WHERE user_id=31;
+         UPDATE learner_member_features SET join_name_emoji_hmac=NULL WHERE user_id BETWEEN 16 AND 25 OR user_id>38;
+         INSERT INTO members(chat_id,user_id,joined_at,source,updated_at)
+             SELECT chat_id,user_id,joined_at,'join',updated_at FROM learner_member_features WHERE first_post_at IS NOT NULL;
+         DELETE FROM join_rule_hits;"
+    ).await;
+    for hour in 0..=4 {
+        db.sample_join_activity(settings(), FIRST + hour * 3600).await.unwrap();
+    }
+    let activity = db
+        .call(|conn| crate::db::join_rules::activity::load(conn, &settings(), NOW, Some(CHAT)))
+        .await
+        .unwrap();
+    let group = activity[&CHAT];
+    assert_eq!(group.history_since, Some(FIRST));
+    assert_eq!(group.hours, 4);
+    assert_eq!(
+        group.target,
+        ControlFloors {
+            baseline: 10,
+            mature: 8
+        }
+    );
+    assert_eq!(group.enforced, ControlFloors::default());
+    for user in 101..104 {
+        db.record_join_rule_hits(vec![1], CHAT, user, FIRST + 60).await.unwrap();
+    }
+    // One second before the first live sample is already too early. Rounding
+    // to whole hours would incorrectly show the reduced target for this rule.
+    for (since, projected) in [(FIRST - 1, false), (FIRST + 1, true), (FIRST, true)] {
+        db.call(move |conn| {
+            conn.execute(
+                "UPDATE join_rules SET created_at=?1,shadow_since=?1,state_changed_at=?1 WHERE id=1",
+                [since],
+            )
+        })
+        .await
+        .unwrap();
+        assert!(!promote(&db).await);
+        let checks = db.join_rule_activation_status().await.unwrap();
+        assert_eq!(checks[0].hits, 3);
+        if projected {
+            assert_eq!(checks[0].floors, group.target);
+            assert_eq!(checks[0].blocking_reasons().collect::<Vec<_>>(), ["shadow_time"]);
+        } else {
+            assert_eq!(checks[0].floors, group.enforced);
+            assert!(checks[0].blocking_reasons().any(|reason| reason == "shadow_hits"));
+        }
+        assert!(matches!(
+            db.early_activate_join_rule(settings(), 1, NOW).await.unwrap(),
+            ActivationResult::Reobserve
+        ));
+        assert!(!eligible(&db, CHAT, 99).await);
+    }
+    // The shadow clock reaches 72 hours while the live population has a gap.
+    let deadline = FIRST + 3 * DAY;
+    db.sample_join_activity(settings(), deadline).await.unwrap();
+    let changes = db
+        .advance_join_rule_lifecycle(settings(), deadline, true)
+        .await
+        .unwrap();
+    assert!(changes.activated.is_empty());
+    let checks = db.join_rule_activation_status().await.unwrap();
+    assert_eq!(checks[0].shadow_age, 3 * DAY);
+    assert_eq!(checks[0].floors, ControlFloors::default());
+    assert!(checks[0].blocking_reasons().any(|reason| reason == "shadow_hits"));
+    assert!(!checks[0].blocking_reasons().any(|reason| reason == "shadow_time"));
 }

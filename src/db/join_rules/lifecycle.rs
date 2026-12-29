@@ -8,7 +8,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 const SHADOW_AGE: i64 = 3 * DAY;
-const SHADOW_ACCOUNTS: i64 = 10;
 pub(super) const REMOVED_ACCOUNTS: i64 = 5;
 const IDLE_AGE: i64 = 14 * DAY;
 
@@ -30,7 +29,7 @@ impl ActivationEvidence {
     pub(crate) fn blocking_reasons(&self) -> impl Iterator<Item = &'static str> {
         [
             (self.shadow_age < SHADOW_AGE, "shadow_time"),
-            (self.hits < SHADOW_ACCOUNTS, "shadow_hits"),
+            (self.hits < self.floors.shadow_accounts() as i64, "shadow_hits"),
             (self.removed < REMOVED_ACCOUNTS, "moderator_removals"),
             (self.mature_passers < self.floors.mature as i64, "mature_passers"),
             (self.matching_controls != 0, "control_match"),
@@ -124,19 +123,35 @@ fn begin_holdout_reviews(conn: &Connection, sid: &str, native_at: Option<i64>) -
         // A pause keeps the original shadow evidence and the rate from the activation being reviewed.
         let previous = conn
             .query_row(
-                "SELECT shadow_since,state_changed_at,shadow_hourly_rate FROM join_rules WHERE id=?1 AND state='active'",
+                "SELECT shadow_since,state_changed_at,shadow_hourly_rate,traits GLOB 'emoji_v1:*'
+                 FROM join_rules WHERE id=?1 AND state='active'",
                 [id],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, Option<f64>>(2)?)),
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, Option<f64>>(2)?,
+                        row.get::<_, bool>(3)?,
+                    ))
+                },
             )
             .optional()?;
-        if let Some((shadow_since, activated, rate)) = previous {
-            let rate = rate.map_or_else(|| legacy_shadow_hourly_rate(conn, id, shadow_since, activated), Ok)?;
+        if let Some((shadow_since, activated, rate, exact)) = previous {
+            let rate = match rate {
+                Some(rate) => Some(rate),
+                None if exact => promotion_observation(conn, id)?.map(|(age, hits)| shadow_hourly_rate(hits, age)),
+                None => Some(legacy_shadow_hourly_rate(conn, id, shadow_since, activated)?),
+            };
             conn.execute(
                 "UPDATE join_rules SET state='shadow',state_changed_at=(SELECT decided_at FROM sessions WHERE sid=?2),
+                     holdout_active_since=CASE WHEN ?4 THEN coalesce(holdout_active_since,state_changed_at)
+                         ELSE holdout_active_since END,
                      shadow_hourly_rate=?3 WHERE id=?1",
-                params![id, sid, rate],
+                params![id, sid, rate, exact],
             )?;
-            conn.execute("DELETE FROM join_rule_activation_checks WHERE rule_id=?1", [id])?;
+            if !exact {
+                conn.execute("DELETE FROM join_rule_activation_checks WHERE rule_id=?1", [id])?;
+            }
         }
     }
     ids.sort_unstable();
@@ -214,13 +229,20 @@ fn assess(
     (id, rule, shadow_since): (i64, JoinRule, i64),
     floors: ControlFloors,
     now: i64,
+    promotion: Option<(i64, i64)>,
 ) -> rusqlite::Result<ActivationEvidence> {
-    let hits = shadow_hits(conn, id, shadow_since, now)?;
+    let (shadow_age, hits) = match promotion {
+        Some(saved) => saved,
+        None => (
+            now.saturating_sub(shadow_since),
+            shadow_hits(conn, id, shadow_since, now)?,
+        ),
+    };
     let (removed, mature_passers, matching_controls) = activation_support(rule, episodes);
     let evidence = ActivationEvidence {
         id,
         rule,
-        shadow_age: now.saturating_sub(shadow_since),
+        shadow_age,
         hits,
         removed: removed as i64,
         mature_passers: mature_passers as i64,
@@ -258,6 +280,33 @@ fn shadow_hits(conn: &Connection, id: i64, shadow_since: i64, end: i64) -> rusql
              AND (NOT r.owner_reobserved OR h.first_at>?2)",
     )?
     .query_row(params![id, shadow_since, end], |row| row.get(0))
+}
+
+// Use only the observation that promoted this exact rule. The first activation
+// time survives repeated holdout pauses. Neither active siblings nor later hits
+// while paused can extend the original observation or increase its account count.
+pub(super) fn promotion_observation(conn: &Connection, id: i64) -> rusqlite::Result<Option<(i64, i64)>> {
+    conn.prepare_cached(
+        "SELECT c.shadow_age,c.hits FROM join_rule_activation_checks c JOIN join_rules r ON r.id=c.rule_id
+         WHERE c.rule_id=?1 AND r.traits GLOB 'emoji_v1:*' AND c.shadow_age>=?2
+           AND typeof(c.hits)='integer' AND c.hits>=0
+           AND c.shadow_age=coalesce(r.holdout_active_since,r.state_changed_at)-r.shadow_since
+           AND (r.holdout_active_since IS NULL OR r.holdout_active_since<=r.state_changed_at)
+           AND (r.state='active' OR (r.state='shadow' AND r.holdout_active_since IS NOT NULL
+             AND EXISTS (SELECT 1 FROM join_rule_holdout_reviews q WHERE q.rule_id=r.id)
+             AND NOT EXISTS (SELECT 1 FROM join_rule_holdout_reviews q
+                 WHERE q.rule_id=r.id AND (q.active_since<>r.holdout_active_since OR q.passed_at<q.active_since))))",
+    )?
+    .query_row(params![id, SHADOW_AGE], |row| Ok((row.get(0)?, row.get(1)?)))
+    .optional()
+}
+
+pub(super) fn sufficient_shadow_observation(
+    conn: &Connection,
+    id: i64,
+    floors: ControlFloors,
+) -> rusqlite::Result<bool> {
+    Ok(promotion_observation(conn, id)?.is_some_and(|(_, hits)| hits >= floors.shadow_accounts() as i64))
 }
 
 pub(super) fn shadow_hourly_rate(hits: i64, duration: i64) -> f64 {
@@ -344,10 +393,20 @@ impl Db {
                 let snapshots = episode_snapshots(&tx, &settings, now.saturating_sub(CONTROL_WINDOW), now, true)?;
                 let mut by_cutoff = HashMap::new();
                 for candidate in candidates {
+                    let promotion = if candidate.1.emoji.is_some() {
+                        // Missing legacy evidence stays paused until the existing
+                        // review deadline, when only owner reobservation can restart it.
+                        let Some(saved) = promotion_observation(&tx, candidate.0)? else {
+                            continue;
+                        };
+                        Some(saved)
+                    } else {
+                        None
+                    };
                     let episodes = by_cutoff.entry(candidate.1.cutoff)
                         .or_insert_with(|| derive_episodes(&snapshots, candidate.1.cutoff));
                     let floors = ControlFloors::for_rule(candidate.1, &activity);
-                    let evidence = assess(&tx, &settings, episodes, candidate, floors, now)?;
+                    let evidence = assess(&tx, &settings, episodes, candidate, floors, now, promotion)?;
                     if evidence.blocking_reasons().all(|reason| reason == "shadow_time" && evidence.rule.emoji.is_none())
                         && emoji::confirmed_holdouts(&tx, &snapshots, &evidence)? {
                         tx.execute(
@@ -401,7 +460,7 @@ impl Db {
             let mut idle = tx
                 .prepare_cached(
                     "UPDATE join_rules AS r SET state='shadow',shadow_since=?1,state_changed_at=?1,
-                     shadow_hourly_rate=NULL,suspension_reason=NULL
+                     shadow_hourly_rate=NULL,suspension_reason=NULL,holdout_active_since=NULL
                  WHERE r.state='active' AND r.state_changed_at<=?2 AND NOT EXISTS (
                      SELECT 1 FROM join_rule_hits h WHERE h.rule_id=r.id AND h.last_at>?2
                  ) RETURNING id",
@@ -430,7 +489,9 @@ impl Db {
                         .entry(rule.cutoff)
                         .or_insert_with(|| derive_episodes(&snapshots, rule.cutoff));
                     let floors = ControlFloors::for_rule(rule, &activity);
-                    if !emoji::still_eligible(&tx, &settings, rule, episodes, floors, None, now)? {
+                    if !sufficient_shadow_observation(&tx, id, floors)?
+                        || !emoji::still_eligible(&tx, &settings, rule, episodes, floors, None, now)?
+                    {
                         tx.execute(
                             "UPDATE join_rules SET state='shadow',shadow_since=?2,state_changed_at=?2,
                              shadow_hourly_rate=NULL,suspension_reason=NULL,holdout_active_since=NULL
@@ -444,8 +505,19 @@ impl Db {
                     let episodes = by_cutoff
                         .entry(candidate.1.cutoff)
                         .or_insert_with(|| derive_episodes(&snapshots, candidate.1.cutoff));
+                    // Report projected progress only. Never carry an estimate into
+                    // promotion, including the tick on which the 72 hours elapse.
+                    let shadow_since = candidate.2;
+                    if (0..SHADOW_AGE).contains(&now.saturating_sub(shadow_since))
+                        && let Some((chat, _)) = candidate.1.emoji
+                        && let Some(group) = activity.get(&chat)
+                        && group.history_since.is_some_and(|first| shadow_since >= first)
+                    {
+                        assess(&tx, &settings, episodes, candidate, group.target, now, None)?;
+                        continue;
+                    }
                     let floors = ControlFloors::for_rule(candidate.1, &activity);
-                    let evidence = assess(&tx, &settings, episodes, candidate, floors, now)?;
+                    let evidence = assess(&tx, &settings, episodes, candidate, floors, now, None)?;
                     if settings.join_rules == JoinRulesMode::Auto && evidence.blocking_reasons().next().is_none() {
                         activate(&tx, &evidence, now)?;
                         activated.push(evidence);
@@ -485,7 +557,15 @@ impl Db {
             }
             let snapshots = episode_snapshots(&tx, &settings, now.saturating_sub(CONTROL_WINDOW), now, true)?;
             let episodes = derive_episodes(&snapshots, candidate.1.cutoff);
-            let evidence = assess(&tx, &settings, &episodes, candidate, ControlFloors::default(), now)?;
+            let evidence = assess(
+                &tx,
+                &settings,
+                &episodes,
+                candidate,
+                ControlFloors::default(),
+                now,
+                None,
+            )?;
             let result = if evidence.matching_controls != 0 {
                 ActivationResult::ControlMatched
             } else if recycled && evidence.blocking_reasons().next().is_some() {

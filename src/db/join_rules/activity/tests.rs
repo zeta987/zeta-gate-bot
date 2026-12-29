@@ -52,6 +52,263 @@ async fn read(db: &Db, chat: i64, now: i64) -> ChatActivity {
     .unwrap()
 }
 
+async fn established(db: &Db, chat: i64) {
+    db.call(move |conn| {
+        conn.execute(
+            "UPDATE learner_member_features SET joined_at=?2-60,last_post_at=first_post_at,first_post_at=?2
+             WHERE chat_id=?1 AND user_id=1",
+            [chat, NOW - WINDOW],
+        )?;
+        conn.execute(
+            "UPDATE members SET joined_at=?2-60 WHERE chat_id=?1 AND user_id=1",
+            [chat, NOW - WINDOW],
+        )?;
+        conn.execute(
+            "UPDATE learner_passer_history SET created_at=?2-60,decided_at=?2 WHERE chat_id=?1 AND user_id=1",
+            [chat, NOW - WINDOW],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn retained_daily_posts_fill_the_gap_between_old_and_recent_episode_bounds() {
+    let db = Db::open(":memory:").await.unwrap();
+    seed(&db, A, 2, 2).await;
+    established(&db, A).await;
+    db.call(|conn| {
+        conn.execute(
+            "UPDATE learner_member_features SET joined_at=?1-45*86400,first_post_at=?1-40*86400,
+                 last_post_at=?1-86400 WHERE user_id=1",
+            [NOW],
+        )?;
+        conn.execute("UPDATE members SET joined_at=?1-45*86400 WHERE user_id=1", [NOW])?;
+        let old = NOW - 7 * DAY;
+        conn.execute(
+            "INSERT INTO learner_control_activity(chat_id,user_id,episode,day,blocked_at)
+             VALUES(?1,1,1,?2,?3)",
+            [A, old / DAY, old],
+        )?;
+        assert_eq!(retained(conn, A, NOW, NOW)?, (2, 2, false), "an edit is not a post");
+        // Two departed episodes have a retained daily post for the same additional account.
+        conn.execute(
+            "INSERT INTO learner_member_features(chat_id,user_id,episode,left_at,updated_at,expires_at)
+             VALUES(?1,3,1,?2-100,?2,?2+86400),(?1,3,2,?2-10,?2,?2+86400)",
+            [A, NOW],
+        )?;
+        let recent = NOW - 2 * DAY;
+        conn.execute(
+            "INSERT INTO learner_control_activity(chat_id,user_id,episode,day,first_at,last_at)
+             VALUES(?1,3,1,?2,?3,?3),(?1,3,2,?2,?3+60,?3+60)",
+            [A, recent / DAY, recent],
+        )?;
+        assert_eq!(retained(conn, A, NOW, NOW)?, (3, 2, false));
+        conn.execute(
+            "UPDATE learner_control_activity SET first_at=?1,last_at=?1+120,credited_at=?1+60 WHERE user_id=1",
+            [old],
+        )?;
+        assert_eq!(retained(conn, A, NOW, NOW)?, (3, 2, true));
+        let tx = conn.transaction()?;
+        tx.execute_batch("ALTER TABLE learner_control_activity RENAME COLUMN credited_at TO legacy_credit")?;
+        assert_eq!(retained(&tx, A, NOW, NOW)?, (3, 2, true));
+        tx.execute_batch("DROP TABLE learner_control_activity")?;
+        assert_eq!(retained(&tx, A, NOW, NOW)?, (2, 2, false));
+        tx.rollback()
+    })
+    .await
+    .unwrap();
+    db.sample_join_activity(settings(), NOW).await.unwrap();
+    let observed = read(&db, A, NOW).await;
+    assert_eq!(observed.history_since, Some(NOW));
+    assert_eq!((observed.speakers, observed.hours), (2, 0));
+    assert_eq!(observed.enforced, ControlFloors::default());
+}
+
+#[tokio::test]
+async fn retained_population_includes_historical_members_until_real_samples_take_over() {
+    let db = Db::open(":memory:").await.unwrap();
+    seed(&db, A, 81, 60).await;
+    established(&db, A).await;
+    db.call(|conn| {
+        conn.execute_batch(
+            "UPDATE members SET source='left' WHERE user_id>51;
+             UPDATE learner_member_features SET is_admin=1,left_at=updated_at WHERE user_id>51;
+             INSERT INTO bans(chat_id,user_id,banned_at,by_id)
+                 SELECT chat_id,user_id,updated_at,99 FROM learner_member_features WHERE user_id>51;
+             INSERT INTO learner_member_features(chat_id,user_id,episode,first_post_at,updated_at,expires_at)
+                 SELECT chat_id,user_id,2,first_post_at,updated_at,expires_at FROM learner_member_features WHERE user_id>51;
+             INSERT INTO learner_passer_history SELECT chat_id,user_id,created_at-1,decided_at,0
+                 FROM learner_passer_history WHERE user_id>51;",
+        )?;
+        assert_eq!(retained(conn,A,NOW,NOW)?,(81,60,true));
+        Ok(())
+    }).await.unwrap();
+    db.sample_join_activity(settings(), NOW).await.unwrap();
+    let initial = read(&db, A, NOW).await;
+    assert_eq!(initial.history_since, Some(NOW));
+    assert_eq!((initial.speakers, initial.passers, initial.hours), (51, 60, 0));
+    assert_eq!(initial.target, floors(81, 60));
+    assert_eq!(initial.enforced, ControlFloors::default());
+    // Pruning retained historical records cannot lower the initial population estimate.
+    db.call(|conn| {
+        conn.execute_batch(
+            "DELETE FROM learner_member_features WHERE user_id>51;
+         DELETE FROM learner_passer_history WHERE user_id=1;",
+        )
+    })
+    .await
+    .unwrap();
+    for h in 1..72 {
+        db.sample_join_activity(settings(), NOW + h * HOUR).await.unwrap();
+    }
+    let before = read(&db, A, NOW + WINDOW - 1).await;
+    assert_eq!(before.history_since, Some(NOW));
+    assert_eq!((before.hours, before.target), (71, initial.target));
+    assert_eq!(before.enforced, ControlFloors::default());
+    db.sample_join_activity(settings(), NOW + WINDOW).await.unwrap();
+    let after = read(&db, A, NOW + WINDOW).await;
+    assert!(after.history_since.is_none());
+    assert_eq!((after.hours, after.enforced), (72, floors(51, 59)));
+    assert_eq!(after.enforced, after.target);
+    db.call(|conn| {
+        let markers: i64 = conn.query_row("SELECT count(*) FROM join_rule_activity_seed", [], |r| r.get(0))?;
+        assert_eq!(markers, 1);
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn upgrade_uses_existing_first_tick_and_losing_that_tick_never_restarts_the_estimate() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("upgrade.db");
+    let db = Db::open(&path).await.unwrap();
+    seed(&db, A, 51, 51).await;
+    established(&db, A).await;
+    db.call(|conn| {
+        conn.execute_batch("DROP TABLE join_rule_activity_seed")?;
+        for h in 0..=3 {
+            conn.execute(
+                "INSERT INTO join_rule_activity VALUES(?1,?2,?3,51,51)",
+                [A, NOW / HOUR + h, NOW + h * HOUR],
+            )?;
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+    db.close().await.unwrap();
+    let db = Db::open(&path).await.unwrap();
+    let now = NOW + 3 * HOUR + 120;
+    db.sample_join_activity(settings(), now).await.unwrap();
+    let initial = read(&db, A, now).await;
+    assert_eq!(initial.history_since, Some(NOW));
+    assert_eq!((initial.hours, initial.target), (3, floors(51, 51)));
+    assert_eq!(initial.enforced, ControlFloors::default());
+    db.call(|conn| {
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM join_rule_activity", [], |r| r.get::<_, i64>(0))?,
+            4
+        );
+        conn.execute("DELETE FROM join_rule_activity WHERE sampled_at=?1", [NOW])?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    db.close().await.unwrap();
+    let db = Db::open(&path).await.unwrap();
+    db.sample_join_activity(settings(), now + HOUR).await.unwrap();
+    let lost = read(&db, A, now + HOUR).await;
+    assert!(lost.history_since.is_none());
+    assert_eq!(lost.enforced, ControlFloors::default());
+    db.call(|conn| {
+        let anchor: i64 = conn.query_row(
+            "SELECT first_at FROM join_rule_activity_seed WHERE chat_id=0",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(anchor, NOW);
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn no_seed_after_a_gap_or_with_only_one_old_population() {
+    let db = Db::open(":memory:").await.unwrap();
+    db.sample_join_activity(settings(), NOW - HOUR).await.unwrap();
+    for chat in [A, B] {
+        seed(&db, chat, 51, 51).await;
+        established(&db, chat).await;
+    }
+    db.call(|conn| {
+        conn.execute(
+            "UPDATE learner_passer_history SET decided_at=?2 WHERE chat_id=?1 AND user_id=1",
+            [B, NOW - WINDOW + 1],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    db.sample_join_activity(settings(), NOW).await.unwrap();
+    assert_eq!(read(&db, A, NOW).await.history_since, Some(NOW));
+    assert!(read(&db, B, NOW).await.history_since.is_none());
+    // Later evidence cannot qualify a group that lacked support on its original sample.
+    db.call(|conn| {
+        conn.execute(
+            "UPDATE learner_passer_history SET decided_at=?2 WHERE chat_id=?1 AND user_id=1",
+            [B, NOW - WINDOW],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    db.sample_join_activity(settings(), NOW + HOUR).await.unwrap();
+    assert!(read(&db, B, NOW + HOUR).await.history_since.is_none());
+    db.sample_join_activity(settings(), NOW + 3 * HOUR).await.unwrap();
+    let gap = read(&db, A, NOW + 3 * HOUR).await;
+    assert!(gap.history_since.is_none());
+    assert_eq!((gap.hours, gap.enforced), (0, ControlFloors::default()));
+}
+
+#[tokio::test]
+async fn no_estimate_without_retained_posts_or_a_valid_database_marker() {
+    let db = Db::open(":memory:").await.unwrap();
+    for chat in [A, B] {
+        seed(&db, chat, 51, 51).await;
+        established(&db, chat).await;
+    }
+    db.call(|conn| {
+        conn.execute(
+            "UPDATE learner_member_features SET first_post_at=?2 WHERE chat_id=?1 AND user_id=1",
+            [B, NOW - CONTROL_WINDOW - 1],
+        )?;
+        conn.execute(
+            "INSERT INTO learner_member_features(chat_id,user_id,episode,first_post_at,updated_at,expires_at)
+             VALUES(?1,100,1,?2+1,?2,?2+86400)",
+            [B, NOW],
+        )?;
+        assert_eq!(retained(conn, B, NOW, NOW)?, (51, 51, false));
+        Ok(())
+    })
+    .await
+    .unwrap();
+    db.sample_join_activity(settings(), NOW).await.unwrap();
+    assert_eq!(read(&db, A, NOW).await.history_since, Some(NOW));
+    assert!(read(&db, B, NOW).await.history_since.is_none());
+    db.call(|conn| conn.execute_batch("DELETE FROM join_rule_activity_seed WHERE chat_id=0"))
+        .await
+        .unwrap();
+    db.sample_join_activity(settings(), NOW + HOUR).await.unwrap();
+    let lost = read(&db, A, NOW + HOUR).await;
+    assert!(lost.history_since.is_none());
+    assert_eq!(lost.enforced, ControlFloors::default());
+}
+
 #[tokio::test]
 async fn per_group_populations_have_independent_floors_and_ignore_command_frequency() {
     let db = Db::open(":memory:").await.unwrap();

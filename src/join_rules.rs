@@ -33,6 +33,12 @@ impl Default for ControlFloors {
 }
 
 impl ControlFloors {
+    /// Require one distinct live shadow account per three required mature controls.
+    /// The fixed mature floor of 30 preserves the pooled and fallback threshold.
+    pub(crate) fn shadow_accounts(self) -> usize {
+        self.mature.div_ceil(3).clamp(3, 10)
+    }
+
     pub(crate) fn for_rule(rule: JoinRule, activity: &BTreeMap<i64, ChatActivity>) -> Self {
         rule.emoji
             .and_then(|(chat, _)| activity.get(&chat))
@@ -49,6 +55,8 @@ pub(crate) struct ChatActivity {
     pub target: ControlFloors,
     /// Enforcement can require more evidence during initial observation or a gap.
     pub enforced: ControlFloors,
+    /// Retained activity supports the initial floors but never adds hours or live hits.
+    pub history_since: Option<i64>,
     pub hours: usize,
 }
 

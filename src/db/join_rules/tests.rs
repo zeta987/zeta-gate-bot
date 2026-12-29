@@ -587,9 +587,11 @@ async fn new_shadow_period_counts_repeat_accounts_only_after_a_fresh_hit() {
     })
     .await
     .unwrap();
+    assert_eq!(db.join_rule_page(0, 1).await.unwrap()[0].shadow_accounts, 0);
     for at in [NOW - 1, NOW + 2, NOW + 1, NOW - 1] {
         db.record_join_rule_hits(vec![id], CHAT, 42, at).await.unwrap();
     }
+    assert_eq!(db.join_rule_page(0, 1).await.unwrap()[0].shadow_accounts, 1);
     let dates = db
         .call(move |conn| {
             conn.query_row(

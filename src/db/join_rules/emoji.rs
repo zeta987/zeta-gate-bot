@@ -2,7 +2,7 @@
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::lifecycle::{ActivationEvidence, REMOVED_ACCOUNTS};
+use super::lifecycle::{ActivationEvidence, REMOVED_ACCOUNTS, sufficient_shadow_observation};
 use super::{
     CONTROL_WINDOW, Cohort, EpisodeSnapshot, JoinSnapshot, PASS_EPISODE, decode_rule, frozen_profile_fields,
     scoped_snapshots, trusted_profile_fields,
@@ -169,8 +169,8 @@ pub(super) fn supported(
     }
 }
 
-// The observation window and shadow account floor govern promotion. After that,
-// the current proposal and activation cohorts must independently remain sufficient.
+// In addition to the saved shadow observation, the proposal and activation
+// cohorts must independently remain sufficient.
 pub(super) fn still_eligible(
     conn: &Connection,
     settings: &Settings,
@@ -273,6 +273,9 @@ pub(in crate::db) fn eligible_emoji_ban(
     // excluded from the evidence against which it is evaluated.
     let activity = super::activity::load(conn, settings, now, Some(chat))?;
     let floors = ControlFloors::for_rule(rule, &activity);
+    if !sufficient_shadow_observation(conn, id, floors)? {
+        return Ok(false);
+    }
     let episodes: Vec<_> = scoped_snapshots(
         conn,
         settings,

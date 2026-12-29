@@ -42,6 +42,18 @@ fn rows() -> Vec<Episode> {
 }
 
 #[test]
+fn shadow_requirement_tracks_the_mature_floor_and_keeps_the_pooled_limit() {
+    for (mature, expected) in [(8, 3), (9, 3), (10, 4), (15, 5), (27, 9), (28, 10), (30, 10)] {
+        let floors = ControlFloors {
+            mature,
+            ..ControlFloors::default()
+        };
+        assert_eq!(floors.shadow_accounts(), expected);
+    }
+    assert_eq!(ControlFloors::default().shadow_accounts(), 10);
+}
+
+#[test]
 fn scoped_targets_can_start_shadow_without_lowering_pooled_or_enforcement_floors() {
     let small = ControlFloors {
         baseline: 13,
@@ -54,6 +66,7 @@ fn scoped_targets_can_start_shadow_without_lowering_pooled_or_enforcement_floors
             passers: 51,
             target: small,
             enforced: ControlFloors::default(),
+            history_since: None,
             hours: 3,
         },
     )]);

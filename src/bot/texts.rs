@@ -2164,7 +2164,7 @@ pub(super) fn append_avatar_summary(
     if summary.is_empty() {
         row.push_str(
             "\n\n近 30 天頭貼風格（移除／放行／一般人數）\n\
-             每群每人一票，排除本人。樣本不足或方向不明時歸零，僅供排序，不自動處置。",
+             每人一票，排除本人。證據不足歸零，僅供排序。",
         );
     }
     let _ = write!(row, "\n群組 {chat}");
@@ -2172,7 +2172,7 @@ pub(super) fn append_avatar_summary(
         let sign = if w.points > 0 { "+" } else { "" };
         let _ = write!(
             row,
-            "\n　{label} {}/{}/{}，權重 {sign}{}",
+            "\n{label} {}/{}/{}，權重 {sign}{}",
             w.removed, w.released, w.regular, w.points
         );
     }
@@ -2198,36 +2198,64 @@ pub(super) fn append_emoji_progress(
         let _ = write!(
             row,
             "\n\n📊 表情符號學習進度（組合前，達標不代表啟用）\n\
-            近 {lookback} 天同圖案最多移出人數。一般含同期驗證首發及近 30 天正常發言者。可信任及通過滿一天者採近 30 天。各欄按人去重，資格可重疊。"
+            近 {lookback} 天同圖案移出最多者。一般含同期驗證首發及近 30 天正常發言者。可信任及通過採近 30 天，按人去重，資格可重疊。"
         );
     }
     let _ = write!(row, "\n群組 {chat}");
-    let target = activity.map(|a| a.target).unwrap_or_default();
+    let crate::join_rules::ChatActivity { target, enforced, .. } = activity.unwrap_or_default();
     if let Some(a) = activity {
         let _ = write!(
             row,
-            "\n　近 30 天發言 {} 人、通過滿一天 {} 人（篩除風險前）",
+            "\n近 30 天發言 {} 人、通過滿一天 {} 人（篩除風險前）",
             a.speakers, a.passers
         );
-        if target.baseline != a.enforced.baseline || target.mature != a.enforced.mature {
+    }
+    if let Some(a) = activity.filter(|a| a.history_since.is_some()) {
+        let _ = write!(
+            row,
+            "\n歷史回算（實測 {} 小時），提案達標即可開始影子觀察。\n\
+             目標一般 {}、成熟通過 {} 人，影子至少 72 小時，新命中 {} 個不同帳號。\n\
+             實測與影子同步計時，啟用前依實測複核。既有規則暫維持一般 {}、成熟 {}、影子 {}。",
+            a.hours,
+            target.baseline,
+            target.mature,
+            target.shadow_accounts(),
+            enforced.baseline,
+            enforced.mature,
+            enforced.shadow_accounts(),
+        );
+    } else {
+        if let Some(a) = activity
+            && target != enforced
+        {
             let _ = write!(
                 row,
-                "\n　連續觀測 {}/72 小時，滿 72 小時才採用目標（一般 {}、成熟通過 {}）。\n　自動封鎖目前仍需一般 {}、成熟通過 {} 人。",
-                a.hours, target.baseline, target.mature, a.enforced.baseline, a.enforced.mature
+                "\n連續觀測 {}/72 小時，滿 72 小時才採用目標（一般 {}、成熟通過 {}），目標影子新命中 {} 個不同帳號。\n自動封鎖目前仍需一般 {}、成熟通過 {} 人。",
+                a.hours,
+                target.baseline,
+                target.mature,
+                target.shadow_accounts(),
+                enforced.baseline,
+                enforced.mature
             );
         } else {
             let _ = write!(
                 row,
-                "\n　現行門檻為一般 {}、成熟通過 {} 人。",
-                target.baseline, target.mature
+                "\n現行門檻為一般 {}、成熟通過 {} 人。",
+                enforced.baseline, enforced.mature
             );
         }
+        let _ = write!(
+            row,
+            "影子觀察仍需 72 小時，新命中 {} 個不同帳號。",
+            enforced.shadow_accounts()
+        );
     }
     for (label, counts) in ["姓名序列", "表情狀態"].into_iter().zip(progress) {
         if let Some(c) = counts {
             let _ = write!(
                 row,
-                "\n　{label} 移出 {}/{MIN_ACCOUNTS} 人、{}/2 天，一般 {}/{}、可信任 {}/{MIN_TRUSTED}、通過 {}/{}",
+                "\n{label} 移出 {}/{MIN_ACCOUNTS} 人、{}/2 天，一般 {}/{}、可信任 {}/{MIN_TRUSTED}、通過 {}/{}",
                 c.accounts, c.days, c.baseline, target.baseline, c.trusted, c.mature, target.mature
             );
         }
@@ -2235,7 +2263,7 @@ pub(super) fn append_emoji_progress(
     if let Some(c) = coverage {
         let _ = write!(
             row,
-            "\n　近 30 天補查 {} 人（非門檻人數），確無狀態 {}、狀態未知 {}、頭貼分類 {}",
+            "\n近 30 天補查 {} 人（非門檻人數），確無狀態 {}、狀態未知 {}、頭貼分類 {}",
             c.checked, c.absent, c.unknown, c.classified
         );
     }
@@ -2411,7 +2439,8 @@ pub(crate) fn join_rule_activated(
     floors: crate::join_rules::ControlFloors,
 ) -> String {
     format!(
-        "✅ 入群規則 #{id} 已啟用\n條件：{labels}\n影子期間命中 {hits} 個帳號｜相符的管理員移出 {removed} 個｜通過驗證滿 24 小時、無風險旗標且特徵已知 {mature_passers}/{} 人｜所有對照命中 0\n符合條件的新成員會在驗證前直接被永久封鎖。",
+        "✅ 入群規則 #{id} 已啟用\n條件：{labels}\n影子期間新命中 {hits}/{} 個不同帳號｜相符的管理員移出 {removed} 個｜通過驗證滿 24 小時、無風險旗標且特徵已知 {mature_passers}/{} 人｜所有對照命中 0\n符合條件的新成員會在驗證前直接被永久封鎖。",
+        floors.shadow_accounts(),
         floors.mature
     )
 }
@@ -3468,6 +3497,8 @@ mod tests {
         assert!(text.contains("近 7 天"));
         assert!(text.contains("近 30 天正常發言者"));
         assert!(text.contains("資格可重疊"));
+        assert!(text.contains("現行門檻為一般 20、成熟通過 30 人。影子觀察仍需 72 小時，新命中 10 個不同帳號。"));
+        assert!(!text.contains("歷史回算"));
         assert!(text.contains("姓名序列 移出 4/5 人、2/2 天，一般 19/20、可信任 3/5、通過 27/30"));
         assert!(!text.contains("表情狀態"));
         let first = text.clone();
@@ -3576,6 +3607,7 @@ mod tests {
             },
             enforced: Default::default(),
             hours: 71,
+            history_since: None,
         };
         let original = "📋".repeat(1200);
         let remaining = 4096 - original.encode_utf16().count() - avatars.encode_utf16().count();
@@ -3599,7 +3631,30 @@ mod tests {
         );
         assert_eq!(emojis.matches("連續觀測 71/72 小時，滿 72 小時才採用目標").count(), 4);
         assert_eq!(emojis.matches("自動封鎖目前仍需一般 20、成熟通過 30 人").count(), 4);
+        assert_eq!(emojis.matches("目標影子新命中 6 個不同帳號").count(), 4);
+        assert_eq!(emojis.matches("影子觀察仍需 72 小時，新命中 10 個不同帳號").count(), 4);
+        assert!(!emojis.contains("歷史回算"));
         assert_eq!(emojis.matches("一般 456/12、可信任 789/5、通過 987/18").count(), 8);
+        assert_eq!(emojis.matches("補查").count(), 4);
+        assert!(emojis.encode_utf16().count() <= remaining);
+        emojis.clear();
+        for chat in chats {
+            assert!(append_emoji_progress(
+                &mut emojis,
+                remaining,
+                chat,
+                14,
+                [Some(progress); 2],
+                Some(coverage),
+                Some(crate::join_rules::ChatActivity {
+                    history_since: Some(1),
+                    ..activity
+                }),
+            ));
+        }
+        assert_eq!(emojis.matches("歷史回算（實測 71 小時）").count(), 4);
+        assert_eq!(emojis.matches("影子至少 72 小時，新命中 6 個不同帳號").count(), 4);
+        assert_eq!(emojis.matches("既有規則暫維持一般 20、成熟 30、影子 10").count(), 4);
         assert_eq!(emojis.matches("補查").count(), 4);
         assert!((original + &avatars + &emojis).encode_utf16().count() <= 4096);
     }
@@ -3617,6 +3672,7 @@ mod tests {
             target: floors,
             enforced: floors,
             hours: 72,
+            history_since: None,
         };
         let mut text = String::new();
         assert!(append_emoji_progress(
@@ -3629,11 +3685,47 @@ mod tests {
             Some(activity)
         ));
         assert!(text.contains("現行門檻為一般 12、成熟通過 18 人"));
-        assert!(!text.contains("仍需") && !text.contains("連續觀測"));
+        assert!(text.contains("影子觀察仍需 72 小時，新命中 6 個不同帳號。"));
+        assert!(!text.contains("歷史回算") && !text.contains("連續觀測"));
         let notice = join_rule_activated(7, "同一圖案", 12, 8, 23, floors);
+        assert!(notice.contains("影子期間新命中 12/6 個不同帳號"));
         assert!(notice.contains("通過驗證滿 24 小時、無風險旗標且特徵已知 23/18 人"));
         assert!(notice.contains("所有對照命中 0"));
         assert!(notice.contains("驗證前直接被永久封鎖"));
+        let ordinary = join_rule_activated(8, "共用大頭貼", 12, 8, 31, ControlFloors::default());
+        assert!(ordinary.contains("影子期間新命中 12/10 個不同帳號"));
+        assert!(ordinary.contains("特徵已知 31/30 人"));
+    }
+
+    #[test]
+    fn historical_activity_never_substitutes_for_new_shadow_hits_or_elapsed_hours() {
+        use crate::join_rules::{ChatActivity, ControlFloors};
+        let floors = ControlFloors {
+            baseline: 10,
+            mature: 8,
+        };
+        let activity = ChatActivity {
+            speakers: 20,
+            passers: 30,
+            target: floors,
+            enforced: Default::default(),
+            hours: 4,
+            history_since: Some(1),
+        };
+        let mut text = String::new();
+        assert!(append_emoji_progress(
+            &mut text,
+            640,
+            -100111,
+            7,
+            [None, None],
+            None,
+            Some(activity)
+        ));
+        assert!(text.contains("歷史回算（實測 4 小時），提案達標即可開始影子觀察。"));
+        assert!(text.contains("目標一般 10、成熟通過 8 人，影子至少 72 小時，新命中 3 個不同帳號。"));
+        assert!(text.contains("實測與影子同步計時，啟用前依實測複核。既有規則暫維持一般 20、成熟 30、影子 10。"));
+        assert!(!text.contains("已生效") && !text.contains("才採用目標") && !text.contains("72/72"));
     }
 
     #[test]

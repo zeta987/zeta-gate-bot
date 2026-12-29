@@ -980,6 +980,7 @@ impl Db {
                 "SELECT id,traits,cutoff,state,(
                     SELECT count(DISTINCT user_id) FROM join_rule_hits h WHERE h.rule_id=join_rules.id AND h.action='shadow'
                       AND (traits NOT GLOB 'emoji_v1:*' OR traits GLOB 'emoji_v1:' || h.chat_id || ':*')
+                      AND (h.first_at>shadow_since OR (h.first_at=shadow_since AND NOT owner_reobserved))
                  ), state='shadow' AND shadow_since=created_at AND NOT owner_reobserved AND NOT EXISTS (
                     SELECT 1 FROM join_rule_holdout_reviews q WHERE q.rule_id=join_rules.id
                  ), state='suspended' OR EXISTS (
@@ -995,13 +996,23 @@ impl Db {
                     remaining -= 1;
                     continue;
                 }
+                let can_reobserve = row.get::<_, bool>(6)?;
+                // An active rule can still receive sibling hits. During a holdout review
+                // the same promotion assessment determines whether the rule can resume.
+                let shadow_accounts = if rule.emoji.is_some()
+                    && (state == "active" || (state == "shadow" && can_reobserve))
+                {
+                    lifecycle::promotion_observation(conn, id)?.map_or(0, |(_, hits)| hits)
+                } else {
+                    row.get(4)?
+                };
                 page.push(ListedRule {
                     id,
                     rule,
                     state: state.to_owned(),
-                    shadow_accounts: row.get(4)?,
+                    shadow_accounts,
                     can_approve_early: rule.emoji.is_none() && row.get(5)?,
-                    can_reobserve: row.get(6)?,
+                    can_reobserve,
                 });
             }
             Ok(page)

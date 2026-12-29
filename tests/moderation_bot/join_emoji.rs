@@ -19,7 +19,7 @@ fn seed_active_rule(conn: &Connection, status: Option<i64>) -> i64 {
         params![
             format!("emoji_v1:{CHAT}:{anchor}+no_username"),
             ACCOUNT,
-            NOW - 4 * DAY,
+            NOW - 3 * DAY - 3600,
             NOW - 3600
         ],
     )
@@ -62,18 +62,19 @@ fn seed_active_rule(conn: &Connection, status: Option<i64>) -> i64 {
         .unwrap();
     }
     // Separate cohorts of 20 ordinary posters, 5 trusted members and 30 mature passers.
+    // The default fixture has recent posts only, so it cannot bootstrap a 72-hour history.
     for id in 300..355 {
         let joined = NOW - 7 * DAY;
         tx.execute(
             "INSERT INTO learner_member_features(chat_id,user_id,episode,joined_at,is_admin,join_has_username,
                 join_name_emoji_hmac,join_status_rule,direct_gate_at,join_profile_fetched_at,verified,
                 first_post_at,profile_sampled_at,updated_at,expires_at)
-             VALUES(?1,?2,1,?3,0,0,'',0,?3,?3+1,1,?4,?5,?3+60,?6)",
+             VALUES(?1,?2,1,?3,0,0,'',0,?3,?3+1,1,?4,?5,coalesce(?4,?3+60),?6)",
             params![
                 CHAT,
                 id,
                 joined,
-                (id < 320).then_some(joined + 60),
+                (id < 320).then_some(NOW - 2 * 3600),
                 (320..325).contains(&id).then_some(joined + 60),
                 NOW + DAY
             ],
@@ -88,6 +89,16 @@ fn seed_active_rule(conn: &Connection, status: Option<i64>) -> i64 {
             .unwrap();
         }
     }
+    tx.execute(
+        "INSERT INTO join_rule_activation_checks(rule_id,shadow_age,hits,removed,controls,mature_passers,
+             matching_controls,emoji_supported,required_baseline,required_mature)
+         SELECT r.id,r.state_changed_at-r.shadow_since,count(DISTINCT h.user_id),5,0,30,0,1,20,30
+         FROM join_rules r JOIN join_rule_hits h ON h.rule_id=r.id
+         WHERE r.id=?1 AND h.chat_id=?2 AND h.action='shadow'
+           AND h.first_at BETWEEN r.shadow_since AND r.state_changed_at GROUP BY r.id",
+        params![rule, CHAT],
+    )
+    .unwrap();
     tx.commit().unwrap();
     rule
 }
@@ -302,6 +313,38 @@ async fn dynamic_floors_recheck_both_cohorts_and_continuity_before_banning() {
         );
         assert_verification(&fixture, &conn).await;
         assert_eq!(join_rule_actions::state(&conn, rule), "active");
+    }
+}
+
+#[tokio::test]
+async fn dynamic_emoji_bans_require_three_distinct_shadow_hits_in_the_activation_assessment() {
+    for hits in [Some(3), Some(2), None] {
+        let (_dir, fixture, conn, rule) = small_group().await;
+        // Later hits on the same rule must not supplement the activation assessment.
+        if let Some(hits) = hits {
+            conn.execute(
+                "UPDATE join_rule_hits SET first_at=?1,last_at=?1
+                 WHERE rule_id=?2 AND action='shadow' AND user_id>=100+?3",
+                params![NOW - 60, rule, hits],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE join_rule_activation_checks SET hits=?1,required_baseline=13,required_mature=9,
+                     mature_passers=9 WHERE rule_id=?2",
+                params![hits, rule],
+            )
+            .unwrap();
+        } else {
+            conn.execute("DELETE FROM join_rule_activation_checks WHERE rule_id=?1", [rule])
+                .unwrap();
+        }
+        let before = fixture.calls("sendMessage").len();
+        join(&fixture, CHAT, ACCOUNT, NAME, NAME).await;
+        if hits == Some(3) {
+            assert_ban(&fixture, &conn, rule, before).await;
+        } else {
+            assert_verification(&fixture, &conn).await;
+        }
     }
 }
 
@@ -540,8 +583,7 @@ fn start_status_worker(fixture: &mut Fixture) -> tokio::task::JoinHandle<()> {
     worker.unwrap()
 }
 
-#[tokio::test]
-async fn learned_shows_pre_combination_emoji_counts_only_to_source_admins_without_a_model() {
+async fn learned_at_first_sample(departed_post_at: i64) -> String {
     let (_dir, mut fixture, conn, status) = status_fixture().await;
     seed_active_rule(&conn, None);
     // All five share the name sequence. Four share a status, and one has a
@@ -552,13 +594,25 @@ async fn learned_shows_pre_combination_emoji_counts_only_to_source_admins_withou
         params![status, CHAT],
     )
     .unwrap();
-    // Link the 20 posters to current memberships. Silent passers remain a
-    // separate population, and the first sample cannot relax enforcement.
+    // The current 20 speakers have recent posts. Only a former member can
+    // establish an older posting history, independently of the older passes.
     conn.execute(
         "INSERT INTO members(chat_id,user_id,joined_at,source,updated_at)
          SELECT chat_id,user_id,joined_at,'join',first_post_at FROM learner_member_features
          WHERE chat_id=?1 AND first_post_at IS NOT NULL",
         [CHAT],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO learner_member_features(chat_id,user_id,episode,joined_at,first_post_at,last_post_at,
+             left_at,leave_kind,updated_at,expires_at)
+         VALUES(?1,800,1,?2-60,?2,?2,?3,'left',?3,?4)",
+        params![CHAT, departed_post_at, NOW - 60, NOW + DAY],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO members(chat_id,user_id,joined_at,source,updated_at) VALUES(?1,800,?2,'left',?3)",
+        params![CHAT, departed_post_at - 60, NOW - 60],
     )
     .unwrap();
     fixture.api.chat_admins.lock().unwrap().insert((CARD_CHAT, ADMIN));
@@ -574,6 +628,16 @@ async fn learned_shows_pre_combination_emoji_counts_only_to_source_admins_withou
     })
     .await;
     assert_eq!(population, (20, 30));
+    let retained = conn
+        .query_row(
+            "SELECT speakers,passers FROM join_rule_activity_seed WHERE chat_id=?1 AND first_at=?2",
+            params![CHAT, NOW],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .optional()
+        .unwrap();
+    assert_eq!(retained, (departed_post_at <= NOW - 3 * DAY).then_some((21, 30)));
+    let mut authorized = None;
     for (command, actor) in [(302, ADMIN), (303, CENTER_ADMIN)] {
         fixture
             .dispatch("message", learner::admin_command(command, actor, "/learned"))
@@ -594,11 +658,6 @@ async fn learned_shows_pre_combination_emoji_counts_only_to_source_admins_withou
                 "{text}"
             );
             assert!(
-                text.contains("連續觀測 0/72 小時，滿 72 小時才採用目標（一般 10、成熟通過 8）"),
-                "{text}"
-            );
-            assert!(text.contains("自動封鎖目前仍需一般 20、成熟通過 30 人"), "{text}");
-            assert!(
                 text.contains("姓名序列 移出 5/5 人、2/2 天，一般 20/10、可信任 5/5、通過 30/8"),
                 "{text}"
             );
@@ -606,12 +665,17 @@ async fn learned_shows_pre_combination_emoji_counts_only_to_source_admins_withou
                 text.contains("表情狀態 移出 4/5 人、2/2 天，一般 20/10、可信任 5/5、通過 30/8"),
                 "{text}"
             );
+            authorized = Some(text.to_owned());
         } else {
             for private in [
                 "表情符號學習進度",
                 "近 30 天發言",
                 "連續觀測",
                 "自動封鎖目前仍需",
+                "歷史回算",
+                "現行門檻為一般",
+                "目標影子新命中",
+                "影子觀察仍需",
                 "姓名序列 移出",
                 "表情狀態 移出",
                 &format!("群組 {CHAT}"),
@@ -620,6 +684,44 @@ async fn learned_shows_pre_combination_emoji_counts_only_to_source_admins_withou
             }
         }
     }
+    let samples: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM join_rule_activity WHERE chat_id=?1",
+            [CHAT],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(samples, 1, "history must not manufacture hourly observations");
+    authorized.unwrap()
+}
+
+#[tokio::test]
+async fn learned_shows_pre_combination_emoji_counts_only_to_source_admins_without_a_model() {
+    let text = learned_at_first_sample(NOW - 2 * 3600).await;
+    assert!(
+        text.contains("連續觀測 0/72 小時，滿 72 小時才採用目標（一般 10、成熟通過 8）"),
+        "{text}"
+    );
+    assert!(text.contains("目標影子新命中 3 個不同帳號。"), "{text}");
+    assert!(text.contains("自動封鎖目前仍需一般 20、成熟通過 30 人。"), "{text}");
+    assert!(text.contains("影子觀察仍需 72 小時，新命中 10 個不同帳號。"), "{text}");
+    assert!(!text.contains("歷史回算"));
+}
+
+#[tokio::test]
+async fn learned_applies_retained_history_on_the_first_sample_without_inventing_shadow_hours() {
+    let text = learned_at_first_sample(NOW - 6 * DAY).await;
+    assert!(
+        text.contains("歷史回算（實測 0 小時），提案達標即可開始影子觀察。"),
+        "{text}"
+    );
+    assert!(
+        text.contains("目標一般 10、成熟通過 8 人，影子至少 72 小時，新命中 3 個不同帳號。"),
+        "{text}"
+    );
+    assert!(text.contains("實測與影子同步計時，啟用前依實測複核。"), "{text}");
+    assert!(text.contains("既有規則暫維持一般 20、成熟 30、影子 10。"), "{text}");
+    assert!(!text.contains("滿 72 小時才採用目標") && !text.contains("自動封鎖目前仍需"));
 }
 
 fn status_profile(emoji: &str) -> Value {

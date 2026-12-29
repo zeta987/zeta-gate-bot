@@ -18,7 +18,7 @@ Most ad accounts join, never post and never start verification. Learned rules th
 - **Shadow first.** The learner mines hourly, and a qualifying proposal enters shadow on its own.
 - **Activation.** A rule activates on its own only after all of these:
   - at least 72 hours of shadow;
-  - at least 10 would-be hits;
+  - at least 10 would-be hits for pooled rules, with a group-specific exception below;
   - at least 5 matching accounts that a moderator removed;
   - zero hits among at least 30 people who passed verification, plus the trusted controls.
 - **Control scarcity.** Real people who pass verification are scarce, so controls include passers who never post, over 30 days. Even so, zero hits among 30 passers bounds the miss rate only near 10%.
@@ -50,9 +50,20 @@ an applicable permanent ban, suspends matching rules for the current observation
 
 The fixed 20 baseline and 30 mature passer minimums still apply to pooled rules. Exact name emoji
 and status rules draw controls from one group, where the entire 30-day population can be smaller
-than those minimums. After 72 continuous hours of observations, these rules use
+than those minimums. After 72 continuous hours of group activity measurements, these rules use
 [activity-based thresholds](../pattern-learner.md#activity-based-thresholds) of 10–20 baseline
-accounts and 8–30 mature passers. Gaps restore the fixed minimums. The smaller samples provide
-less evidence, so every full baseline match vetoes the rule, early approval is unavailable, and
-the bot rechecks eligibility before each ban. The five trusted controls, human removals, shadow
-requirements, holdout and release protections remain in force.
+accounts and 8–30 mature passers. During initial uninterrupted sampling, retained records for both
+populations reaching at least 72 hours before the first measurement can set targets for new shadow
+proposals immediately. The larger population estimates take precedence. Until the full 72 hours of
+group measurements are available, all activation and enforcement checks retain the fixed minimums.
+Gaps restore those minimums.
+
+Each exact emoji rule requires one new shadow hit per three required mature passers, rounded up
+and limited to 3–10 distinct accounts. The fixed fallback still requires ten. The rule must spend
+72 real hours in shadow. This period can overlap the group's observation period. Historical records
+never fill missing hourly observations or shadow hits. Holdout review uses the duration and hits saved
+at original activation. Later time and hits cannot make up a shortfall.
+The bot rechecks the saved shadow count against the current minimum before each ban and hourly
+while active. The smaller samples provide less evidence, so every full baseline match vetoes the
+rule and early approval is unavailable. The five trusted controls, human removals, holdout and
+release protections remain in force.

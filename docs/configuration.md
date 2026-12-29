@@ -164,7 +164,7 @@ and `enforce` sources. Review the [48-hour history and data sent to Google](priv
 | Name | Default | Meaning |
 |---|---|---|
 | `LEARNER_PROFILE_LOOKUPS_PER_HOUR` | `180` | Shared hourly budget for join-time, ordinary and trusted sample profile lookups. `0` disables lookups. |
-| `LEARNER_TRUSTED_SAMPLE_PER_DAY` | `30` | Maximum number of trusted profiles sampled per UTC day across moderated chats. `0` disables sampling. |
+| `LEARNER_TRUSTED_SAMPLE_PER_DAY` | `30` | Daily limit shared by trusted samples and additional name-review controls across moderated chats (UTC). `0` disables both. |
 | `LEARNER_NEW_ACCOUNT_ID_CUTOFF` | `8000000000` | Positive integer. The learner derives the new-account feature at mining time for Telegram user IDs at or above the cutoff. |
 | `JOIN_RULES` | `auto` | `auto` enables activation. While the learner is running, an active rule can ban in an Enforce or Confirmed group whose `ADMIN_CHAT_ID` points to a different chat. Without that destination, matching rules only observe. `shadow` records would-be hits only and refuses activation. `off` disables join rules (no mining, hits or bans). Local mining, join-time profile collection and enforcement require `LEARNER_MODE=on`. Other values are startup errors. |
 | `JOIN_RULE_RAID_BAN_CEILING` | `50` | Positive integer. Suspend a rule when it has permanently banned this many distinct accounts during raids across all groups in the rolling last 60 minutes. |

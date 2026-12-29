@@ -15,7 +15,7 @@ use crate::learner_features::{
     Behaviour, DAY, Event, Identity, LookupKind, Profile, Request, Stats, Window, enabled, hashed,
 };
 
-const RETENTION: i64 = 30 * DAY;
+pub(super) const RETENTION: i64 = 30 * DAY;
 const CLAIM_COOLDOWN: i64 = 600;
 const SAMPLE_ACTIVITY: i64 = 14 * DAY;
 
@@ -136,7 +136,7 @@ pub(super) fn migrate_join_profile_claim(conn: &Connection) -> rusqlite::Result<
     conn.execute_batch("ALTER TABLE learner_member_features ADD COLUMN join_profile_claimed_at INTEGER;")
 }
 
-fn chat_key(conn: &Connection, chat: i64) -> rusqlite::Result<Option<Vec<u8>>> {
+pub(super) fn chat_key(conn: &Connection, chat: i64) -> rusqlite::Result<Option<Vec<u8>>> {
     conn.query_row(
         "SELECT secret FROM learner_feature_chat_keys WHERE chat_id=?1",
         [chat],
@@ -159,12 +159,19 @@ pub(super) fn ensure_chat_key(conn: &Connection, chat: i64, now: i64) -> rusqlit
     Ok(key.to_vec())
 }
 
-fn recently_looked_up(conn: &Connection, key: &[u8], user: i64, now: i64) -> rusqlite::Result<bool> {
+fn recently_looked_up(conn: &Connection, key: &[u8], user: i64, now: i64, kind: LookupKind) -> rusqlite::Result<bool> {
+    // Only daily sampling shares the follow-up cooldown. Never suppress first-post capture.
+    let control = matches!(kind, LookupKind::Sample(_)).then(|| super::name_controls::control_key(key, user));
     conn.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM learner_profile_lookups WHERE member_hmac=?1 AND attempted_at>?2 AND kind<>'join')",
+        "SELECT EXISTS(SELECT 1 FROM learner_profile_lookups
+                       WHERE member_hmac IN (?1,?3) AND attempted_at>?2 AND kind<>'join')",
     )?
     .query_row(
-        params![hashed(key, b"profile-member", &user.to_string()), now - RETENTION],
+        params![
+            hashed(key, b"profile-member", &user.to_string()),
+            now - RETENTION,
+            control
+        ],
         |r| r.get(0),
     )
 }
@@ -652,7 +659,9 @@ impl Db {
             episode,
             kind,
         } = request;
-        if matches!(kind, LookupKind::Sample(day) if day != now.div_euclid(DAY)) {
+        if matches!(kind, LookupKind::NameControl(_))
+            || matches!(kind, LookupKind::Sample(day) if day != now.div_euclid(DAY))
+        {
             return Ok(None);
         }
         let history = match kind {
@@ -713,7 +722,7 @@ impl Db {
             }
             if history == RETENTION
                 && let Some(key) = chat_key(&tx, chat)?
-                && recently_looked_up(&tx, &key, user, now)?
+                && recently_looked_up(&tx, &key, user, now, kind)?
             {
                 return Ok(None);
             }
@@ -818,7 +827,7 @@ impl Db {
                         std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                         std::collections::hash_map::Entry::Vacant(entry) => entry.insert(ensure_chat_key(&tx, chat, now)?),
                     };
-                    if !recently_looked_up(&tx, key, user, now)? {
+                    if !recently_looked_up(&tx, key, user, now, LookupKind::Sample(day))? {
                         selected.insert((hashed(key, b"trusted-sample", &format!("{day}:{user}")), chat, user, episode));
                         if selected.len() > limit {
                             selected.pop_last();
@@ -843,8 +852,8 @@ impl Db {
         self.call(move |conn| {
             conn.query_row(
                 "SELECT count(CASE WHEN kind='first_post' THEN 1 END), count(CASE WHEN kind='pointer' THEN 1 END),
-                count(CASE WHEN kind='outcome' THEN 1 END), count(CASE WHEN kind='sample' THEN 1 END),
-                count(CASE WHEN kind='sample' AND attempted_at>=?3 THEN 1 END)
+                count(CASE WHEN kind='outcome' THEN 1 END), count(CASE WHEN kind IN ('sample','name_control') THEN 1 END),
+                count(CASE WHEN kind IN ('sample','name_control') AND attempted_at>=?3 THEN 1 END)
             FROM learner_profile_lookups WHERE attempted_at>?1 AND attempted_at<=?2 AND kind<>'join'",
                 params![now - DAY, now, now.div_euclid(DAY) * DAY],
                 |r| Ok(([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?], r.get(4)?)),
@@ -1082,6 +1091,10 @@ impl Db {
                 [now - RETENTION],
             )?;
             conn.execute("DELETE FROM learner_feature_reversals WHERE at<=?1", [now - RETENTION])?;
+            conn.execute(
+                "DELETE FROM learner_name_controls WHERE observed_at<=?1",
+                [now - RETENTION],
+            )?;
             Ok(())
         })
         .await

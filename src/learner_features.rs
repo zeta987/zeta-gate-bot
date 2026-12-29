@@ -220,6 +220,7 @@ pub(crate) enum LookupKind {
     Pointer,
     Outcome,
     Sample(i64),
+    NameControl(i64),
 }
 
 impl LookupKind {
@@ -230,11 +231,12 @@ impl LookupKind {
             Self::Pointer => "pointer",
             Self::Outcome => "outcome",
             Self::Sample(_) => "sample",
+            Self::NameControl(_) => "name_control",
         }
     }
 
     fn is_sample(self) -> bool {
-        matches!(self, Self::Sample(_))
+        matches!(self, Self::Sample(_) | Self::NameControl(_))
     }
 
     fn priority(self) -> u8 {
@@ -242,6 +244,7 @@ impl LookupKind {
             Self::Join => 0,
             Self::FirstPost | Self::Pointer | Self::Outcome => 1,
             Self::Sample(_) => 2,
+            Self::NameControl(_) => 3,
         }
     }
 }
@@ -597,6 +600,7 @@ pub(crate) async fn sweep_profile(
 struct Pending {
     requests: VecDeque<Request>,
     join_waiters: HashMap<Request, oneshot::Sender<JoinSnapshot>>,
+    last_control_hour: Option<i64>,
     dropped: u64,
     join_dropped: u64,
 }
@@ -619,7 +623,7 @@ impl Pending {
 
     fn expire_samples(&mut self, day: i64) {
         self.requests
-            .retain(|request| !matches!(request.kind, LookupKind::Sample(queued) if queued != day));
+            .retain(|request| !matches!(request.kind, LookupKind::Sample(queued) | LookupKind::NameControl(queued) if queued != day));
     }
 }
 
@@ -649,6 +653,9 @@ impl ProfileQueue {
             let priority = request.kind.priority();
             if pending.requests.len() == QUEUE_CAPACITY {
                 pending.dropped = pending.dropped.saturating_add(1);
+                if matches!(request.kind, LookupKind::NameControl(_)) {
+                    return;
+                }
                 // Join priority applies to service order. A full queue must still admit
                 // learning work and samples, and a new join must not displace them.
                 if !pending.drop_front_join() {
@@ -705,8 +712,28 @@ impl ProfileQueue {
             .lock()
             .expect("profile queue poisoned")
             .expire_samples(now.div_euclid(DAY));
-        for request in db.trusted_profile_sample(settings, now, limit).await? {
+        for request in db.trusted_profile_sample(settings.clone(), now, limit).await? {
             self.push(request);
+        }
+        // Fill gaps after normal sampling. Boot and the hourly tick share the
+        // same persisted daily budget, even if today's normal pass already ran.
+        if settings.join_rule_learning() {
+            let remaining = {
+                let mut pending = self.pending.lock().expect("profile queue poisoned");
+                let hour = now.div_euclid(3600);
+                if pending.last_control_hour == Some(hour) {
+                    return Ok(());
+                }
+                pending.last_control_hour = Some(hour);
+                limit
+                    .saturating_sub(pending.requests.iter().filter(|r| r.kind.is_sample()).count())
+                    .min(QUEUE_CAPACITY - pending.requests.len())
+            };
+            if remaining > 0 {
+                for request in db.name_control_candidates(settings, now, remaining).await? {
+                    self.push(request);
+                }
+            }
         }
         Ok(())
     }
@@ -936,6 +963,12 @@ impl Worker {
             };
             drop(guard);
         }
+        if matches!(request.kind, LookupKind::NameControl(_)) {
+            if let Err(error) = self.fetch_name_control(request).await {
+                tracing::warn!(%error, "could not sample a name review control");
+            }
+            return;
+        }
         let bot = self.bot.clone();
         let sample = request.kind.is_sample();
         let check_role = request.kind == LookupKind::FirstPost || sample;
@@ -1057,6 +1090,74 @@ impl Worker {
         }
     }
 
+    // Later observations are only for the review card. Never replace a frozen
+    // join snapshot or contribute these results to automatic rule activation.
+    async fn fetch_name_control(&mut self, request: Request) -> Result<(), crate::db::DbError> {
+        let claimed = self.clock.unix_seconds();
+        if !self
+            .db
+            .claim_name_control(request, claimed, self.settings.learner_trusted_sample_per_day)
+            .await?
+        {
+            return Ok(());
+        }
+        self.limit.consume(Instant::now(), request.kind);
+        let pause = self.limit.pause;
+        let observation = self.read_name_control(request).await;
+        if self.limit.pause > pause {
+            self.db.release_name_control(request, claimed).await?;
+        } else if let Some((identity, photo, bio)) = observation {
+            let _guard = self.verifier.user_lock(request.chat, request.user).await;
+            self.db
+                .save_name_control(request, claimed, self.clock.unix_seconds(), identity, photo, bio)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn read_name_control(&mut self, request: Request) -> Option<(Identity, &'static str, u8)> {
+        let bot = self.bot.clone();
+        let user = request.user;
+        let member = self
+            .call(request, false, bot.get_chat_member(request.chat, user))
+            .await?;
+        if member.user.id != user
+            || member.user.raw["is_bot"] != false
+            || member.user.first_name.trim().is_empty()
+            || !(member.status == "member" || member.status == "restricted" && member.is_member)
+            || self.limit.pause > Instant::now()
+        {
+            return None;
+        }
+        let profile = self.call(request, false, bot.profile_chat(user)).await?;
+        if profile.id != user
+            || profile.kind != "private"
+            || self.limit.pause > Instant::now()
+            || profile.raw["first_name"].as_str() != Some(member.user.first_name.as_str())
+            || profile.raw["last_name"].as_str() != member.user.last_name.as_deref()
+            || profile.username != member.user.username
+        {
+            return None;
+        }
+        let photos = self.call(request, false, bot.profile_photos(user)).await?;
+        let total = photos.raw["total_count"].as_u64()?;
+        if !photos.raw["photos"].is_array()
+            || (total == 0 && !photos.photos.is_empty())
+            || (total > 0 && photos.photos.first().is_none_or(Vec::is_empty))
+        {
+            return None;
+        }
+        let facts = ProfileSource {
+            db: &self.db,
+            chat: request.chat,
+            user,
+            at: self.clock.unix_seconds(),
+        }
+        .profile(Some(&profile), Some(&photos), None)
+        .await;
+        Some((Identity::from(&member.user), facts.photo_bucket?, facts.bio?.flags))
+    }
+
     async fn record_join_profile_hits(&self, request: Request, at: i64) -> Result<(), crate::db::DbError> {
         let rules = self.db.live_join_rules().await?;
         if rules.iter().any(|rule| rule.rule.needs_profile())
@@ -1131,7 +1232,7 @@ pub(crate) async fn append_lookup_counts(db: &Db, now: i64, text: &mut String) {
         Ok(([first_post, pointer, outcome, sample], today)) => {
             let _ = write!(
                 text,
-                "\n個人檔案查詢（近 24 小時）：首次發文 {first_post}、近期入群 {pointer}、處置結果 {outcome}、可信任成員抽樣 {sample}\n今日可信任成員抽樣（UTC）：{today}"
+                "\n個人檔案查詢（近 24 小時）：首次發文 {first_post}、近期入群 {pointer}、處置結果 {outcome}、對照抽樣 {sample}\n今日對照抽樣（UTC，含姓名審核補抽）：{today}"
             );
         }
         Err(_) => text.push_str("\n個人檔案查詢統計暫時無法取得"),

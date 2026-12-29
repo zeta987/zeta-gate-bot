@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use crate::config::{JoinRulesMode, ModerationMode};
+use crate::config::JoinRulesMode;
 use crate::db::join_rules::{JoinRuleBan, JoinSnapshot, LiveJoinRule, LiveJoinRuleState, PendingJoinRuleBan};
 use crate::db::{PermissionAction, PermissionActionResult, Raid};
 use crate::join_rules::{derive_traits, is_holdout};
@@ -53,21 +53,10 @@ impl Verifier {
         Ok(rules)
     }
 
-    pub(super) fn join_rule_enforcement_destination(&self, chat: i64) -> Option<i64> {
-        self.join_rule_notice_destination(chat).filter(|_| {
-            self.settings.chat_allowed(chat)
-                && self.settings.join_rule_learning()
-                && self.settings.join_rules == JoinRulesMode::Auto
-                && matches!(
-                    self.settings.moderation_mode_for(chat),
-                    ModerationMode::Enforce | ModerationMode::Confirmed
-                )
-        })
-    }
-
     fn join_rule_enforcement_admin(&self, chat: i64, observation: JoinObservation<'_>) -> Option<i64> {
         observation.update_id?;
-        self.join_rule_enforcement_destination(chat)
+        self.settings
+            .join_rule_enforcement_destination(chat)
             .filter(|_| observation.learner.is_some_and(|sender| !sender.is_closed()))
     }
 

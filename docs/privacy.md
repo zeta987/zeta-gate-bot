@@ -150,6 +150,11 @@ mining time, input fingerprint, and aggregate gate diagnostics across restarts. 
 chat's server-side learner HMAC key from SQLite with a versioned holdout label and the group and account IDs.
 The bot computes the holdout digest in memory and stores the resulting hit when applicable.
 
+For name-review controls, the bot keeps one additional observation per group and member for up to 30 days.
+It records the membership episode, time, name category, presence of a username, photo count bucket and
+bio flags. The bot checks the member's current role before collecting these details. The observation stays
+separate from the original join and cannot become evidence for an automatic ban.
+
 Name review compares existing same-group ban names in memory. The learner stores a name category with each
 observation and compares chat-keyed hashes of Telegram photo identifiers. It does not download avatar images
 or send the names to a model. A completed sweep may send the private review group a read-only HTML copy of

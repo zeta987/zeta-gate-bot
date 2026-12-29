@@ -1,3 +1,5 @@
+mod name_controls;
+
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -1773,7 +1775,7 @@ async fn trusted_profile_sample_is_daily_stable_bounded_and_trusted_only() {
     assert_eq!(f.db.profile_lookup_counts(NOW + 5).await.unwrap(), ([0, 0, 0, 2], 2));
     let mut diagnostics = String::new();
     append_lookup_counts(&f.db, NOW + 5, &mut diagnostics).await;
-    assert!(diagnostics.contains("今日可信任成員抽樣（UTC）：2"));
+    assert!(diagnostics.contains("今日對照抽樣（UTC，含姓名審核補抽）：2"));
 }
 
 #[tokio::test]

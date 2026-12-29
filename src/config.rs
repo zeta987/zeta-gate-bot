@@ -372,6 +372,20 @@ impl Settings {
         self.learner_on && self.join_rules != JoinRulesMode::Off
     }
 
+    pub(crate) fn join_rule_enforcement_destination(&self, chat: i64) -> Option<i64> {
+        self.admin_chat_id.filter(|&admin| {
+            admin != 0
+                && admin != chat
+                && self.chat_allowed(chat)
+                && self.learner_on
+                && self.join_rules == JoinRulesMode::Auto
+                && matches!(
+                    self.moderation_mode_for(chat),
+                    ModerationMode::Enforce | ModerationMode::Confirmed
+                )
+        })
+    }
+
     fn from_lookup(
         lookup: impl Fn(&'static str) -> Result<Option<String>, SettingsError>,
     ) -> Result<Self, SettingsError> {

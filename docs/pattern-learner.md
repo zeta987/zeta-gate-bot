@@ -36,7 +36,7 @@ Only the creator, or an administrator with ban permission, in the **source group
 | `LEARNER_DAILY_CALLS` | `8` | Learner calls per UTC day, including retries. `0` or less disables calls. |
 | `LEARNER_CARDS_PER_HOUR` | `10` | Hourly review card limit per source chat. Counts survive restarts. `0` or less stops new cards. |
 | `LEARNER_PROFILE_LOOKUPS_PER_HOUR` | `180` | Shared hourly limit for join-time and other background member profile lookups. `0` disables lookups. |
-| `LEARNER_TRUSTED_SAMPLE_PER_DAY` | `30` | Trusted member profiles sampled across moderated chats per UTC day. `0` disables sampling. |
+| `LEARNER_TRUSTED_SAMPLE_PER_DAY` | `30` | Daily limit shared by trusted samples and additional name-review controls across moderated chats (UTC). `0` disables both. |
 | `LEARNER_NEW_ACCOUNT_ID_CUTOFF` | `8000000000` | Positive integer cutoff used to derive the new-account feature at mining time. Telegram user IDs at or above the cutoff match. |
 | `JOIN_RULES` | `auto` | `auto` allows rules to activate. While the learner is running, an active rule can ban in an Enforce or Confirmed group whose configured admin chat differs from the source group. `shadow` records would-be hits and refuses activation. `off` disables join rules. Local mining, join-time profile collection and enforcement require `LEARNER_MODE=on`. |
 | `LEARNER_PROFILE_SIGNALS` | `on` | `on` records strong profile signals for the `/learned` counters. `off` stops recording new signals. |
@@ -53,7 +53,7 @@ The kicked-account section in the learner digest uses episode timestamps and out
 coarse buckets and chat-keyed HMACs for profile and message features. Episode data expires after 30 days,
 measured from the latest leave, outcome or reversal, or from the last activity for active episodes.
 Background `getChat` and `getUserProfilePhotos` (limit 1) lookups collect learner evidence in chats with moderation
-and the learner enabled. Admins and channel senders are excluded. Five events can trigger a lookup.
+and the learner enabled. Admins and channel senders are excluded. Six events can trigger a lookup.
 
 - **Direct gated join.** The learner queues a lookup for the joiner's avatar, bio and personal channel. During a raid, ordinary background collection samples joiners whose Telegram user ID is divisible by five, up to 12 per chat in any 60-second period, including across restarts. A join that already matches the identity traits of an enforceable active rule can wait up to 1.5 seconds for its profile through the same lookup worker. Later results can record shadow hits.
 - **Recent observed join.** A first post or a profile pointer within seven days of an observed join can trigger a lookup for an unapproved member with fewer than three clean messages.
@@ -61,7 +61,13 @@ and the learner enabled. Admins and channel senders are excluded. Five events ca
 - **Outcome.** An unreversed positive outcome can trigger a one-time lookup for its episode, including episodes without an observed join. It uses the existing 24-hour member cooldown.
 - **Trusted daily sample.** Once per UTC day the learner samples approved members, Veterans, or members with at least three clean messages. They must have posted in the last 14 days and had no profile lookup in the last 30 days. The lookup records the same identity flags used for other members. The sample counts only in the trusted group.
 
-All five share the hourly limit, per-call timeout, 429 pause, and bounded queue. Join-time lookups have the highest
+- **Additional name-review controls.** At startup and hourly, the worker checks for groups that already have
+  enough moderator removals for a name pattern but lack controls. It uses spare sampling slots after the
+  ordinary sample. A first-post lookup alone permits one follow-up after 24 hours. Other ordinary lookups and
+  earlier follow-ups keep their 30-day cooldown. Telegram must confirm current membership and a non-admin,
+  non-bot account. A partial profile never fills a slot in the control group.
+
+All six share the hourly limit, per-call timeout, 429 pause, and bounded queue. Join-time lookups have the highest
 priority, followed by ordinary jobs and then the trusted sample. When sampling is enabled at an hourly rate of two
 or more, its reserve is one sixth of the hourly allowance rounded down and capped by the daily sample limit, with
 a minimum of one slot. Sample requests expire at UTC midnight. If a Telegram pause begins during the membership
@@ -78,7 +84,7 @@ ordinary jobs and samples can replace them. The learner reports a separate cumul
 
 Join-time snapshots and attempts are stored separately from ordinary profile results and cooldowns. An outcome,
 first post, profile pointer, trusted sample, or verification-page refresh can still collect updated profile traits.
-`/digest` reports ordinary and sample attempts by trigger over the last 24 hours, today's trusted sample attempts,
+`/digest` reports ordinary and sample attempts by trigger over the last 24 hours, today's combined sample attempts,
 and 30-day join-time profile coverage. Only a full join-time lookup contributes to the coverage numerator, and
 historical direct gates contribute to its denominator. Budget drops affect coverage and leave the queue-full count
 for actual queue overflows.
@@ -152,6 +158,14 @@ request human review. If nobody responds, ordinary verification resumes.
   profile photo and bio flags. At least 20 distinct known controls must be available, including five trusted
   accounts. A matching trusted account or qualifying pass, including a moderator release, vetoes this signal.
   The comparison uses the number of photos. It does not inspect faces or image contents.
+
+Name-pattern review counts distinct accounts in the source group. In addition to join snapshots, it can use
+a complete later observation of an active approved member, Veteran or member with at least three credited
+messages. A member who passed verification at least 24 hours ago without risk and earned clean-message
+credit after that pass can also count as an ordinary control. Later observations require clean activity in
+the past 30 days, the same membership and no adverse evidence. Each observation is evaluated separately.
+A later miss cannot cancel an earlier veto. A matching pass can still veto a pattern even if it is too recent
+or flagged and therefore cannot contribute to the count. These additional samples cannot activate ban rules.
 
 For a possible peer or pattern match, the gate can wait up to 1.5 seconds for the existing profile worker.
 Lookup limits still apply. A missing photo is never a match. The bot checks the evidence again before it acts

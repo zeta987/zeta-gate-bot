@@ -162,6 +162,7 @@ pub(super) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
     super::passer_history::migrate(&tx)?;
     tx.execute_batch(super::feature_rules::PASSER_INDEXES)?;
     super::join_rules::migrate(&tx)?;
+    tx.execute_batch(super::name_controls::SCHEMA)?;
     if version < 10 {
         tx.pragma_update(None, "user_version", 10)?;
     }

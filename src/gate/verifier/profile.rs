@@ -126,7 +126,8 @@ pub(super) fn review_binding(session: &Session) -> Option<ReviewBinding> {
 
 impl Verifier {
     pub(crate) fn name_review_enabled(&self, chat: i64) -> bool {
-        self.join_rule_enforcement_destination(chat).is_some() && learner_features::enabled(&self.settings, chat)
+        self.settings.join_rule_enforcement_destination(chat).is_some()
+            && learner_features::enabled(&self.settings, chat)
     }
 
     async fn assess_join_profile(

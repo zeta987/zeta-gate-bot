@@ -538,7 +538,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(db.ban_stamp(ban.chat, ban.user).await.unwrap(), None);
-        db.record_review_ban(ban, 9, 100).await.unwrap();
+        db.record_review_ban(ban, 9, 100, None).await.unwrap();
         assert_ne!(db.ban_stamp(ban.chat, ban.user).await.unwrap().unwrap(), stamp);
         assert_eq!(db.automatic_ban_stamp(ban.chat, ban.user, 7).await.unwrap(), None);
     }

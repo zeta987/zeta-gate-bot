@@ -528,6 +528,116 @@ async fn sweep_proposes_only_a_current_promotional_name_without_profile_evidence
 }
 
 #[tokio::test]
+async fn sweep_feedback_only_orders_equal_eligible_scores_and_does_not_request_more_profiles() {
+    for (trained, paused, profile_signals) in [
+        (false, false, "on"),
+        (true, false, "on"),
+        (true, true, "on"),
+        (true, false, "off"),
+    ] {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let path = dir.path().join("sweep.db");
+        let f = Fixture::open_at(
+            "enforce",
+            true,
+            &[("LEARNER_MODE", "on"), ("LEARNER_PROFILE_SIGNALS", profile_signals)],
+            &path,
+        )
+        .await;
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        if trained {
+            // Premium is overrepresented in the removals, a bio in the controls.
+            // Neither signal by itself can qualify a sweep candidate.
+            conn.execute(
+                "WITH RECURSIVE users(id) AS (VALUES(61) UNION ALL SELECT id+1 FROM users WHERE id<70),
+                 times AS (SELECT id,?2-5*86400 AS joined,?2-(2+id%2)*86400 AS at FROM users)
+                 INSERT INTO learner_member_features(chat_id,user_id,episode,joined_at,direct_gate_at,is_admin,
+                     join_profile_fetched_at,join_is_premium,join_bio_flags,verified,outcome,outcome_at,
+                     frozen_at,actioned_at,expires_at,updated_at)
+                 SELECT ?1,id,1,joined,joined,0,joined+1,id<=65,id>65,id>65,
+                     CASE WHEN id<=65 THEN 'admin_kick' ELSE 'none' END,CASE WHEN id<=65 THEN at END,
+                     CASE WHEN id<=65 THEN at END,CASE WHEN id<=65 THEN at END,?2+86400,at FROM times",
+                [CHAT, NOW],
+            )
+            .unwrap();
+            conn.execute_batch(
+                "INSERT INTO members(chat_id,user_id,joined_at,source,updated_at)
+                    SELECT chat_id,user_id,joined_at,'join',updated_at FROM learner_member_features;
+                 INSERT INTO learner_feature_removals SELECT chat_id,user_id,episode,outcome_at
+                    FROM learner_member_features WHERE user_id<=65;
+                 INSERT INTO bans(chat_id,user_id,banned_at,by_id)
+                    SELECT chat_id,user_id,outcome_at,7 FROM learner_member_features WHERE user_id<=65;
+                 INSERT INTO sessions(sid,kind,chat_id,user_id,status,created_at,expires_at,decided_at,reason)
+                    SELECT 'pass'||user_id,'direct',chat_id,user_id,'passed',joined_at,joined_at+60,joined_at+30,'cap_ok'
+                    FROM learner_member_features WHERE user_id>65;"
+            ).unwrap();
+        }
+        if paused {
+            conn.execute("UPDATE learner_state SET paused=1 WHERE id=1", [])
+                .unwrap();
+        }
+        f.db.note_chat(CHAT, "Example Group", NOW).await.unwrap();
+        f.api.chat_overrides.lock().unwrap().insert(CARD_CHAT, group(CARD_CHAT));
+        for id in 101..=104 {
+            let name = if id == 104 { "Test" } else { "黑充渠道" };
+            f.db.record_seen(CHAT, id, None, name, NOW).await.unwrap();
+            let mut member = user(id);
+            member["first_name"] = json!(name);
+            member["is_premium"] = json!(id >= 103);
+            f.api
+                .member_overrides
+                .lock()
+                .unwrap()
+                .insert((CHAT, id), Ok(json!({"user":member,"status":"member"})));
+            let bio = if id == 101 { "A regular introduction" } else { "" };
+            f.api
+                .chat_overrides
+                .lock()
+                .unwrap()
+                .insert(id, json!({"id":id,"type":"private","bio":bio}));
+        }
+        f.dispatch(
+            "message",
+            learner::admin_command(201, ADMIN, &format!("/sweep {CHAT} 100")),
+        )
+        .await;
+        wait_for_summary(&f).await;
+        let order = if trained && !paused && profile_signals == "on" {
+            [103, 102, 101]
+        } else {
+            [101, 102, 103]
+        };
+        let stored = conn
+            .prepare("SELECT user_id,score,selected FROM member_sweep_entries ORDER BY position")
+            .unwrap()
+            .query_map([], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, bool>(2)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(stored, order.map(|id| (id, 4, false)));
+        assert_sweep_links(
+            &f.calls("sendMessage")[0],
+            "Example Group",
+            &format!("https://web.telegram.org/k/#{CHAT}"),
+            &order.map(|id| (id, "黑充渠道")),
+        );
+        assert_eq!(f.calls("getUserProfilePhotos").len(), 4);
+        assert_eq!(
+            f.calls("getChat")
+                .iter()
+                .filter(|c| c["chat_id"].as_i64().is_some_and(|id| id > 0))
+                .count(),
+            4
+        );
+        for method in ["getFile", "banChatMember", "restrictChatMember", "deleteMessage"] {
+            assert!(f.calls(method).is_empty(), "{method}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn sweep_overlaps_three_members_and_keeps_results_in_score_order_across_groups() {
     let f = one_candidate().await;
     for id in 102..=106 {

@@ -22,6 +22,8 @@ Everything is stored in the SQLite file at `DB_PATH`. Pruning runs at most every
 | Spam registry: destinations and fingerprints | 7 days (provisional), 30 days after the last hit (confirmed) |
 | Decision-AI verdict cache / daily call counts | 1 to 7 days / 31 days |
 | Pattern learner examples (including normalised text), hits (without text), runs, proposals and call counts | 30 days |
+| Local feedback receipts (`learner_feedback_receipts`) store group ID, account ID, membership episode, decision time and removal or release. At most one receipt per episode. | Pruned after 30 days or deleted with the membership record, whichever comes first. |
+| Pending feedback restores (`learner_feedback_restores`) link a permission action ID to a group, account and membership episode. | Removed on successful settlement. Cleanup drops links to actions no longer pending or at least 30 days old. Deleting the action or episode also removes the link. |
 | Learner review excerpts and revision snapshots | 48 hours after the last hit |
 | Learned patterns, rule states and global pause flag | Kept across restarts |
 | [Emoji observations](pattern-learner.md#exact-emoji-rules) in learner records store a group-keyed HMAC of the name's emoji sequence and a reference to the exact status rule. Known absence and unknown values are distinct. The learner saves no raw name or emoji sequence. | Retained with the membership record. Each recorded activity extends expiry to 30 days after that activity. Once a departure, outcome or reversal is recorded, the 30 days run from the latest of those events. |
@@ -145,6 +147,15 @@ Opting into media assessment sends the actual attachment bytes and caption to Go
 Before enabling these checks, notify members and review [Google’s API data terms](https://aistudio.google.com/docs/terms) for the project you use. The bot cannot redact speech or content inside a file.
 
 A member's Telegram `language_code` — including the `language_code` carried in signed Mini App `initData` — is used only in memory to pick display text for gate prompts, private replies and the initial Mini App language; it is never written to SQLite, logs or pattern-learner features. An in-memory counter tracks how many gated join updates carried a `language_code` out of total gated joins since process start and is shown to admins in `/digest`; it never records which language was reported. If a member changes language with the Mini App's in-page switch, the choice is kept only in browser `sessionStorage` for that verification session and sent in the `X-Gate-Lang` header without any server-side storage.
+
+[Local feedback](pattern-learner.md#local-feedback) reuses existing decisions, profiles and message revisions
+without sending another request to a model. The in-memory message cache holds trigram hashes and vote
+references. A profile card binds the observed identity and rule pair with a group-keyed fingerprint.
+The `/learned feedback` report shows group IDs, aggregate counts and signal labels in the review chat.
+Only retained original text from qualifying automatic `/kick` teaching can supply that source's
+Gemini score. A group-keyed HMAC links it to the removed account. Messages confirmed from
+feedback-only cards stay out of OpenAI phrase proposals, including after backfill. Independent
+decision AI and automatic teaching requests still follow their own settings.
 
 Join-rule mining and shadow checks run locally. Mining uses captured flags and chat-keyed HMACs from the learner
 tables. Exact name emoji rules keep the sequence HMAC in the rule key. Rule and hit tables omit raw names,

@@ -11,6 +11,7 @@ pub mod config;
 pub mod db;
 pub mod error;
 mod feature_rules;
+mod feedback;
 pub mod gate;
 mod join_rules;
 pub mod judge;

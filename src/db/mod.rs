@@ -6,6 +6,10 @@ mod central_kick;
 pub(crate) mod control_coverage;
 mod control_profiles;
 pub(crate) mod feature_rules;
+mod feedback;
+mod feedback_guard;
+pub(crate) mod feedback_messages;
+pub(crate) mod feedback_receipts;
 mod gate;
 pub(crate) mod join_rules;
 pub mod judge;
@@ -63,6 +67,7 @@ pub struct Db {
     connection: Connection,
     feature_work: tokio::sync::mpsc::UnboundedSender<feature_rules::Work>,
     learner_matcher: std::sync::Arc<tokio::sync::Mutex<learner::MatcherCache>>,
+    feedback_messages: std::sync::Arc<tokio::sync::Mutex<feedback_messages::Cache>>,
     join_rule_matcher: std::sync::Arc<tokio::sync::Mutex<Option<std::sync::Arc<[join_rules::LiveJoinRule]>>>>,
     pub(crate) learner_delivery: std::sync::Arc<tokio::sync::Mutex<()>>,
     teaching_cache: std::sync::Arc<tokio::sync::Mutex<teaching::Cache>>,
@@ -76,6 +81,7 @@ impl Db {
             connection: Connection::open_with_flags(path, flags).await?,
             feature_work,
             learner_matcher: Default::default(),
+            feedback_messages: Default::default(),
             join_rule_matcher: Default::default(),
             learner_delivery: Default::default(),
             teaching_cache: Default::default(),

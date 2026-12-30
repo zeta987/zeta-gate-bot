@@ -923,6 +923,33 @@ impl Moderation {
                 },
             );
         }
+        // Only reuse the current text decision. Feedback cannot request an
+        // assessment, change its score, or override another review or action.
+        let feedback = action == Action::None
+            && crate::feedback::enabled(&self.settings, chat_id)
+            && young(tenure)
+            && !member.approved
+            && member.clean_msgs < 3
+            && own_post
+            && !local_only
+            && !analysis.warning_context
+            && !authored.has_media
+            && !authored.has_rich_message
+            && !message.is_service()
+            && message.raw["sender_business_bot"].is_null()
+            && message.raw["via_bot"].is_null()
+            && message.raw["external_reply"].is_null()
+            && message.raw["reply_to_story"].is_null()
+            && message.raw["from"]["is_bot"] == false
+            && crate::bot::targets::explicit_reply(message).is_none()
+            && !authored.text.trim_start().starts_with('/')
+            && !prepared.norm.is_empty()
+            && !spam::excluded_offer(&prepared)
+            && spam::seller_context(&prepared.norm)
+            && !prepared.destinations.iter().any(|d| registry.exempts(d))
+            && self
+                .feedback_review(chat_id, sender, &prepared.norm, &analysis.reasons, now)
+                .await;
         let head_analysis = floor_analysis.as_ref().unwrap_or(&analysis);
         let head_flagged = flagged_analysis(head_analysis);
         let flagged = local_only && action != Action::None
@@ -1025,6 +1052,20 @@ impl Moderation {
         else {
             return Ok((None, None));
         };
+        // Keep the original revision unchanged for subsequent edits and
+        // Gemini inputs. Only a bound review gets the evidence it needs.
+        let review_revision = || -> Result<Revision, DbError> {
+            let mut captured = rev.clone();
+            captured.excerpt = Some(excerpt(authored));
+            captured.reasons.clone_from(&analysis.reasons);
+            captured.snapshot = serde_json::to_string(&RevisionSnapshot::capture(
+                &prepared,
+                allowlist.clone(),
+                learnable_contact,
+                carrier_context(true),
+            ))?;
+            Ok(captured)
+        };
         let trusted = member.approved || tenure == Tenure::Veteran;
         let review = self
             .record_learner_hit((&rev).into(), id, &prepared.norm, Some(trusted), now, || {
@@ -1036,17 +1077,8 @@ impl Moderation {
                 {
                     return Ok(None);
                 }
-                let mut captured = rev.clone();
-                captured.excerpt = Some(excerpt(authored));
-                captured.reasons.clone_from(&analysis.reasons);
-                captured.snapshot = serde_json::to_string(&RevisionSnapshot::capture(
-                    &prepared,
-                    allowlist.clone(),
-                    learnable_contact,
-                    carrier_context(true),
-                ))?;
                 Ok(Some(ReviewDraft {
-                    revision: captured,
+                    revision: review_revision()?,
                     sender,
                     cap: self.settings.learner_cards_per_hour,
                 }))
@@ -1127,7 +1159,32 @@ impl Moderation {
             )
             .await;
         }
-        if let (Some(id), Some(mut case)) = (id, case) {
+        let mut observed = id.zip(case);
+        if feedback && review.is_none() {
+            let result = async {
+                let mut captured = review_revision()?;
+                captured.reasons.insert(
+                    0,
+                    Reason {
+                        code: "feedback_review_only".into(),
+                        points: 0.0,
+                        evidence: crate::bot::texts::feedback_message_reason(),
+                    },
+                );
+                let case = case_for(&captured, sender, Action::Review.name(), "open", now);
+                self.db.create_feedback_review(case, &captured).await
+            }
+            .await;
+            match result {
+                Ok(Some(review_case)) => {
+                    observed = Some(review_case);
+                    action = Action::Review;
+                }
+                Ok(None) => {}
+                Err(error) => tracing::warn!(chat_id, %error, "could not save local feedback review"),
+            }
+        }
+        if let Some((id, mut case)) = observed {
             case.id = id;
             tracing::info!(
                 case_id = id,
@@ -1152,6 +1209,54 @@ impl Moderation {
             ));
         }
         Ok((None, review))
+    }
+
+    async fn feedback_review(&self, chat: i64, user: i64, norm: &str, reasons: &[Reason], now: i64) -> bool {
+        // In shadow mode a judge verdict is diagnostic only. Local text
+        // evidence can still independently qualify for a review.
+        let reasons = if self.settings.llm_mode == LlmMode::Assist {
+            reasons
+        } else {
+            &[]
+        };
+        let result = async {
+            if self.db.feedback_protected(chat, user, now).await? {
+                return Ok(false);
+            }
+            self.db.feedback_message_match(chat, user, norm, reasons, now).await
+        }
+        .await;
+        result.unwrap_or_else(|error| {
+            tracing::warn!(chat, %error, "could not evaluate local feedback");
+            false
+        })
+    }
+
+    pub(crate) async fn feedback_card_current(&self, case: &Case, now: i64) -> bool {
+        if !case.is_feedback_review() {
+            return true;
+        }
+        if !crate::feedback::enabled(&self.settings, case.chat_id)
+            || case.card_chat_id != self.settings.admin_chat_id
+            || case.action != "review"
+            || case.user_id <= 0
+            || case.message_id <= 0
+            || case.revision <= 0
+        {
+            return false;
+        }
+        let Ok(Some(rev)) = self.db.feedback_card_revision(case, now).await else {
+            return false;
+        };
+        let Ok(snapshot) = serde_json::from_str::<RevisionSnapshot>(&rev.snapshot) else {
+            return false;
+        };
+        // Use only the original text verdict. Never submit a card to a judge again.
+        snapshot.carrier_context.is_none()
+            && snapshot.contact_user_id.is_none()
+            && self
+                .feedback_review(case.chat_id, case.user_id, &snapshot.norm, &rev.reasons, now)
+                .await
     }
 
     pub(crate) async fn post_leave_tenure(

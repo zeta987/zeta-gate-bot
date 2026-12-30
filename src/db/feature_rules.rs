@@ -451,6 +451,7 @@ const PASSER_FEATURE_RISK: &str = "EXISTS (
 )";
 
 pub(super) fn passer_eligibility(minimum_age: i64) -> String {
+    let feedback_only = super::moderation::feedback_only_sql("c");
     format!(
         "s.decided_at BETWEEN ?1 AND ?2-{minimum_age}
           AND coalesce(f.is_admin,0)=0 AND coalesce(f.direct_gate_raid,0)=0
@@ -462,6 +463,7 @@ pub(super) fn passer_eligibility(minimum_age: i64) -> String {
           ) AND {NO_REJOIN_DURING_PASS} AND NOT EXISTS (
               SELECT 1 FROM cases c WHERE (c.chat_id,c.user_id)=(s.chat_id,s.user_id)
                 AND (c.created_at BETWEEN s.decided_at AND ?2 OR c.decided_at BETWEEN s.decided_at AND ?2)
+                AND NOT {feedback_only}
                 AND NOT ((c.state='legit' AND c.decided_at<=?2) IS TRUE)
           ) AND NOT EXISTS (
               SELECT 1 FROM bans b WHERE (b.chat_id,b.user_id)=(s.chat_id,s.user_id)

@@ -14,7 +14,7 @@ use crate::tg::{TgError, extract, rich_format_rejected};
 
 use super::commands::{accessible_callback_message, callback_button};
 use super::dispatch::{Dispatcher, HandlerError, HandlerResult};
-use super::probe::private_admin_chat;
+use super::probe::{ordinary_probe_member, private_admin_chat};
 use super::{targets, texts};
 
 const DAY: i64 = 86_400;
@@ -741,11 +741,38 @@ impl Dispatcher {
         {
             return self.answer_moderation_button(query, texts::DONE, false).await;
         }
+        let feedback_target = if case.is_feedback_review()
+            && matches!(action, CardAction::Confirm | CardAction::Delete | CardAction::Mute)
+        {
+            let target = self.bot.get_chat_member(case.chat_id, case.user_id).await;
+            let Ok(member) = target else {
+                return self.answer_moderation_button(query, texts::LEARNER_STALE, true).await;
+            };
+            if !ordinary_probe_member(&member, case.user_id)
+                || !self
+                    .moderation
+                    .feedback_card_current(&case, self.clock.unix_seconds())
+                    .await
+            {
+                return self.answer_moderation_button(query, texts::LEARNER_STALE, true).await;
+            }
+            Some(member.user)
+        } else {
+            None
+        };
         let now = self.clock.unix_seconds();
-        if !self.db.claim_case(case.id, &case.state, PROCESSING, actor, now).await? {
+        let claimed = if feedback_target.is_some() {
+            self.db.claim_review_card(&case, actor, now).await?
+        } else {
+            self.db.claim_case(case.id, &case.state, PROCESSING, actor, now).await?
+        };
+        if !claimed {
             return self.answer_moderation_button(query, texts::DONE, false).await;
         }
-        if !self.execute_moderation_button(&case, action, actor).await? {
+        if !self
+            .execute_moderation_button(&case, action, actor, feedback_target.as_ref())
+            .await?
+        {
             self.db
                 .claim_case(case.id, PROCESSING, &case.state, actor, self.clock.unix_seconds())
                 .await?;
@@ -900,10 +927,16 @@ impl Dispatcher {
         Ok(())
     }
 
-    async fn execute_moderation_button(&self, case: &Case, action: CardAction, actor: i64) -> Result<bool, DbError> {
+    async fn execute_moderation_button(
+        &self,
+        case: &Case,
+        action: CardAction,
+        actor: i64,
+        target: Option<&User>,
+    ) -> Result<bool, DbError> {
         let now = self.clock.unix_seconds();
         match action {
-            CardAction::Confirm => return self.ban_case(case, None, None, actor).await,
+            CardAction::Confirm => return self.ban_case(case, None, target, actor).await,
             CardAction::Legit => {
                 self.verifier
                     .restore_moderation_mute(case.id, case.chat_id, case.user_id, false)

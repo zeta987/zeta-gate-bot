@@ -340,10 +340,10 @@ impl Dispatcher {
             return Ok(());
         }
         match (group, message.chat.kind.as_str(), command) {
-            (_, _, Some((name @ ("digest" | "learned"), _)))
+            (_, _, Some((name @ ("digest" | "learned"), args)))
                 if self.learner.is_some() && self.settings.admin_chat_id == Some(message.chat.id) =>
             {
-                self.cmd_learner(message, name).await;
+                self.cmd_learner(message, name, args).await;
                 Ok(())
             }
             (true, _, Some(("kick", args))) if self.settings.admin_chat_id == Some(message.chat.id) => {

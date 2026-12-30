@@ -492,6 +492,24 @@ other unverifiable content).
 
 ## Learning
 
+[Local feedback](pattern-learner.md#local-feedback) can open a standard message review or a gated
+profile review and can break ties in a sweep. It cannot enforce an action. A pending message match
+adds no points or prior offense. On a profile card the bot rechecks the original pair and member
+before carrying out a moderator's ban. The normal release option remains available.
+
+On a feedback-only message card, Confirm, Delete, Mute and a reply with `/kick` require a fresh
+check of membership, the bound revision, current protections and the group's supporting examples.
+The bot uses the original text verdict without another model call. A superseded revision, rejoin,
+pause, lost support or a case at least 30 days old prevents these actions on the old card.
+
+For an ambiguous join-rule ban, a [feedback receipt](privacy.md) must refer to the same pending
+join. A confirmed human ban on the original card or a verified native Telegram release can qualify.
+If a moderator selects Release on the card while the bot still owns the verification mute, the bot
+links the permission restore to that membership episode. Only a successful restore that permits
+posting can supply release evidence. A pending request, failed restore or subsequent rejoin cannot.
+The receipt grants no verification pass and adds no rule hit. Failure to store it does not undo
+the moderator's action.
+
 Outside the automatic teaching path above, labelled spam contributes destinations and message fingerprints
 to two per-group registries.
 

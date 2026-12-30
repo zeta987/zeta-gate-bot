@@ -592,6 +592,7 @@ impl Verifier {
                         {
                             if let JoinRuleOutcome::Holdout(status) = outcome {
                                 checks.name = false;
+                                checks.feedback = false;
                                 checks.held_status = status;
                             }
                             self.attach_new_raid(&mut raid, chat.id, user.id).await?;
@@ -1602,7 +1603,15 @@ impl Verifier {
             _ => None,
         };
         if let Some(outcome) = restoration {
-            self.db.finish_permission_action(id, action.attempts, outcome).await?;
+            if self.db.finish_permission_action(id, action.attempts, outcome).await?
+                && outcome == PermissionActionResult::Succeeded
+                && action.kind == "join_rule_restore"
+                && restriction_after(Some(&action.payload), now)
+                    .is_none_or(|(permissions, _)| permissions.can_send_messages)
+                && let Err(error) = self.db.confirm_review_restore(&action, self.clock.unix_seconds()).await
+            {
+                tracing::warn!(%error, "could not confirm pending review feedback");
+            }
             return Ok(());
         }
         let mut payload: PermissionPayload = match serde_json::from_str(&action.payload) {

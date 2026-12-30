@@ -16,6 +16,7 @@ use tokio::time::{Instant, sleep, sleep_until, timeout};
 use crate::config::ModerationMode;
 use crate::db::sweep_scoring::SweepRosterRow;
 use crate::db::sweep_state::{NewSweep, SweepAction, SweepBatch, SweepCallback, SweepCandidate};
+use crate::feedback;
 use crate::learner_features::{self, Identity};
 use crate::tg::TgError;
 use crate::tg::types::{CallbackQuery, ChatMember, Message, SendMessageOptions};
@@ -36,6 +37,11 @@ const SWEEP_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
 const ROLE_TIMEOUT: Duration = Duration::from_secs(5);
 const STALE: &str = "這個巡查操作已失效。";
 const BUSY: &str = "已有巡查進行中。";
+
+struct SweepHistory {
+    repeated: HashSet<i64>,
+    feedback: Option<feedback::Model>,
+}
 
 impl Dispatcher {
     pub(super) async fn cmd_sweep_status(&self, message: &Message, args: &str) -> HandlerResult {
@@ -199,6 +205,24 @@ impl Dispatcher {
                 now,
             )
             .await?;
+        // Share a single local sample across every page of this source scan.
+        let feedback = if upper > *after
+            && self.settings.learner_profile_signals
+            && feedback::enabled(&self.settings, chat)
+            && matches!(self.db.feedback_paused().await, Ok(false))
+        {
+            match self.db.feedback_samples(chat, now).await {
+                Ok(samples) if !samples.is_empty() => Some(feedback::Model::learn(&samples)),
+                Ok(_) => None,
+                Err(_) => {
+                    tracing::warn!("sweep feedback unavailable, keeping the original order");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let history = SweepHistory { repeated, feedback };
         let mut report = SweepReport::default();
         let mut next_card = Instant::now();
         let mut skipped_access_check = false;
@@ -220,7 +244,7 @@ impl Dispatcher {
             skipped_access_check = report.examined != 0 && page.rows.is_empty();
             report.examined += page.examined;
             let candidates = self
-                .sweep_candidates(chat, actor, now, page.rows, &repeated, &mut report.incomplete)
+                .sweep_candidates(chat, actor, now, page.rows, &history, &mut report.incomplete)
                 .await?;
             // The report itself rechecks access on a final page without a card.
             if candidates.is_empty() && page.next_after.is_none() {
@@ -258,7 +282,7 @@ impl Dispatcher {
         actor: i64,
         now: i64,
         rows: Vec<SweepRosterRow>,
-        repeated: &HashSet<i64>,
+        history: &SweepHistory,
         incomplete: &mut usize,
     ) -> Result<Vec<SweepCandidate>, HandlerError> {
         let inspect = async |row: Option<&SweepRosterRow>| -> Result<_, HandlerError> {
@@ -281,7 +305,7 @@ impl Dispatcher {
             )?;
             let profile = profile.filter(|profile| profile.id == user && profile.kind == "private");
             let partial = profile.is_none() || photos.is_none();
-            let facts =
+            let mut facts =
                 learner_features::sweep_profile(&self.db, chat, &member.user, now, profile.as_ref(), photos.as_ref())
                     .await;
             let avatar_match = match &facts.avatar {
@@ -289,13 +313,25 @@ impl Dispatcher {
                 None => None,
             };
             let mut signals = row.signals;
-            signals.repeat_rejection = repeated.contains(&user);
+            signals.repeat_rejection = history.repeated.contains(&user);
             signals.apply_identity(&Identity::from(&member.user));
             signals.apply_profile(&facts, avatar_match);
             let Some(score) = signals.score() else {
                 return Ok((None, partial));
             };
-            // A style estimate can only order already eligible candidates with the same score.
+            // Neither tie-breaker changes eligibility, the score or the recorded reasons.
+            let points = if let Some(model) = &history.feedback {
+                if facts.status_rule.is_none()
+                    && let Some(profile) = &profile
+                {
+                    facts.status_rule =
+                        learner_features::emoji::status_rule(&self.db, &self.settings, chat, user, profile, now).await;
+                }
+                let observed = feedback::profile_signals(&member.user, &facts, avatar_match);
+                model.assess(user, observed).points
+            } else {
+                0
+            };
             let avatar_hint = crate::avatar::sweep_hint(
                 &self.db,
                 self.moderation.profile_queue.as_deref(),
@@ -316,7 +352,7 @@ impl Dispatcher {
                 avatar_hint,
                 nomination: None,
             };
-            Ok((Some(candidate), partial))
+            Ok((Some((candidate, points)), partial))
         };
         let mut candidates = Vec::new();
         for group in rows.chunks(3) {
@@ -333,8 +369,12 @@ impl Dispatcher {
                 candidates.extend(candidate);
             }
         }
-        candidates.sort_unstable_by_key(sweep_order);
-        Ok(candidates)
+        // A pause during a long scan also takes effect on the next unbound page.
+        let use_feedback =
+            history.feedback.is_some() && candidates.len() > 1 && matches!(self.db.feedback_paused().await, Ok(false));
+        candidates
+            .sort_unstable_by_key(|(candidate, points)| sweep_order(candidate, if use_feedback { *points } else { 0 }));
+        Ok(candidates.into_iter().map(|(candidate, _)| candidate).collect())
     }
 
     async fn send_sweep_page(
@@ -646,9 +686,14 @@ impl Dispatcher {
     }
 }
 
-fn sweep_order(candidate: &SweepCandidate) -> (Reverse<u8>, Reverse<i16>, i64) {
+fn sweep_order(candidate: &SweepCandidate, feedback: i16) -> (Reverse<u8>, Reverse<i16>, Reverse<i16>, i64) {
     let weight = candidate.avatar_hint.as_ref().map_or(0, |hint| hint.0);
-    (Reverse(candidate.score), Reverse(weight), candidate.user_id)
+    (
+        Reverse(candidate.score),
+        Reverse(feedback),
+        Reverse(weight),
+        candidate.user_id,
+    )
 }
 
 fn sweep_moderator(member: &ChatMember, actor: i64) -> bool {

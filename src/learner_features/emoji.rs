@@ -27,7 +27,7 @@ pub(crate) fn name_digest(key: &[u8], sequence: &str) -> String {
     }
 }
 
-pub(super) async fn status_rule(
+pub(crate) async fn status_rule(
     db: &Db,
     settings: &Settings,
     chat: i64,

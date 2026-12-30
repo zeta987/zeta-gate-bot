@@ -157,15 +157,17 @@ mod tests {
     const ADMIN: i64 = -1009876543210;
 
     #[tokio::test]
-    async fn style_only_breaks_ties_and_preserves_the_bound_card_order() {
+    async fn feedback_then_style_only_break_ties_and_preserve_the_bound_card_order() {
         use crate::db::Db;
         use crate::db::sweep_state::{NewSweep, SweepCandidate};
 
         let db = Db::open(":memory:").await.unwrap();
-        for (chat, weight, expected) in [
-            (SOURCE, Some(25_i16), [4, 2, 3, 1]),
-            (-1001234567891, Some(-25), [4, 1, 3, 2]),
-            (-1002345678901, None, [4, 1, 2, 3]),
+        for (chat, weight, feedback, expected) in [
+            (SOURCE, Some(25_i16), [0; 4], [4, 2, 3, 1]),
+            (-1001234567891, Some(-25), [0; 4], [4, 1, 3, 2]),
+            (-1002345678901, None, [0; 4], [4, 1, 2, 3]),
+            (-1003456789012, Some(25), [10, -10, 0, -100], [4, 1, 3, 2]),
+            (-1000000123456, Some(25), [10, 10, 0, -100], [4, 2, 1, 3]),
         ] {
             let mut candidates = Vec::new();
             for (user_id, score, direction) in [(3, 30, 0_i16), (2, 30, 1), (1, 30, -1), (4, 31, -1)] {
@@ -184,7 +186,9 @@ mod tests {
                     nomination: None,
                 });
             }
-            candidates.sort_unstable_by_key(super::super::sweep_order);
+            candidates.sort_unstable_by_key(|candidate| {
+                super::super::sweep_order(candidate, feedback[(candidate.user_id - 1) as usize])
+            });
             let batch = db
                 .create_sweep(NewSweep {
                     source_chat_id: chat,

@@ -20,7 +20,7 @@ const DAY: i64 = 86_400;
 const RETENTION: i64 = 30 * DAY;
 const EXAMPLE_BATCH: i64 = 200;
 const RULE_BATCH: i64 = 500;
-const CURRENT_POSITIVE: &str = "e.label=1
+pub(super) const CURRENT_POSITIVE: &str = "e.label=1
 AND NOT EXISTS (SELECT 1 FROM learner_examples n WHERE n.chat_id=e.chat_id AND n.message_id=e.message_id AND n.label=-1)
 AND NOT EXISTS (SELECT 1 FROM cases n WHERE n.chat_id=e.chat_id AND n.message_id=e.message_id
     AND n.state IN ('legit','undone','deleted_legit'))
@@ -178,6 +178,7 @@ pub(super) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
     tx.execute_batch(super::learner_features::CONTROL_ACTIVITY)?;
     tx.execute_batch(super::control_profiles::SCHEMA)?;
     tx.execute_batch(super::avatar_styles::SCHEMA)?;
+    super::feedback_messages::migrate(&tx)?;
     if version < 10 {
         tx.pragma_update(None, "user_version", 10)?;
     }
@@ -793,11 +794,17 @@ impl Db {
     }
 
     async fn learner_example_batch(&self, since: i64, before: (i64, i64)) -> Result<Vec<(i64, Example)>, DbError> {
+        // Both scheduling and the outbound payload use this page. The original
+        // case marker survives confirmation and adoption as a backfilled example.
+        // Keep CURRENT_POSITIVE unchanged for chat-local feedback matching.
         self.call(move |conn| {
             let mut stmt = conn.prepare(&format!(
                 "SELECT created_at,id,chat_id,user_id,label,text FROM learner_examples e INDEXED BY ix_learner_examples_window
                  WHERE created_at>=?1 AND (created_at,id)<(?2,?3)
-                   AND (e.label=-1 OR ({CURRENT_POSITIVE}))
+                   AND (e.label=-1 OR (({CURRENT_POSITIVE}) AND NOT EXISTS (
+                       SELECT 1 FROM cases c WHERE c.id=e.case_id AND CASE WHEN json_valid(c.reasons)
+                         THEN json_extract(c.reasons,'$[0].code')='feedback_review_only' ELSE 0 END
+                   )))
                  ORDER BY created_at DESC,id DESC LIMIT ?4",
             ))?;
             stmt.query_map(params![since, before.0, before.1, EXAMPLE_BATCH], |row| {

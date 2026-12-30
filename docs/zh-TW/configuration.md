@@ -162,6 +162,8 @@ Telegram 的 `/help` 回覆和私訊 `/start` 顯示的說明都採用 Rich Mark
 
 `LEARNER_MODE=on` 且 `JOIN_RULES` 為 `auto` 或 `shadow` 時，即使沒有 `OPENAI_API_KEY`，本機的學習擷取與入群規則挖掘仍會執行。AI 詞句與特徵提案則需要 `ADMIN_CHAT_ID` 和 `OPENAI_API_KEY`。
 
+[本機自學回饋](pattern-learner.md#本機自學回饋)需要 `LEARNER_MODE=on`、獨立的管理員聊天室，以及 Confirmed 或 Enforce 模式，不需要 OpenAI 金鑰。`LEARNER_PROFILE_SIGNALS=on` 啟用巡查排序的個人檔案回饋，另設 `JOIN_RULES=auto` 時也可用於需驗證的直接入群審核。只有 `LLM_MODE=assist` 時，訊息回饋才可沿用已有的 Gemini 文字分數輔助送審。
+
 預設每小時 180 次查詢，其中六分之一（30 次）保留給抽樣。提高每日上限不會改變每小時額度或 Telegram 限速後的等待方式。每小時額度至少為 2 且啟用抽樣時，各類抽樣共用至少一個保留名額。保留比例的計算方式與個人檔案查詢的優先順序，請見[廣告模式學習設定](pattern-learner.md)。
 
 ### 本機頭貼風格辨識

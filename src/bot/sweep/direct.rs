@@ -166,7 +166,10 @@ impl Dispatcher {
                 // The shared action awaits this check after its live role and
                 // membership lookups, immediately before sending the ban.
                 let current = self.sweep_target_is_current(batch.id, source, batch.created_at, candidate);
-                match self.central_kick_locked(message, actor, source, user, current).await {
+                match self
+                    .central_kick_locked(message, actor, source, user, None, current)
+                    .await
+                {
                     CentralKick::Banned(_) => SweepTargetResult::Succeeded,
                     CentralKick::Rejected => SweepTargetResult::Skipped,
                     CentralKick::Uncertain => SweepTargetResult::Uncertain,

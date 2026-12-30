@@ -578,6 +578,15 @@ async fn review_card_release_settles_the_mute_or_permanent_ban_and_current_rules
         let (card, id) = deliver_review(&fixture).await;
         fixture.clock.advance(Duration::from_secs(60));
         click(&fixture, 2, &review_button(&card, "r"), ADMIN, CARD_CHAT, id).await;
+        let release_at = || {
+            conn.query_row(
+                "SELECT max(at) FROM learner_feedback_receipts WHERE chat_id=?1 AND user_id=?2 AND removed=0",
+                [CHAT, ACCOUNT],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(release_at(), None);
         assert_eq!(pending_count(&conn), 0);
         assert_eq!(state(&conn, rule), "suspended");
         assert_eq!(state(&conn, sibling), "suspended");
@@ -601,7 +610,12 @@ async fn review_card_release_settles_the_mute_or_permanent_ban_and_current_rules
         } else {
             assert!(fixture.calls("unbanChatMember").is_empty());
             assert_eq!(restore_actions(&conn), 1);
+            fixture.api.wire.push_result("restrictChatMember", Ok(json!(false)));
             fixture.verifier.sweep_once().await.unwrap();
+            assert_eq!(release_at(), None);
+            fixture.clock.advance(Duration::from_secs(30));
+            fixture.verifier.sweep_once().await.unwrap();
+            assert_eq!(release_at(), Some(NOW + 90));
             assert!(!fixture.api.restrictions.lock().unwrap().contains_key(&ACCOUNT));
         }
     }

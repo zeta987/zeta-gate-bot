@@ -9,6 +9,7 @@ use super::{CentralKick, Dispatcher, HandlerResult, ModerationMode, central_fres
 use crate::bot::dispatch::is_group;
 use crate::bot::probe::{ordinary_probe_member, private_admin_chat};
 use crate::bot::unban::{forwarded, owner_command_actor};
+use crate::db::moderation::Case;
 use crate::tg::Bot;
 use crate::tg::types::{ChatMember, Message};
 
@@ -285,7 +286,7 @@ impl Dispatcher {
                 unique_source(&choices, incomplete) == Some(source)
             };
             match self
-                .central_kick_locked(message, actor, source, user, still_unique)
+                .central_kick_locked(message, actor, source, user, None, still_unique)
                 .await
             {
                 CentralKick::Banned(deleted) => texts::central_kick_result(source, user, Some(deleted)),
@@ -306,6 +307,7 @@ impl Dispatcher {
         actor: i64,
         source: i64,
         user: i64,
+        case: Option<&Case>,
         guard: impl std::future::Future<Output = bool>,
     ) -> CentralKick {
         if self.settings.admin_chat_id != Some(message.chat.id)
@@ -335,10 +337,16 @@ impl Dispatcher {
 
         // Neither the review command nor its reply identifies a source message.
         // Only a bound moderation case can confirm a particular revision.
-        match self
-            .ban_and_collect_removal(&chat, &member.user, actor, &member.user, message.date, None)
-            .await
-        {
+        let result = if case.is_some_and(Case::is_feedback_review) {
+            // The caller records this local confirmation from the bound revision.
+            // It does not authorize a separate kick-teaching request.
+            self.ban_member_and_freeze(source, &member.user, Some(actor), false)
+                .await
+        } else {
+            self.ban_and_collect_removal(&chat, &member.user, actor, &member.user, message.date, None)
+                .await
+        };
+        match result {
             Ok(false) => return CentralKick::Uncertain,
             Err(error) => {
                 // ban_member only writes the record after Telegram confirms success.

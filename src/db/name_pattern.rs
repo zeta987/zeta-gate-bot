@@ -68,6 +68,7 @@ fn support(
 // Keep the pass row even when clean_at is NULL. A fresh or flagged pass (including a
 // moderator release without the verified feature) still vetoes a matching observation.
 pub(super) fn control_members_sql() -> String {
+    let feedback_only = super::moderation::feedback_only_sql("c");
     format!(
         "WITH passers AS (
              SELECT f.user_id,f.episode,max(s.has_session_risk) AS risk,max(s.decided_at) AS last_pass_at,
@@ -91,6 +92,7 @@ pub(super) fn control_members_sql() -> String {
                     AND NOT EXISTS (SELECT 1 FROM learner_feature_removals r
                         WHERE (r.chat_id,r.user_id)=(f.chat_id,f.user_id) AND r.at>=?1)
                     AND NOT EXISTS (SELECT 1 FROM cases c WHERE (c.chat_id,c.user_id)=(f.chat_id,f.user_id)
+                        AND NOT {feedback_only}
                         AND (c.created_at>=?1 OR c.decided_at>=?1) AND c.state NOT IN ('legit','undone','deleted_legit'))
                     AND NOT EXISTS (SELECT 1 FROM moderation_mutes mm
                         WHERE (mm.chat_id,mm.user_id)=(f.chat_id,f.user_id))

@@ -16,6 +16,7 @@ mod catalog;
 pub(crate) mod commands;
 mod duration;
 mod en;
+pub(in crate::bot) mod feedback;
 mod ja;
 mod plain_help;
 mod rich_completion;
@@ -841,7 +842,10 @@ pub(super) fn admin_help(review_group: bool, teaching: bool, learner: bool, auto
              | `/help` | 查看指令 |",
         );
         if learner {
-            text.push_str("\n| `/digest` | 產生學習摘要 |\n| `/learned` | 查看已學習的規則 |");
+            text.push_str(
+                "\n| `/digest` | 產生學習摘要 |\n| `/learned` | 查看已學習的規則 |\n\
+                 | `/learned feedback [頁碼]` | 逐群查看自學回饋，限兼任來源群管理員 |",
+            );
         }
         text.push_str("\n\n</details>");
     }
@@ -961,7 +965,7 @@ fn admin_help_fits_one_message_and_lists_only_available_features() {
                 "{command} flags={flags}"
             );
         }
-        for command in ["/digest", "/learned"] {
+        for command in ["/digest", "/learned", "/learned feedback"] {
             assert_eq!(
                 text.contains(command),
                 review_group && learner,
@@ -1462,6 +1466,7 @@ fn moderation_reason(code: &str) -> &'static str {
         "manual_blacklist" => "命中共用黑名單，編號",
         "manual_teach" => "命中群主提供的教學樣本，編號",
         "manual_similar" => "與群主提供的樣本相似，編號",
+        "feedback_review_only" => "本群自學訊息比對",
         "media_only" => "僅依媒體內容送審",
         "media_judge" => "媒體判斷",
         "media_unavailable" => "媒體暫時無法讀取，請查看原始訊息",
@@ -1651,6 +1656,7 @@ pub(super) fn rich_moderation_card(
 }
 
 pub(crate) enum ProfileSignal {
+    Feedback(crate::feedback::Rule),
     Name(NameMatch),
     Sale,
     Recruitment,
@@ -1674,6 +1680,13 @@ pub(crate) fn profile_review_card(
 ) -> String {
     let wait = minutes(seconds);
     let reason = match signal {
+        ProfileSignal::Feedback(rule) => {
+            return format!(
+                "<b>入群個人檔案待審核</b>\n{}\n本群自學組合僅送審，請核對帳號後再決定。\n{}\n永久封鎖會一併撤回訊息。\n成員目前已禁言，{wait}後若無人處理將改用一般驗證。",
+                identity.html(),
+                feedback::rule_line(rule),
+            );
+        }
         ProfileSignal::Name(hit) => {
             let detail;
             let reason = match hit {
@@ -1744,6 +1757,10 @@ pub(crate) fn profile_review_card(
 }
 
 pub(crate) const PROFILE_RELEASE_QUEUED: &str = "已受理放行，等待 Telegram 更新權限。";
+
+pub(crate) fn feedback_message_reason() -> String {
+    "本群曾確認為廣告的重複或相似訊息，僅送審。".to_owned()
+}
 
 pub(crate) fn profile_decision_result(identity: &CardIdentity, result: &str) -> String {
     format!("{}\n{result}", identity.html())

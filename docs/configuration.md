@@ -172,6 +172,11 @@ and `enforce` sources. Review the [48-hour history and data sent to Google](priv
 Local learner capture and join-rule mining run without `OPENAI_API_KEY` when `LEARNER_MODE=on` and
 `JOIN_RULES` is `auto` or `shadow`. AI phrase and feature proposals require `ADMIN_CHAT_ID` and `OPENAI_API_KEY`.
 
+[Local feedback](pattern-learner.md#local-feedback) needs `LEARNER_MODE=on`, a separate admin chat
+and Confirmed or Enforce mode. No OpenAI key is required. `LEARNER_PROFILE_SIGNALS=on` enables
+profile feedback for sweep ordering and, with `JOIN_RULES=auto`, gated direct join reviews.
+Message feedback can reuse an existing Gemini text score only in `LLM_MODE=assist`.
+
 The default 180 lookups per hour reserve 30 slots (one sixth) for sampling. Raising the daily limit
 leaves the hourly rate and Telegram rate-limit backoff unchanged. At hourly rates of two or more,
 enabled sampling reserves at least one slot. See the

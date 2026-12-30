@@ -2,6 +2,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use super::enforcement::{SelectedJoinRuleBan, active_raid_at, join_rule_exempt};
 use super::{Db, DbError, JoinRuleBan};
+use crate::db::feedback_receipts::{self, Receipt, Source};
 
 const SWEEP_BATCH: i64 = 32;
 const SELECT_PENDING_BAN: &str = "SELECT p.rule_id,p.chat_id,p.user_id,p.requested_at,q.attempts,
@@ -77,7 +78,7 @@ pub(super) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     if !crate::db::migrate::has_column(conn, "join_rule_pending_bans", "join_update_id")? {
         conn.execute_batch("ALTER TABLE join_rule_pending_bans ADD COLUMN join_update_id INTEGER")?;
     }
-    Ok(())
+    conn.execute_batch(feedback_receipts::SCHEMA)
 }
 
 pub(super) fn pending_ready(conn: &Connection) -> rusqlite::Result<bool> {
@@ -89,11 +90,31 @@ pub(super) fn pending_ready(conn: &Connection) -> rusqlite::Result<bool> {
     )
 }
 
-pub(super) fn prune(conn: &Connection, _now: i64) -> rusqlite::Result<()> {
+pub(super) fn prune(conn: &Connection, now: i64) -> rusqlite::Result<()> {
     conn.execute_batch(
         "DELETE FROM join_rule_pending_bans AS q WHERE NOT EXISTS (
             SELECT 1 FROM join_rule_pending_candidates p WHERE (p.chat_id,p.user_id)=(q.chat_id,q.user_id))",
-    )
+    )?;
+    if conn
+        .execute(
+            "DELETE FROM learner_feedback_receipts WHERE at<=?1",
+            [now.saturating_sub(crate::db::learner_features::RETENTION)],
+        )
+        .is_err()
+    {
+        tracing::warn!("could not prune pending join feedback");
+    }
+    if conn
+        .execute(
+            "DELETE FROM learner_feedback_restores AS r WHERE NOT EXISTS (
+            SELECT 1 FROM permission_actions a WHERE a.id=r.action_id AND a.status='pending' AND a.created_at>?1)",
+            [now.saturating_sub(crate::db::learner_features::RETENTION)],
+        )
+        .is_err()
+    {
+        tracing::warn!("could not prune pending review permission bindings");
+    }
+    Ok(())
 }
 
 pub(super) fn current_pending_ban(conn: &Connection, chat: i64, user: i64) -> rusqlite::Result<Option<JoinRuleBan>> {
@@ -136,14 +157,19 @@ pub(in crate::db) fn remove_member_pending_bans(
     )? != 0)
 }
 
-pub(super) fn queue_pending_ban_restore(conn: &Connection, ban: JoinRuleBan, now: i64) -> rusqlite::Result<()> {
-    conn.execute(
+pub(super) fn queue_pending_ban_restore(
+    conn: &Connection,
+    ban: JoinRuleBan,
+    now: i64,
+) -> rusqlite::Result<Option<i64>> {
+    conn.query_row(
         "INSERT INTO permission_actions(chat_id,user_id,kind,payload,due_at,created_at)
          SELECT chat_id,user_id,'join_rule_restore',gate_restore,?5,?5 FROM join_rule_pending_bans
-         WHERE (chat_id,user_id,rule_id,requested_at)=(?1,?2,?3,?4) AND gate_restore IS NOT NULL",
+         WHERE (chat_id,user_id,rule_id,requested_at)=(?1,?2,?3,?4) AND gate_restore IS NOT NULL RETURNING id",
         params![ban.chat, ban.user, ban.rule_id, ban.banned_at, now],
-    )?;
-    Ok(())
+        |row| row.get(0),
+    )
+    .optional()
 }
 
 impl PendingJoinRuleBan {
@@ -341,12 +367,25 @@ impl Db {
         .await
     }
 
-    pub(crate) async fn record_review_ban(&self, ban: JoinRuleBan, actor: i64, at: i64) -> Result<(), DbError> {
+    pub(crate) async fn record_review_ban(
+        &self,
+        ban: JoinRuleBan,
+        actor: i64,
+        at: i64,
+        feedback_update: Option<i64>,
+    ) -> Result<(), DbError> {
         self.call(move |conn| {
             let tx = conn.transaction()?;
+            let receipt = feedback_update
+                .filter(|_| actor > 0 && actor != ban.user && !matches!(actor, 1_087_968_824 | 136_817_688 | 777_000))
+                .and_then(|update| Receipt::pending(&tx, ban, at, Source::CardBan(update)));
             crate::db::members::store_ban(&tx, ban.chat, ban.user, "", None, at, Some(actor))?;
             remove_pending_ban(&tx, ban)?;
-            tx.commit()
+            tx.commit()?;
+            if let Some(receipt) = receipt {
+                receipt.record(conn);
+            }
+            Ok(())
         })
         .await
     }

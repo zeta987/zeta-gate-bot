@@ -9,7 +9,7 @@ only while the sender remains banned in the source group. If a message has ever 
 or marked not an ad, every positive example for that message is excluded. The learner also backfills examples
 from eligible existing cases with retained flagged text.
 
-The learner asks OpenAI's `gpt-6-luna` for up to five literal rules. A rule is either a single word or a template of two or three ordered tokens. Each proposal must match confirmed ads from enough distinct senders, and it must pass both the local negative examples and the fixed corpus. A scheduled run skips the API call when there are no new positive examples since the last successful run.
+When configured, the learner asks OpenAI's `gpt-6-luna` for up to five literal rules. A rule is either a single word or a template of two or three ordered tokens. Each proposal must match confirmed ads from enough distinct senders, and it must pass both the local negative examples and the fixed corpus. A scheduled run skips the API call when there are no new positive examples since the last successful run.
 
 - `/digest` runs the learner once and replies with diagnostics. In the digest, tick the proposals you want or select all. Use **查看樣本** to page through matching excerpts one at a time in the same message, then apply or reject the selected proposals.
 - `/learned` sends the entire list automatically, with up to five rules per message. Each message has its own controls. Global message rules show their state, shadow and active hit counts, review card count, confirmed-ad count and not-an-ad count. Administrators can disable individual rules, or pause and resume shadow matching and review submission.
@@ -34,19 +34,20 @@ Only the creator, or an administrator with ban permission, in the **source group
 | `LEARNER_MIN_SENDERS` | `3` | Minimum number of distinct senders whose confirmed ads a proposal must match. |
 | `LEARNER_LOOKBACK_DAYS` | `14` | Example lookback window for proposals, from 1 to 30 days. |
 | `LEARNER_DAILY_CALLS` | `8` | Learner calls per UTC day, including retries. `0` or less disables calls. |
-| `LEARNER_CARDS_PER_HOUR` | `10` | Hourly review card limit per source chat. Counts survive restarts. `0` or less stops new cards. |
+| `LEARNER_CARDS_PER_HOUR` | `10` | Hourly limit per source chat for the separate learner review cards above. Counts survive restarts. `0` or less stops new cards of that type. |
 | `LEARNER_PROFILE_LOOKUPS_PER_HOUR` | `180` | Shared hourly limit for join-time and other background member profile lookups. `0` disables lookups. |
 | `LEARNER_TRUSTED_SAMPLE_PER_DAY` | `120` | Shared UTC-day limit across groups for trusted samples, name-review controls and [current-member controls](#current-member-controls). Explicit settings such as `30` override the default. `0` disables all three. |
 | `LEARNER_NEW_ACCOUNT_ID_CUTOFF` | `8000000000` | Positive integer cutoff used to derive the new-account feature at mining time. Telegram user IDs at or above the cutoff match. |
 | `JOIN_RULES` | `auto` | `auto` allows rules to activate. While the learner is running, an active rule can ban in an Enforce or Confirmed group whose configured admin chat differs from the source group. `shadow` records would-be hits and refuses activation. `off` disables join rules. Local mining, join-time profile collection and enforcement require `LEARNER_MODE=on`. |
-| `LEARNER_PROFILE_SIGNALS` | `on` | `on` records strong profile signals for the `/learned` counters. `off` stops recording new signals. |
+| `LEARNER_PROFILE_SIGNALS` | `on` | Records strong profile signals for `/learned`. Also enables local profile feedback in join reviews and sweep ordering. Message feedback works independently. |
 | `LEARNER_TIMEOUT_MS` | `120000` | Deadline per learner call in milliseconds, clamped to 1–300000. |
 
 **Privacy.**
 - Pending review excerpts and revision snapshots are stored in the database, and the excerpts are shown in the admin chat. On expiry, both the text and the snapshots are cleared from the review records.
 - The normalised text of messages marked not an ad is kept for 30 days for local checks.
 - Once a case is confirmed, its revision data follows the standard case retention period.
-- OpenAI receives the normalised text of valid positive examples and fixed corpus samples.
+- OpenAI phrase proposals use eligible positive examples and fixed corpus samples. Text from cases
+  opened solely by local feedback stays out of those requests, even after confirmation or backfill.
 - The learner and the decision AI have separate budgets and settings.
 
 The kicked-account section in the learner digest uses episode timestamps and outcomes, plus only flags,
@@ -139,6 +140,100 @@ The evidence table distinguishes a provider's explicit invalid-solution response
 `/learned` also counts episodes where background profile capture found a confirmed registry destination in a
 bio or personal channel after applying member exemptions, or found the same avatar HMAC in at least two
 other unreversed positive episodes in the same chat. These signals only contribute to counters.
+
+## Local feedback
+
+With `LEARNER_MODE=on`, each allowed Confirmed or Enforce group with a separate `ADMIN_CHAT_ID`
+can learn from its own last 30 days of decisions. Profile attribution test chats are excluded.
+This runs locally without `OPENAI_API_KEY` or extra model calls. OpenAI phrase and feature proposals
+remain separate. Feedback can request human review or order a sweep. It cannot delete, mute or
+ban anyone. [Active join rules](#join-rules) retain their own enforcement checks.
+
+Send **`/learned feedback [page]`** as a named admin in the review chat. Page 1 is the default.
+Each page covers one source group you also administer. The reply is visible in the review chat.
+It shows account totals, nonzero weights, qualifying pairs as space permits, the message rule count
+and Gemini example counts. Pausing the learner stops new feedback reviews and tie-breaking.
+The report remains available.
+
+### Profile weights and pairs
+
+The bot recalculates weights from attributable human removals, explicit releases and eligible
+regular members, including mature passers and active trusted members. Each account contributes one
+eligible observation from its latest membership episode, using only traits observed by the time
+of the decision. Unknown traits stay unknown. Automatic
+rule bans supply no positive votes. Reversals and unbans withdraw support. The bot excludes the
+subject's vote without cancelling a release veto.
+
+Each signal needs known values for at least five removed accounts and five controls (released
+and regular combined). Each side's rate is `(hits + 0.5) / (known + 1)`. The bot rounds
+`100 × log10(removed rate / control rate)` and limits it to −100 through +100. Single signals
+whose direction one changed observation could reverse get zero weight.
+
+The learner assigns separate weights to a name containing emoji and a match to a known status rule.
+Both weights only break ties in member sweeps. Neither signal can enter a feedback review pair,
+even alongside another strong signal. [Exact emoji join rules](#exact-emoji-rules) still require
+the specific name sequence or status design in the same group. Their thresholds, control vetoes
+and withdrawal checks still apply.
+
+A review pair needs independent sources and at least one of these signals — a promotional name,
+a shared avatar, a bio ad term or a destination in the bio or personal channel. At least five
+removed accounts must match across two or more UTC dates, the smoothed rate ratio must reach 3
+and no control may match.
+
+- **Direct joins.** With `LEARNER_PROFILE_SIGNALS=on` and `JOIN_RULES=auto`, a pair can open a
+  review for an eligible gated supergroup join after earlier checks. The gate reuses the current
+  identity and any profile already fetched. This check skips holdouts and exempt members. It
+  does not fetch photos, so pairs requiring a missing or shared avatar cannot trigger it.
+  Before a moderator bans someone, the bot rechecks the member, bound identity and qualifying pair. Withdrawn support
+  prevents that ban while leaving release available. An unanswered card returns to normal verification.
+- **Sweeps.** With profile signals enabled, each scan uses one snapshot. The strongest positive and
+  strongest negative weights are added. Ties within a batch sort by this value, then avatar style
+  weight and finally user ID. Eligibility, scores and reasons stay unchanged. A pause takes effect
+  before sorting the next page.
+
+### Message similarity and Gemini
+
+An original text offer from a New or Recent sender can open a standard moderation card when no
+other action or review takes precedence. Commands, replies, forwards, media, rich messages, warnings
+and exempt destinations are excluded. A pending feedback review adds no points and does not count as
+a prior offense. It cannot turn a later departure into an automatic ban. [Card actions](moderation.md#learning)
+require fresh evidence checks.
+
+The bot compares distinct character trigrams in normalized text using Sørensen–Dice similarity.
+It uses up to 1,000 characters, requires at least ten distinct trigrams and skips incoming text
+shorter than 12 characters. Reference examples need at least 12 alphabetic characters.
+Each rule needs qualifying examples from three other senders on at least two UTC dates.
+Each example must match the same reference at 86% or higher. A 70% match to a local negative or
+fixed hard negative vetoes the reference or incoming text.
+
+Alongside confirmed cases, the bot can reuse text accepted by [automatic teaching](moderation.md#automatic-teaching-after-a-removal)
+after a human `/kick`. It checks the source group's account HMAC, the still-valid human removal
+and the original text saved at the time. The teaching timestamp must be within 60 seconds before
+or at the removal. This links the text to the removal without identifying which post the moderator
+replied to. No missing text is reconstructed. Captions, bios, duplicate blacklist copies and
+automatic labels alone supply no votes through this route.
+
+| Similarity | When the bot can request review |
+|---|---|
+| At least 86% | Text evidence alone suffices. |
+| 70% to below 86% | `LLM_MODE=assist` and a qualifying Gemini Decision 2 text score already recorded for this revision are also required. |
+| Below 70% | No feedback review. |
+
+For cases, the bot reuses only an unambiguous `gemini-decision-2` verdict tied to the same text
+revision. For qualifying `/kick` examples it uses the saved Gemini text score.
+The three supporting bands are 0.70–0.79, 0.80–0.89 and 0.90–1.00. The same band
+needs positive examples from three other senders across at least two UTC dates and no negative
+example. Each sender counts once, with negatives taking precedence. Only an explicit human
+legitimacy decision or **不是廣告** linked to the scored revision counts as a negative for the band.
+An undo or unban withdraws support and can veto a similar text match without creating a negative
+Gemini example. A score alone cannot trigger review. The bot rechecks the supporting examples
+before using a cached match.
+
+Approved members, Veterans, members with three clean messages or 30 days of membership and those
+with an active join-rule exemption skip additional feedback reviews. The bot also checks retained
+moderator clearances, negative examples, unbans and reversals before sending a review.
+An automatic verification pass alone does not exempt later messages.
+The gate keeps its separate prior-pass exemption.
 
 ## Current-member controls
 

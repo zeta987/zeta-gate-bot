@@ -55,6 +55,15 @@ pub(crate) struct Vote {
     pub style: Style,
 }
 
+// A local suggestion is not independent evidence against a control. Restrict this
+// exception to the two feedback readers, including their nested eligibility CTEs.
+pub(super) fn feedback_cases() -> String {
+    format!(
+        "cases AS NOT MATERIALIZED (SELECT * FROM main.cases x WHERE NOT {})",
+        super::moderation::feedback_only_sql("x")
+    )
+}
+
 // Bind ?1 = retention cutoff, ?2 = now, ?3 = group. Prefer the latest real observation.
 // A partial later read can leave an old aggregate HMAC in place. Its own photo bucket
 // must confirm the observation, and we never fall back to a superseded join photo.
@@ -130,12 +139,18 @@ pub(super) fn removal_sql() -> String {
             (f.outcome='admin_kick' AND f.leave_kind='left' AND f.leave_detail='removed')
             OR (f.outcome='admin_ban' AND f.leave_kind='kicked' AND f.leave_detail='admin_ban'
                 AND f.native_actor_is_bot=0))))
-    AND NOT EXISTS (SELECT 1 FROM learner_unbans u WHERE (u.chat_id,u.user_id)=(f.chat_id,f.user_id)
-        AND u.updated_at>=f.outcome_at)
+    AND {protections}", protections=removal_protections("f.outcome_at"))
+}
+
+pub(super) fn removal_protections(at: &str) -> String {
+    format!(
+        "
+    NOT EXISTS (SELECT 1 FROM learner_unbans u WHERE (u.chat_id,u.user_id)=(f.chat_id,f.user_id)
+        AND u.updated_at>={at})
     AND NOT EXISTS (SELECT 1 FROM learner_feature_reversals v WHERE (v.chat_id,v.user_id)=(f.chat_id,f.user_id)
-        AND v.at>=f.outcome_at AND v.at-v.min_age>=f.outcome_at)
+        AND v.at>={at} AND v.at-v.min_age>={at})
     AND NOT EXISTS (SELECT 1 FROM member_joins j WHERE (j.chat_id,j.user_id)=(f.chat_id,f.user_id)
-        AND j.joined_at>f.outcome_at)
+        AND j.joined_at>{at})
     AND NOT EXISTS (SELECT 1 FROM member_meta m WHERE (m.chat_id,m.user_id)=(f.chat_id,f.user_id) AND m.approved)
     AND NOT EXISTS (SELECT 1 FROM cases x WHERE (x.chat_id,x.user_id)=(f.chat_id,f.user_id)
         AND x.state IN ('legit','undone','deleted_legit') AND coalesce(x.decided_at,?2)>?1)
@@ -143,16 +158,17 @@ pub(super) fn removal_sql() -> String {
         AND v.state='not_ad' AND v.last_hit_at>?1)
     AND NOT EXISTS (SELECT 1 FROM sessions s WHERE (s.chat_id,s.user_id)=(f.chat_id,f.user_id)
         AND s.status IN ('passed','admitted') AND s.decided_at>?1
-        AND (s.decided_at>=f.outcome_at OR s.reason GLOB 'admin*:*'))")
+        AND (s.decided_at>={at} OR s.reason GLOB 'admin*:*'))"
+    )
 }
 
 // A passed session is committed before the Telegram permission call. Require the
 // successful action for that very session, or a verified native human release.
 // A subsequent profile fetch may corroborate the same HMAC but cannot backdate a new one.
-fn release_sql() -> String {
+pub(super) fn release_sql() -> String {
     format!(
         "
-    EXISTS (SELECT 1 FROM sessions s WHERE (s.chat_id,s.user_id)=(f.chat_id,f.user_id)
+    SELECT s.decided_at AS released_at FROM sessions s WHERE (s.chat_id,s.user_id)=(f.chat_id,f.user_id)
         AND s.kind='direct' AND s.status='passed' AND s.created_at<=s.decided_at
         AND s.decided_at BETWEEN t.observed_at AND ?2 AND f.episode={PASS_EPISODE}
         AND ((s.reason GLOB 'admin_ui:*'
@@ -167,15 +183,15 @@ fn release_sql() -> String {
                   a.payload->>'sid'=s.sid AND json_type(a.payload,'$.admin.id')='integer'
                   AND json_extract(a.payload,'$.admin.id')>0
                   AND json_extract(a.payload,'$.admin.id') NOT IN (f.user_id,?5)
-                  AND s.reason='admin:' || json_extract(a.payload,'$.admin.id') END)))
-    OR EXISTS (SELECT 1 FROM cases x WHERE (x.chat_id,x.user_id)=(f.chat_id,f.user_id)
+                  AND s.reason='admin:' || json_extract(a.payload,'$.admin.id') END))
+    UNION ALL SELECT x.decided_at FROM cases x WHERE (x.chat_id,x.user_id)=(f.chat_id,f.user_id)
         AND x.state='legit' AND x.decided_by>0 AND x.decided_by NOT IN (f.user_id,?5)
         AND x.created_at>=coalesce(f.joined_at,member.joined_at,f.first_post_at)
-        AND x.decided_at BETWEEN max(x.created_at,t.observed_at) AND ?2)
-    OR EXISTS (SELECT 1 FROM learner_reviews v CROSS JOIN learner_examples e USING(chat_id,user_id,message_id)
+        AND x.decided_at BETWEEN max(x.created_at,t.observed_at) AND ?2
+    UNION ALL SELECT e.created_at FROM learner_reviews v CROSS JOIN learner_examples e USING(chat_id,user_id,message_id)
         WHERE (v.chat_id,v.user_id)=(f.chat_id,f.user_id) AND v.state='not_ad'
           AND v.created_at>=coalesce(f.joined_at,member.joined_at,f.first_post_at)
-          AND e.source='not_ad' AND e.label=-1 AND e.created_at BETWEEN max(v.last_hit_at,t.observed_at) AND ?2)"
+          AND e.source='not_ad' AND e.label=-1 AND e.created_at BETWEEN max(v.last_hit_at,t.observed_at) AND ?2"
     )
 }
 
@@ -184,7 +200,7 @@ fn release_sql() -> String {
 // Priority 0 = explicit release, 1 = ordinary control, 2 = human removal.
 fn labels_sql() -> String {
     format!(
-        "WITH passers AS MATERIALIZED (
+        "WITH {cases}, passers AS MATERIALIZED (
             SELECT f.user_id,f.episode,max(s.has_session_risk) AS risk,
                    max(s.has_session_risk=0 AND ({eligible})) AS mature
             FROM learner_passer_sessions s CROSS JOIN learner_member_features f
@@ -221,7 +237,7 @@ fn labels_sql() -> String {
                 AND NOT EXISTS (SELECT 1 FROM moderation_mutes mm
                     WHERE (mm.chat_id,mm.user_id)=(f.chat_id,f.user_id))
               THEN CASE
-                WHEN {release} THEN 0
+                WHEN EXISTS ({release}) THEN 0
                 WHEN f.direct_gate_raid=0 AND f.flagged_at IS NULL AND f.actioned_at IS NULL
                   AND (f.user_id,f.episode) NOT IN (SELECT user_id,episode FROM followups)
                   AND (f.user_id,f.episode) NOT IN (SELECT user_id,episode FROM passers WHERE risk)
@@ -250,6 +266,7 @@ fn labels_sql() -> String {
               AND NOT EXISTS (SELECT 1 FROM join_rule_hits h
                   WHERE (h.chat_id,h.user_id)=(f.chat_id,f.user_id) AND h.action='ban')
         )",
+        cases = feedback_cases(),
         eligible = passer_eligibility(DAY),
         subjects = subjects_sql(),
         removal = removal_sql(),

@@ -72,7 +72,10 @@ impl Dispatcher {
             ..case.clone()
         };
         let current = async { self.case_kick_current(card, &pending).await.unwrap_or(false) };
-        let deleted = match self.central_kick_locked(command, actor, source, user, current).await {
+        let deleted = match self
+            .central_kick_locked(command, actor, source, user, Some(case), current)
+            .await
+        {
             CentralKick::Rejected => {
                 self.db
                     .claim_case(case.id, PROCESSING, &case.state, actor, self.clock.unix_seconds())
@@ -104,7 +107,11 @@ impl Dispatcher {
                 && !self.db.get_member(source, user).await?.is_some_and(|member| {
                     member.source.as_deref() == Some("left") || member.joined_at.is_some_and(|at| at > case.created_at)
                 })
-                && !self.db.sweep_has_clearance_since(source, user, case.created_at).await?,
+                && !self.db.sweep_has_clearance_since(source, user, case.created_at).await?
+                && self
+                    .moderation
+                    .feedback_card_current(case, self.clock.unix_seconds())
+                    .await,
         )
     }
 }

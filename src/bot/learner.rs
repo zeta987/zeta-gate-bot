@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 
 use crate::avatar_model::Style;
@@ -112,14 +112,14 @@ impl Dispatcher {
         }
     }
 
-    pub(super) async fn cmd_learner(&self, message: &Message, name: &str) {
+    pub(super) async fn cmd_learner(&self, message: &Message, name: &str, args: &str) {
         let Some(sender) = self.learner.as_ref() else { return };
         let allowed = self
             .learner_throttle
             .lock()
             .expect("learner command throttle poisoned")
             .allow(message);
-        if allowed && let Err(error) = self.handle_learner_command(message, name, sender).await {
+        if allowed && let Err(error) = self.handle_learner_command(message, name, args, sender).await {
             log_handler_error(&error, "learner command failed");
         }
     }
@@ -128,6 +128,7 @@ impl Dispatcher {
         &self,
         message: &Message,
         name: &str,
+        args: &str,
         sender: &tokio::sync::mpsc::Sender<Trigger>,
     ) -> HandlerResult {
         let chat = message.chat.id;
@@ -179,6 +180,15 @@ impl Dispatcher {
                 )
                 .await;
             }
+        } else if let Some(page) = feedback_page(args) {
+            let text = match page {
+                Ok(page) => self.feedback_text(actor.id, page).await.unwrap_or_else(|error| {
+                    tracing::warn!(%error, "could not read feedback summary");
+                    texts::feedback::UNAVAILABLE.to_owned()
+                }),
+                Err(()) => texts::feedback::USAGE.to_owned(),
+            };
+            self.bot.send_plain_message(chat, &text, reply.options()).await?;
         } else {
             let pages = self.db.learner_rule_pages(None).await?;
             let footer = self.learner_list_footer().await;
@@ -214,6 +224,37 @@ impl Dispatcher {
             }
         }
         Ok(())
+    }
+
+    async fn feedback_text(&self, actor: i64, page: usize) -> Result<String, crate::db::DbError> {
+        let now = self.clock.unix_seconds();
+        let observed: BTreeSet<_> = self.db.feedback_chats(now).await?.into_iter().collect();
+        let mut authorized = Vec::new();
+        for &source in observed
+            .iter()
+            .chain(self.settings.allowed_chat_ids.difference(&observed))
+        {
+            if crate::feedback::enabled(&self.settings, source) && self.learner_admin(source, actor).await {
+                authorized.push(source);
+            }
+        }
+        if authorized.is_empty() {
+            return Ok(texts::feedback::NO_SOURCE.to_owned());
+        }
+        let Some(&chat) = authorized.get(page - 1) else {
+            return Ok(texts::feedback::USAGE.to_owned());
+        };
+        let samples = self.db.feedback_samples(chat, now).await?;
+        let summary = tokio::task::spawn_blocking(move || crate::feedback::Model::learn(&samples).summary()).await?;
+        let messages = self.db.feedback_message_summary(chat, now).await?;
+        Ok(texts::feedback::report(
+            chat,
+            page,
+            authorized.len(),
+            &summary,
+            &messages,
+            self.db.feedback_paused().await?,
+        ))
     }
 
     pub(super) async fn on_learner_button(&self, query: &CallbackQuery, data: &str) {
@@ -439,9 +480,14 @@ impl Dispatcher {
 
     async fn learner_list_text(&self, page: &RulePage, footer: &str, actor: i64) -> String {
         let mut text = texts::learner_rule_list(page) + footer;
-        if page.page != 0 {
-            return text;
+        if page.page == 0 {
+            self.append_learner_stats(&mut text, actor).await;
+            texts::feedback::append_hint(&mut text);
         }
+        text
+    }
+
+    async fn append_learner_stats(&self, text: &mut String, actor: i64) {
         let now = self.clock.unix_seconds();
         let mut access = HashMap::new();
         let chats = if self
@@ -492,7 +538,7 @@ impl Dispatcher {
         let Some(scope) = crate::teaching::Scope::configured(&self.settings)
             .filter(|_| self.settings.join_rule_learning() && limit > 0)
         else {
-            return text;
+            return;
         };
         let inputs = match self
             .db
@@ -502,7 +548,7 @@ impl Dispatcher {
             Ok(inputs) => inputs,
             Err(error) => {
                 tracing::warn!(%error, "could not read emoji learning progress");
-                return text;
+                return;
             }
         };
         let coverage = self.db.control_coverage(now).await.unwrap_or_else(|error| {
@@ -544,7 +590,6 @@ impl Dispatcher {
             shown.insert(chat);
         }
         text.push_str(&summary);
-        text
     }
 
     async fn learner_list_footer(&self) -> String {
@@ -565,6 +610,18 @@ impl Dispatcher {
     }
 }
 
+fn feedback_page(args: &str) -> Option<Result<usize, ()>> {
+    let mut parts = args.split_whitespace();
+    if parts.next()? != "feedback" {
+        return None;
+    }
+    let page = parts.next().unwrap_or("1");
+    if parts.next().is_some() || !page.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(Err(()));
+    }
+    Some(page.parse().ok().filter(|&n| n > 0).ok_or(()))
+}
+
 fn log_handler_error(error: &super::dispatch::HandlerError, operation: &'static str) {
     match error {
         super::dispatch::HandlerError::Telegram(error) => tracing::warn!(error = %error.code, "{operation}"),
@@ -578,4 +635,27 @@ fn positive_id(id: &str) -> Option<i64> {
 
 fn signed_id(id: &str) -> Option<i64> {
     id.parse().ok().filter(|&id| id != 0 && id != i64::MIN)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::feedback_page;
+
+    #[test]
+    fn feedback_preserves_legacy_arguments_and_requires_one_positive_page() {
+        for args in ["", "2", "other", "feedbacks", "old feedback"] {
+            assert_eq!(feedback_page(args), None);
+        }
+        assert_eq!(feedback_page("feedback"), Some(Ok(1)));
+        assert_eq!(feedback_page(" feedback\t2 "), Some(Ok(2)));
+        for args in [
+            "feedback 0",
+            "feedback -1",
+            "feedback +1",
+            "feedback 2 3",
+            "feedback 999999999999999999999",
+        ] {
+            assert_eq!(feedback_page(args), Some(Err(())));
+        }
+    }
 }

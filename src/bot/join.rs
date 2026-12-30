@@ -250,9 +250,16 @@ impl Dispatcher {
             bio,
             judge,
             name: promo || wait_for_avatar,
+            feedback: direct
+                && !was_in
+                && now_in
+                && chat.kind == "supergroup"
+                && self.settings.learner_profile_signals
+                && self.verifier.name_review_enabled(chat.id)
+                && crate::feedback::enabled(&self.settings, chat.id),
             held_status: None,
         };
-        let profile_enabled = bio || checks.name;
+        let profile_enabled = bio || checks.name || checks.feedback;
         let mut check_profile = profile_enabled && direct;
         let previous = if profile_enabled && !was_in && now_in {
             self.db.get_member(chat.id, user.id).await?
@@ -492,9 +499,23 @@ impl Dispatcher {
         };
         if human_release && !handled {
             let reason = texts::JOIN_RULE_LEGIT_REASON;
+            // Permission-change handling has already disowned the mute. Use the
+            // actual prior Telegram permissions, never infer success from intent.
+            let feedback_update = update_id.filter(|_| {
+                !matches!(event.from.id, 1_087_968_824 | 136_817_688 | 777_000)
+                    && event.from.raw["is_bot"] == false
+                    && user.raw["is_bot"] == false
+                    && old.user.raw["is_bot"] == false
+                    && old.raw["can_send_messages"] == false
+                    && old.until_date == Some(0)
+                    && crate::gate::permissions::is_verification_mute(old)
+                    && new.status == "member"
+                    && learner_features::enabled(&self.settings, chat.id)
+                    && !self.settings.is_profile_attribution_test_chat(chat.id)
+            });
             if let Some(suspended) = self
                 .db
-                .release_pending_gate_mute(chat.id, user.id, event.date, reason)
+                .release_pending_gate_mute(chat.id, user.id, event.date, reason, feedback_update)
                 .await?
             {
                 self.announce_join_rule_suspensions(suspended, reason).await;

@@ -21,6 +21,16 @@ pub(super) const PROFILE_POINTER_ONLY_CASE: &str = "(c.state='open' AND EXISTS(S
 const OPEN_MANUAL_CASE: &str = "(c.state='open' AND EXISTS(SELECT 1 FROM json_each(c.reasons) AS r
         WHERE r.value->>'code' IN ('manual_blacklist','manual_teach','manual_similar')))";
 
+// Only the card owns this marker. Pending local feedback is not an adverse
+// observation, and malformed historical reasons cannot grant this exclusion.
+pub(super) fn feedback_only_sql(alias: &str) -> String {
+    format!(
+        "(CASE WHEN {alias}.state='open' AND json_valid({alias}.reasons)
+          THEN coalesce(json_extract({alias}.reasons,'$[0].code')='feedback_review_only',0)
+          ELSE 0 END)"
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Revision {
     pub chat_id: i64,
@@ -134,6 +144,21 @@ pub struct Case {
 }
 
 impl Case {
+    pub(crate) fn is_feedback_review(&self) -> bool {
+        self.reasons
+            .first()
+            .is_some_and(|reason| reason.code == "feedback_review_only")
+    }
+
+    fn insert_with_revision(&self, conn: &Connection, data: &str) -> rusqlite::Result<i64> {
+        let id = self.insert(conn)?;
+        conn.execute(
+            "INSERT INTO case_revisions(case_id,revision_data) VALUES(?,?)",
+            params![id, data],
+        )?;
+        Ok(id)
+    }
+
     pub(crate) fn is_manual_sample(&self) -> bool {
         self.reasons.first().is_some_and(|reason| {
             matches!(
@@ -232,14 +257,15 @@ impl Db {
                 &format!(
                     "SELECT CASE
                    WHEN EXISTS(SELECT 1 FROM cases AS c WHERE c.chat_id=?1 AND c.message_id=?2
-                     AND NOT {CARRIER_ONLY_CASE} AND NOT {PROFILE_POINTER_ONLY_CASE}
+                     AND NOT {CARRIER_ONLY_CASE} AND NOT {PROFILE_POINTER_ONLY_CASE} AND NOT {feedback}
                      AND NOT EXISTS(SELECT 1 FROM json_each(c.reasons) AS r
                        WHERE r.value->>'code' IN ('reply_discussion','active_member'))) THEN 1
                    WHEN EXISTS(SELECT 1 FROM cases AS c WHERE chat_id=?1 AND message_id=?2
-                     AND NOT {CARRIER_ONLY_CASE} AND NOT {PROFILE_POINTER_ONLY_CASE}) THEN 0
+                     AND NOT {CARRIER_ONLY_CASE} AND NOT {PROFILE_POINTER_ONLY_CASE} AND NOT {feedback}) THEN 0
                    ELSE EXISTS(SELECT 1 FROM revisions AS r WHERE chat_id=?1 AND message_id=?2
                      AND COALESCE(json_extract(r.snapshot,'$.carrier_context.score'),r.score)>=4.0)
-                 END"
+                 END",
+                    feedback = feedback_only_sql("c")
                 ),
                 [chat_id, message_id],
                 |row| row.get(0),
@@ -291,6 +317,60 @@ impl Db {
         .await
     }
 
+    // A feedback card must have its own archived evidence. The ordinary, often
+    // clean revision is never a replacement for a missing or stale archive.
+    pub(crate) async fn feedback_card_revision(&self, case: &Case, now: i64) -> Result<Option<Revision>, DbError> {
+        if case.created_at <= 0 || case.created_at > now || now.saturating_sub(case.created_at) >= CASE_RETENTION {
+            return Ok(None);
+        }
+        let case = case.clone();
+        self.call(move |conn| {
+            let Some(rev) = conn
+                .query_row(
+                    "SELECT a.revision_data FROM case_revisions a
+                 WHERE a.case_id=?1 AND a.superseded=0 AND a.revision_data IS NOT NULL
+                   AND NOT EXISTS (SELECT 1 FROM members
+                       WHERE chat_id=?2 AND user_id=?3 AND joined_at>?4)
+                   AND NOT EXISTS (SELECT 1 FROM member_joins
+                       WHERE chat_id=?2 AND user_id=?3 AND joined_at>?4)",
+                    params![case.id, case.chat_id, case.user_id, case.created_at],
+                    |r| json_field::<Revision>(r, "revision_data"),
+                )
+                .optional()?
+            else {
+                return Ok(None);
+            };
+            let at = rev.edit_date.unwrap_or(rev.date);
+            if rev.chat_id != case.chat_id
+                || rev.user_id != Some(case.user_id)
+                || rev.sender_chat_id.is_some()
+                || rev.message_id != case.message_id
+                || rev.revision != case.revision
+                || rev.reasons != case.reasons
+                || rev.digest.is_empty()
+                || rev.date <= 0
+                || at < rev.date
+                || at > case.created_at
+            {
+                return Ok(None);
+            }
+            let current = latest_revision(conn, case.chat_id, case.message_id)?;
+            let same = current.as_ref().map_or_else(
+                || now.saturating_sub(at) >= REVISION_RETENTION,
+                |r| {
+                    r.user_id == rev.user_id
+                        && r.sender_chat_id.is_none()
+                        && r.revision == rev.revision
+                        && r.digest == rev.digest
+                        && r.date == rev.date
+                        && r.edit_date == rev.edit_date
+                },
+            );
+            Ok(same.then_some(rev))
+        })
+        .await
+    }
+
     pub async fn latest_user_revision(&self, chat_id: i64, user_id: i64) -> Result<Option<Revision>, DbError> {
         self.call(move |conn| {
             conn.query_row(
@@ -309,7 +389,9 @@ impl Db {
             conn.query_row(
                 &format!(
                     "SELECT EXISTS(SELECT 1 FROM cases AS c WHERE chat_id=? AND user_id=? AND message_id<>?
-                     AND NOT {CARRIER_ONLY_CASE} AND NOT {PROFILE_POINTER_ONLY_CASE} AND NOT {OPEN_MANUAL_CASE})"
+                     AND NOT {CARRIER_ONLY_CASE} AND NOT {PROFILE_POINTER_ONLY_CASE} AND NOT {OPEN_MANUAL_CASE}
+                     AND NOT {feedback})",
+                    feedback = feedback_only_sql("c")
                 ),
                 [chat_id, user_id, message_id],
                 |row| row.get(0),
@@ -334,7 +416,8 @@ impl Db {
                                      WHERE s.chat_id=m.chat_id AND s.message_id=m.message_id)
                  )
                      OR EXISTS(SELECT 1 FROM cases AS c WHERE chat_id=?1 AND user_id=?2
-                         AND (c.message_id<>?3 OR NOT {PROFILE_POINTER_ONLY_CASE}))"
+                         AND NOT {feedback} AND (c.message_id<>?3 OR NOT {PROFILE_POINTER_ONLY_CASE}))",
+                    feedback = feedback_only_sql("c")
                 ),
                 [chat_id, user_id, message_id],
                 |row| row.get(0),
@@ -632,7 +715,9 @@ impl Db {
                      AND state IN ('open','banned','muted','confirmed','deleted')
                      AND NOT EXISTS(SELECT 1 FROM json_each(c.reasons) AS r
                        WHERE r.value->>'code' IN ('reply_discussion','active_member'))
-                     AND NOT {CARRIER_ONLY_CASE} AND NOT {PROFILE_POINTER_ONLY_CASE} AND NOT {OPEN_MANUAL_CASE})"
+                     AND NOT {CARRIER_ONLY_CASE} AND NOT {PROFILE_POINTER_ONLY_CASE} AND NOT {OPEN_MANUAL_CASE}
+                     AND NOT {feedback})",
+                    feedback = feedback_only_sql("c")
                 ),
                 [chat_id, user_id, message_id, now.saturating_sub(ACTIONABLE_WINDOW), now],
                 |row| row.get(0),
@@ -651,13 +736,29 @@ impl Db {
         let revision_data = encode(rev)?;
         self.call(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let id = case.insert(&tx)?;
-            tx.execute(
-                "INSERT INTO case_revisions(case_id,revision_data) VALUES(?,?)",
-                params![id, revision_data],
-            )?;
+            let id = case.insert_with_revision(&tx, &revision_data)?;
             tx.commit()?;
             Ok(id)
+        })
+        .await
+    }
+
+    pub(crate) async fn create_feedback_review(
+        &self,
+        case: Case,
+        rev: &Revision,
+    ) -> Result<Option<(i64, Case)>, DbError> {
+        let revision_data = encode(rev)?;
+        self.call(move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            // This very message may have earned the third clean credit. Serialize
+            // the final approval, pause and credit check with creating the card.
+            if super::feedback_guard::protected(&tx, case.chat_id, case.user_id, case.created_at)? {
+                return Ok(None);
+            }
+            let id = case.insert_with_revision(&tx, &revision_data)?;
+            tx.commit()?;
+            Ok(Some((id, case)))
         })
         .await
     }
@@ -742,13 +843,18 @@ fn post_leave_case(
     new_case_id: Option<i64>,
     bot_id: Option<i64>,
 ) -> rusqlite::Result<Option<Option<Case>>> {
+    // Evaluate an independent departure against the original revision. Never
+    // promote a feedback-only card or its archived copy into a ban.
+    let feedback = feedback_only_sql("c");
     if conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM messages m WHERE chat_id=?1 AND user_id=?2 AND message_id<>?3
+        &format!(
+            "SELECT EXISTS (SELECT 1 FROM messages m WHERE chat_id=?1 AND user_id=?2 AND message_id<>?3
                 AND NOT EXISTS (SELECT 1 FROM service_messages s WHERE s.chat_id=m.chat_id
                                 AND s.message_id=m.message_id))
-             OR EXISTS (SELECT 1 FROM cases WHERE chat_id=?1 AND user_id=?2
+             OR EXISTS (SELECT 1 FROM cases c WHERE chat_id=?1 AND user_id=?2 AND NOT {feedback}
                 AND (message_id<>?3 OR (decided_by IS NOT NULL AND decided_by IS NOT ?4)))
-             OR ?5 IS NOT (SELECT MAX(revision) FROM revisions WHERE chat_id=?1 AND message_id=?3)",
+             OR ?5 IS NOT (SELECT MAX(revision) FROM revisions WHERE chat_id=?1 AND message_id=?3)"
+        ),
         params![chat_id, user_id, message_id, bot_id, revision],
         |row| row.get::<_, bool>(0),
     )? {
@@ -756,8 +862,10 @@ fn post_leave_case(
     }
     let current = conn
         .query_row(
-            "SELECT * FROM cases WHERE chat_id=?1 AND user_id=?2 AND message_id=?3
-             ORDER BY revision DESC,id DESC LIMIT 1",
+            &format!(
+                "SELECT * FROM cases c WHERE chat_id=?1 AND user_id=?2 AND message_id=?3 AND NOT {feedback}
+             ORDER BY revision DESC,id DESC LIMIT 1"
+            ),
             params![chat_id, user_id, message_id],
             Case::from_row,
         )
@@ -872,4 +980,34 @@ pub(super) fn prune(conn: &Connection, now: i64) -> rusqlite::Result<()> {
         [revision_cutoff],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_open_case_with_the_primary_feedback_reason_is_excluded() {
+        let conn = Connection::open_in_memory().unwrap();
+        let sql = format!(
+            "SELECT {} FROM (SELECT ?1 AS state,?2 AS reasons) c",
+            feedback_only_sql("c")
+        );
+        let reason = r#"[{"code":"feedback_review_only"}]"#;
+        for (state, reasons, expected) in [
+            ("open", Some(reason), true),
+            ("confirmed", Some(reason), false),
+            (
+                "open",
+                Some(r#"[{"code":"lexicon"},{"code":"feedback_review_only"}]"#),
+                false,
+            ),
+            ("open", Some("[]"), false),
+            ("open", Some("invalid"), false),
+            ("open", None, false),
+        ] {
+            let excluded: bool = conn.query_row(&sql, params![state, reasons], |r| r.get(0)).unwrap();
+            assert_eq!(excluded, expected, "{state} {reasons:?}");
+        }
+    }
 }

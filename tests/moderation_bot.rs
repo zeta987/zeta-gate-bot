@@ -35,6 +35,10 @@ mod carrier_differential;
 mod central_kick;
 #[path = "moderation_bot/decision_posts.rs"]
 mod decision_posts;
+#[path = "moderation_bot/feedback.rs"]
+mod feedback;
+#[path = "moderation_bot/feedback_admin.rs"]
+mod feedback_admin;
 #[path = "moderation_bot/join_emoji.rs"]
 mod join_emoji;
 #[path = "moderation_bot/join_rule_actions.rs"]

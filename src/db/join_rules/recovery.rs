@@ -3,6 +3,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use super::pending::pending_ban;
 use super::pending::{current_pending_ban, queue_pending_ban_restore, remove_member_pending_bans, remove_pending_ban};
 use super::{Db, DbError, decode_rule};
+use crate::db::feedback_receipts::{Receipt, Source};
 use crate::join_rules::JoinRule;
 use crate::learner_features::DAY;
 
@@ -428,6 +429,7 @@ impl Db {
         at: i64,
         reason: &'static str,
         restore: bool,
+        review: Option<(JoinRuleBan, i64)>,
     ) -> Result<Option<Vec<i64>>, DbError> {
         self.change_join_rules(move |conn| {
             if !recovery_ready(conn)? {
@@ -435,9 +437,14 @@ impl Db {
             }
             let tx = conn.transaction()?;
             let pending = current_pending_ban(&tx, chat, user)?;
-            if restore && let Some(ban) = pending {
-                queue_pending_ban_restore(&tx, ban, at)?;
-            }
+            let binding = if restore && let Some(ban) = pending {
+                let action = queue_pending_ban_restore(&tx, ban, at)?;
+                review.filter(|(expected, _)| *expected == ban)
+                    .and_then(|(_, update)| Receipt::pending(&tx, ban, at, Source::CardRelease(update)))
+                    .zip(action)
+            } else {
+                None
+            };
             let ban = pending.or(current_join_rule_ban(&tx, chat, user)?);
             let cleared = pending.is_none() && remove_member_pending_bans(&tx, chat, user, None)?;
             let Some(ban) = ban else {
@@ -459,6 +466,9 @@ impl Db {
             settle_rule_release(&tx, ban.rule_id, chat, user, at)?;
             let suspended = suspend_released_member_rules(&tx, ban, at, reason, pending.is_some())?;
             tx.commit()?;
+            if let Some((receipt, action)) = binding {
+                receipt.bind_restore(conn, action);
+            }
             Ok(Some(suspended))
         })
         .await
@@ -533,15 +543,21 @@ impl Db {
         user: i64,
         event_at: i64,
         reason: &'static str,
+        feedback_update: Option<i64>,
     ) -> Result<Option<Vec<i64>>, DbError> {
         self.change_join_rules(move |conn| {
             let tx = conn.transaction()?;
             let Some(pending) = pending_ban(&tx, chat, user)?.filter(|row| row.event_at <= event_at) else {
                 return Ok(None);
             };
+            let receipt = feedback_update
+                .and_then(|update| Receipt::pending(&tx, pending.ban, event_at, Source::NativeRelease(update)));
             settle_rule_release(&tx, pending.ban.rule_id, chat, user, event_at)?;
             let suspended = suspend_released_member_rules(&tx, pending.ban, event_at, reason, true)?;
             tx.commit()?;
+            if let Some(receipt) = receipt {
+                receipt.record(conn);
+            }
             Ok(Some(suspended))
         })
         .await

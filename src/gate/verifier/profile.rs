@@ -49,6 +49,7 @@ pub(crate) struct ProfileChecks<'a> {
     pub bio: bool,
     pub judge: Option<&'a dyn Judge>,
     pub name: bool,
+    pub feedback: bool,
     pub held_status: Option<i64>,
 }
 
@@ -71,6 +72,10 @@ enum Decision {
 
 enum ReviewContext {
     Bio,
+    Feedback {
+        with_profile: bool,
+        fingerprint: String,
+    },
     SamePack,
     ListedReference {
         sample: i64,
@@ -95,6 +100,7 @@ pub(super) struct ReviewBinding {
     sample: Option<i64>,
     reference: Option<String>,
     name_tag: Option<&'static str>,
+    feedback: Option<(bool, String)>,
 }
 
 fn name_tag(reason: NameMatch) -> &'static str {
@@ -106,15 +112,46 @@ fn name_tag(reason: NameMatch) -> &'static str {
     }
 }
 
+fn feedback_fingerprint(
+    key: &[u8],
+    rule: crate::feedback::Rule,
+    chat: i64,
+    user: &User,
+    joined: i64,
+    profile: Option<&Chat>,
+) -> String {
+    let identity = (&user.first_name, &user.last_name, &user.username, user.is_premium);
+    let details = profile.map(|p| {
+        (
+            &p.bio,
+            p.personal_chat.as_ref().map(|c| (c.id, &c.username, &c.title)),
+            &p.raw["emoji_status_custom_emoji_id"],
+            &p.raw["emoji_status_expiration_date"],
+        )
+    });
+    learner_features::hashed(
+        key,
+        b"profile-feedback-v1",
+        &format!("{chat}:{}:{joined}:{:?}:{identity:?}:{details:?}", user.id, rule.pair),
+    )
+}
+
 pub(super) fn review_binding(session: &Session) -> Option<ReviewBinding> {
     let [kind, chat, message, joined] = serde_json::from_str::<[String; 4]>(session.flags.as_deref()?).ok()?;
     let number = |value: &str| value.parse::<i64>().ok().filter(|id| *id > 0);
     let name_tag = ["name:promo", "name:repeated", "name:avatar", "name:pattern"]
         .into_iter()
         .find(|tag| *tag == kind);
+    let mut feedback = None;
     let (sample, status_rule, reference) = match kind.split(':').collect::<Vec<_>>().as_slice() {
         [REVIEW] => (None, None, None),
         ["name", _] if name_tag.is_some() => (None, None, None),
+        ["feedback", mode @ ("p" | "u"), tag]
+            if tag.len() == 32 && tag.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) =>
+        {
+            feedback = Some((*mode == "p", (*tag).to_owned()));
+            (None, None, None)
+        }
         ["status", rule] => (None, Some(number(rule)?), None),
         ["sample", id] => (Some(number(id)?), None, None),
         ["sample", id, rule] => (Some(number(id)?), Some(number(rule)?), None),
@@ -141,6 +178,7 @@ pub(super) fn review_binding(session: &Session) -> Option<ReviewBinding> {
         sample,
         reference,
         name_tag,
+        feedback,
     })
 }
 
@@ -157,8 +195,9 @@ impl Verifier {
         at: i64,
         checks: ProfileChecks<'_>,
     ) -> Result<Decision, DbError> {
+        let mut profile = None;
         if checks.bio {
-            let decision = self.assess_bio_and_status(chat, user, at, checks).await?;
+            let decision = self.assess_bio_and_status(chat, user, at, checks, &mut profile).await?;
             if !matches!(decision, Decision::Verify) {
                 return Ok(decision);
             }
@@ -169,12 +208,56 @@ impl Verifier {
                 .join_name_match(chat.id, user.id, at, self.clock.unix_seconds(), &user_name(user))
                 .await?
         {
-            if let Some(skip) = self.check_profile_member(chat.id, user.id, at).await? {
+            if let Some(skip) = self.check_profile_member(chat.id, user.id, at, None).await? {
                 return Ok(skip);
             }
             return Ok(Decision::Review(texts::ProfileSignal::Name(reason), ReviewContext::Bio));
         }
+        if checks.feedback
+            && checks.held_status.is_none()
+            && !self.db.join_rule_exempt(chat.id, user.id, at).await?
+            && let Some((rule, fingerprint)) = self.feedback_match(chat.id, user, at, profile.as_ref()).await?
+        {
+            if let Some(skip) = self.check_profile_member(chat.id, user.id, at, Some(user)).await? {
+                return Ok(skip);
+            }
+            return Ok(Decision::Review(
+                texts::ProfileSignal::Feedback(rule),
+                ReviewContext::Feedback {
+                    with_profile: profile.is_some(),
+                    fingerprint,
+                },
+            ));
+        }
         Ok(Decision::Verify)
+    }
+
+    // A card permits a moderator to act only on the same account presentation and signal pair.
+    // Evidence counts may change while an independently supported rule remains active.
+    async fn feedback_match(
+        &self,
+        chat: i64,
+        user: &User,
+        joined: i64,
+        profile: Option<&Chat>,
+    ) -> Result<Option<(crate::feedback::Rule, String)>, DbError> {
+        if user.raw["is_bot"] != false {
+            return Ok(None);
+        }
+        let now = self.clock.unix_seconds();
+        let Some(rule) = crate::feedback::profile_assessment(&self.db, &self.settings, chat, user, profile, now)
+            .await
+            .and_then(|assessment| assessment.rule)
+        else {
+            return Ok(None);
+        };
+        let mut proposed = [0; 32];
+        if getrandom::fill(&mut proposed).is_err() {
+            return Ok(None);
+        }
+        let key = self.db.feature_key(chat, now, proposed).await?;
+        let fingerprint = feedback_fingerprint(&key, rule, chat, user, joined, profile);
+        Ok(Some((rule, fingerprint)))
     }
 
     async fn assess_bio_and_status(
@@ -183,6 +266,7 @@ impl Verifier {
         user: &User,
         at: i64,
         checks: ProfileChecks<'_>,
+        observed: &mut Option<Chat>,
     ) -> Result<Decision, DbError> {
         let judge = checks.judge;
         // Reserve a second for live profile, rights and teaching checks.
@@ -191,17 +275,19 @@ impl Verifier {
         if self.db.join_rule_exempt(group, id, at).await? {
             return Ok(Decision::Verify);
         }
-        let Ok(mut profile) = self.bot.profile_chat(id).await else {
+        let Ok(profile) = self.bot.profile_chat(id).await else {
             return Ok(Decision::Verify);
         };
         if profile.id != id || profile.kind != "private" {
             return Ok(Decision::Verify);
         }
+        // Reuse this lookup for the local assessment, including any refresh by the judge path.
+        let profile = observed.insert(profile);
         // Independent destination and full-copy rules take precedence.
-        let copy = self.profile_copy_match(chat, user, &profile).await?;
+        let copy = self.profile_copy_match(chat, user, profile).await?;
         let manual = copy.filter(|hit| hit.kind != BioCopyKind::Review);
         let mut bio = self
-            .assess_join_bio(chat, user, at, (judge, deadline), &mut profile, manual)
+            .assess_join_bio(chat, user, at, (judge, deadline), profile, manual)
             .await?;
         if !matches!(bio, Decision::Verify | Decision::Review(..)) {
             return Ok(bio);
@@ -209,19 +295,19 @@ impl Verifier {
         // A weak or unavailable decision still leaves the owner sample for review.
         if copy.is_some() {
             if matches!(bio, Decision::Verify)
-                && let Some(skip) = self.check_profile_member(group, id, at).await?
+                && let Some(skip) = self.check_profile_member(group, id, at, None).await?
             {
                 return Ok(skip);
             }
             let guard = self.db.teaching_guard.clone().read_owned().await;
             // A newer matching example can own a review, never the earlier example's verdict.
-            if let Some(sample) = self.profile_copy_match(chat, user, &profile).await?
+            if let Some(sample) = self.profile_copy_match(chat, user, profile).await?
                 && let Some(material) = self.db.teaching_material_id(sample.id).await?
             {
-                let status = self.profile_status_rule(group, id, &profile).await.ok().flatten();
+                let status = self.profile_status_rule(group, id, profile).await.ok().flatten();
                 let now = self.clock.unix_seconds();
                 let same_pack = if status.is_none()
-                    && let Some(emoji) = status::emoji(&profile, id, now)
+                    && let Some(emoji) = status::emoji(profile, id, now)
                 {
                     status::same_pack(&self.db, &self.settings, group, emoji, now)
                         .await
@@ -243,7 +329,7 @@ impl Verifier {
             }
         }
         let now = self.clock.unix_seconds();
-        let Some(emoji) = status::emoji(&profile, id, now) else {
+        let Some(emoji) = status::emoji(profile, id, now) else {
             return Ok(bio);
         };
         let Ok(rule) = status::active_rule(&self.db, &self.settings, group, id, emoji, now).await else {
@@ -273,11 +359,11 @@ impl Verifier {
             Decision::Review(texts::ProfileSignal::ListedReference, _) => true,
             _ => return Ok(bio),
         };
-        if !warning && let Some(skip) = self.check_profile_member(group, id, at).await? {
+        if !warning && let Some(skip) = self.check_profile_member(group, id, at, None).await? {
             return Ok(skip);
         }
         let guard = self.db.teaching_guard.clone().read_owned().await;
-        if self.profile_status_rule(group, id, &profile).await.ok() != Some(Some(rule)) {
+        if self.profile_status_rule(group, id, profile).await.ok() != Some(Some(rule)) {
             return Ok(bio);
         }
         Ok(Decision::Review(
@@ -515,7 +601,7 @@ impl Verifier {
                     return Ok(Decision::Verify);
                 }
             }
-            if let Some(skip) = self.check_profile_member(group, id, at).await? {
+            if let Some(skip) = self.check_profile_member(group, id, at, None).await? {
                 return Ok(skip);
             }
             if self.profile_copy_match(chat, user, profile).await? != Some(copy) {
@@ -590,7 +676,7 @@ impl Verifier {
                 if !unchanged {
                     return Ok(Decision::Verify);
                 }
-                if let Some(skip) = self.check_profile_member(group, id, at).await? {
+                if let Some(skip) = self.check_profile_member(group, id, at, None).await? {
                     return Ok(skip);
                 }
                 let current = snapshot(self.profile_allowlist(chat, user, profile)).await?;
@@ -640,7 +726,7 @@ impl Verifier {
         } else {
             None
         };
-        if let Some(skip) = self.check_profile_member(group, id, at).await? {
+        if let Some(skip) = self.check_profile_member(group, id, at, None).await? {
             return Ok(skip);
         }
         let current = snapshot(allowed).await?;
@@ -698,7 +784,13 @@ impl Verifier {
 
     // Bypass cached administrator checks. Never let a lost permission or a
     // release during the lookup turn into a ban or a review hold.
-    async fn check_profile_member(&self, group: i64, id: i64, at: i64) -> Result<Option<Decision>, DbError> {
+    async fn check_profile_member(
+        &self,
+        group: i64,
+        id: i64,
+        at: i64,
+        expected: Option<&User>,
+    ) -> Result<Option<Decision>, DbError> {
         let (rights, live) = tokio::join!(
             self.bot.get_chat_member(group, self.bot.id),
             self.bot.get_chat_member(group, id)
@@ -718,6 +810,12 @@ impl Verifier {
             _ => return Ok(Some(Decision::Verify)),
         }
         if !muted(&member)
+            || expected.is_some_and(|user| {
+                member.user.first_name != user.first_name
+                    || member.user.last_name != user.last_name
+                    || member.user.username != user.username
+                    || member.user.is_premium != user.is_premium
+            })
             || !rights
                 .is_ok_and(|me| me.user.id == self.bot.id && me.status == "administrator" && me.can_restrict_members)
             || self.db.join_rule_exempt(group, id, at).await?
@@ -924,6 +1022,16 @@ impl Verifier {
         };
         if claim == ReviewClaim::Started {
             let kind = match (&signal, &context) {
+                (
+                    texts::ProfileSignal::Feedback(_),
+                    ReviewContext::Feedback {
+                        with_profile,
+                        fingerprint,
+                    },
+                ) => {
+                    let mode = if *with_profile { "p" } else { "u" };
+                    format!("feedback:{mode}:{fingerprint}")
+                }
                 (texts::ProfileSignal::Name(reason), _) => name_tag(*reason).to_owned(),
                 (texts::ProfileSignal::Status { rule, .. }, _) => format!("status:{rule}"),
                 (
@@ -994,6 +1102,7 @@ impl Verifier {
                     .await?
                 {
                     if hint.is_none()
+                        && !matches!(context, ReviewContext::Feedback { .. })
                         && profiles.is_some_and(|queue| queue.avatar.get().is_some())
                         && crate::avatar::enabled(&self.settings, chat)
                     {
@@ -1162,11 +1271,13 @@ impl Verifier {
             sample,
             reference,
             name_tag: expected_name_tag,
+            feedback,
         }) = review_binding(&session)
         else {
             return Ok(texts::SESSION_GONE);
         };
         if (expected_name_tag.is_none()
+            && feedback.is_none()
             && sample.is_none()
             && status_rule.is_none()
             && !(self.settings.llm_bio_enabled_for(chat) && self.settings.llm_ban_enabled_for(chat)))
@@ -1187,24 +1298,26 @@ impl Verifier {
         }
         // A sample may be withdrawn while the member is waiting. An authorized
         // release remains possible. A ban requires all of the original rules.
-        let bound_profile = if sample.is_some() && !approve || sample.is_none() && status_rule.is_some() {
-            if status_rule.is_some()
-                && !status::enabled(&self.db, &self.settings, chat, self.clock.unix_seconds()).await?
-            {
-                return Ok(texts::SESSION_GONE);
-            }
-            let (rights, profile) =
-                tokio::join!(self.bot.get_chat_member(chat, self.bot.id), self.bot.profile_chat(user));
-            let (Ok(me), Ok(profile)) = (rights, profile) else {
-                return Ok(texts::SESSION_GONE);
+        let needs_profile = !approve && feedback.as_ref().is_some_and(|(with_profile, _)| *with_profile);
+        let bound_profile =
+            if needs_profile || sample.is_some() && !approve || sample.is_none() && status_rule.is_some() {
+                if status_rule.is_some()
+                    && !status::enabled(&self.db, &self.settings, chat, self.clock.unix_seconds()).await?
+                {
+                    return Ok(texts::SESSION_GONE);
+                }
+                let (rights, profile) =
+                    tokio::join!(self.bot.get_chat_member(chat, self.bot.id), self.bot.profile_chat(user));
+                let (Ok(me), Ok(profile)) = (rights, profile) else {
+                    return Ok(texts::SESSION_GONE);
+                };
+                if me.user.id != self.bot.id || me.status != "administrator" || !me.can_restrict_members {
+                    return Ok(texts::SESSION_GONE);
+                }
+                Some(profile)
+            } else {
+                None
             };
-            if me.user.id != self.bot.id || me.status != "administrator" || !me.can_restrict_members {
-                return Ok(texts::SESSION_GONE);
-            }
-            Some(profile)
-        } else {
-            None
-        };
         let source = if sample.is_some() && !approve {
             let Ok(Ok(source)) = timeout(CHECK_TIMEOUT, self.bot.get_chat(chat)).await else {
                 return Ok(texts::SESSION_GONE);
@@ -1245,6 +1358,22 @@ impl Verifier {
             {
                 return Ok(texts::SESSION_GONE);
             }
+        }
+        if !approve
+            && let Some((with_profile, expected)) = feedback
+            && (!crate::feedback::enabled(&self.settings, chat)
+                || user_name(&live.user) != session.user_name
+                || !with_profile
+                    && !self.bot.get_chat_member(chat, self.bot.id).await.is_ok_and(|me| {
+                        me.user.id == self.bot.id && me.status == "administrator" && me.can_restrict_members
+                    })
+                || self
+                    .feedback_match(chat, &live.user, joined, bound_profile.as_ref())
+                    .await?
+                    .is_none_or(|(_, actual)| actual != expected)
+                || session.expires_at <= self.clock.unix_seconds())
+        {
+            return Ok(texts::SESSION_GONE);
         }
         let guard = if let Some(profile) = bound_profile {
             let guard = self.db.teaching_guard.clone().read_owned().await;
@@ -1594,18 +1723,21 @@ mod tests {
     use crate::tg::testing::FakeTelegram;
     use crate::tg::types::{ButtonAction, InlineKeyboardMarkup};
 
-    #[tokio::test]
-    async fn late_avatar_hint_only_edits_the_original_open_review() {
+    fn fixture(db: Db, options: &[(&str, &str)]) -> (Verifier, Arc<FakeTelegram>, Arc<TestClock>) {
         let settings = Arc::new(
-            Settings::from_pairs([
-                ("BOT_TOKEN", "91:TEST"),
-                ("CAP_ADMIN_KEY", "test-admin-key"),
-                ("PUBLIC_BASE_URL", "https://gate.example.test"),
-                ("ADMIN_CHAT_ID", "-100999"),
-                ("MODERATION_MODE", "enforce"),
-                ("LEARNER_MODE", "on"),
-                ("JOIN_RULES", "auto"),
-            ])
+            Settings::from_pairs(
+                [
+                    ("BOT_TOKEN", "91:TEST"),
+                    ("CAP_ADMIN_KEY", "test-admin-key"),
+                    ("PUBLIC_BASE_URL", "https://gate.example.test"),
+                    ("ADMIN_CHAT_ID", "-100999"),
+                    ("MODERATION_MODE", "enforce"),
+                    ("LEARNER_MODE", "on"),
+                    ("JOIN_RULES", "auto"),
+                ]
+                .into_iter()
+                .chain(options.iter().copied()),
+            )
             .unwrap(),
         );
         let cap = CapClient::new(
@@ -1622,11 +1754,269 @@ mod tests {
             },
         )
         .unwrap();
-        let db = Db::open(":memory:").await.unwrap();
         let wire = Arc::new(FakeTelegram::default());
         let clock = Arc::new(TestClock::new(UNIX_EPOCH + Duration::from_secs(100)));
         let bot = Bot::new(wire.clone(), 91, "fixture_gate_bot");
-        let verifier = Verifier::new(bot, db.clone(), Arc::new(cap), settings.clone(), clock.clone());
+        let verifier = Verifier::new(bot, db, Arc::new(cap), settings, clock.clone());
+        (verifier, wire, clock)
+    }
+
+    fn bio_profile() -> Chat {
+        Chat::from_raw(serde_json::json!({"id":42,"type":"private","first_name":"範例","bio":"出售代充"}))
+    }
+
+    fn feedback_rule() -> crate::feedback::Rule {
+        use crate::feedback::Signal;
+        crate::feedback::Rule {
+            pair: [Signal::BioAd, Signal::NoUsername],
+            removed: 12,
+            controls: 20,
+            points: 80,
+        }
+    }
+
+    #[test]
+    fn feedback_card_binds_the_rule_and_observed_identity_but_not_changing_counts() {
+        use serde_json::json;
+        let user = User::from_raw(json!({"id":42,"is_bot":false,"first_name":"範例"}));
+        let mut profile = bio_profile();
+        let rule = feedback_rule();
+        let signature = |rule, user: &User, profile: Option<&Chat>| {
+            feedback_fingerprint(&[3; 32], rule, -100123, user, 100, profile)
+        };
+        let original = signature(rule, &user, Some(&profile));
+        assert_eq!(original.len(), 32);
+        assert_eq!(
+            original,
+            signature(crate::feedback::Rule { removed: 13, ..rule }, &user, Some(&profile))
+        );
+        let mut changed = rule;
+        changed.pair[1] = crate::feedback::Signal::Premium;
+        assert_ne!(original, signature(changed, &user, Some(&profile)));
+        assert_ne!(original, signature(rule, &user, None));
+        let mut renamed = user.clone();
+        renamed.username = Some("alice".to_owned());
+        assert_ne!(original, signature(rule, &renamed, Some(&profile)));
+        profile.bio = None;
+        assert_ne!(original, signature(rule, &user, Some(&profile)));
+    }
+
+    #[tokio::test]
+    async fn local_rule_opens_only_a_review_and_disappears_when_its_history_is_reversed() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("synthetic.db");
+        let db = Db::open(&path).await.unwrap();
+        // An unrelated configured denylist enables the ordinary bio lookup without any AI call.
+        let (verifier, wire, clock) = fixture(
+            db.clone(),
+            &[
+                ("ALLOWED_CHAT_IDS", "-100123"),
+                ("GATE_BIO_DENYLIST", &digest("gate-bio-v1:example_seller")),
+            ],
+        );
+        let now = 4_000_000;
+        clock.set(UNIX_EPOCH + Duration::from_secs(now as u64));
+        let chat = Chat::from_raw(json!({"id":-100123,"type":"supergroup","title":"Example Group"}));
+        let user = User::from_raw(json!({"id":42,"is_bot":false,"first_name":"範例"}));
+        let profile = bio_profile();
+        assert!(verifier.settings.bio_denylist_enabled_for(chat.id));
+        let observed = learner_features::sweep_profile(&db, chat.id, &user, now, Some(&profile), None).await;
+        assert_eq!(
+            observed.bio.unwrap().flags,
+            learner_features::HAS_BIO | learner_features::BIO_AD
+        );
+        db.record_join(chat.id, user.id, now, "join", None, &user.first_name)
+            .await
+            .unwrap();
+        db.feature_key(chat.id, now, [3; 32]).await.unwrap();
+        let sql = rusqlite::Connection::open(&path).unwrap();
+        sql.execute_batch(
+            "WITH RECURSIVE users(id) AS (VALUES(1) UNION ALL SELECT id+1 FROM users WHERE id<20)
+             INSERT INTO learner_member_features(chat_id,user_id,episode,joined_at,direct_gate_at,is_admin,
+                 join_profile_fetched_at,join_bio_flags,join_has_username,join_name_kind,join_name_script,join_name_styled,join_is_premium,
+                 updated_at,expires_at)
+             SELECT -100123,id,1,3700000,3700000,0,3700001,CASE WHEN id<=10 THEN 5 ELSE 0 END,
+                 id>10,'other','cjk',0,0,3999900,4100000 FROM users;
+             UPDATE learner_member_features SET outcome='admin_kick',outcome_at=3800000+user_id%2*90000,
+                 actioned_at=3800000+user_id%2*90000,frozen_at=3800000+user_id%2*90000 WHERE user_id<=10;
+             INSERT INTO bans(chat_id,user_id,banned_at,by_id)
+                 SELECT chat_id,user_id,outcome_at,81 FROM learner_member_features WHERE user_id<=10;
+             INSERT INTO learner_feature_removals SELECT chat_id,user_id,episode,outcome_at
+                 FROM learner_member_features WHERE user_id<=10;
+             INSERT INTO members(chat_id,user_id,source,joined_at,updated_at)
+                 SELECT chat_id,user_id,'join',joined_at,updated_at FROM learner_member_features WHERE user_id BETWEEN 11 AND 20;
+             INSERT INTO sessions(sid,kind,chat_id,user_id,status,created_at,expires_at,decided_at,reason)
+                 SELECT 'control-'||user_id,'direct',chat_id,user_id,'passed',joined_at,joined_at+60,joined_at+30,'cap_ok'
+                 FROM learner_member_features WHERE user_id BETWEEN 11 AND 20;"
+        ).unwrap();
+        let summary =
+            async || crate::feedback::Model::learn(&db.feedback_samples(chat.id, now).await.unwrap()).summary();
+        let before = summary().await;
+        assert_eq!((before.removed, before.regular, before.released), (10, 10, 0));
+        assert!(
+            verifier
+                .feedback_match(chat.id, &user, now, None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let rule = verifier
+            .feedback_match(chat.id, &user, now, Some(&profile))
+            .await
+            .unwrap()
+            .unwrap()
+            .0;
+        assert_eq!(rule.pair, feedback_rule().pair);
+        assert_eq!((rule.removed, rule.controls), (10, 10));
+        let checks = ProfileChecks {
+            bio: true,
+            judge: None,
+            name: false,
+            held_status: None,
+            feedback: true,
+        };
+        let assess = async || verifier.assess_join_profile(&chat, &user, now, checks).await.unwrap();
+        let live = |current: &User| {
+            wire.push_result("getChat", Ok(profile.raw.clone()));
+            wire.push_result(
+                "getChatMember",
+                Ok(json!({"status":"administrator","can_restrict_members":true,
+                "user":{"id":91,"is_bot":true}})),
+            );
+            wire.push_result(
+                "getChatMember",
+                Ok(json!({"status":"restricted","is_member":true,
+                "can_send_messages":false,"until_date":0,"user":current.raw})),
+            );
+        };
+        live(&User::from_raw(json!({"id":42,"is_bot":false,"first_name":"changed"})));
+        assert!(matches!(assess().await, Decision::Verify));
+        live(&user);
+        assert!(matches!(
+            assess().await,
+            Decision::Review(
+                texts::ProfileSignal::Feedback(_),
+                ReviewContext::Feedback { with_profile: true, .. }
+            )
+        ));
+        sql.execute(
+            "INSERT INTO member_meta(chat_id,user_id,approved) VALUES(-100123,42,1)",
+            [],
+        )
+        .unwrap();
+        assert!(matches!(assess().await, Decision::Verify));
+        sql.execute_batch(
+            "UPDATE member_meta SET approved=0 WHERE user_id=42;
+            UPDATE learner_member_features SET reversed_at=4000000 WHERE user_id<=10;",
+        )
+        .unwrap();
+        let after = summary().await;
+        assert_eq!((after.removed, after.regular, after.released), (0, 10, 0));
+        assert!(after.rules.is_empty());
+        assert!(
+            verifier
+                .feedback_match(chat.id, &user, now, Some(&profile))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        wire.push_result("getChat", Ok(profile.raw.clone()));
+        assert!(matches!(assess().await, Decision::Verify));
+        assert_eq!(wire.calls().len(), 7);
+        assert_eq!(
+            wire.calls()
+                .iter()
+                .filter(|(method, _)| method == "getChatMember")
+                .count(),
+            4
+        );
+        assert_eq!(wire.calls().iter().filter(|(method, _)| method == "getChat").count(), 3);
+    }
+
+    #[tokio::test]
+    async fn withdrawn_feedback_review_refuses_a_ban_but_still_allows_manual_release() {
+        use serde_json::json;
+        let db = Db::open(":memory:").await.unwrap();
+        let (verifier, wire, _) = fixture(db.clone(), &[]);
+        let chat = -100123;
+        let user = User::from_raw(json!({"id":42,"is_bot":false,"first_name":"範例"}));
+        let profile = bio_profile();
+        let name = user_name(&user);
+        let rule = feedback_rule();
+        db.record_join(chat, user.id, 100, "join", None, &name).await.unwrap();
+        let intent = NewSession {
+            sid: "feedback-review",
+            kind: "direct",
+            chat_id: chat,
+            chat_title: "Example Group",
+            user_id: user.id,
+            user_name: &name,
+            now: 100,
+            expires_at: 130,
+            query_id: None,
+            user_chat_id: None,
+            restore_perms: None,
+        };
+        let key = db.feature_key(chat, 100, [3; 32]).await.unwrap();
+        let fingerprint = feedback_fingerprint(&key, rule, chat, &user, 100, Some(&profile));
+        assert!(
+            verifier
+                .request_profile_review(
+                    intent,
+                    None,
+                    texts::ProfileSignal::Feedback(rule),
+                    ReviewContext::Feedback {
+                        with_profile: true,
+                        fingerprint: fingerprint.clone()
+                    },
+                    &texts::CardIdentity::new(chat, "Example Group", user.id, &name),
+                )
+                .await
+                .unwrap()
+        );
+        let session = db.get_session(intent.sid).await.unwrap().unwrap();
+        assert_eq!(review_binding(&session).unwrap().feedback, Some((true, fingerprint)));
+        let flags = session.flags.unwrap();
+        assert!(!flags.contains(&name));
+        assert!(!flags.contains(profile.bio.as_deref().unwrap()));
+        let query = CallbackQuery::from_raw(json!({
+            "from":{"id":7,"is_bot":false,"first_name":"moderator"},
+            "message":{"message_id":1,"chat":{"id":-100999}}
+        }));
+        for approve in [false, true] {
+            wire.push_result("getChatMember", Ok(json!({"status":"creator","user":query.from.raw})));
+            if !approve {
+                wire.push_result("getChat", Ok(profile.raw.clone()));
+                wire.push_result(
+                    "getChatMember",
+                    Ok(json!({"status":"administrator","can_restrict_members":true,
+                    "user":{"id":91,"is_bot":true}})),
+                );
+            }
+            wire.push_result(
+                "getChatMember",
+                Ok(json!({"status":"restricted","is_member":true,
+                "can_send_messages":false,"until_date":0,"user":user.raw})),
+            );
+            let result = verifier
+                .profile_review_action(intent.sid, &query, approve, |_, _, _, _| async {
+                    panic!("a withdrawn rule must not authorize a ban")
+                })
+                .await
+                .unwrap();
+            assert_eq!(result, if approve { texts::DONE } else { texts::SESSION_GONE });
+        }
+        assert_eq!(db.get_session(intent.sid).await.unwrap().unwrap().status, "passed");
+        assert!(!wire.calls().iter().any(|(method, _)| method == "banChatMember"));
+        assert_eq!(wire.calls().iter().filter(|(method, _)| method == "getChat").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn late_avatar_hint_only_edits_the_original_open_review() {
+        let db = Db::open(":memory:").await.unwrap();
+        let (verifier, wire, clock) = fixture(db.clone(), &[]);
+        let settings = &verifier.settings;
         let (chat, user, joined) = (-100123, 42, 100);
         let _guard = verifier.user_lock(chat, user).await;
         let name = "77X 黑充渠道 89";

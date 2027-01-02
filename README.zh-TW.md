@@ -4,7 +4,7 @@
 
 <p align="center"><a href="README.md">English</a> · <b>正體中文</b></p>
 
-zeta-gate 透過兩道防線保護 Telegram 超級群組免受廣告帳號侵擾。新成員入群後會維持禁言，直到在 Telegram Mini App 內通過自架的 [Cap](https://github.com/tiagozip/cap) 檢查。通過後，規則引擎會為每則訊息與編輯計分，從管理員的判定中學習各群組的垃圾訊息宣傳活動，並可執行封鎖、刪文並禁言，或請管理員審核。
+zeta-gate 用來保護 Telegram 超級群組，從成員入群到後續發言都持續把關。新成員通常會先被禁言，直到在 Telegram Mini App 通過自架的 [Cap](https://github.com/tiagozip/cap) 驗證。之後機器人會檢查每則訊息與編輯內容，依狀況交給管理員審核、刪文並禁言，或直接封鎖帳號。
 
 > [!NOTE]
 > 群組公告與驗證頁支援正體中文、簡體中文、英文、日文及俄文，管理介面維持正體中文。選配的決策 AI 提示詞針對討論 AI 工具與 API 的中文社群最佳化。
@@ -31,7 +31,8 @@ zeta-gate 透過兩道防線保護 Telegram 超級群組免受廣告帳號侵擾
 - **垃圾訊息分析**：廣告詞庫、宣傳帳號名稱與連結、各群組獨立的宣傳活動登記表、訊息指紋、編輯追蹤與發言者資歷。比對前會先正規化文字，以破解外觀相似字元與不可見字元的規避手法。
 - **內容審核模式**：支援 `off`、`shadow`（影子模式）、`confirmed`（預設）與 `enforce`，並在私密管理員聊天室提供審核卡片與一鍵撤銷功能。
 - **社群工具**包含供管理員與資深群友使用的 `/kick`、附選單的 `/unban`，以及供管理員執行成員巡查的 `/sweep`。[審核群群主](docs/zh-TW/moderation.md#從審核群永久封鎖成員)可用 `/kick 42`，在所有群組都查證完畢且只有一個來源群符合條件時，永久封鎖該成員。
-- **選配 AI**：決策 AI（OpenAI 或 Gemini Decisions）協助判讀新成員的訊息，無法單獨決定封鎖。模式學習可提出訊息審核規則，已啟用的[入群規則](docs/zh-TW/moderation.md#學習的入群規則)在 `confirmed` 或 `enforce` 模式下可自動封鎖符合條件的直接入群者。
+- **從管理員判定學習。** 模式學習可以提出訊息審核規則，已啟用的入群規則在 `confirmed` 或 `enforce` 模式下可以自動封鎖符合條件的直接入群者。各群也能從近 30 天內、成員在驗證階段經管理員透過機器人拒絕並移除的紀錄裡辨識[姓名規律](docs/zh-TW/pattern-learner.md#自學姓名模式)，條件達標時可永久封鎖符合的直接入群帳號。只要有合格對照或管理員放行過的帳號符合，就不會採用該規律。在審核群輸入 `/learned feedback` 即可查看統計。
+- **選配決策 AI。** zeta-gate 採用類似 [Jev](https://typesafe.ai/blog/introducing-system-one-models-and-jev) 的決策方式判讀可疑訊息，支援 [OpenAI Decisions API](https://developers.openai.com/api/docs/guides/decisions) 與 [Gemini Decision 2](https://aistudio.google.com/docs/models/gemini-decision-2)。模型會對「有沒有在推銷？」「有沒有引導讀者私下聯絡？」這類問題直接回傳機率與意圖分類，不必生成文字回覆。另行啟用時，Gemini 也能判讀媒體附件。單憑模型分數無法封鎖成員，本機姓名比對也不需要 AI 金鑰。
 - **攻擊實驗室**：`zeta-gate-lab` 可搭配模擬的 Telegram 環境執行真實閘門，供本機進行安全性測試。
 - **輕量資源占用**：原型實測閒置時常駐記憶體約 7 MiB，負載下約 20 MiB。
 
@@ -52,7 +53,7 @@ flowchart LR
 
 單一行程同時負責長輪詢 Telegram、提供 Mini App 與其 API，並將所有狀態保存在單一 SQLite 檔案中。瀏覽器只與機器人通訊。Cap 的小工具檔案、挑戰與兌換皆經由機器人的代理轉送至 capd，而 capd 與 Valkey 則留在內部網路中。
 
-1. 成員加入群組。機器人將其禁言，並在群組中傳送驗證提示訊息。
+1. 成員直接入群時，機器人通常會先禁言並送出驗證提示。如果[已啟用的入群規則](docs/zh-TW/moderation.md#學習的入群規則)或達標的姓名規律觸發封鎖，機器人就會封鎖該帳號並通知管理員，封鎖也可能發生在驗證提示送出之前。
 2. 成員在與機器人的私訊中開啟 Mini App。
 3. 機器人檢查經簽章的 `initData`，接著交由 capd 驗證已解出的 Cap 權杖並回報風險標記。
 4. 機器人據此判定通過、失敗，或將案件送交管理員審核。
@@ -78,6 +79,9 @@ curl http://127.0.0.1:8080/healthz
 3. 將 `ADMIN_CHAT_ID` 設為私密的管理員群組以接收審核卡片，並將審核群 ID 一併列入 `ALLOWED_CHAT_IDS`。預設的 `MODERATION_MODE=confirmed` 只會套用[封鎖層級](docs/zh-TW/moderation.md#處置層級)；若想先不執行自動處置，可使用 `shadow`（影子模式）。
 
 執行檔僅從行程環境變數讀取設定，本身不會載入 `.env`。所有設定項目皆列於 [`.env.example`](.env.example)。
+
+> [!IMPORTANT]
+> 學習功能預設關閉，啟用前請先確認[學習器設定](docs/zh-TW/configuration.md#廣告模式學習)。使用 `JOIN_RULES=auto` 時，先前的拒絕紀錄可能已足以觸發永久封鎖。若不希望這些學到的入群規則執行封鎖，請改設 `JOIN_RULES=shadow`，其他功能仍照原設定運作。
 
 ## 指令
 

@@ -2,7 +2,41 @@
 
 **English** · [正體中文](CHANGELOG.zh-TW.md)
 
-## v0.1.1 (2026-12-21)
+## v0.1.2 (2027-01-03)
+
+### Added
+
+- **Display name patterns.** The bot can now learn from names that moderators rejected in the same group over the past 30 days and permanently ban a new direct joiner whose name matches.
+  - A rejection counts when the account had joined directly, was still awaiting verification, and an admin rejected it through the bot's prompt with the removal confirmed. Declined Telegram join requests do not count, and neither do automatic bans.
+  - A fragment pattern covers recurring text in the same position. It needs at least 5 distinct accounts, 3 different full names and 2 UTC dates.
+  - A structure pattern covers different names with the same writing system, word count, word length ranges and capitalisation. Username presence, photo count range and bio flags must match too. It needs at least 10 accounts, 5 names and 3 UTC dates.
+  - Both need at least 20 eligible comparison accounts, including 5 trusted ones. One matching comparison account or moderator clearance vetoes the pattern.
+  - Meeting these counts is not enough to block an account. See the [name pattern requirements](docs/pattern-learner.md#learned-name-patterns) for the remaining conditions.
+- **Group feedback.** Admins of both the group and the review chat can run `/learned feedback [page]` in the review chat. The report shows how many rejections qualify, how many accounts the bot compared them with and how many people name patterns blocked. It also lists profile weights, review rules and Gemini sample counts.
+- **Review prompts for similar cases.** A combination of two separate traits in one person's profile, or a message similar to a known ad, may send a case to moderators. Neither can trigger automatic action directly. In `assist` mode, a matching message can reuse an existing Gemini score without another model call.
+- **Exact emoji rules.** The learner treats an ordered emoji sequence in a name and a Telegram emoji status as separate traits. Each needs another independent trait as supporting evidence. Thresholds adapt to group activity, and a rule activates only after at least 72 hours in shadow with new matches during that period.
+- **Optional avatar style hints.** A separately installed local model processes thumbnails in memory. Hints appear only on existing profile review cards and help order tied candidates in a sweep. They never change a score, open a review or trigger any action against an account.
+- **Command shortcuts and sweep reports.** Telegram's command menu now includes shortcuts such as `/raid_status` and `/teachall_list`. When a sweep finds candidates, the bot tries to send a searchable, read-only `sweep.html`. Keep the file private and use the original Telegram cards to act.
+- **Maintenance previews.** Host operators can preview missing name categories, emoji observations and avatar styles before backfilling them. Restoring observations does not create moderator decisions or bans.
+
+### Changed
+
+- Teaching lists and `/learned` now send every result, split across as many messages as needed. You can still request a single page of a teaching list.
+- The learner samples eligible existing members as well as new arrivals. It stores later observations separately from what was known at join time.
+
+### Fixed
+
+- Active speaker counts now include each person once and check that the activity belongs to their current membership.
+- Sweeps skip unnecessary Telegram calls on empty pages and recheck permissions before resuming live lookups.
+
+### Upgrading
+
+- **Check automatic bans before upgrading.** Learning is off by default. Name patterns can ban when `LEARNER_MODE=on`, `LEARNER_PROFILE_SIGNALS=on` and `JOIN_RULES=auto` are set, the group has a separate admin chat and the bot runs in `confirmed` or `enforce` mode. They have no 72-hour shadow period, so retained decisions can affect the very next eligible direct join. Name patterns apply to new direct joins and do not ban existing members in bulk.
+- **Use shadow mode to hold these bans.** `JOIN_RULES=shadow` stops learned join rules and name patterns from banning anyone. Other protections keep their own settings and may still ban.
+- **Reverse a mistaken ban.** Use `/unban` to lift the ban. It does not restore deleted messages.
+- **Review the sampling limit.** `LEARNER_TRUSTED_SAMPLE_PER_DAY` now defaults to 120 across all groups, up from 30. Explicit values still apply. The hourly lookup limit still defaults to 180.
+
+## [v0.1.1](https://github.com/zeta987/zeta-gate-bot/releases/tag/v0.1.1) (2026-12-21)
 
 ### Added
 

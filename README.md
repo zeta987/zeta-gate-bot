@@ -4,7 +4,7 @@
 
 <p align="center"><b>English</b> · <a href="README.zh-TW.md">正體中文</a></p>
 
-zeta-gate protects Telegram supergroups from ad accounts in two layers. New members stay muted until they pass a self-hosted [Cap](https://github.com/tiagozip/cap) check inside a Telegram Mini App. After that, a rule engine scores every message and edit, learns each group's spam campaigns from admin decisions, and can ban, delete and mute, or ask admins to review.
+zeta-gate protects Telegram supergroups before and after a member's first post. New members normally stay muted until they pass a self-hosted [Cap](https://github.com/tiagozip/cap) check in a Telegram Mini App. The bot then checks their messages and edits for spam. Depending on the evidence and your settings, it can send a case to moderators, delete a message and mute the sender, or ban the account.
 
 > [!NOTE]
 > Group notices and verification pages support Traditional and Simplified Chinese, English, Japanese and Russian. Admin controls use Traditional Chinese. The optional decision AI prompt is tuned for a Chinese-language community about AI tools and APIs.
@@ -31,7 +31,8 @@ A CAPTCHA alone stops only the cheapest bots. zeta-gate adds:
 - **Spam analysis**: ad lexicon, promoted handles and links, a per-group campaign registry, message fingerprints, edit tracking and sender tenure. Text is normalised first to defeat look-alike and invisible-character tricks.
 - **Moderation modes**: `off`, `shadow`, `confirmed` (default) and `enforce`, with review cards and one-tap undo in a private admin chat.
 - **Community tools** include `/kick` for admins and long-standing members, `/unban` with a picker, and `/sweep` member checks for moderators. The [review group owner](docs/moderation.md#permanent-bans-from-the-review-group) can use `/kick 42` for a permanent ban when all group checks succeed and exactly one source group qualifies.
-- **Optional AI**: the decision AI (OpenAI or Gemini Decisions) assists with borderline newcomer messages and cannot ban on its own. The pattern learner proposes message review rules. Active [learned join rules](docs/moderation.md#learned-join-rules) can automatically ban eligible direct joiners in `confirmed` or `enforce` mode.
+- **Learning from moderator decisions.** The bot can learn from past decisions and propose rules that send matching messages to moderators. In `confirmed` or `enforce` mode, active [learned join rules](docs/moderation.md#learned-join-rules) can automatically ban eligible direct joiners. Each group can also use its last 30 days of retained rejections to recognise recurring [display name patterns](docs/pattern-learner.md#learned-name-patterns), which can permanently ban an eligible direct joiner. One matching legitimate member or moderator clearance vetoes a name pattern. Use `/learned feedback` in the review chat to check the counts.
+- **Optional decision AI.** Much like [Jev](https://typesafe.ai/blog/introducing-system-one-models-and-jev), zeta-gate can assess borderline messages by asking fixed questions. Is this post selling something? Does it ask readers to make contact elsewhere? The [OpenAI Decisions API](https://developers.openai.com/api/docs/guides/decisions) or [Gemini Decision 2](https://aistudio.google.com/docs/models/gemini-decision-2) answers, and the other can serve as backup. Probabilities and intent categories come back directly, with no text reply generated. Gemini can also assess media if enabled separately. A score alone cannot ban anyone. Local name matching needs no AI key.
 - **Attack lab**: `zeta-gate-lab` runs the real gate against a fake Telegram for local security testing.
 - **Small footprint**: a prototype measured about 7 MiB resident idle and about 20 MiB under load.
 
@@ -52,7 +53,7 @@ flowchart LR
 
 One process long-polls Telegram, serves the Mini App and its API, and keeps all state in one SQLite file. The browser only talks to the bot. Cap's widget files, challenges and redeems pass through the bot's proxy to capd, which stays on the private network with Valkey.
 
-1. A member joins. The bot mutes them and posts a verification prompt in the group.
+1. When someone joins directly, the bot normally mutes them and posts a verification prompt. If a [learned join rule](docs/moderation.md#learned-join-rules) or qualifying name pattern matches, the bot can ban the account and notify moderators. This usually happens before the prompt is posted, but a prompt may appear first if Telegram's service message arrives early.
 2. The member opens the Mini App from a private chat with the bot.
 3. The bot checks the signed `initData`, then has capd verify the solved Cap token and report risk markers.
 4. The bot passes the member, fails them, or sends the case to admin review.
@@ -78,6 +79,9 @@ This starts the bot, capd and Valkey. The bot listens on `127.0.0.1:8080`; point
 3. Set `ADMIN_CHAT_ID` to a private admin group for review cards and include its ID in `ALLOWED_CHAT_IDS`. The default `MODERATION_MODE=confirmed` applies only the [ban tier](docs/moderation.md#tiers); use `shadow` to start without automatic actions.
 
 The binary reads only process environment variables and does not load `.env` itself. Every setting is listed in [`.env.example`](.env.example).
+
+> [!IMPORTANT]
+> Learning is off by default. If you enable it, check the [learner settings](docs/configuration.md#pattern-learner) before accepting new members. With `JOIN_RULES=auto` in `confirmed` or `enforce` mode, previous moderator decisions may already be enough to ban the next matching direct joiner permanently. Set `JOIN_RULES=shadow` to stop learned join rules and name patterns from banning anyone. Other protections may still ban under their own settings.
 
 ## Commands
 

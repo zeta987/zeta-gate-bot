@@ -493,7 +493,8 @@ other unverifiable content).
 ## Learning
 
 [Local feedback](pattern-learner.md#local-feedback) can open a standard message review or a gated
-profile review and can break ties in a sweep. It cannot enforce an action. A pending message match
+profile review and can break ties in a sweep. Only the separate [learned name pattern check](pattern-learner.md#learned-name-patterns)
+can automatically ban a direct joiner based on this feedback. A pending message match
 adds no points or prior offense. On a profile card the bot rechecks the original pair and member
 before carrying out a moderator's ban. The normal release option remains available.
 

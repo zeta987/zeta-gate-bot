@@ -1,5 +1,7 @@
 //! Local display-name traits. Only the bucket or a chat-keyed digest may be stored.
 
+pub(crate) mod learned;
+
 use std::sync::LazyLock;
 
 use regex::Regex;

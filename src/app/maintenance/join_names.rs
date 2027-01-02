@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 
 use super::{Error, Settings, Value, invalid, json};
 use crate::db::join_rules::{JOIN_PROFILE_MAX_AGE, join_evidence_ctes};
+use crate::db::learned_names::DIRECT_SESSION;
 use crate::learner_features::{DAY, enabled, name};
 use crate::spam::normalization::normalize;
 
@@ -70,38 +71,6 @@ fn open(settings: &Settings, apply: bool) -> rusqlite::Result<Connection> {
     }
     Ok(conn)
 }
-
-// Count sessions before checking names or status. A later observation cannot replace
-// an empty or invalid first one. A delayed session can also belong to an earlier
-// join, so check both histories from one full capture window before its creation
-// through its decision. member_joins is shorter lived than the feature rows.
-const DIRECT_SESSION: &str = "f.direct_gate_at=f.joined_at
-             AND f.requested_at IS NULL AND s.sid=(
-                 SELECT min(x.sid) FROM sessions x
-                 WHERE x.chat_id=f.chat_id AND x.user_id=f.user_id AND x.kind='direct'
-                   AND x.created_at BETWEEN f.joined_at AND f.joined_at+?4
-                 HAVING count(*)=1
-             )
-             AND length(trim(s.sid))>0 AND s.created_at<=?2 AND s.expires_at>s.created_at
-             AND s.decided_at BETWEEN s.created_at AND ?2
-             AND (s.status IN ('passed','failed','expired')
-                  OR (s.status='cancelled' AND s.reason IN ('left','raid')))
-             AND s.reason IS NOT 'rejoined'
-             AND (f.left_at IS NULL OR f.left_at>=s.created_at)
-             AND (f.outcome_at IS NULL OR f.outcome_at>=s.created_at)
-             AND NOT EXISTS (
-                 SELECT 1 FROM learner_member_features n
-                 WHERE n.chat_id=f.chat_id AND n.user_id=f.user_id AND n.episode<>f.episode
-                   AND n.joined_at BETWEEN s.created_at-?4 AND s.decided_at
-             )
-             AND NOT EXISTS (
-                 SELECT 1 FROM member_joins j WHERE j.chat_id=f.chat_id AND j.user_id=f.user_id
-                   AND j.joined_at<>f.joined_at AND j.joined_at BETWEEN s.created_at-?4 AND s.decided_at
-             )
-             AND NOT EXISTS (
-                 SELECT 1 FROM member_departures d WHERE d.chat_id=f.chat_id AND d.user_id=f.user_id
-                   AND d.left_at BETWEEN f.joined_at AND s.created_at
-             )";
 
 fn inventory(settings: &Settings, now: i64, cutoff: i64, options: Options) -> rusqlite::Result<Value> {
     let apply = options.apply;

@@ -9,6 +9,7 @@ mod recovery;
 
 pub(super) use emoji::eligible_emoji_ban;
 pub(crate) use enforcement::RaidRuleBans;
+pub(super) use enforcement::join_rule_exempt;
 pub(crate) use lifecycle::ActivationResult;
 pub(super) use lifecycle::settle_pass_join_rules;
 pub(crate) use pending::PendingJoinRuleBan;

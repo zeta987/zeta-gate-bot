@@ -146,14 +146,46 @@ other unreversed positive episodes in the same chat. These signals only contribu
 With `LEARNER_MODE=on`, each allowed Confirmed or Enforce group with a separate `ADMIN_CHAT_ID`
 can learn from its own last 30 days of decisions. Profile attribution test chats are excluded.
 This runs locally without `OPENAI_API_KEY` or extra model calls. OpenAI phrase and feature proposals
-remain separate. Feedback can request human review or order a sweep. It cannot delete, mute or
-ban anyone. [Active join rules](#join-rules) retain their own enforcement checks.
+remain separate. Message matches and profile pairs can request review. Profile weights can break
+sweep ties. [Learned name patterns](#learned-name-patterns) can ban a direct joiner.
+[Active join rules](#join-rules) retain their own enforcement checks.
 
 Send **`/learned feedback [page]`** as a named admin in the review chat. Page 1 is the default.
 Each page covers one source group you also administer. The reply is visible in the review chat.
-It shows account totals, nonzero weights, qualifying pairs as space permits, the message rule count
-and Gemini example counts. Pausing the learner stops new feedback reviews and tie-breaking.
+It shows account totals, nonzero weights, qualifying pairs as space permits, name pattern statistics,
+the message rule count and Gemini example counts. Name statistics count eligible removals, controls and
+banned accounts without showing names. Pausing stops new feedback reviews, name bans and tie-breaking.
 The report remains available.
+
+### Learned name patterns
+
+With `LEARNER_PROFILE_SIGNALS=on` and `JOIN_RULES=auto`, the gate checks new direct joins that require
+verification. It learns recurring display-name fragments and structures without a fixed word list. On demand,
+it recomputes matches in memory from retained decisions over the last 30 days. Old and new moderator
+removals count only when they can be tied to the same direct join in this group. Automatic bans do not
+add support. Reversals and unbans withdraw support.
+
+| Match | Minimum distinct accounts removed | Minimum distinct full names | Minimum UTC dates |
+|---|---:|---:|---:|
+| Shared normalized fragment and its position in the name | 5 | 3 | 2 |
+| Same script, word-length buckets and capitalization pattern, username presence, photo count bucket and bio flags | 10 | 5 | 3 |
+
+Both checks need at least 20 distinct eligible name controls, including 5 trusted members. A single matching
+normal member or moderator release vetoes the pattern.
+
+- **Fragments.** The gate distinguishes a prefix, middle, suffix and standalone name. Evidence can span
+  positions only when at least two accounts support the incoming position and two support another one.
+- **Structure.** At least 10 controls must have complete profiles. At least one must share the joiner's
+  profile traits, script and word count but differ in word-length buckets or capitalization.
+  Known photo counts include zero and multiple photos.
+  A control with an unknown profile still counts toward the 20 and vetoes a matching name structure.
+
+A qualifying match can trigger a permanent ban immediately. The gate skips raids, exempt members and
+existing join-rule holdouts without drawing another sample. It rechecks the account, name and permissions
+before acting. It records `profile_name_pattern` and tells moderators how to reverse the ban with `/unban`.
+If a service message starts verification and the bot restarts before receiving the corresponding membership
+update, it keeps the existing prompt. Existing members are never banned in bulk.
+The separate [name review checks](#join-rules) still require a moderator's decision.
 
 ### Profile weights and pairs
 

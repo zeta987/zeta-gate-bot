@@ -13,6 +13,7 @@ pub(crate) mod feedback_receipts;
 mod gate;
 pub(crate) mod join_rules;
 pub mod judge;
+pub(crate) mod learned_names;
 pub(crate) mod learner;
 pub(crate) mod learner_features;
 mod members;

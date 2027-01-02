@@ -13,6 +13,7 @@ use crate::config::LlmProvider;
 use crate::db::name_history::NameMatch;
 use crate::db::{ReviewClaim, ReviewRequest};
 use crate::judge::{Judge, JudgeInput, JudgeOutcome, Supplement};
+use crate::learner_features::name::learned;
 use crate::model::Authored;
 use crate::teaching::{BioCopy, BioCopyKind};
 use crate::tg::types::CallbackQuery;
@@ -23,6 +24,7 @@ const JUDGE_TIMEOUT: Duration = Duration::from_secs(3);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(4);
 const RECHECK_SECS: i64 = 30;
 const DENIED: &str = "profile_denylist";
+const LEARNED_NAME: &str = "profile_name_pattern";
 const REVIEW: &str = "profile_review";
 const MAX_AVATAR_REVIEWS: usize = 128;
 
@@ -57,6 +59,7 @@ enum Decision {
     Verify,
     Changed,
     Review(texts::ProfileSignal, ReviewContext),
+    LearnedName(learned::Match),
     Ban {
         sample: Option<i64>,
     },
@@ -196,11 +199,26 @@ impl Verifier {
         checks: ProfileChecks<'_>,
     ) -> Result<Decision, DbError> {
         let mut profile = None;
+        let mut review = None;
         if checks.bio {
             let decision = self.assess_bio_and_status(chat, user, at, checks, &mut profile).await?;
-            if !matches!(decision, Decision::Verify) {
-                return Ok(decision);
+            match decision {
+                Decision::Verify => {}
+                Decision::Review(..) => review = Some(decision),
+                _ => return Ok(decision),
             }
+        }
+        if checks.feedback
+            && checks.held_status.is_none()
+            && let Some(hit) = self.learned_name_match(chat.id, user, at).await
+        {
+            if let Some(skip) = self.check_profile_member(chat.id, user.id, at, Some(user)).await? {
+                return Ok(skip);
+            }
+            return Ok(Decision::LearnedName(hit));
+        }
+        if let Some(review) = review {
+            return Ok(review);
         }
         if checks.name
             && let Some(reason) = self
@@ -230,6 +248,36 @@ impl Verifier {
             ));
         }
         Ok(Decision::Verify)
+    }
+
+    async fn learned_name_match(&self, chat: i64, user: &User, joined: i64) -> Option<learned::Match> {
+        if !self.name_review_enabled(chat)
+            || !self.settings.learner_profile_signals
+            || !crate::feedback::enabled(&self.settings, chat)
+            || user.id <= 0
+            || user.is_bot
+            || user.first_name.trim().is_empty()
+        {
+            return None;
+        }
+        let name = user_name(user);
+        if !learned::can_match(&name) {
+            return None;
+        }
+        self.db
+            .learned_name(
+                chat,
+                user.id,
+                joined,
+                self.clock.unix_seconds(),
+                &name,
+                user.username.as_deref().is_some_and(|alias| !alias.is_empty()),
+            )
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "could not check learned name evidence");
+                None
+            })
     }
 
     // A card permits a moderator to act only on the same account presentation and signal pair.
@@ -857,7 +905,11 @@ impl Verifier {
             Ok(Ok(decision)) => decision,
         };
         let denied = matches!(decision, Decision::Denylist { .. });
-        let reason = if denied { DENIED } else { "profile_ban" };
+        let reason = match &decision {
+            Decision::Denylist { .. } => DENIED,
+            Decision::LearnedName(_) => LEARNED_NAME,
+            _ => "profile_ban",
+        };
         let (group, id) = (chat.id, user.id);
         let sid = match gate {
             Some(gate) => gate.sid.clone(),
@@ -889,6 +941,7 @@ impl Verifier {
                     .await?);
             }
             Decision::StatusBan { rule, guard, expires } => (Some(guard), expires, ProfileBanSource::Status(rule)),
+            Decision::LearnedName(hit) => (None, None, ProfileBanSource::LearnedName(hit)),
             Decision::Denylist { sample: Some(sample) } | Decision::Ban { sample: Some(sample) } => {
                 let guard = self.db.teaching_guard.clone().read_owned().await;
                 if !teaching::still_active(&self.db, &self.settings, group, sample).await {
@@ -928,7 +981,14 @@ impl Verifier {
         }
         // Persisting the intent can outlast a temporary emoji. A skipped call
         // has the same safe recovery path as a definitive Telegram refusal.
-        let result = if status_expiry.is_some_and(|expiry| expiry <= self.clock.unix_seconds()) {
+        // A moderator can withdraw another account's evidence during the live member check.
+        // Recompute after reserving the intent. A stale or unavailable match resumes verification.
+        let withdrawn = if let ProfileBanSource::LearnedName(hit) = &source {
+            self.learned_name_match(group, user, at).await.as_ref() != Some(hit)
+        } else {
+            false
+        };
+        let result = if withdrawn || status_expiry.is_some_and(|expiry| expiry <= self.clock.unix_seconds()) {
             Ok(false)
         } else {
             self.bot.ban_and_revoke(group, id).await
@@ -1622,7 +1682,7 @@ impl Verifier {
             && (last.status == PENDING
                 || matches!(
                     last.reason.as_deref(),
-                    Some("profile_ban_unconfirmed" | "profile_ban" | DENIED)
+                    Some("profile_ban_unconfirmed" | "profile_ban" | DENIED | LEARNED_NAME)
                 ))
         {
             return Ok(true);

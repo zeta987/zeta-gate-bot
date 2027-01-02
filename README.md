@@ -119,7 +119,7 @@ permissions and arguments as the corresponding commands.
 | Teach an emoji status | `/teachstatus 42`, `/teachstatus emoji <id>` | Owner | Uses the user's current status or a specific emoji. Manage with `/teachstatus list [page]` and `/teachstatus remove <id>`. |
 | Run the learner | `/digest` | Review admin | Generates a digest and proposals when the learner is enabled. |
 | Manage rules | `/learned` | Review admin | Lists learned rules and controls. Optional [avatar style counts](docs/pattern-learner.md#avatar-style) cover groups you also administer. |
-| [Local feedback](docs/pattern-learner.md#local-feedback) | `/learned feedback [page]` | Admin in both review and source groups | Shows one group's 30-day weights, review rules and Gemini example counts. Defaults to page 1. |
+| [Local feedback](docs/pattern-learner.md#local-feedback) | `/learned feedback [page]` | Admin in both review and source groups | Shows one group's 30-day weights, [name pattern statistics](docs/pattern-learner.md#learned-name-patterns), review rules and Gemini example counts. Defaults to page 1. |
 | Show help | `/help` | Group members | Shows the management guide for the current configuration. |
 
 `/teachall list`, keyword searches, `/teachstatus list` and `/learned` send all results automatically,

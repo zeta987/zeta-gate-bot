@@ -2,7 +2,7 @@
 
 use std::fmt::Write;
 
-use crate::db::feedback_messages;
+use crate::db::{feedback_messages, learned_names};
 use crate::feedback::{Rule, Signal, Summary};
 
 pub(in crate::bot) const NO_SOURCE: &str = "目前沒有可查閱的來源群。";
@@ -50,28 +50,41 @@ pub(super) fn rule_line(rule: Rule) -> String {
 
 pub(in crate::bot) fn report(
     chat: i64,
-    page: usize,
-    pages: usize,
+    (page, pages): (usize, usize),
     profile: &Summary,
     messages: &feedback_messages::Summary,
+    names: &learned_names::Counts,
+    name_gate: bool,
     paused: bool,
 ) -> String {
     let state = if paused {
-        "已暫停送審，以下為歷史資料回算結果。"
+        "已暫停送審及姓名自動封鎖，以下為歷史資料回算結果。"
+    } else if name_gate {
+        "姓名規律達標後會在直接入群時自動封鎖。個人檔案組合與訊息規則僅送審。"
     } else {
-        "自學規則僅送審，不會自動封鎖。"
+        "姓名自動封鎖未啟用。個人檔案組合與訊息規則僅送審。"
     };
     let mut text = format!(
         "📊 近 30 天自學回饋（第 {page}／{pages} 頁）\n群組 {chat}\n{state}\n\
          有效移除 {} 人、人工放行 {} 人、正常對照 {} 人\n\
          群內訊息規則 {} 條\nGemini 正樣本 {} 則、負樣本 {} 則（每人最多一則）\n\
-         撤回判定後會重新計算。",
+         撤回判定後會重新計算。\n\n\
+         姓名學習可用的人工拒絕 {} 人，已自動封鎖 {} 人\n\
+         姓名對照 {}/20 人（可信 {}/5）\n\
+         其中檔案完整 {}/10 人（可信 {} 人，結構比對用）\n\
+         片段須至少 5 人跨 2 天遭拒，結構須 10 人跨 3 天，皆須無對照命中。",
         profile.removed,
         profile.released,
         profile.regular,
         messages.rules,
         messages.gemini_positive,
-        messages.gemini_negative
+        messages.gemini_negative,
+        names.removed,
+        names.blocked,
+        names.controls,
+        names.trusted,
+        names.complete,
+        names.complete_trusted,
     );
     if page > 1 {
         let _ = write!(text, "\n上一頁 /learned feedback {}", page - 1);
@@ -130,10 +143,21 @@ mod tests {
             gemini_positive: 11,
             gemini_negative: 6,
         };
-        let text = report(-100111, 2, 3, &profile, &messages, false);
+        let names = learned_names::Counts {
+            removed: 7,
+            controls: 29,
+            trusted: 8,
+            complete: 19,
+            complete_trusted: 5,
+            blocked: 2,
+        };
+        let text = report(-100111, (2, 3), &profile, &messages, &names, true, false);
         for expected in [
             "近 30 天自學回饋（第 2／3 頁）",
-            "自學規則僅送審，不會自動封鎖",
+            "姓名規律達標後會在直接入群時自動封鎖",
+            "姓名學習可用的人工拒絕 7 人，已自動封鎖 2 人",
+            "姓名對照 29/20 人（可信 8/5）",
+            "其中檔案完整 19/10 人（可信 5 人，結構比對用）",
             "群組 -100111",
             "有效移除 9 人、人工放行 8 人、正常對照 32 人",
             "群內訊息規則 3 條",
@@ -150,9 +174,9 @@ mod tests {
         }
         let mut many = profile;
         many.rules = vec![rule(); 150];
-        let text = report(-100111, 1, 1, &many, &messages, true);
-        assert!(text.contains("已暫停送審，以下為歷史資料回算結果"));
-        assert!(!text.contains("自學規則僅送審"));
+        let text = report(-100111, (1, 1), &many, &messages, &names, true, true);
+        assert!(text.contains("已暫停送審及姓名自動封鎖"));
+        assert!(!text.contains("達標後會在直接入群時自動封鎖"));
         assert!(text.encode_utf16().count() <= 4096);
         assert!(text.ends_with("條未列出。"));
         assert!(!text.contains("/learned feedback"));

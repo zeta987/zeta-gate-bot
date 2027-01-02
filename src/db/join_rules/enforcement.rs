@@ -69,7 +69,7 @@ pub(crate) struct RaidRuleBans {
     pub count: i64,
 }
 
-pub(super) fn join_rule_exempt(conn: &Connection, chat: i64, user: i64, at: i64) -> rusqlite::Result<bool> {
+pub(in crate::db) fn join_rule_exempt(conn: &Connection, chat: i64, user: i64, at: i64) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM member_meta WHERE chat_id=?1 AND user_id=?2
              AND (approved OR clean_msgs>=3 OR join_rule_veteran OR passed_direct))

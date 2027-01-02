@@ -174,7 +174,8 @@ Local learner capture and join-rule mining run without `OPENAI_API_KEY` when `LE
 
 [Local feedback](pattern-learner.md#local-feedback) needs `LEARNER_MODE=on`, a separate admin chat
 and Confirmed or Enforce mode. No OpenAI key is required. `LEARNER_PROFILE_SIGNALS=on` enables
-profile feedback for sweep ordering and, with `JOIN_RULES=auto`, gated direct join reviews.
+profile feedback for sweep ordering. With `JOIN_RULES=auto`, it also enables gated direct join reviews
+and automatic bans for [learned name patterns](pattern-learner.md#learned-name-patterns).
 Message feedback can reuse an existing Gemini text score only in `LLM_MODE=assist`.
 
 The default 180 lookups per hour reserve 30 slots (one sixth) for sampling. Raising the daily limit

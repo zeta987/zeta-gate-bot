@@ -30,10 +30,10 @@ const CONFIRMED: &str = "
                       AND v.state='confirmed' AND v.created_at BETWEEN t.observed_at AND b.banned_at))))";
 
 // ?1 = cutoff, ?2 = now, ?3 = source group, ?4 = join profile lifetime, ?5 = anonymous service account.
-fn samples_sql() -> String {
+pub(super) fn labelled_sql() -> String {
     format!(
         "WITH {cases}, regular AS MATERIALIZED (
-            SELECT user_id,episode,coalesce(activity_at,pass_at) AS at FROM ({eligible})
+            SELECT user_id,episode,trusted,coalesce(activity_at,pass_at) AS at FROM ({eligible})
             WHERE mature OR (trusted AND activity_at IS NOT NULL)
         ), candidates AS (
             SELECT user_id FROM regular
@@ -58,7 +58,7 @@ fn samples_sql() -> String {
               AND NOT EXISTS (SELECT 1 FROM join_rule_hits h
                   WHERE (h.chat_id,h.user_id)=(f.chat_id,f.user_id) AND h.action='ban')
         ), decisions AS MATERIALIZED (
-            SELECT t.user_id,t.episode,t.observed_at,
+            SELECT t.user_id,t.episode,t.observed_at,r.trusted,
                 CASE WHEN p.removed=1 AND f.outcome='none' AND p.at BETWEEN t.observed_at AND ?2
                     AND b.banned_at=p.at AND b.by_id>0 AND b.by_id NOT IN (f.user_id,?5,136817688,777000)
                     AND b.join_rule_id IS NULL AND {protections} THEN p.at
@@ -90,12 +90,23 @@ fn samples_sql() -> String {
         ), labelled AS MATERIALIZED (
             SELECT f.*,coalesce(d.released,d.removed,d.ordinary) AS event_at,
                 CASE WHEN d.released IS NOT NULL THEN 1 WHEN d.removed IS NOT NULL THEN 2 ELSE 0 END AS label,
-                d.observed_at AS start,
+                d.observed_at AS start,d.trusted AS regular_trusted,
                 min(coalesce(d.released,d.removed,?2),coalesce(f.frozen_at,?2),coalesce(f.actioned_at,?2)) AS cutoff
             FROM decisions d CROSS JOIN learner_member_features f
                 ON f.chat_id=?3 AND f.user_id=d.user_id AND f.episode=d.episode
             WHERE coalesce(d.released,d.removed,d.ordinary) IS NOT NULL
-        ), observations(user_id,at,priority,premium,script,styled,username,name_kind,emoji,status,photo,bio,channel,shared) AS (
+        )",
+        cases = feedback_cases(),
+        eligible = eligible_sql(),
+        removal = removal_sql(),
+        release = release_sql(),
+        protections = removal_protections("b.banned_at"),
+    )
+}
+
+fn samples_sql() -> String {
+    format!(
+        "{}, observations(user_id,at,priority,premium,script,styled,username,name_kind,emoji,status,photo,bio,channel,shared) AS (
             SELECT user_id,joined_at,1,join_is_premium,join_name_script,join_name_styled,join_has_username,
                 join_name_kind,join_name_emoji_hmac,
                 CASE WHEN timely THEN join_status_rule END,CASE WHEN timely THEN join_photo_bucket END,
@@ -132,11 +143,7 @@ fn samples_sql() -> String {
         SELECT r.user_id,l.event_at,l.label,r.premium,r.script,r.styled,r.username,r.name_kind,r.emoji,
                r.status,r.photo,r.bio,r.channel,r.shared
         FROM ranked r JOIN labelled l USING(user_id) WHERE n=1 ORDER BY r.user_id",
-        cases = feedback_cases(),
-        eligible = eligible_sql(),
-        removal = removal_sql(),
-        release = release_sql(),
-        protections = removal_protections("b.banned_at"),
+        labelled_sql(),
     )
 }
 

@@ -1768,6 +1768,7 @@ pub(crate) fn profile_decision_result(identity: &CardIdentity, result: &str) -> 
 
 pub(crate) enum ProfileBanSource {
     Configured,
+    LearnedName(crate::learner_features::name::learned::Match),
     Shared { material: Option<i64>, rotated: bool },
     Status(i64),
     Offer,
@@ -1777,6 +1778,17 @@ pub(crate) fn profile_decision_notice(identity: &CardIdentity, confirmed: bool, 
     let source = match source {
         ProfileBanSource::Configured => {
             "新成員的簡介命中系統設定的黑名單（<code>GATE_BIO_DENYLIST</code>）。".to_owned()
+        }
+        ProfileBanSource::LearnedName(hit) => {
+            use crate::learner_features::name::learned::Kind;
+            let pattern = match hit.kind {
+                Kind::Fragment => "姓名片段",
+                Kind::Shape => "姓名結構與個人檔案",
+            };
+            format!(
+                "命中本群自學的{pattern}。近 30 天有 {} 個不同帳號遭管理員拒絕，分布於 {} 個 UTC 日期，對照組無人符合。",
+                hit.accounts, hit.days
+            )
         }
         ProfileBanSource::Shared { material, rotated } => {
             let number = material.map_or_else(|| "（編號暫時無法查詢）".to_owned(), |id| format!(" #{id}"));

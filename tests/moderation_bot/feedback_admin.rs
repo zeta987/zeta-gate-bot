@@ -130,6 +130,8 @@ async fn learned_feedback_recomputes_real_counts_with_gemini_only() {
     for expected in [
         "近 30 天自學回饋（第 1／2 頁）",
         "群組 -100123",
+        "姓名自動封鎖未啟用",
+        "姓名學習可用的人工拒絕 0 人，已自動封鎖 0 人",
         "有效移除 5 人、人工放行 5 人、正常對照 1 人",
         "自動組合審核規則 1 條",
         "姓名含廣告詞組＋無使用者名稱",

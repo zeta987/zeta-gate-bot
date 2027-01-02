@@ -729,7 +729,10 @@ impl Dispatcher {
             at: event.date,
             update_id,
             profile: (check_profile && !from_service_message).then_some(checks),
-            wait_for_avatar: check_profile && wait_for_avatar,
+            // Shape matches need this join's complete profile, even for a member with zero photos.
+            wait_for_avatar: check_profile
+                && (wait_for_avatar
+                    || checks.feedback && learner_features::name::learned::has_shape(&targets::full_name(user))),
             queue: self.moderation.profile_queue.as_deref(),
             learner: self.learner.as_ref(),
         });

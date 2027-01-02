@@ -110,7 +110,7 @@ Telegram 的斜線指令選單會依聊天室、身分與啟用的功能調整�
 | 指定表情狀態 | `/teachstatus 42`、`/teachstatus emoji <表情ID>` | 群主 | 指定使用者目前的狀態或單顆表情。用 `/teachstatus list [頁碼]` 查詢、`/teachstatus remove <編號>` 撤回。 |
 | 產生學習摘要 | `/digest` | 審核群管理員 | 啟用模式學習後，可執行一次學習並查看提案。 |
 | 管理規則 | `/learned` | 審核群管理員 | 檢視及管理已學習的規則。選用的[頭貼風格統計](docs/zh-TW/pattern-learner.md#頭貼風格)只列出你同時管理的來源群。 |
-| [本機自學回饋](docs/zh-TW/pattern-learner.md#本機自學回饋) | `/learned feedback [頁碼]` | 同時管理審核群與來源群的管理員 | 查看近 30 天的權重、送審規則及 Gemini 樣本數。每頁一群，預設第 1 頁。 |
+| [本機自學回饋](docs/zh-TW/pattern-learner.md#本機自學回饋) | `/learned feedback [頁碼]` | 同時管理審核群與來源群的管理員 | 查看近 30 天的權重、[姓名模式統計](docs/zh-TW/pattern-learner.md#自學姓名模式)、送審規則及 Gemini 樣本數。每頁一群，預設第 1 頁。 |
 | 查看說明 | `/help` | 群內成員 | 依目前設定顯示管理指南。 |
 
 `/teachall list`、素材關鍵字搜尋、`/teachstatus list` 和 `/learned` 都會自動列出全部結果，內容較多時會分成多則訊息傳送。兩種教學清單都可以指定頁碼，只看該頁。

@@ -247,12 +247,14 @@ impl Dispatcher {
         let samples = self.db.feedback_samples(chat, now).await?;
         let summary = tokio::task::spawn_blocking(move || crate::feedback::Model::learn(&samples).summary()).await?;
         let messages = self.db.feedback_message_summary(chat, now).await?;
+        let names = self.db.name_learning_counts(chat, now).await?;
         Ok(texts::feedback::report(
             chat,
-            page,
-            authorized.len(),
+            (page, authorized.len()),
             &summary,
             &messages,
+            &names,
+            self.settings.learner_profile_signals && self.verifier.name_review_enabled(chat),
             self.db.feedback_paused().await?,
         ))
     }

@@ -185,7 +185,9 @@ It records the membership episode, time, name category, presence of a username, 
 bio flags. The bot checks the member's current role before collecting these details. The observation stays
 separate from the original join and cannot become evidence for an automatic ban.
 
-Name review compares existing same-group ban names in memory. The learner stores a name category with each
+Name review compares existing same-group ban names in memory. [Learned name patterns](pattern-learner.md#learned-name-patterns)
+reuse existing group records in memory without storing another copy of names or sending them to a model.
+The learner stores a name category with each
 observation and compares chat-keyed hashes of Telegram photo identifiers. Names stay out of the model.
 
 With [local avatar style](configuration.md#local-avatar-style) enabled, the bot downloads thumbnails
